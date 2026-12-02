@@ -13,8 +13,11 @@
  * streamed with a hard cap so a hostile or accidental large response cannot
  * exhaust memory.
  */
+import type { LookupAddress } from "node:dns";
 import dns from "node:dns/promises";
 import fsp from "node:fs/promises";
+import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import path from "node:path";
 import type { Config } from "../config.js";
@@ -131,30 +134,53 @@ async function resolveUrl(
     );
   }
 
-  let parsed = parseHttpUrl(source.url, field);
-  await assertRemoteHostAllowed(parsed, config, field);
+  let current = parseHttpUrl(source.url, field);
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error("media fetch timeout")), config.mediaFetchTimeoutMs);
   const onAbort = (): void => controller.abort(signal?.reason);
-  signal?.addEventListener("abort", onAbort, { once: true });
+  // `AbortSignal.abort()` is already aborted, and an already-aborted signal never
+  // fires its listeners: without this branch an aborted caller still downloaded
+  // every remaining attachment.
+  if (signal?.aborted) controller.abort(signal.reason);
+  else signal?.addEventListener("abort", onAbort, { once: true });
 
   try {
-    // Redirects are followed manually so every hop is re-validated: letting
-    // `fetch` follow them would let an allowed public URL bounce the request to
-    // loopback or a cloud metadata endpoint.
-    let response: Response | undefined;
+    // Redirects are followed manually so every hop is re-validated: letting the
+    // HTTP client follow them would let an allowed public URL bounce the request
+    // to loopback or a cloud metadata endpoint.
     for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-      response = await fetch(parsed, {
-        redirect: "manual",
-        signal: controller.signal,
-        headers: { accept: "*/*", "user-agent": "opencode-api/0.1" },
-      });
+      const pinned = await resolvePinnedAddress(current, config, field);
+      const response = await requestMedia(current, controller.signal, pinned);
 
-      const location = response.headers.get("location");
-      if (!isRedirect(response.status) || !location) break;
+      const location = headerValue(response.headers["location"]);
+      if (!isRedirect(response.status) || !location) {
+        if (response.status < 200 || response.status >= 300) {
+          response.body.destroy();
+          throw ApiError.badRequest(`Attachment download failed with HTTP ${response.status}: ${current.toString()}`, {
+            code: "attachment_download_failed",
+            param: field,
+          });
+        }
+
+        const declaredLength = Number(headerValue(response.headers["content-length"]) ?? "0");
+        if (Number.isFinite(declaredLength) && declaredLength > config.maxAttachmentBytes) {
+          response.body.destroy();
+          throw ApiError.badRequest(
+            `Attachment is larger than the ${config.maxAttachmentBytes}-byte limit (content-length: ${declaredLength}).`,
+            { code: "attachment_too_large", param: field },
+          );
+        }
+
+        const buffer = await readBounded(response.body, config.maxAttachmentBytes, field);
+        const headerMime = normalise(headerValue(response.headers["content-type"]) ?? "") || undefined;
+        const name = source.name ?? deriveName(current, headerMime);
+        const mime = sniffOrDeclare(buffer, headerMime ?? source.mime, name);
+        return toAttachment(buffer, mime, name, field, current.toString());
+      }
 
       if (hop === MAX_REDIRECTS) {
+        response.body.destroy();
         throw ApiError.badRequest(`Attachment URL exceeded ${MAX_REDIRECTS} redirects: ${source.url}`, {
           code: "attachment_download_failed",
           param: field,
@@ -163,51 +189,28 @@ async function resolveUrl(
 
       let next: URL;
       try {
-        next = new URL(location, parsed);
+        next = new URL(location, current);
       } catch {
+        response.body.destroy();
         throw ApiError.badRequest(`Attachment redirect returned an invalid location: ${location}`, {
           code: "attachment_download_failed",
           param: field,
         });
       }
-      await assertRemoteHostAllowed(parseHttpUrl(next.toString(), field), config, field);
-      parsed = next;
-      // Release the redirect body before issuing the next request.
-      await response.body?.cancel().catch(() => undefined);
-      response = undefined;
+      // Scheme allow-list before the next hop; the address guard runs per hop.
+      parseHttpUrl(next.toString(), field);
+      response.body.destroy();
+      current = next;
     }
 
-    if (!response) {
-      throw ApiError.badRequest(`Attachment download produced no response: ${source.url}`, {
-        code: "attachment_download_failed",
-        param: field,
-      });
-    }
-
-    if (!response.ok) {
-      throw ApiError.badRequest(`Attachment download failed with HTTP ${response.status}: ${parsed.toString()}`, {
-        code: "attachment_download_failed",
-        param: field,
-      });
-    }
-
-    const declaredLength = Number(response.headers.get("content-length") ?? "0");
-    if (Number.isFinite(declaredLength) && declaredLength > config.maxAttachmentBytes) {
-      throw ApiError.badRequest(
-        `Attachment is larger than the ${config.maxAttachmentBytes}-byte limit (content-length: ${declaredLength}).`,
-        { code: "attachment_too_large", param: field },
-      );
-    }
-
-    const buffer = await readBounded(response, config.maxAttachmentBytes, field);
-    const headerMime = normalise(response.headers.get("content-type") ?? "") || undefined;
-    const name = source.name ?? deriveName(parsed, headerMime);
-    const mime = sniffOrDeclare(buffer, headerMime ?? source.mime, name);
-    return toAttachment(buffer, mime, name, field, parsed.toString());
+    throw ApiError.badRequest(`Attachment URL exceeded ${MAX_REDIRECTS} redirects: ${source.url}`, {
+      code: "attachment_download_failed",
+      param: field,
+    });
   } catch (error) {
     if (error instanceof ApiError) throw error;
     const reason = error instanceof Error ? error.message : String(error);
-    throw ApiError.badRequest(`Could not download attachment from ${parsed.toString()}: ${reason}`, {
+    throw ApiError.badRequest(`Could not download attachment from ${current.toString()}: ${reason}`, {
       code: "attachment_download_failed",
       param: field,
     });
@@ -215,6 +218,134 @@ async function resolveUrl(
     clearTimeout(timer);
     signal?.removeEventListener("abort", onAbort);
   }
+}
+
+/** An address that passed the private-network guard and will be dialled directly. */
+interface PinnedAddress {
+  readonly address: string;
+  /** 4 or 6. */
+  readonly family: number;
+}
+
+/** First value of an HTTP header that Node may expose as an array. */
+function headerValue(value: string | string[] | undefined): string | undefined {
+  if (Array.isArray(value)) return value[0];
+  return value;
+}
+
+/**
+ * Resolve the host of a URL and return the address the connection must use.
+ *
+ * With `OPENCODE_ALLOW_PRIVATE_MEDIA_URLS=true` the guard is off and `undefined`
+ * is returned: the public path keeps the default connect-time resolution. With
+ * the guard on, the address is pinned and handed to the request through a
+ * `lookup` callback, so the socket connects to exactly the address that was
+ * validated instead of resolving the hostname a second time (DNS rebinding).
+ */
+async function resolvePinnedAddress(url: URL, config: Config, field: string): Promise<PinnedAddress | undefined> {
+  if (config.allowPrivateMediaUrls) return undefined;
+
+  const hostname = url.hostname.replace(/^\[|\]$/g, "");
+  if (isPrivateHost(hostname)) {
+    throw ApiError.badRequest(
+      `Refusing to fetch a private network address (${hostname}); set OPENCODE_ALLOW_PRIVATE_MEDIA_URLS=true to allow it.`,
+      { code: "private_media_blocked", param: field },
+    );
+  }
+
+  const literal = net.isIP(hostname);
+  if (literal !== 0) return { address: hostname, family: literal };
+
+  const validated = await lookupAddresses(hostname);
+  assertAddressesPublic(validated, hostname, field);
+
+  // Resolve once more immediately before dialling: the first answer validated
+  // above, the second is what the socket will use. Both must be public, so a
+  // hostname that flips to a private address between the check and the connect
+  // is rejected instead of reached.
+  const pinned = await lookupAddresses(hostname);
+  assertAddressesPublic(pinned, hostname, field);
+  const first = pinned[0];
+  if (first === undefined) {
+    throw ApiError.badRequest(`Attachment host ${hostname} resolved to no addresses.`, {
+      code: "attachment_download_failed",
+      param: field,
+    });
+  }
+  return { address: first.address, family: first.family };
+}
+
+async function lookupAddresses(hostname: string): Promise<LookupAddress[]> {
+  return dns.lookup(hostname, { all: true, verbatim: true });
+}
+
+function assertAddressesPublic(addresses: readonly LookupAddress[], hostname: string, field: string): void {
+  for (const entry of addresses) {
+    if (isPrivateHost(entry.address)) {
+      throw ApiError.badRequest(
+        `Refusing to fetch ${hostname}: it resolves to a private address (${entry.address}).`,
+        { code: "private_media_blocked", param: field },
+      );
+    }
+  }
+}
+
+/** A `net` lookup callback that always returns the pinned address. */
+function pinnedLookup(pinned: PinnedAddress): net.LookupFunction {
+  return (hostname, options, callback) => {
+    if (options.all === true) {
+      callback(null, [{ address: pinned.address, family: pinned.family }]);
+      return;
+    }
+    callback(null, pinned.address, pinned.family);
+  };
+}
+
+interface MediaResponse {
+  readonly status: number;
+  readonly headers: http.IncomingHttpHeaders;
+  readonly body: http.IncomingMessage;
+}
+
+/**
+ * Issue one GET for a remote attachment.
+ *
+ * `node:http`/`node:https` are used directly instead of `fetch` because they
+ * accept a `lookup` callback: that is what pins the connection to the validated
+ * address. Host and (for HTTPS) SNI keep the original hostname.
+ */
+function requestMedia(url: URL, signal: AbortSignal, pinned: PinnedAddress | undefined): Promise<MediaResponse> {
+  return new Promise((resolve, reject) => {
+    const isHttps = url.protocol === "https:";
+    const hostname = url.hostname.replace(/^\[|\]$/g, "");
+    const options: https.RequestOptions = {
+      protocol: url.protocol,
+      hostname,
+      port: url.port !== "" ? Number(url.port) : isHttps ? 443 : 80,
+      path: `${url.pathname}${url.search}`,
+      method: "GET",
+      headers: {
+        accept: "*/*",
+        // `node:http` does not decompress bodies the way `fetch` did, so ask for
+        // the bytes as they are stored.
+        "accept-encoding": "identity",
+        "user-agent": "opencode-api/0.1",
+        // Preserve the caller-visible authority even when the socket is pinned.
+        host: url.host,
+      },
+      signal,
+      ...(pinned ? { lookup: pinnedLookup(pinned) } : {}),
+    };
+    // TLS SNI must stay the hostname, not the pinned address.
+    if (isHttps && net.isIP(hostname) === 0) options.servername = hostname;
+
+    const request = (isHttps ? https : http).request(options);
+    request.once("error", reject);
+    request.once("response", (response) => {
+      resolve({ status: response.statusCode ?? 0, headers: response.headers, body: response });
+    });
+    request.end();
+  });
 }
 
 /** Maximum number of redirect hops followed for a remote attachment. */
@@ -238,44 +369,6 @@ function parseHttpUrl(value: string | undefined, field: string): URL {
     });
   }
   return parsed;
-}
-
-/**
- * Reject private / loopback / link-local destinations when
- * `OPENCODE_ALLOW_PRIVATE_MEDIA_URLS` is disabled.
- *
- * Both the literal host and every address it resolves to are checked, so a
- * public hostname pointing at `127.0.0.1` cannot be used to reach the gateway's
- * own upstream server or a cloud metadata endpoint.
- */
-async function assertRemoteHostAllowed(url: URL, config: Config, field: string): Promise<void> {
-  if (config.allowPrivateMediaUrls) return;
-
-  const hostname = url.hostname.replace(/^\[|\]$/g, "");
-  if (isPrivateHost(hostname)) {
-    throw ApiError.badRequest(
-      `Refusing to fetch a private network address (${hostname}); set OPENCODE_ALLOW_PRIVATE_MEDIA_URLS=true to allow it.`,
-      { code: "private_media_blocked", param: field },
-    );
-  }
-
-  if (net.isIP(hostname) !== 0) return;
-
-  let addresses: Array<{ address: string }>;
-  try {
-    addresses = await dns.lookup(hostname, { all: true, verbatim: true });
-  } catch {
-    // Resolution failure is reported by `fetch` with a clearer message.
-    return;
-  }
-  for (const entry of addresses) {
-    if (isPrivateHost(entry.address)) {
-      throw ApiError.badRequest(
-        `Refusing to fetch ${hostname}: it resolves to a private address (${entry.address}).`,
-        { code: "private_media_blocked", param: field },
-      );
-    }
-  }
 }
 
 async function resolveLocalFile(source: MediaSource, config: Config, field: string): Promise<Attachment> {
@@ -322,6 +415,10 @@ async function resolveLocalFile(source: MediaSource, config: Config, field: stri
 
   const buffer = await fsp.readFile(realPath);
   const name = source.name ?? path.basename(realPath);
+  // The pre-read `stat` can be stale (a file that grows between the two calls)
+  // or meaningless (procfs reports size 0 for a regular file), so the bytes that
+  // were actually read are checked against the same budget as well.
+  assertWithinBudget(buffer.byteLength, config, field, name);
   const mime = sniffOrDeclare(buffer, source.mime, name);
   return toAttachment(buffer, mime, name, field, realPath);
 }
@@ -386,29 +483,15 @@ function assertWithinBudget(bytes: number, config: Config, field: string, name: 
   }
 }
 
-async function readBounded(response: Response, maxBytes: number, field: string): Promise<Buffer> {
-  if (!response.body) {
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.byteLength > maxBytes) {
-      throw ApiError.badRequest(`Attachment download exceeded the ${maxBytes}-byte limit.`, {
-        code: "attachment_too_large",
-        param: field,
-      });
-    }
-    return buffer;
-  }
-
-  const reader = response.body.getReader();
+async function readBounded(body: http.IncomingMessage, maxBytes: number, field: string): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let total = 0;
 
-  for (;;) {
-    const chunk = await reader.read();
-    if (chunk.done) break;
-    const buffer = Buffer.from(chunk.value);
+  for await (const chunk of body as AsyncIterable<Buffer | string | Uint8Array>) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buffer.byteLength;
     if (total > maxBytes) {
-      await reader.cancel().catch(() => undefined);
+      body.destroy();
       throw ApiError.badRequest(`Attachment download exceeded the ${maxBytes}-byte limit.`, {
         code: "attachment_too_large",
         param: field,

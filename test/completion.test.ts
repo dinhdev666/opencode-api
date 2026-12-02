@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createLogger } from "../src/logger.js";
 import { createMetrics } from "../src/metrics/registry.js";
+import { ApiError } from "../src/errors.js";
 import { collectCompletion, runCompletion, type CompletionDeps } from "../src/upstream/completion.js";
 import { EventHub, type EventListener } from "../src/upstream/events.js";
 import { ModelRegistry } from "../src/upstream/models.js";
@@ -25,6 +26,7 @@ interface Harness {
 function harness(
   script: (sessionId: string, call: number) => OpencodeEvent[],
   configOverrides: Parameters<typeof testConfig>[0] = {},
+  options: { ensureConnected?: () => Promise<boolean> } = {},
 ): Harness {
   const config = testConfig({ modelCacheTtlMs: 60_000, ...configOverrides });
   const log = createLogger(config);
@@ -44,7 +46,7 @@ function harness(
         set.delete(listener);
       };
     },
-    ensureConnected: async () => true,
+    ensureConnected: options.ensureConnected ?? (async () => true),
     start: () => undefined,
     stop: async () => undefined,
     onReconnect: () => () => undefined,
@@ -200,6 +202,18 @@ describe("collectCompletion", () => {
     expect(promptCalls[0]?.text).toContain("Hello");
   });
 
+  it("asks for a single bridged call when parallel tool calls are disabled", async () => {
+    const { deps, promptCalls } = harness(() => simpleTurn("ok"));
+    await collectCompletion(
+      request({
+        tools: [{ name: "get_weather", description: "weather", parameters: { type: "object" } }],
+        parallelToolCalls: false,
+      }),
+      deps,
+    );
+    expect(promptCalls[0]?.text).toContain("at most one tool call block");
+  });
+
   it("renders the requested JSON output format into the prompt", async () => {
     const { deps, promptCalls } = harness(() => simpleTurn('{"ok":true}'));
     await collectCompletion(
@@ -324,6 +338,122 @@ describe("collectCompletion", () => {
     expect(result.nativeTools[1]?.input).toEqual({ command: "ls" });
     expect(result.calls).toEqual([]);
   });
+
+  it("fails fast when the event stream is not connected", async () => {
+    const { deps, promptCalls, sessions } = harness(() => simpleTurn("ok"), {}, { ensureConnected: async () => false });
+
+    await expect(collectCompletion(request(), deps)).rejects.toMatchObject({
+      status: 503,
+      code: "event_stream_unavailable",
+    });
+
+    // No upstream turn may be started without a stream to receive its events.
+    expect(promptCalls).toHaveLength(0);
+    expect(sessions.list().every((record) => !record.busy)).toBe(true);
+  });
+
+  it("yields an error event instead of throwing when the stale-session replay fails", async () => {
+    const { deps, sessions } = harness((_sessionId, call) => {
+      if (call === 0) return simpleTurn("Hi there");
+      if (call === 1) throw new ApiError(404, "not_found_error", "session vanished upstream");
+      throw new ApiError(500, "internal_error", "replay failed");
+    });
+
+    await collectCompletion(
+      request({ conversationKey: "stale-replay", messages: [{ role: "user", text: "Hello" }] }),
+      deps,
+    );
+
+    const events: CompletionEvent[] = [];
+    let thrown: unknown;
+    try {
+      for await (const item of runCompletion(
+        request({
+          conversationKey: "stale-replay",
+          messages: [
+            { role: "user", text: "Hello" },
+            { role: "assistant", text: "Hi there" },
+            { role: "user", text: "again" },
+          ],
+        }),
+        deps,
+      )) {
+        events.push(item);
+      }
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeUndefined();
+    expect(events.at(-1)?.kind).toBe("error");
+    expect(sessions.list().every((record) => !record.busy)).toBe(true);
+  });
+
+  it("caches the replayed session under the conversation key so the next turn reuses it", async () => {
+    const { deps, sessions, createSessionCalls } = harness((_sessionId, call) => {
+      if (call === 0) return simpleTurn("Hi there");
+      if (call === 1) throw new ApiError(404, "not_found_error", "session vanished upstream");
+      return simpleTurn("recovered");
+    });
+
+    const first = [{ role: "user" as const, text: "Hello" }];
+    const second = [...first, { role: "assistant" as const, text: "Hi there" }, { role: "user" as const, text: "again" }];
+
+    await collectCompletion(request({ conversationKey: "stale-replay", messages: first }), deps);
+    await collectCompletion(request({ conversationKey: "stale-replay", messages: second }), deps);
+
+    // One session for the first turn, one for the replay.
+    expect(createSessionCalls).toHaveLength(2);
+
+    // The replacement must be cached under the conversation key, not under the
+    // one-shot `:fresh:` key the replay used to derive.
+    const records = sessions.list();
+    expect(records).toHaveLength(1);
+    expect(records[0]?.key).toBe("stale-replay");
+    expect(records[0]?.busy).toBe(false);
+
+    // A third turn with the same conversation key reuses it instead of creating
+    // yet another upstream session.
+    await collectCompletion(
+      request({
+        conversationKey: "stale-replay",
+        messages: [...second, { role: "assistant", text: "recovered" }, { role: "user", text: "one more" }],
+      }),
+      deps,
+    );
+    expect(createSessionCalls).toHaveLength(2);
+  });
+
+  it("keeps consuming after a non-tool step end when no bridged call was parsed", async () => {
+    const { deps } = harness(() => [
+      event("session.step.started", { assistantMessageID: "msg_a1" }),
+      event("session.step.ended", {
+        assistantMessageID: "msg_a1",
+        finish: "stop",
+        tokens: { input: 10, output: 2, reasoning: 0, cache: { read: 0, write: 0 } },
+      }),
+      event("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "late" }),
+      event("session.execution.succeeded", { assistantMessageID: "msg_a1" }),
+    ]);
+
+    const events: CompletionEvent[] = [];
+    for await (const item of runCompletion(
+      request({ stream: true, tools: [{ name: "get_weather", description: "weather", parameters: { type: "object" } }] }),
+      deps,
+    )) {
+      events.push(item);
+    }
+
+    const text = events
+      .filter((item): item is Extract<CompletionEvent, { kind: "text_delta" }> => item.kind === "text_delta")
+      .map((item) => item.text)
+      .join("");
+    expect(text).toBe("late");
+
+    const ends = events.filter((item): item is Extract<CompletionEvent, { kind: "end" }> => item.kind === "end");
+    expect(ends).toHaveLength(1);
+    expect(ends[0]?.finishReason).toBe("stop");
+  });
 });
 
 describe("runCompletion streaming", () => {
@@ -341,6 +471,43 @@ describe("runCompletion streaming", () => {
       .map((item) => item.text)
       .join("");
     expect(text).toBe("one two three");
+  });
+
+  it("carries the upstream assistant id on the step-scoped text_end and reasoning_end", async () => {
+    const { deps } = harness(() => [
+      event("session.step.started", { assistantMessageID: "msg_step", agent: "build" }),
+      event("session.reasoning.delta", { assistantMessageID: "msg_step", ordinal: 0, delta: "weighing" }),
+      event("session.reasoning.ended", { assistantMessageID: "msg_step", ordinal: 0, text: "weighing" }),
+      event("session.text.delta", { assistantMessageID: "msg_step", ordinal: 0, delta: "answer" }),
+      event("session.text.ended", { assistantMessageID: "msg_step", ordinal: 0, text: "answer" }),
+      event("session.step.ended", {
+        assistantMessageID: "msg_step",
+        finish: "stop",
+        tokens: { input: 3, output: 2, reasoning: 1, cache: { read: 0, write: 0 } },
+      }),
+      event("session.execution.succeeded", { assistantMessageID: "msg_step" }),
+    ]);
+
+    const events: CompletionEvent[] = [];
+    for await (const item of runCompletion(
+      request({ stream: true, reasoning: { enabled: true, effort: "medium" } }),
+      deps,
+    )) {
+      events.push(item);
+    }
+
+    // The step-scoped events come first; `finalise()` emits its own aggregated
+    // pair later in the turn.
+    const reasoningEnd = events.find(
+      (item): item is Extract<CompletionEvent, { kind: "reasoning_end" }> => item.kind === "reasoning_end",
+    );
+    const textEnd = events.find(
+      (item): item is Extract<CompletionEvent, { kind: "text_end" }> => item.kind === "text_end",
+    );
+    expect(reasoningEnd?.text).toBe("weighing");
+    expect(reasoningEnd?.messageId).toBe("msg_step");
+    expect(textEnd?.text).toBe("answer");
+    expect(textEnd?.messageId).toBe("msg_step");
   });
 
   it("reuses a sticky session for the next turn and only sends the new message", async () => {

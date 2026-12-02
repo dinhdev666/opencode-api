@@ -16,11 +16,21 @@ import { authHeaders, type UpstreamProcess } from "./process.js";
 export type EventListener = (event: OpencodeEvent) => void;
 export type ReconnectListener = () => void;
 
+/** Documented upstream heartbeat period; three missed beats mean a half-open socket. */
+const HEARTBEAT_INTERVAL_MS = 15_000;
+const IDLE_READ_TIMEOUT_MS = HEARTBEAT_INTERVAL_MS * 3;
+
+export interface EventHubOptions {
+  /** Override the idle-read watchdog; tests use a small value instead of waiting 45 s. */
+  idleTimeoutMs?: number;
+}
+
 export class EventHub {
   readonly #upstream: UpstreamProcess;
   readonly #config: Config;
   readonly #log: Logger;
   readonly #metrics: Metrics;
+  readonly #idleTimeoutMs: number;
 
   #controller?: AbortController;
   #running = false;
@@ -33,11 +43,18 @@ export class EventHub {
   readonly #listeners = new Map<string, Set<EventListener>>();
   readonly #reconnectListeners = new Set<ReconnectListener>();
 
-  constructor(upstream: UpstreamProcess, config: Config, log: Logger, metrics: Metrics) {
+  constructor(
+    upstream: UpstreamProcess,
+    config: Config,
+    log: Logger,
+    metrics: Metrics,
+    options: EventHubOptions = {},
+  ) {
     this.#upstream = upstream;
     this.#config = config;
     this.#log = log;
     this.#metrics = metrics;
+    this.#idleTimeoutMs = options.idleTimeoutMs ?? IDLE_READ_TIMEOUT_MS;
   }
 
   get connected(): boolean {
@@ -135,34 +152,47 @@ export class EventHub {
     const controller = new AbortController();
     this.#controller = controller;
 
-    const response = await fetch(`${endpoint.url}/api/event`, {
-      headers: { ...authHeaders(endpoint.password), accept: "text/event-stream", "cache-control": "no-cache" },
-      signal: controller.signal,
-    });
+    try {
+      const response = await fetch(`${endpoint.url}/api/event`, {
+        headers: { ...authHeaders(endpoint.password), accept: "text/event-stream", "cache-control": "no-cache" },
+        signal: controller.signal,
+      });
 
-    if (!response.ok || !response.body) {
-      throw new Error(`event stream rejected with status ${response.status}`);
-    }
-
-    this.#log.debug({ url: endpoint.url }, "event stream connected");
-    this.#reconnectDelayMs = 250;
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    while (this.#running) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      buffer += decoder.decode(chunk.value, { stream: true });
-
-      let boundary = findBoundary(buffer);
-      while (boundary !== -1) {
-        const frame = buffer.slice(0, boundary.index);
-        buffer = buffer.slice(boundary.index + boundary.length);
-        this.#handleFrame(frame);
-        boundary = findBoundary(buffer);
+      if (!response.ok || !response.body) {
+        throw new Error(`event stream rejected with status ${response.status}`);
       }
+
+      this.#log.debug({ url: endpoint.url }, "event stream connected");
+      this.#reconnectDelayMs = 250;
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      try {
+        while (this.#running) {
+          // A socket that is half-open after the upstream died never rejects
+          // `read()`, so each read is bounded by the idle watchdog: on expiry the
+          // stream fails and `#loop` reconnects instead of hanging forever.
+          const chunk = await withIdleDeadline(reader.read(), this.#idleTimeoutMs);
+          if (chunk.done) break;
+          buffer += decoder.decode(chunk.value, { stream: true });
+
+          let boundary = findBoundary(buffer);
+          while (boundary !== -1) {
+            const frame = buffer.slice(0, boundary.index);
+            buffer = buffer.slice(boundary.index + boundary.length);
+            this.#handleFrame(frame);
+            boundary = findBoundary(buffer);
+          }
+        }
+      } finally {
+        // Release the response body on every exit path; without this a stop() or a
+        // reconnect leaks one upstream SSE consumer.
+        await reader.cancel().catch(() => undefined);
+      }
+    } finally {
+      if (this.#controller === controller) this.#controller = undefined;
     }
   }
 
@@ -238,5 +268,24 @@ function findBoundary(buffer: string): { index: number; length: number } | -1 {
 }
 
 function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return new Promise((resolve) => {
+    // The backoff timer must not keep the process alive after `stop()`.
+    setTimeout(resolve, ms).unref?.();
+  });
+}
+
+/** Reject when `read` has not settled within `idleTimeoutMs`. */
+async function withIdleDeadline<T>(read: Promise<T>, idleTimeoutMs: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`event stream idle for ${idleTimeoutMs} ms`)), idleTimeoutMs);
+  });
+  // The watchdog can win the race while the read is still pending; `cancel()`
+  // settles it later, so make sure that cannot become an unhandled rejection.
+  void read.catch(() => undefined);
+  try {
+    return await Promise.race([read, deadline]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }

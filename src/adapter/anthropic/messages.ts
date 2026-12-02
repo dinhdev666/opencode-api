@@ -420,6 +420,16 @@ export async function toInternalRequest(
     const toolCalls: ToolCall[] = [];
     const toolResults: InternalMessage[] = [];
 
+    // Media resolution is the only asynchronous part of a message. The blocks are
+    // independent, so resolve them concurrently and re-assemble the results in
+    // declaration order; the attachment caps still bound the work.
+    const mediaBlocks = message.content.filter(
+      (block): block is MediaBlock =>
+        block.type === "image" || block.type === "document" || block.type === "audio" || block.type === "video",
+    );
+    const resolvedMedia = await Promise.all(mediaBlocks.map((block) => resolveMediaBlock(block, options)));
+    let mediaCursor = 0;
+
     for (const block of message.content) {
       switch (block.type) {
         case "text": {
@@ -435,7 +445,10 @@ export async function toInternalRequest(
         case "document":
         case "audio":
         case "video": {
-          const resolved = await resolveMediaBlock(block, options);
+          const resolved = resolvedMedia[mediaCursor];
+          mediaCursor += 1;
+          // Unreachable: `resolvedMedia` has one entry per media block.
+          if (resolved === undefined) break;
           if (typeof resolved === "string") textParts.push(resolved);
           else attachments.push(resolved);
           break;
@@ -546,10 +559,22 @@ function thinkingSignature(id: string): string {
   return Buffer.from(`opencode-api:${id}`).toString("base64");
 }
 
+/**
+ * Subject of the gateway thinking signature.
+ *
+ * The upstream assistant message id is preferred so the streamed and buffered
+ * paths agree for the same turn; the gateway message id is the fallback when the
+ * upstream did not report one.
+ */
+function thinkingSignatureSubject(assistantMessageId: string, messageId: string): string {
+  return assistantMessageId.length > 0 ? assistantMessageId : messageId;
+}
+
 function usagePayload(usage: Usage): AnthropicUsagePayload {
   return {
     input_tokens: usage.inputTokens,
-    output_tokens: usage.outputTokens,
+    // Anthropic counts thinking tokens inside `output_tokens`.
+    output_tokens: usage.outputTokens + usage.reasoningTokens,
     cache_creation_input_tokens: usage.cacheWriteTokens,
     cache_read_input_tokens: usage.cacheReadTokens,
   };
@@ -599,7 +624,11 @@ export function renderAnthropicMessage(
   const content: AnthropicContentBlock[] = [];
 
   if (collected.reasoning.length > 0 && reasoningRequested(request, collected.reasoningEnabled)) {
-    content.push({ type: "thinking", thinking: collected.reasoning, signature: thinkingSignature(id) });
+    content.push({
+      type: "thinking",
+      thinking: collected.reasoning,
+      signature: thinkingSignature(thinkingSignatureSubject(collected.messageId, id)),
+    });
   }
   if (collected.text.length > 0) {
     content.push({ type: "text", text: collected.text });
@@ -656,6 +685,7 @@ async function streamAnthropicMessage(
   try {
     const id = newMessageId();
     let model = request.model;
+    let assistantMessageId = "";
     let index = 0;
     let openIndex = -1;
     let openKind: "thinking" | "text" | null = null;
@@ -690,6 +720,19 @@ async function streamAnthropicMessage(
 
     const closeOpen = (): void => {
       if (openKind === null) return;
+      if (openKind === "thinking") {
+        send(
+          {
+            type: "content_block_delta",
+            index: openIndex,
+            delta: {
+              type: "signature_delta",
+              signature: thinkingSignature(thinkingSignatureSubject(assistantMessageId, id)),
+            },
+          },
+          "content_block_delta",
+        );
+      }
       send({ type: "content_block_stop", index: openIndex }, "content_block_stop");
       openKind = null;
       openIndex = -1;
@@ -702,6 +745,7 @@ async function streamAnthropicMessage(
         switch (event.kind) {
           case "start": {
             model = event.model.length > 0 ? event.model : model;
+            assistantMessageId = event.messageId;
             reasoningEnabled = reasoningEnabled || event.reasoningEnabled;
             send(
               {
@@ -734,7 +778,13 @@ async function streamAnthropicMessage(
             break;
           }
           case "reasoning_end": {
-            if (openKind === "thinking") closeOpen();
+            // Step-scoped: a step ending does not end the turn, so the thinking
+            // block stays open until another kind starts or the turn ends. It
+            // carries the upstream assistant id when it is known, so adopt it
+            // before a later block change closes the thinking block.
+            if (event.messageId !== undefined && event.messageId.length > 0) {
+              assistantMessageId = event.messageId;
+            }
             break;
           }
           case "text_delta": {
@@ -749,7 +799,13 @@ async function streamAnthropicMessage(
             break;
           }
           case "text_end": {
-            if (openKind === "text") closeOpen();
+            // Step-scoped: a step ending does not end the turn, so the text block
+            // stays open until another kind starts or the turn ends. Adopt the
+            // upstream assistant id as soon as the event reports it, so the
+            // thinking signature subject matches the buffered path.
+            if (event.messageId !== undefined && event.messageId.length > 0) {
+              assistantMessageId = event.messageId;
+            }
             break;
           }
           case "tool_calls": {
@@ -763,6 +819,9 @@ async function streamAnthropicMessage(
           case "end": {
             finishReason = event.finishReason;
             usage = event.usage;
+            // A turn that surfaced no upstream id in `start` may report it here;
+            // keep the thinking signature subject aligned with the buffered path.
+            if (event.messageId.length > 0) assistantMessageId = event.messageId;
             break;
           }
           case "error": {
@@ -802,7 +861,7 @@ async function streamAnthropicMessage(
         {
           type: "content_block_delta",
           index: blockIndex,
-          delta: { type: "input_json_delta", partial_json: call.arguments },
+          delta: { type: "input_json_delta", partial_json: JSON.stringify(parseToolInput(call.arguments)) },
         },
         "content_block_delta",
       );
@@ -817,7 +876,8 @@ async function streamAnthropicMessage(
           stop_sequence: null,
         },
         usage: {
-          output_tokens: usage.outputTokens,
+          // Anthropic counts thinking tokens inside `output_tokens`.
+          output_tokens: usage.outputTokens + usage.reasoningTokens,
           input_tokens: usage.inputTokens,
           cache_read_input_tokens: usage.cacheReadTokens,
           cache_creation_input_tokens: usage.cacheWriteTokens,

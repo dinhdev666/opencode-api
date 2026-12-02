@@ -2,7 +2,7 @@
 
 * **Date of audit:** 2026-12-02 (Asia/Saigon, UTC+07:00)
 * **Auditor:** independent adversarial verifier (did not write the code)
-* **Version audited:** `opencode-api` 0.1.0 (`package.json`), working tree as of 16:05 local time
+* **Version audited:** `opencode-api` 0.1.0 (`package.json` at audit time; the released package is `1.0.0`), working tree as of 16:05 local time
 * **Repository state:** the audit ran **before** the repository was initialised with
   `git init`, so it is pinned to file mtimes plus SHA-256 prefixes of the audited
   tree rather than to a commit. Those hashes are the pre-remediation state.
@@ -84,7 +84,12 @@ FAIL  POST /v1/chat/completions (non-streaming)
 | `POST /v1/messages` (real model) | `429` + `retry-after: 57507` | OK (expected quota) |
 | `POST /v1/responses` (real model) | `429` + `retry-after: 57507` | OK (expected quota) |
 | Same three, `stream: true` | `200 text/event-stream` + in-stream error frame, **no `retry-after`** | see F-13 |
-| `GET /` (no key) | `401` | mismatch, F-10 |
+| `GET /` (no key) | `401` | mismatch at audit time, F-10 — fixed afterwards (see the appendix) |
+
+> **The findings below are the pre-remediation record.** They describe the tree as
+> it was at 16:05. The remediation log in the appendix lists what was fixed and
+> which regression test now covers it; do not read an unannotated row as an open
+> defect.
 
 The three surfaces are **consistent** in both modes: non-streaming 429 with `retry-after`, streaming
 200 + `error` frame (status is already committed by the first frame). No defect there beyond the

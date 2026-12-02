@@ -48,6 +48,16 @@ describe("tool bridge instructions", () => {
     expect(createToolBridge([WEATHER], { name: "get_weather" }).instructions).toContain("exactly one tool call");
     expect(createToolBridge([WEATHER], { name: "unknown" }).instructions).toContain("unknown tool");
   });
+
+  it("asks for at most one call when parallel tool calls are disabled", () => {
+    const single = createToolBridge([WEATHER], "auto", { parallelToolCalls: false }).instructions;
+    expect(single).toContain("at most one tool call block");
+
+    expect(createToolBridge([WEATHER], "auto").instructions).not.toContain("at most one tool call block");
+    expect(createToolBridge([WEATHER], "auto", { parallelToolCalls: true }).instructions).not.toContain(
+      "at most one tool call block",
+    );
+  });
 });
 
 describe("parseToolCallBody", () => {
@@ -88,6 +98,25 @@ describe("parseToolCallBody", () => {
     expect(parseToolCallBody("not json at all")).toEqual([]);
     expect(parseToolCallBody("")).toEqual([]);
     expect(parseToolCallBody('{"arguments":{}}')).toEqual([]);
+  });
+
+  it("collects several adjacent JSON values from one envelope body", () => {
+    const calls = parseToolCallBody('{"name":"a","arguments":{}}\n{"name":"b","arguments":{}}');
+    expect(calls.map((call) => call.name)).toEqual(["a", "b"]);
+  });
+
+  it("collects an object followed by an array from one envelope body", () => {
+    const calls = parseToolCallBody('{"name":"a","arguments":{}}\n[{"name":"b","arguments":{"x":1}}]');
+    expect(calls.map((call) => call.name)).toEqual(["a", "b"]);
+    expect(calls[1]?.arguments).toBe('{"x":1}');
+  });
+
+  it("keeps every call and no prose when an envelope holds adjacent values", () => {
+    const parsed = parseAssistantText(
+      `${TOOL_CALL_OPEN}{"name":"a","arguments":{}}\n{"name":"b","arguments":{}}${TOOL_CALL_CLOSE}`,
+    );
+    expect(parsed.calls.map((call) => call.name)).toEqual(["a", "b"]);
+    expect(parsed.text).toBe("");
   });
 });
 

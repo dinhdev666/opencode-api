@@ -14,6 +14,7 @@ import { createLogger } from "./logger.js";
 import { createMetrics } from "./metrics/registry.js";
 import type { AppContext } from "./context.js";
 import { defaultCompletionRunner } from "./context.js";
+import { DEFAULT_DRAIN_MS, shutdown as performShutdown } from "./http/shutdown.js";
 import { OpencodeClient } from "./upstream/client.js";
 import { EventHub } from "./upstream/events.js";
 import { ModelRegistry } from "./upstream/models.js";
@@ -51,7 +52,9 @@ async function main(): Promise<void> {
       `That key is public knowledge (it ships with the project), so replace it in ${path.join(projectRoot, ".env")} ` +
       "before exposing this port to anything but localhost.\n" +
       `Set OPENCODE_ALLOW_NO_AUTH=true to disable authentication entirely on a trusted host.`;
-    log.warn({ apiKey: DEFAULT_API_KEY }, "using the built-in default API key");
+    // The structured log never carries the key itself (AGENTS.md forbids logging
+    // credentials); the stderr note below is the operator-facing explanation.
+    log.warn({ usingDefaultApiKey: true }, "using the built-in default API key");
     process.stderr.write(`\n${note}\n\n`);
   }
 
@@ -122,15 +125,8 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
-    log.info({ signal }, "shutting down");
-    try {
-      await app.close();
-    } catch {
-      /* ignore */
-    }
-    await events.stop();
-    sessions.stop();
-    await upstream.stop();
+    log.info({ signal }, "received shutdown signal");
+    await performShutdown(ctx, app, DEFAULT_DRAIN_MS);
     process.exit(0);
   };
 
@@ -144,7 +140,10 @@ async function main(): Promise<void> {
     log.error({ err: reason instanceof Error ? reason.message : String(reason) }, "unhandled promise rejection");
   });
   process.on("uncaughtException", (error) => {
+    // Keep the log line, then leave: a process in an unknown state must not keep
+    // accepting requests.
     log.error({ err: error.message, stack: error.stack }, "uncaught exception");
+    process.exit(1);
   });
 }
 

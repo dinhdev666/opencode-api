@@ -95,12 +95,27 @@ export function budgetFromEffort(effort: Effort): number {
   }
 }
 
+/**
+ * The variants that can actually satisfy a reasoning request.
+ *
+ * `default` is not an effort, and an explicit `none` variant means "thinking
+ * disabled" — selecting it while reporting `reasoningEnabled: true` would be a
+ * contradiction, so `none` is excluded from the ladder entirely.
+ */
+function reasoningVariants(available: string[]): Array<{ variant: string; effort: Effort }> {
+  const ladder: Array<{ variant: string; effort: Effort }> = [];
+  for (const variant of available) {
+    if (variant === DEFAULT_VARIANT) continue;
+    const effort = normaliseEffort(variant);
+    if (effort === undefined || effort === "none") continue;
+    ladder.push({ variant, effort });
+  }
+  return ladder;
+}
+
 /** Pick the closest variant a model actually offers. */
 function nearestVariant(available: string[], effort: Effort): string | undefined {
-  const ladder = available
-    .filter((variant) => variant !== DEFAULT_VARIANT)
-    .map((variant) => ({ variant, effort: normaliseEffort(variant) }))
-    .filter((entry): entry is { variant: string; effort: Effort } => entry.effort !== undefined);
+  const ladder = reasoningVariants(available);
   if (ladder.length === 0) return undefined;
 
   const targetIndex = EFFORT_ORDER.indexOf(effort);
@@ -123,7 +138,7 @@ function nearestVariant(available: string[], effort: Effort): string | undefined
 
 /** True when the model exposes at least one real thinking-effort variant. */
 export function supportsReasoning(available: string[]): boolean {
-  return available.some((variant) => variant !== DEFAULT_VARIANT && normaliseEffort(variant) !== undefined);
+  return reasoningVariants(available).length > 0;
 }
 
 /**

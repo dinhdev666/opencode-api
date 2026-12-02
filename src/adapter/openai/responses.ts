@@ -16,8 +16,10 @@
  *     server-side response store, so callers must resend the full `input`.
  *   - `store` is accepted and ignored; responses are never persisted, and the
  *     echoed response always reports `store: false`.
- *   - `include`, `service_tier`, `top_logprobs`, `user` and `text.format` are
- *     accepted for API compatibility and have no effect on the completion.
+ *   - `include`, `service_tier`, `top_logprobs` and `user` are accepted for API
+ *     compatibility and have no effect on the completion. `text.format` is not
+ *     in this list: it is rendered into the prompt like the chat
+ *     `response_format` (see "JSON output mode").
  */
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -30,8 +32,8 @@ import { ApiError, toApiError } from "../../errors.js";
 import { createDisconnectSignal } from "../../http/disconnect.js";
 import { SseWriter } from "../../http/sse.js";
 import { resolveAttachment, type MediaSource } from "../../media/resolve.js";
+import type { ResolvedModel } from "../../upstream/models.js";
 import type {
-  Attachment,
   CompletionEvent,
   FinishReason,
   InternalMessage,
@@ -184,6 +186,47 @@ type ResponsesRequest = z.infer<typeof responsesRequest>;
 type InputItem = z.infer<typeof inputItem>;
 type ContentPart = z.infer<typeof contentPart>;
 
+/**
+ * Optional top-level fields for which an explicit `null` means "unset".
+ *
+ * OpenAI SDKs serialise an untouched option as `null`, and OpenAI accepts that;
+ * dropping the key before validation keeps zod (which rejects `null` for a
+ * plain `.optional()`) from answering 400 for an omitted option. Required
+ * fields (`model`, `input`) and the already-nullable `previous_response_id` are
+ * deliberately absent from the set, as is per-item `messages[].content`.
+ */
+const NULL_MEANS_UNSET_FIELDS: ReadonlySet<string> = new Set([
+  "instructions",
+  "stream",
+  "max_output_tokens",
+  "temperature",
+  "top_p",
+  "reasoning",
+  "tools",
+  "tool_choice",
+  "text",
+  "metadata",
+  "user",
+  "store",
+  "truncation",
+  "parallel_tool_calls",
+  "include",
+  "service_tier",
+  "top_logprobs",
+]);
+
+/** Drop top-level `null` values for the optional request fields above. */
+function normaliseNullOptionals(body: unknown): unknown {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return body;
+  const record = body as Record<string, unknown>;
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (value === null && NULL_MEANS_UNSET_FIELDS.has(key)) continue;
+    cleaned[key] = value;
+  }
+  return cleaned;
+}
+
 // ------------------------------------------------------------- wire payloads ---
 
 interface SummaryTextPart {
@@ -240,7 +283,7 @@ interface ResponseBody {
   id: string;
   object: "response";
   created_at: number;
-  status: "in_progress" | "completed" | "incomplete";
+  status: "in_progress" | "completed" | "incomplete" | "failed";
   model: string;
   output: ResponseOutputItem[];
   output_text: string;
@@ -253,7 +296,7 @@ interface ResponseBody {
   reasoning: { effort: string | null; summary: string | null };
   metadata: Record<string, unknown>;
   incomplete_details: { reason: string } | null;
-  error: null;
+  error: { code: string; message: string } | null;
   instructions: null;
   max_output_tokens: number | null;
   previous_response_id: null;
@@ -291,11 +334,22 @@ interface Prepared {
   reasoningRequested: boolean;
 }
 
+/**
+ * Failure reported when the upstream turn ended with `finishReason: "error"`.
+ *
+ * The orchestrator does not surface the upstream error object on the collected
+ * result, so the terminal response carries this stable surrogate.
+ */
+const FAILED_TURN: { code: string; message: string } = {
+  code: "upstream_error",
+  message: "The upstream completion ended with an error.",
+};
+
 // ------------------------------------------------------------------ routing ---
 
 export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppContext): void {
   app.post("/v1/responses", async (request: FastifyRequest, reply: FastifyReply) => {
-    const parsed = responsesRequest.safeParse(request.body ?? {});
+    const parsed = responsesRequest.safeParse(normaliseNullOptionals(request.body ?? {}));
     if (!parsed.success) {
       const issue = parsed.error.issues[0];
       const param = issue !== undefined && issue.path.length > 0 ? issue.path.join(".") : undefined;
@@ -312,9 +366,11 @@ export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppCont
 
     try {
       // Resolve the model before opening a stream so an unknown model is
-      // reported as an HTTP 404 rather than as an in-stream error event.
-      await ctx.models.resolve(body.model);
-      const prepared = await prepare(body, request, ctx, abort.signal);
+      // reported as an HTTP 404 rather than as an in-stream error event. The
+      // orchestrator needs the canonical id plus any `#variant` suffix; the raw
+      // caller string is never forwarded or echoed.
+      const resolved = await ctx.models.resolve(body.model);
+      const prepared = await prepare(body, resolved, request, ctx, abort.signal);
 
       if (body.stream === true) {
         await streamResponse(prepared, reply, ctx, abort.signal);
@@ -328,7 +384,7 @@ export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppCont
       return reply.status(200).send(
         baseResponse(prepared, {
           id: newId("resp"),
-          status: collected.finishReason === "length" ? "incomplete" : "completed",
+          status: responseStatus(collected.finishReason),
           output,
           outputText: collected.text,
           usage: toResponseUsage(collected.usage),
@@ -338,6 +394,7 @@ export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppCont
           variant: collected.variant ?? null,
           reusedSession: collected.reusedSession,
           nativeTools: collected.nativeTools,
+          error: collected.finishReason === "error" ? FAILED_TURN : null,
         }),
       );
     } finally {
@@ -356,6 +413,7 @@ export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppCont
  */
 async function prepare(
   body: ResponsesRequest,
+  resolved: ResolvedModel,
   request: FastifyRequest,
   ctx: AppContext,
   signal: AbortSignal,
@@ -385,23 +443,25 @@ async function prepare(
 
   const internal: InternalRequest = {
     surface: "openai.responses",
-    model: body.model,
+    model: resolved.canonical,
     messages,
     stream: body.stream === true,
     tools,
+    ...(resolved.variant !== undefined ? { variant: resolved.variant } : {}),
     ...(choice !== undefined ? { toolChoice: choice } : {}),
     ...(reasoning !== undefined ? { reasoning } : {}),
     ...(responseFormat !== undefined ? { responseFormat } : {}),
     ...(body.temperature !== undefined ? { temperature: body.temperature } : {}),
     ...(body.top_p !== undefined ? { topP: body.top_p } : {}),
     ...(body.max_output_tokens !== undefined ? { maxTokens: body.max_output_tokens } : {}),
+    ...(body.parallel_tool_calls !== undefined ? { parallelToolCalls: body.parallel_tool_calls } : {}),
     ...(conversationKey !== undefined ? { conversationKey } : {}),
     ...(agent !== undefined ? { agent } : {}),
     ...(body.metadata !== undefined ? { metadata: body.metadata } : {}),
   };
 
   const echo: ResponseEcho = {
-    model: body.model,
+    model: resolved.canonical,
     tools: tools.map((tool) => ({
       type: "function",
       name: tool.name,
@@ -512,11 +572,12 @@ async function mapMessageItem(
 
   const message: InternalMessage = { role, text: text.join("\n") };
   if (media.length > 0) {
-    const attachments: Attachment[] = [];
-    for (const source of media) {
-      attachments.push(await resolveAttachment(source, ctx.config, { signal }));
-    }
-    message.attachments = attachments;
+    // The parts of one message are independent, so they resolve concurrently;
+    // `Promise.all` preserves the declaration order of `media` in the result.
+    // The per-attachment and attachment-count caps still bound the work.
+    message.attachments = await Promise.all(
+      media.map((source) => resolveAttachment(source, ctx.config, { signal })),
+    );
   }
   return message;
 }
@@ -605,10 +666,15 @@ function newId(prefix: string): string {
 }
 
 function toResponseUsage(usage: Usage): ResponseUsage {
+  // Reasoning tokens are a subset of the output tokens on the OpenAI wire
+  // format, so `output_tokens` folds them in while
+  // `output_tokens_details.reasoning_tokens` keeps exposing the subset. That
+  // makes `input_tokens + output_tokens === total_tokens` for every turn.
+  const outputTokens = usage.outputTokens + usage.reasoningTokens;
   return {
     input_tokens: usage.inputTokens,
-    output_tokens: usage.outputTokens,
-    total_tokens: usage.totalTokens,
+    output_tokens: outputTokens,
+    total_tokens: usage.inputTokens + outputTokens,
     input_tokens_details: { cached_tokens: usage.cacheReadTokens },
     output_tokens_details: { reasoning_tokens: usage.reasoningTokens },
   };
@@ -662,17 +728,34 @@ interface ResponseState {
   variant: string | null;
   reusedSession: boolean;
   nativeTools: NativeToolActivity[];
+  /** Populated only for a `failed` response. */
+  error?: { code: string; message: string } | null;
+}
+
+/** Wire status for a finished turn; only `length`/`error` override `completed`. */
+function responseStatus(finishReason: FinishReason): ResponseBody["status"] {
+  if (finishReason === "error") return "failed";
+  if (finishReason === "length") return "incomplete";
+  return "completed";
 }
 
 function baseResponse(prepared: Prepared, state: ResponseState): ResponseBody {
   const inProgress = state.status === "in_progress";
-  const incomplete = !inProgress && state.finishReason === "length";
+  const failed = state.status === "failed";
+  const incomplete = !inProgress && !failed && state.finishReason === "length";
+  const status: ResponseBody["status"] = inProgress
+    ? "in_progress"
+    : failed
+      ? "failed"
+      : incomplete
+        ? "incomplete"
+        : "completed";
 
   return {
     id: state.id,
     object: "response",
     created_at: Math.floor(Date.now() / 1000),
-    status: inProgress ? "in_progress" : incomplete ? "incomplete" : "completed",
+    status,
     model: prepared.echo.model,
     output: state.output,
     output_text: state.outputText,
@@ -685,7 +768,7 @@ function baseResponse(prepared: Prepared, state: ResponseState): ResponseBody {
     reasoning: { effort: prepared.echo.reasoningEffort, summary: prepared.echo.reasoningSummary },
     metadata: prepared.echo.metadata,
     incomplete_details: incomplete ? { reason: "max_output_tokens" } : null,
-    error: null,
+    error: state.error ?? null,
     instructions: null,
     max_output_tokens: prepared.echo.maxOutputTokens,
     previous_response_id: null,
@@ -722,6 +805,19 @@ interface StreamState {
   calls: ToolCall[];
   usage: Usage | null;
   finishReason: FinishReason;
+  /**
+   * Next `sequence_number` to emit. It lives on the state (rather than in a
+   * local of `pipeEvents`) so a failure raised after the loop — in
+   * `finaliseStream`, or by the outer catch — still emits the next contiguous
+   * value instead of restarting or jumping.
+   */
+  sequence: number;
+  /**
+   * Send the SSE head on first use. Opening lazily keeps the status line
+   * unsent until the first event (or the first failure) is known, so a
+   * pre-stream error is still reported as a real HTTP status.
+   */
+  ensureOpen: () => void;
 }
 
 async function streamResponse(
@@ -733,47 +829,52 @@ async function streamResponse(
   const writer = new SseWriter(reply);
   ctx.metrics.activeStreams.inc({ surface: SURFACE });
   let opened = false;
-
-  try {
+  const ensureOpen = (): void => {
+    if (opened) return;
     writer.open();
     opened = true;
+  };
+  const state: StreamState = {
+    id: newId("resp"),
+    sessionId: "",
+    agent: prepared.request.agent ?? "",
+    variant: null,
+    reusedSession: false,
+    nativeTools: [],
+    reasoningEnabled: false,
+    reasoningRequested: prepared.reasoningRequested,
+    reasoningId: newId("rs"),
+    reasoningStarted: false,
+    reasoningVisible: false,
+    reasoningText: "",
+    messageId: newId("msg"),
+    messageStarted: false,
+    text: "",
+    calls: [],
+    usage: null,
+    finishReason: "stop",
+    sequence: 0,
+    ensureOpen,
+  };
 
-    const state: StreamState = {
-      id: newId("resp"),
-      sessionId: "",
-      agent: prepared.request.agent ?? "",
-      variant: null,
-      reusedSession: false,
-      nativeTools: [],
-      reasoningEnabled: false,
-      reasoningRequested: prepared.reasoningRequested,
-      reasoningId: newId("rs"),
-      reasoningStarted: false,
-      reasoningVisible: false,
-      reasoningText: "",
-      messageId: newId("msg"),
-      messageStarted: false,
-      text: "",
-      calls: [],
-      usage: null,
-      finishReason: "stop",
-    };
-
+  try {
     const events = ctx.completion.run(prepared.request, completionDeps(ctx), { signal });
     await pipeEvents(events, writer, prepared, state);
   } catch (error) {
     // A head that could not be written still has a status line to send, so the
     // failure is rethrown for Fastify; only a started stream reports in-band.
     if (!opened) throw error;
-    const apiError = toApiError(error, "OpenCode completion failed.");
-    writer.send(errorFrame(apiError, Number.MAX_SAFE_INTEGER), "error");
+    sendFailure(writer, prepared, state, toApiError(error, "OpenCode completion failed."));
   } finally {
     ctx.metrics.activeStreams.dec({ surface: SURFACE });
     if (opened) writer.close();
   }
 }
 
-function errorFrame(error: ApiError, sequence: number): Record<string, unknown> {
+function errorFrame(
+  error: { code: string; message: string; param?: string; retryAfterMs?: number },
+  sequence: number,
+): Record<string, unknown> {
   return {
     type: "error",
     code: error.code,
@@ -786,13 +887,74 @@ function errorFrame(error: ApiError, sequence: number): Record<string, unknown> 
   };
 }
 
+/**
+ * Write one frame, advancing the shared counter only once it has been emitted.
+ *
+ * A payload that cannot be serialised never reaches the wire, so it must not
+ * consume a `sequence_number`; doing so would leave a hole in the stream.
+ */
+function emitFrame(
+  writer: SseWriter,
+  state: StreamState,
+  event: string,
+  build: (sequence: number) => Record<string, unknown>,
+): void {
+  const sequence = state.sequence;
+  state.ensureOpen();
+  writer.send(build(sequence), event);
+  state.sequence = sequence + 1;
+}
+
+/** Terminal response object for a stream that failed after its first frames. */
+function failedStreamResponse(
+  prepared: Prepared,
+  state: StreamState,
+  error: { code: string; message: string },
+): ResponseBody {
+  const output: ResponseOutputItem[] = [];
+  if (state.reasoningVisible && state.reasoningText.length > 0) {
+    output.push(reasoningItem(state.reasoningId, state.reasoningText));
+  }
+  if (state.messageStarted || state.text.length > 0) {
+    output.push(messageItem(state.messageId, state.text, "completed"));
+  }
+  for (const call of state.calls) output.push(functionCallItem(call, "completed"));
+
+  return baseResponse(prepared, {
+    id: state.id,
+    status: "failed",
+    output,
+    outputText: state.text,
+    usage: toResponseUsage(state.usage ?? EMPTY_USAGE),
+    finishReason: state.finishReason,
+    sessionId: state.sessionId,
+    agent: state.agent,
+    variant: state.variant,
+    reusedSession: state.reusedSession,
+    nativeTools: state.nativeTools,
+    error,
+  });
+}
+
+/**
+ * Emit the legacy flat `event: error` frame followed by the spec-shaped
+ * terminal `response.failed` event, both consuming the live counter.
+ */
+function sendFailure(writer: SseWriter, prepared: Prepared, state: StreamState, error: ApiError): void {
+  emitFrame(writer, state, "error", (sequence) => errorFrame(error, sequence));
+  emitFrame(writer, state, "response.failed", (sequence) => ({
+    type: "response.failed",
+    sequence_number: sequence,
+    response: failedStreamResponse(prepared, state, { code: error.code, message: error.message }),
+  }));
+}
+
 async function pipeEvents(
   events: AsyncGenerator<CompletionEvent>,
   writer: SseWriter,
   prepared: Prepared,
   state: StreamState,
 ): Promise<void> {
-  let sequence = 0;
   const inProgress = (): ResponseBody =>
     baseResponse(prepared, {
       id: state.id,
@@ -805,16 +967,29 @@ async function pipeEvents(
       variant: state.variant,
       reusedSession: state.reusedSession,
       nativeTools: state.nativeTools,
+      error: null,
     });
 
-  writer.send({ type: "response.created", sequence_number: sequence++, response: inProgress() }, "response.created");
-  writer.send(
-    { type: "response.in_progress", sequence_number: sequence++, response: inProgress() },
-    "response.in_progress",
-  );
+  // Pull the first event before committing the head. A failure raised while the
+  // orchestrator prepares the turn (event stream unavailable, upstream refusal)
+  // must reach the caller as a real HTTP status, not as a 200 SSE body.
+  const iterator = events[Symbol.asyncIterator]();
+  const first = await iterator.next();
+
+  emitFrame(writer, state, "response.created", (sequence) => ({
+    type: "response.created",
+    sequence_number: sequence,
+    response: inProgress(),
+  }));
+  emitFrame(writer, state, "response.in_progress", (sequence) => ({
+    type: "response.in_progress",
+    sequence_number: sequence,
+    response: inProgress(),
+  }));
 
   try {
-    for await (const event of events) {
+    for (let result = first; !result.done; result = await iterator.next()) {
+      const event = result.value;
       switch (event.kind) {
         case "start":
           state.sessionId = event.sessionId;
@@ -829,30 +1004,24 @@ async function pipeEvents(
           state.reasoningVisible = true;
           if (!state.reasoningStarted) {
             state.reasoningStarted = true;
-            writer.send(
-              {
-                type: "response.reasoning_summary_part.added",
-                sequence_number: sequence++,
-                item_id: state.reasoningId,
-                output_index: reasoningOutputIndex(),
-                summary_index: 0,
-                part: { type: "summary_text", text: "" },
-              },
-              "response.reasoning_summary_part.added",
-            );
-          }
-          state.reasoningText += event.text;
-          writer.send(
-            {
-              type: "response.reasoning_summary_text.delta",
-              sequence_number: sequence++,
+            emitFrame(writer, state, "response.reasoning_summary_part.added", (sequence) => ({
+              type: "response.reasoning_summary_part.added",
+              sequence_number: sequence,
               item_id: state.reasoningId,
               output_index: reasoningOutputIndex(),
               summary_index: 0,
-              delta: event.text,
-            },
-            "response.reasoning_summary_text.delta",
-          );
+              part: { type: "summary_text", text: "" },
+            }));
+          }
+          state.reasoningText += event.text;
+          emitFrame(writer, state, "response.reasoning_summary_text.delta", (sequence) => ({
+            type: "response.reasoning_summary_text.delta",
+            sequence_number: sequence,
+            item_id: state.reasoningId,
+            output_index: reasoningOutputIndex(),
+            summary_index: 0,
+            delta: event.text,
+          }));
           break;
         }
 
@@ -864,80 +1033,62 @@ async function pipeEvents(
             if (state.reasoningText.length === 0) break;
             state.reasoningStarted = true;
             state.reasoningVisible = true;
-            writer.send(
-              {
-                type: "response.reasoning_summary_part.added",
-                sequence_number: sequence++,
-                item_id: state.reasoningId,
-                output_index: reasoningOutputIndex(),
-                summary_index: 0,
-                part: { type: "summary_text", text: "" },
-              },
-              "response.reasoning_summary_part.added",
-            );
+            emitFrame(writer, state, "response.reasoning_summary_part.added", (sequence) => ({
+              type: "response.reasoning_summary_part.added",
+              sequence_number: sequence,
+              item_id: state.reasoningId,
+              output_index: reasoningOutputIndex(),
+              summary_index: 0,
+              part: { type: "summary_text", text: "" },
+            }));
           }
           if (!state.reasoningVisible) break;
-          writer.send(
-            {
-              type: "response.reasoning_summary_text.done",
-              sequence_number: sequence++,
-              item_id: state.reasoningId,
-              output_index: reasoningOutputIndex(),
-              summary_index: 0,
-              text: state.reasoningText,
-            },
-            "response.reasoning_summary_text.done",
-          );
-          writer.send(
-            {
-              type: "response.reasoning_summary_part.done",
-              sequence_number: sequence++,
-              item_id: state.reasoningId,
-              output_index: reasoningOutputIndex(),
-              summary_index: 0,
-              part: { type: "summary_text", text: state.reasoningText },
-            },
-            "response.reasoning_summary_part.done",
-          );
+          emitFrame(writer, state, "response.reasoning_summary_text.done", (sequence) => ({
+            type: "response.reasoning_summary_text.done",
+            sequence_number: sequence,
+            item_id: state.reasoningId,
+            output_index: reasoningOutputIndex(),
+            summary_index: 0,
+            text: state.reasoningText,
+          }));
+          emitFrame(writer, state, "response.reasoning_summary_part.done", (sequence) => ({
+            type: "response.reasoning_summary_part.done",
+            sequence_number: sequence,
+            item_id: state.reasoningId,
+            output_index: reasoningOutputIndex(),
+            summary_index: 0,
+            part: { type: "summary_text", text: state.reasoningText },
+          }));
           break;
         }
 
         case "text_delta": {
           if (!state.messageStarted) {
             state.messageStarted = true;
-            writer.send(
-              {
-                type: "response.output_item.added",
-                sequence_number: sequence++,
-                output_index: messageOutputIndex(state),
-                item: messageItem(state.messageId, "", "in_progress"),
-              },
-              "response.output_item.added",
-            );
-            writer.send(
-              {
-                type: "response.content_part.added",
-                sequence_number: sequence++,
-                item_id: state.messageId,
-                output_index: messageOutputIndex(state),
-                content_index: 0,
-                part: { type: "output_text", text: "", annotations: [] },
-              },
-              "response.content_part.added",
-            );
-          }
-          state.text += event.text;
-          writer.send(
-            {
-              type: "response.output_text.delta",
-              sequence_number: sequence++,
+            emitFrame(writer, state, "response.output_item.added", (sequence) => ({
+              type: "response.output_item.added",
+              sequence_number: sequence,
+              output_index: messageOutputIndex(state),
+              item: messageItem(state.messageId, "", "in_progress"),
+            }));
+            emitFrame(writer, state, "response.content_part.added", (sequence) => ({
+              type: "response.content_part.added",
+              sequence_number: sequence,
               item_id: state.messageId,
               output_index: messageOutputIndex(state),
               content_index: 0,
-              delta: event.text,
-            },
-            "response.output_text.delta",
-          );
+              part: { type: "output_text", text: "", annotations: [] },
+            }));
+          }
+          state.text += event.text;
+          emitFrame(writer, state, "response.output_text.delta", (sequence) => ({
+            type: "response.output_text.delta",
+            sequence_number: sequence,
+            item_id: state.messageId,
+            output_index: messageOutputIndex(state),
+            content_index: 0,
+            delta: event.text,
+          }));
           break;
         }
 
@@ -963,7 +1114,7 @@ async function pipeEvents(
           break;
 
         case "error":
-          writer.send(errorFrame(event.error, sequence++), "error");
+          sendFailure(writer, prepared, state, event.error);
           return;
 
         default:
@@ -971,16 +1122,15 @@ async function pipeEvents(
       }
     }
   } catch (error) {
-    writer.send(errorFrame(toApiError(error, "OpenCode completion failed."), sequence++), "error");
+    sendFailure(writer, prepared, state, toApiError(error, "OpenCode completion failed."));
     return;
   }
 
-  finaliseStream(writer, prepared, state, sequence);
+  finaliseStream(writer, prepared, state);
 }
 
-/** Emit the closing frames plus `response.completed` / `response.incomplete`. */
-function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamState, startSequence: number): void {
-  let sequence = startSequence;
+/** Emit the closing frames plus `response.completed` / `response.incomplete` / `response.failed`. */
+function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamState): void {
   let outputIndex = 0;
   // Items already announced through `response.output_item.done`; the closing
   // `response.completed` payload must reuse these exact ids and shapes, not
@@ -989,102 +1139,84 @@ function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamStat
 
   if (state.reasoningVisible) {
     const item = reasoningItem(state.reasoningId, state.reasoningText);
-    writer.send(
-      {
-        type: "response.output_item.done",
-        sequence_number: sequence++,
-        output_index: outputIndex,
-        item,
-      },
-      "response.output_item.done",
-    );
+    emitFrame(writer, state, "response.output_item.done", (sequence) => ({
+      type: "response.output_item.done",
+      sequence_number: sequence,
+      output_index: outputIndex,
+      item,
+    }));
     doneItems.push(item);
     outputIndex += 1;
   }
 
   if (state.messageStarted) {
-    writer.send(
-      {
-        type: "response.output_text.done",
-        sequence_number: sequence++,
-        item_id: state.messageId,
-        output_index: outputIndex,
-        content_index: 0,
-        text: state.text,
-      },
-      "response.output_text.done",
-    );
-    writer.send(
-      {
-        type: "response.content_part.done",
-        sequence_number: sequence++,
-        item_id: state.messageId,
-        output_index: outputIndex,
-        content_index: 0,
-        part: { type: "output_text", text: state.text, annotations: [] },
-      },
-      "response.content_part.done",
-    );
+    emitFrame(writer, state, "response.output_text.done", (sequence) => ({
+      type: "response.output_text.done",
+      sequence_number: sequence,
+      item_id: state.messageId,
+      output_index: outputIndex,
+      content_index: 0,
+      text: state.text,
+    }));
+    emitFrame(writer, state, "response.content_part.done", (sequence) => ({
+      type: "response.content_part.done",
+      sequence_number: sequence,
+      item_id: state.messageId,
+      output_index: outputIndex,
+      content_index: 0,
+      part: { type: "output_text", text: state.text, annotations: [] },
+    }));
     const item = messageItem(state.messageId, state.text, "completed");
-    writer.send(
-      {
-        type: "response.output_item.done",
-        sequence_number: sequence++,
-        output_index: outputIndex,
-        item,
-      },
-      "response.output_item.done",
-    );
+    emitFrame(writer, state, "response.output_item.done", (sequence) => ({
+      type: "response.output_item.done",
+      sequence_number: sequence,
+      output_index: outputIndex,
+      item,
+    }));
     doneItems.push(item);
     outputIndex += 1;
   }
 
   for (const call of state.calls) {
     const item = functionCallItem(call, "in_progress");
-    writer.send(
-      { type: "response.output_item.added", sequence_number: sequence++, output_index: outputIndex, item },
-      "response.output_item.added",
-    );
-    writer.send(
-      {
-        type: "response.function_call_arguments.delta",
-        sequence_number: sequence++,
-        item_id: item.id,
-        output_index: outputIndex,
-        delta: call.arguments,
-      },
-      "response.function_call_arguments.delta",
-    );
-    writer.send(
-      {
-        type: "response.function_call_arguments.done",
-        sequence_number: sequence++,
-        item_id: item.id,
-        output_index: outputIndex,
-        arguments: call.arguments,
-      },
-      "response.function_call_arguments.done",
-    );
+    emitFrame(writer, state, "response.output_item.added", (sequence) => ({
+      type: "response.output_item.added",
+      sequence_number: sequence,
+      output_index: outputIndex,
+      item,
+    }));
+    emitFrame(writer, state, "response.function_call_arguments.delta", (sequence) => ({
+      type: "response.function_call_arguments.delta",
+      sequence_number: sequence,
+      item_id: item.id,
+      output_index: outputIndex,
+      delta: call.arguments,
+    }));
+    emitFrame(writer, state, "response.function_call_arguments.done", (sequence) => ({
+      type: "response.function_call_arguments.done",
+      sequence_number: sequence,
+      item_id: item.id,
+      output_index: outputIndex,
+      arguments: call.arguments,
+    }));
     const completedItem = { ...item, status: "completed" } as ResponseOutputItem;
-    writer.send(
-      {
-        type: "response.output_item.done",
-        sequence_number: sequence++,
-        output_index: outputIndex,
-        item: completedItem,
-      },
-      "response.output_item.done",
-    );
+    emitFrame(writer, state, "response.output_item.done", (sequence) => ({
+      type: "response.output_item.done",
+      sequence_number: sequence,
+      output_index: outputIndex,
+      item: completedItem,
+    }));
     doneItems.push(completedItem);
     outputIndex += 1;
   }
 
   const incomplete = state.finishReason === "length";
+  const failed = state.finishReason === "error";
   const output: ResponseOutputItem[] = doneItems;
 
   const final = baseResponse(prepared, {
     id: state.id,
-    status: incomplete ? "incomplete" : "completed",
+    status: failed ? "failed" : incomplete ? "incomplete" : "completed",
     output,
     outputText: state.text,
     usage: toResponseUsage(state.usage ?? EMPTY_USAGE),
@@ -1094,10 +1226,17 @@ function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamStat
     variant: state.variant,
     reusedSession: state.reusedSession,
     nativeTools: state.nativeTools,
+    error: failed ? FAILED_TURN : null,
   });
 
-  const type = incomplete ? "response.incomplete" : "response.completed";
-  writer.send({ type, sequence_number: sequence++, response: final }, type);
+  if (failed) {
+    // The flat error frame is kept for clients written against the previous
+    // behaviour; `response.failed` below is the spec-shaped terminal event.
+    emitFrame(writer, state, "error", (sequence) => errorFrame(FAILED_TURN, sequence));
+  }
+
+  const type = failed ? "response.failed" : incomplete ? "response.incomplete" : "response.completed";
+  emitFrame(writer, state, type, (sequence) => ({ type, sequence_number: sequence, response: final }));
 }
 
 /** Reasoning always occupies output index 0 when it is visible. */

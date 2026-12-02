@@ -13,11 +13,17 @@ interface Fixture {
   url: string;
   close: () => Promise<void>;
   connectionCount: () => number;
+  /** Connections whose response the fixture server observed closing. */
+  closedCount: () => number;
 }
 
 /** Start a fake `/api/event` server and point an EventHub at it. */
-async function fixture(writeFrames: (response: http.ServerResponse, connection: number) => () => void): Promise<Fixture> {
+async function fixture(
+  writeFrames: (response: http.ServerResponse, connection: number) => () => void,
+  options: { idleTimeoutMs?: number } = {},
+): Promise<Fixture> {
   let connections = 0;
+  let closed = 0;
   const cleanups: Array<() => void> = [];
 
   const server = http.createServer((request, response) => {
@@ -27,6 +33,9 @@ async function fixture(writeFrames: (response: http.ServerResponse, connection: 
       return;
     }
     connections += 1;
+    response.on("close", () => {
+      closed += 1;
+    });
     response.writeHead(200, { "content-type": "text/event-stream" });
     cleanups.push(writeFrames(response, connections));
   });
@@ -42,15 +51,18 @@ async function fixture(writeFrames: (response: http.ServerResponse, connection: 
     resolve: async () => ({ url, password: undefined, source: "env" as const }),
   } as unknown as UpstreamProcess;
 
-  const hub = new EventHub(upstream, config, log, metrics);
+  const hub = new EventHub(upstream, config, log, metrics, options);
 
   return {
     hub,
     url,
     connectionCount: () => connections,
+    closedCount: () => closed,
     close: async () => {
       for (const cleanup of cleanups) cleanup();
       await hub.stop();
+      // Never let a leaked response body hang the suite teardown.
+      server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
   };
@@ -200,6 +212,48 @@ describe("EventHub", () => {
     await waitFor(() => reconnects > 0 && deltas.includes("conn2"), 8_000);
     expect(deltas).toContain("conn1");
     expect(deltas).toContain("conn2");
+  });
+
+  it("cancels the upstream response when the hub stops", async () => {
+    const item = await fixture((response) => {
+      response.write(frame({ id: "e0", type: "server.connected", data: {} }));
+      return () => undefined;
+    });
+    active.push(item);
+
+    expect(await item.hub.ensureConnected(2_000)).toBe(true);
+    expect(item.connectionCount()).toBe(1);
+    expect(item.closedCount()).toBe(0);
+
+    await item.hub.stop();
+
+    // Without `reader.cancel()` the response body stays open, so the fixture
+    // never observes the connection closing.
+    await waitFor(() => item.closedCount() === 1);
+  });
+
+  it("reconnects when the upstream stops sending heartbeats", async () => {
+    const item = await fixture((response) => {
+      response.write(frame({ id: "e0", type: "server.connected", data: {} }));
+      // Then nothing: a half-open socket that never ends the response.
+      return () => undefined;
+    }, { idleTimeoutMs: 150 });
+    active.push(item);
+
+    let reconnectObservedDisconnect = false;
+    item.hub.onReconnect(() => {
+      if (!item.hub.connected) reconnectObservedDisconnect = true;
+    });
+
+    item.hub.start();
+    expect(await item.hub.ensureConnected(2_000)).toBe(true);
+
+    // The idle watchdog must fail the silent stream so the loop reconnects; the
+    // fixture answers `server.connected` again on the second connection.
+    await waitFor(() => item.connectionCount() >= 2 && item.hub.connected);
+    expect(reconnectObservedDisconnect).toBe(true);
+    // The abandoned connection is cancelled, not left open.
+    await waitFor(() => item.closedCount() >= 1);
   });
 });
 

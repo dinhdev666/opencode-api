@@ -1,9 +1,11 @@
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import type { LookupAddress, LookupOptions } from "node:dns";
+import dns from "node:dns/promises";
 import fsp from "node:fs/promises";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { loadConfig, resetConfigCache, type Config } from "../src/config.js";
 import { ApiError } from "../src/errors.js";
 import { buildDataUri, isPrivateHost, isWithinRoots, resolveAttachment } from "../src/media/resolve.js";
@@ -24,6 +26,10 @@ function config(overrides: Partial<Config> = {}): Config {
     ...overrides,
   } as Partial<Config>);
 }
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe("mime helpers", () => {
   it("classifies MIME families", () => {
@@ -109,9 +115,13 @@ describe("resolveAttachment", () => {
   describe("remote URLs", () => {
     let server: http.Server;
     let baseUrl: string;
+    let port = 0;
+    /** Requests that actually reached the fixture server. */
+    let hits = 0;
 
     beforeAll(async () => {
       server = http.createServer((request, response) => {
+        hits += 1;
         if (request.url === "/image.png") {
           response.writeHead(200, { "content-type": "image/png" });
           response.end(PNG_BUFFER);
@@ -127,15 +137,22 @@ describe("resolveAttachment", () => {
           response.end(Buffer.alloc(4096, 1));
           return;
         }
+        if (request.url === "/slow") {
+          // Never ends: only an abort (or the fetch timeout) can settle this.
+          response.writeHead(200, { "content-type": "image/png" });
+          return;
+        }
         response.writeHead(404);
         response.end();
       });
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
       const address = server.address() as AddressInfo;
+      port = address.port;
       baseUrl = `http://127.0.0.1:${address.port}`;
     });
 
     afterAll(async () => {
+      server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     });
 
@@ -183,6 +200,81 @@ describe("resolveAttachment", () => {
         resolveAttachment({ url: `${baseUrl}/missing.png` }, config({ allowPrivateMediaUrls: true })),
       ).rejects.toMatchObject({ code: "attachment_download_failed" });
     });
+
+    it("honours a signal that is already aborted", async () => {
+      const startedAt = Date.now();
+      await expect(
+        resolveAttachment({ url: `${baseUrl}/slow` }, config({ allowPrivateMediaUrls: true }), {
+          signal: AbortSignal.abort(),
+        }),
+      ).rejects.toMatchObject({ code: "attachment_download_failed" });
+      // The body never ends; without the pre-check this waits for the 15 s fetch timeout.
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+    });
+
+    it("blocks hostnames whose DNS answer turns private before the connection", async () => {
+      const hitsBefore = hits;
+      const lookup = vi
+        .spyOn(dns, "lookup")
+        .mockResolvedValueOnce([{ address: "93.184.216.34", family: 4 }] as unknown as LookupAddress)
+        .mockResolvedValueOnce([{ address: "127.0.0.1", family: 4 }] as unknown as LookupAddress);
+
+      await expect(
+        resolveAttachment(
+          { url: `${baseUrl.replace("127.0.0.1", "media.example.test")}/image.png` },
+          config({ allowPrivateMediaUrls: false }),
+        ),
+      ).rejects.toMatchObject({ code: "private_media_blocked" });
+
+      expect(lookup).toHaveBeenCalledTimes(2);
+      expect(hits).toBe(hitsBefore);
+    });
+
+    it("downloads a public address through the pinned lookup", async () => {
+      const realRequest = http.request.bind(http);
+      const captured: http.RequestOptions[] = [];
+      const requestSpy = vi.spyOn(http, "request").mockImplementation(((
+        options: http.RequestOptions,
+        callback?: (response: http.IncomingMessage) => void,
+      ) => {
+        captured.push(options);
+        // The fixture only exists on loopback: rewrite the socket target while
+        // keeping everything the gateway set, including the pinned lookup.
+        return realRequest({ ...options, hostname: "127.0.0.1", port }, callback);
+      }) as typeof http.request);
+      const lookup = vi
+        .spyOn(dns, "lookup")
+        .mockResolvedValue([{ address: "93.184.216.34", family: 4 }] as unknown as LookupAddress);
+
+      const attachment = await resolveAttachment(
+        { url: `http://media.example.test:${port}/image.png` },
+        config({ allowPrivateMediaUrls: false }),
+      );
+
+      expect(attachment.mime).toBe("image/png");
+      expect(attachment.size).toBe(PNG_BUFFER.byteLength);
+      expect(attachment.origin).toBe(`http://media.example.test:${port}/image.png`);
+      expect(lookup).toHaveBeenCalledTimes(2);
+
+      const options = captured[0];
+      expect(options?.headers).toMatchObject({ host: `media.example.test:${port}` });
+      const pinnedLookup = options?.lookup;
+      expect(typeof pinnedLookup).toBe("function");
+      if (typeof pinnedLookup !== "function") throw new Error("expected a pinned lookup");
+
+      const addresses = await new Promise<LookupAddress[]>((resolve, reject) => {
+        pinnedLookup("media.example.test", { all: true } satisfies LookupOptions, (error, address) => {
+          if (error) reject(error);
+          else if (Array.isArray(address)) resolve(address);
+          else reject(new Error("expected all addresses"));
+        });
+      });
+      // The socket target is the validated address, not a fresh resolution.
+      expect(addresses).toEqual([{ address: "93.184.216.34", family: 4 }]);
+
+      requestSpy.mockRestore();
+      lookup.mockRestore();
+    });
   });
 
   describe("local files", () => {
@@ -215,6 +307,19 @@ describe("resolveAttachment", () => {
       );
       expect(attachment.mime).toBe("image/png");
       expect(attachment.name).toBe("image.png");
+    });
+
+    it("re-checks the size after reading, not only from stat", async () => {
+      const cap = PNG_BUFFER.byteLength + 16;
+      const readSpy = vi.spyOn(fsp, "readFile").mockResolvedValue(Buffer.alloc(cap * 2, 7) as never);
+      await expect(
+        resolveAttachment(
+          { path: path.join(workspace, "image.png") },
+          config({ allowLocalFiles: true, allowedFileRoots: [workspace], maxAttachmentBytes: cap }),
+        ),
+      ).rejects.toMatchObject({ code: "attachment_too_large" });
+      expect(readSpy).toHaveBeenCalledTimes(1);
+      readSpy.mockRestore();
     });
 
     it("refuses files outside the allowed roots", async () => {

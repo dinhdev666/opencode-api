@@ -108,8 +108,18 @@ export async function* runCompletion(
     if (prepared.reused && isStaleSession(apiError)) {
       deps.log.info({ sessionId: prepared.sessionId }, "sticky session vanished upstream; replaying on a new session");
       deps.sessions.invalidate(prepared.key, "stale-session", prepared.sessionId);
-      const fresh = await prepare(request, deps, agent, { forceFresh: true });
-      yield* execute(fresh, deps, options);
+      // The replay is itself fallible. `execute()` releases its own record in
+      // `finally`, so never let a replay failure escape the generator: surface
+      // it as an `error` event and make sure the fresh slot is not left busy.
+      let fresh: Prepared | undefined;
+      try {
+        fresh = await prepare(request, deps, agent, { forceFresh: true });
+        yield* execute(fresh, deps, options);
+      } catch (replayError) {
+        const replayApiError = toApiError(replayError, "OpenCode completion replay failed.");
+        if (fresh) deps.sessions.release(fresh.key, fresh.sessionId, false);
+        yield { kind: "error", error: replayApiError };
+      }
       return;
     }
     deps.sessions.release(prepared.key, prepared.sessionId, false);
@@ -200,10 +210,13 @@ async function prepare(
 
   validateAttachments(request, modelInfo, models);
 
-  const bridge = createToolBridge(request.tools, request.toolChoice);
+  const bridge = createToolBridge(request.tools, request.toolChoice, {
+    parallelToolCalls: request.parallelToolCalls,
+  });
   const toolsHash = hashTools(request.tools);
   const acquire = sessions.acquire({
-    key: options.forceFresh ? undefined : request.conversationKey,
+    key: request.conversationKey,
+    fresh: options.forceFresh,
     model: resolved.canonical,
     agent,
     variant: decision.variant,
@@ -211,45 +224,51 @@ async function prepare(
     toolsHash,
   });
 
-  const key = options.forceFresh && request.conversationKey
-    ? `${request.conversationKey}:fresh:${Date.now().toString(36)}`
-    : acquire.key;
+  const key = acquire.key;
 
   let sessionId = acquire.sessionId;
   let reused = acquire.reused && !options.forceFresh;
-  if (!reused || !sessionId) {
-    const created = await client.createSession({
-      model: {
-        providerID: resolved.providerID,
-        id: resolved.modelID,
-        ...(decision.variant ? { variant: decision.variant } : {}),
-      },
+  try {
+    if (!reused || !sessionId) {
+      const created = await client.createSession({
+        model: {
+          providerID: resolved.providerID,
+          id: resolved.modelID,
+          ...(decision.variant ? { variant: decision.variant } : {}),
+        },
+        agent,
+        title: deriveTitle(request.messages),
+        location: { directory: config.workdir },
+        metadata: { gateway: "opencode-api", surface: request.surface },
+        ...(permissionsFor(config, bridge.active) ? { permissions: permissionsFor(config, bridge.active) as never } : {}),
+      });
+      sessionId = created.id;
+      reused = false;
+    }
+
+    const { text, files } = buildPrompt(acquire.pending, bridge, request.responseFormat, config);
+
+    return {
+      request,
+      resolved: { canonical: resolved.canonical, providerID: resolved.providerID, modelID: resolved.modelID },
+      modelInfo,
+      decision,
+      bridge,
       agent,
-      title: deriveTitle(request.messages),
-      location: { directory: config.workdir },
-      metadata: { gateway: "opencode-api", surface: request.surface },
-      ...(permissionsFor(config, bridge.active) ? { permissions: permissionsFor(config, bridge.active) as never } : {}),
-    });
-    sessionId = created.id;
-    reused = false;
+      acquire: { ...acquire, pending: acquire.pending },
+      sessionId,
+      reused,
+      promptText: text,
+      promptFiles: files,
+      key,
+    };
+  } catch (error) {
+    // `acquire()` already reserved the record when it reused a session. Anything
+    // that fails before `execute()` runs would otherwise leave it `busy: true`
+    // until the sweeper reclaims it.
+    if (reused && sessionId) sessions.release(acquire.key, sessionId, false);
+    throw error;
   }
-
-  const { text, files } = buildPrompt(acquire.pending, bridge, request.responseFormat, config);
-
-  return {
-    request,
-    resolved: { canonical: resolved.canonical, providerID: resolved.providerID, modelID: resolved.modelID },
-    modelInfo,
-    decision,
-    bridge,
-    agent,
-    acquire: { ...acquire, pending: acquire.pending },
-    sessionId,
-    reused,
-    promptText: text,
-    promptFiles: files,
-    key,
-  };
 }
 
 async function* execute(
@@ -265,7 +284,14 @@ async function* execute(
   let sessionSettled = false;
 
   try {
-    await events.ensureConnected(5_000);
+    if (!(await events.ensureConnected(5_000))) {
+      // Without the event stream there is nowhere for the turn's events to
+      // arrive, so fail before spending an upstream (billed) turn. The `finally`
+      // below releases the session slot.
+      throw ApiError.unavailable("OpenCode event stream is not connected.", {
+        code: "event_stream_unavailable",
+      });
+    }
 
     yield {
       kind: "start",
@@ -363,7 +389,12 @@ async function* execute(
 
         case "session.text.ended": {
           const text = typeof data["text"] === "string" ? data["text"] : "";
-          yield { kind: "text_end", text, ordinal: numberValue(data["ordinal"]) };
+          yield {
+            kind: "text_end",
+            text,
+            ordinal: numberValue(data["ordinal"]),
+            ...(messageId !== "" ? { messageId } : {}),
+          };
           break;
         }
 
@@ -385,6 +416,7 @@ async function* execute(
               kind: "reasoning_end",
               text: typeof data["text"] === "string" ? data["text"] : "",
               ordinal: numberValue(data["ordinal"]),
+              ...(messageId !== "" ? { messageId } : {}),
             };
           }
           break;
@@ -439,7 +471,12 @@ async function* execute(
           rawFinish = typeof data["rawFinish"] === "string" ? data["rawFinish"] : undefined;
           yield { kind: "usage", usage };
           const nativeToolFinished = finishReason === "tool_calls";
-          if (singleStep && !nativeToolFinished) {
+          // A bridged turn may only end on the first step when a bridged tool
+          // call was actually parsed. Otherwise (no call yet, or a native step)
+          // keep consuming until `session.execution.*` / `session.idle`: later
+          // steps can still carry the answer. The step budget, request deadline
+          // and first-token deadline still bound the loop.
+          if (singleStep && !nativeToolFinished && bridgedToolCalls > 0) {
             yield* finalise();
             return;
           }

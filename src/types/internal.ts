@@ -1,14 +1,14 @@
 /**
  * Internal, wire-format-agnostic representation of a chat/completion request.
  *
- * Every public API surface (OpenAI chat completions, OpenAI responses,
- * Anthropic messages) is normalised into these types before it reaches the
- * OpenCode upstream layer. Adapters only translate between their own wire
- * format and this model.
+ * Every public API surface (OpenAI chat completions, OpenAI legacy completions,
+ * OpenAI responses, Anthropic messages) is normalised into these types before it
+ * reaches the OpenCode upstream layer. Adapters only translate between their own
+ * wire format and this model.
  */
 
 /** Which public API surface produced a request. Used to shape the response. */
-export type Surface = "openai.chat" | "openai.responses" | "anthropic.messages";
+export type Surface = "openai.chat" | "openai.completions" | "openai.responses" | "anthropic.messages";
 
 export type MessageRole = "system" | "developer" | "user" | "assistant" | "tool";
 
@@ -102,6 +102,11 @@ export interface InternalRequest {
   /** Client tools to bridge into the prompt. Empty when the caller sent none. */
   tools: ToolDefinition[];
   toolChoice?: "auto" | "none" | "required" | { name: string };
+  /**
+   * When `false`, the bridged tool instructions ask the model for at most one
+   * tool call per turn. Unset and `true` both mean "as many as it needs".
+   */
+  parallelToolCalls?: boolean;
   reasoning?: ReasoningRequest;
   /** Requested JSON output shape; rendered into the prompt. */
   responseFormat?: ResponseFormat;
@@ -113,8 +118,6 @@ export interface InternalRequest {
   conversationKey?: string;
   /** OpenCode agent to run the turn with; defaults to the server configuration. */
   agent?: string;
-  /** Whether to persist a sticky session for this request. */
-  sticky?: boolean;
   /**
    * Extra client-side correlation data echoed back in logs. Never forwarded to
    * the upstream model provider.
@@ -171,9 +174,21 @@ export type CompletionEvent =
       note?: string;
     }
   | { kind: "reasoning_delta"; text: string; ordinal: number }
-  | { kind: "reasoning_end"; text: string; ordinal: number }
+  | {
+      kind: "reasoning_end";
+      text: string;
+      ordinal: number;
+      /** Upstream assistant message id, when known. */
+      messageId?: string;
+    }
   | { kind: "text_delta"; text: string; ordinal: number }
-  | { kind: "text_end"; text: string; ordinal: number }
+  | {
+      kind: "text_end";
+      text: string;
+      ordinal: number;
+      /** Upstream assistant message id, when known. */
+      messageId?: string;
+    }
   | { kind: "tool_calls"; calls: ToolCall[] }
   | { kind: "native_tool"; activity: NativeToolActivity }
   | { kind: "usage"; usage: Usage }

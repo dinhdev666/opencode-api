@@ -157,15 +157,93 @@ const chatRequestSchema = z.object({
 
 type ChatRequest = z.infer<typeof chatRequestSchema>;
 type ChatMessage = z.infer<typeof messageSchema>;
+type ChatContentPart = z.infer<typeof contentPartSchema>;
 type ChatFile = z.infer<typeof filePartSchema>["file"];
+
+/**
+ * Optional top-level request fields that OpenAI SDKs commonly serialise as an
+ * explicit `null` when the caller did not set them.
+ *
+ * OpenAI treats such a value as "unset", so they are dropped before validation
+ * instead of being rejected with a 400 (see `normaliseNullFields`).
+ * `messages[].content` is deliberately absent: it is already `.nullish()` and a
+ * `null` content keeps its meaning (an assistant turn with only tool calls).
+ */
+const NULLABLE_TOP_LEVEL_FIELDS: ReadonlySet<string> = new Set([
+  "stream",
+  "stream_options",
+  "temperature",
+  "top_p",
+  "max_tokens",
+  "max_completion_tokens",
+  "stop",
+  "n",
+  "reasoning_effort",
+  "reasoning",
+  "user",
+  "metadata",
+  "service_tier",
+  "parallel_tool_calls",
+  "seed",
+  "logprobs",
+  "logit_bias",
+  "presence_penalty",
+  "frequency_penalty",
+  "response_format",
+  "tools",
+  "tool_choice",
+]);
+
+/**
+ * Drop explicit `null` values for the optional top-level request fields.
+ *
+ * Known-but-null fields become absent; every other key (including unknown ones)
+ * is passed through untouched, so nothing else about validation changes. The
+ * original object is returned when there is nothing to strip.
+ */
+export function normaliseNullFields(body: unknown): unknown {
+  if (!isRecord(body)) return body;
+  let changed = false;
+  const normalised: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(body)) {
+    if (value === null && NULLABLE_TOP_LEVEL_FIELDS.has(key)) {
+      changed = true;
+      continue;
+    }
+    normalised[key] = value;
+  }
+  return changed ? normalised : body;
+}
+
+/** Validate a chat-completions body, treating `null` optionals as absent. */
+function parseChatRequest(body: unknown): ChatRequest {
+  const parsed = chatRequestSchema.safeParse(normaliseNullFields(body));
+  if (!parsed.success) throw invalidRequestFromZod(parsed.error);
+  return parsed.data;
+}
+
+/** `docs/API.md` requires a non-empty `tool_call_id` on every `role: "tool"` message. */
+function assertToolCallIds(messages: ChatMessage[]): void {
+  const invalid = messages.some((message) => message.role === "tool" && !hasText(message.tool_call_id));
+  if (invalid) {
+    throw ApiError.badRequest('Every `role: "tool"` message must carry a non-empty `tool_call_id`.', {
+      code: "invalid_request",
+      param: "messages",
+    });
+  }
+}
+
+/** True when an optional string field carries a non-empty value. */
+function hasText(value: string | undefined): boolean {
+  return value !== undefined && value.length > 0;
+}
 
 // ----------------------------------------------------------------- routes ---
 
 export function registerOpenAiChatRoutes(app: FastifyInstance, ctx: AppContext): void {
   app.post("/v1/chat/completions", async (request, reply) => {
-    const parsed = chatRequestSchema.safeParse(request.body);
-    if (!parsed.success) throw invalidRequestFromZod(parsed.error);
-    const body = parsed.data;
+    const body = parseChatRequest(request.body);
+    assertToolCallIds(body.messages);
 
     if (body.n !== undefined && body.n !== 1) {
       throw ApiError.badRequest("Only `n: 1` is supported by this gateway.", {
@@ -242,6 +320,8 @@ async function buildRequest(
   const stop = normaliseStop(body.stop);
   if (stop !== undefined && stop.length > 0) internal.stop = stop;
 
+  if (body.parallel_tool_calls !== undefined) internal.parallelToolCalls = body.parallel_tool_calls;
+
   const conversationKey = headerValue(request, "x-conversation-id");
   if (conversationKey !== undefined) internal.conversationKey = conversationKey;
 
@@ -255,42 +335,24 @@ async function buildRequest(
 
 async function toInternalMessage(message: ChatMessage, config: Config, signal: AbortSignal): Promise<InternalMessage> {
   const texts: string[] = [];
-  const attachments: Attachment[] = [];
+  const pending: Array<Promise<Attachment>> = [];
 
   if (typeof message.content === "string") {
     texts.push(message.content);
   } else if (Array.isArray(message.content)) {
     for (const part of message.content) {
-      switch (part.type) {
-        case "text":
-          texts.push(part.text);
-          break;
-        case "image_url":
-          attachments.push(await resolveAttachment(mediaUrlSource(part.image_url.url), config, { signal }));
-          break;
-        case "video_url":
-          attachments.push(await resolveAttachment(mediaUrlSource(part.video_url.url), config, { signal }));
-          break;
-        case "input_audio":
-          attachments.push(
-            await resolveAttachment(
-              { base64: part.input_audio.data, mime: audioMime(part.input_audio.format) },
-              config,
-              { signal },
-            ),
-          );
-          break;
-        case "file":
-          attachments.push(await resolveAttachment(fileSource(part.file), config, { signal }));
-          break;
-        case "document":
-          attachments.push(await resolveAttachment(documentSource(part.document), config, { signal }));
-          break;
-        default:
-          break;
+      if (part.type === "text") {
+        texts.push(part.text);
+        continue;
       }
+      const source = mediaSourceOf(part);
+      if (source !== undefined) pending.push(resolveAttachment(source, config, { signal }));
     }
   }
+
+  // Media parts are independent: resolve them concurrently and keep the
+  // declaration order, so N remote attachments cost max(latency), not the sum.
+  const attachments = pending.length > 0 ? await Promise.all(pending) : [];
 
   const internal: InternalMessage = {
     role: message.role,
@@ -310,6 +372,24 @@ async function toInternalMessage(message: ChatMessage, config: Config, signal: A
   }
 
   return internal;
+}
+
+/** The media source a non-text content part carries, if any. */
+function mediaSourceOf(part: Exclude<ChatContentPart, z.infer<typeof textPartSchema>>): MediaSource | undefined {
+  switch (part.type) {
+    case "image_url":
+      return mediaUrlSource(part.image_url.url);
+    case "video_url":
+      return mediaUrlSource(part.video_url.url);
+    case "input_audio":
+      return { base64: part.input_audio.data, mime: audioMime(part.input_audio.format) };
+    case "file":
+      return fileSource(part.file);
+    case "document":
+      return documentSource(part.document);
+    default:
+      return undefined;
+  }
 }
 
 function toToolCalls(calls: ChatMessage["tool_calls"]): ToolCall[] {
@@ -469,8 +549,11 @@ function messagePayload(collected: CollectedCompletion, field: ReasoningField): 
   return message;
 }
 
-/** Native OpenCode activity, exposed as a non-standard extension object. */
-function openCodeExtension(collected: CollectedCompletion): Record<string, unknown> {
+/**
+ * Native OpenCode activity, exposed as a non-standard extension object.
+ * Shared with the legacy completions surface (`completions.ts`).
+ */
+export function openCodeExtension(collected: CollectedCompletion): Record<string, unknown> {
   return {
     session_id: collected.sessionId,
     agent: collected.agent,
@@ -481,13 +564,23 @@ function openCodeExtension(collected: CollectedCompletion): Record<string, unkno
   };
 }
 
-function openAiUsage(usage: Usage): Record<string, unknown> {
-  const total =
-    usage.totalTokens > 0 ? usage.totalTokens : usage.inputTokens + usage.outputTokens + usage.reasoningTokens;
+/**
+ * Map the internal usage onto OpenAI's shape.
+ *
+ * OpenAI counts thinking tokens inside `completion_tokens` (they are the
+ * `reasoning_tokens` subset), so `completion = output + reasoning` and
+ * `total = prompt + completion` always holds; `usage.totalTokens` is ignored
+ * because it is the same sum and cannot disagree.
+ *
+ * Shared with the legacy completions surface (`completions.ts`).
+ */
+export function openAiUsage(usage: Usage): Record<string, unknown> {
+  const prompt = usage.inputTokens;
+  const completion = usage.outputTokens + usage.reasoningTokens;
   return {
-    prompt_tokens: usage.inputTokens,
-    completion_tokens: usage.outputTokens,
-    total_tokens: total,
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+    total_tokens: prompt + completion,
     completion_tokens_details: { reasoning_tokens: usage.reasoningTokens },
     prompt_tokens_details: { cached_tokens: usage.cacheReadTokens },
   };
@@ -623,7 +716,8 @@ function streamToolCall(call: ToolCall, index: number): Record<string, unknown> 
 
 // ------------------------------------------------------------------ helpers ---
 
-function mapFinishReason(reason: FinishReason): string {
+/** Map the internal finish reason onto the OpenAI wire value; shared with `completions.ts`. */
+export function mapFinishReason(reason: FinishReason): string {
   switch (reason) {
     case "length":
       return "length";
@@ -678,7 +772,8 @@ function normaliseStop(stop: string | string[] | undefined): string[] | undefine
   return stop.filter((entry) => entry.length > 0);
 }
 
-function headerValue(request: FastifyRequest, name: string): string | undefined {
+/** Read a non-empty, trimmed request header. Shared with the legacy surface. */
+export function headerValue(request: FastifyRequest, name: string): string | undefined {
   const raw = request.headers[name];
   if (typeof raw === "string") {
     const trimmed = raw.trim();

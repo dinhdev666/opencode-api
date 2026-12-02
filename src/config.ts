@@ -106,11 +106,40 @@ function envOptStr(name: string): string | undefined {
   return env(name);
 }
 
+/**
+ * Warn about an environment value that cannot be parsed.
+ *
+ * Configuration is resolved before the process logger exists, so this writes to
+ * the console directly. The variable name is logged; the value is not, because
+ * an operator can put secrets in the wrong variable.
+ */
+function warnInvalidEnv(name: string, fallback?: number): void {
+  const suffix = fallback === undefined ? "" : `; using the default (${fallback})`;
+  console.warn(`opencode-api: ignoring invalid value for ${name}${suffix}`);
+}
+
+/**
+ * Parse a whole integer string.
+ *
+ * `Number.parseInt` accept any numeric prefix, so `"10m"` became 10 and
+ * `"0x1000"` became 0: a typo silently misconfigured a timeout or a size cap.
+ * Only a string made up entirely of an optional sign and decimal digits is
+ * accepted here.
+ */
+function parseStrictInt(raw: string): number | undefined {
+  if (!/^-?\d+$/.test(raw)) return undefined;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
 function envInt(name: string, fallback: number, min = Number.NEGATIVE_INFINITY, max = Number.POSITIVE_INFINITY): number {
   const raw = env(name);
   if (raw === undefined) return fallback;
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed)) return fallback;
+  const parsed = parseStrictInt(raw);
+  if (parsed === undefined) {
+    warnInvalidEnv(name, fallback);
+    return fallback;
+  }
   return Math.min(max, Math.max(min, parsed));
 }
 
@@ -137,38 +166,82 @@ export function resolvePath(value: string): string {
   return path.resolve(expanded);
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Parse the agent permission ruleset.
+ *
+ * Only "unset" yields `undefined`: a set variable whose JSON is not an array of
+ * rule objects used to be ignored, which silently dropped an intended `deny`
+ * rule. It is now a startup error. A rule without an explicit `effect` defaults
+ * to `ask`, never `allow`.
+ */
 function parsePermissions(): Config["agentPermissions"] {
   const raw = env("OPENCODE_AGENT_PERMISSIONS");
   if (raw === undefined) return undefined;
+
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return undefined;
-    const rules = parsed
-      .filter((entry): entry is Record<string, unknown> => typeof entry === "object" && entry !== null)
-      .map((entry) => ({
-        action: String(entry["action"] ?? "*"),
-        resource: String(entry["resource"] ?? "*"),
-        effect: String(entry["effect"] ?? "allow"),
-      }));
-    return rules.length > 0 ? rules : undefined;
+    parsed = JSON.parse(raw);
   } catch {
+    throw new Error("OPENCODE_AGENT_PERMISSIONS must be valid JSON: an array of {action, resource, effect} rules.");
+  }
+  if (!Array.isArray(parsed)) {
     throw new Error("OPENCODE_AGENT_PERMISSIONS must be a JSON array of {action, resource, effect} rules.");
   }
+
+  const rules = parsed.map((entry, index) => {
+    if (!isPlainObject(entry)) {
+      throw new Error(`OPENCODE_AGENT_PERMISSIONS[${index}] must be an object with action, resource and effect.`);
+    }
+    for (const key of ["action", "resource", "effect"] as const) {
+      const value = entry[key];
+      if (value !== undefined && typeof value !== "string") {
+        throw new Error(`OPENCODE_AGENT_PERMISSIONS[${index}].${key} must be a string.`);
+      }
+    }
+    return {
+      action: typeof entry["action"] === "string" ? entry["action"] : "*",
+      resource: typeof entry["resource"] === "string" ? entry["resource"] : "*",
+      effect: typeof entry["effect"] === "string" ? entry["effect"] : "ask",
+    };
+  });
+
+  return rules;
 }
 
+/**
+ * Parse the model alias map.
+ *
+ * As with the permission rules, valid JSON of the wrong shape is a startup
+ * error instead of a silent no-op.
+ */
 function parseAliases(): Record<string, string> | undefined {
   const raw = env("OPENCODE_MODEL_ALIASES");
   if (raw === undefined) return undefined;
+
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
-    const entries = Object.entries(parsed as Record<string, unknown>)
-      .filter(([, value]) => typeof value === "string")
-      .map(([key, value]) => [key, value as string] as const);
-    return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+    parsed = JSON.parse(raw);
   } catch {
-    throw new Error("OPENCODE_MODEL_ALIASES must be a JSON object of { alias: \"provider/model\" }.");
+    throw new Error('OPENCODE_MODEL_ALIASES must be valid JSON: an object of { alias: "provider/model" }.');
   }
+  if (!isPlainObject(parsed)) {
+    throw new Error('OPENCODE_MODEL_ALIASES must be a JSON object of { alias: "provider/model" }.');
+  }
+
+  const entries: Array<readonly [string, string]> = [];
+  for (const [key, value] of Object.entries(parsed)) {
+    if (typeof value !== "string" || value.trim() === "") {
+      throw new Error(`OPENCODE_MODEL_ALIASES["${key}"] must be a non-empty "provider/model" string.`);
+    }
+    entries.push([key, value]);
+  }
+  // `Object.fromEntries` defines own properties, so a `__proto__` alias cannot
+  // mutate the prototype of the returned map.
+  return Object.fromEntries(entries);
 }
 
 let cached: Config | undefined;
@@ -183,6 +256,18 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
   const apiKeys = envList("OPENCODE_API_KEYS");
   const singleKey = envOptStr("OPENCODE_API_KEY");
   if (singleKey !== undefined) apiKeys.push(singleKey);
+
+  // An explicitly configured key set that yields nothing usable (for example
+  // `OPENCODE_API_KEYS=","`) must not fall back to the published default key:
+  // the operator believes the gateway is protected while `sk-dummy-123` is
+  // accepted. Only a genuinely unset/empty variable uses the default.
+  const keysConfigured = env("OPENCODE_API_KEYS") !== undefined || singleKey !== undefined;
+  if (apiKeys.length === 0 && keysConfigured) {
+    throw new Error(
+      "OPENCODE_API_KEYS/OPENCODE_API_KEY is set but contains no usable key. " +
+        "Provide at least one non-empty key, or unset the variable to use the built-in development key.",
+    );
+  }
 
   // The gateway always accepts at least one key, so it starts out of the box.
   // `sk-dummy-123` is a well-known development placeholder: anyone who can reach
@@ -219,8 +304,12 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     agentMaxSteps: (() => {
       const raw = env("OPENCODE_AGENT_MAX_STEPS");
       if (raw === undefined) return undefined;
-      const parsed = Number.parseInt(raw, 10);
-      return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+      const parsed = parseStrictInt(raw);
+      if (parsed === undefined || parsed <= 0) {
+        warnInvalidEnv("OPENCODE_AGENT_MAX_STEPS");
+        return undefined;
+      }
+      return parsed;
     })(),
 
     dataDir,

@@ -263,7 +263,9 @@ describe("OpenAI responses surface (scripted)", () => {
     expect(call?.["call_id"]).toBe("call_1");
     const usage = body["usage"] as Record<string, unknown>;
     expect(usage["input_tokens"]).toBe(10);
-    expect(usage["output_tokens"]).toBe(5);
+    // OpenAI semantics: reasoning tokens are a subset of output tokens.
+    expect(usage["output_tokens"]).toBe(8);
+    expect(usage["total_tokens"]).toBe(18);
     await app.close();
   });
 
@@ -395,7 +397,7 @@ describe("Anthropic messages surface (scripted)", () => {
     expect((starts[1]?.json["content_block"] as Record<string, unknown>)["type"]).toBe("text");
     expect((starts[2]?.json["content_block"] as Record<string, unknown>)["type"]).toBe("tool_use");
     const deltas = frames.filter((frame) => frame.event === "content_block_delta").map((frame) => frame.json["delta"] as Record<string, unknown>);
-    expect(deltas.map((delta) => delta["type"])).toEqual(["thinking_delta", "text_delta", "input_json_delta"]);
+    expect(deltas.map((delta) => delta["type"])).toEqual(["thinking_delta", "signature_delta", "text_delta", "input_json_delta"]);
     const messageDelta = frames.find((frame) => frame.event === "message_delta");
     expect((messageDelta?.json["delta"] as Record<string, unknown>)["stop_reason"]).toBe("tool_use");
     await app.close();
@@ -717,5 +719,22 @@ describe("adversarial input handling", () => {
     const errorFrame = frames.find((frame) => frame.json.error !== undefined);
     expect(errorFrame?.json.retry_after_ms).toBe(30_000);
     await app.close();
+  });
+});
+
+describe("HTTP metrics label cardinality", () => {
+  it("labels unmatched requests with a bounded sentinel instead of the raw URL", async () => {
+    const ctx = createTestContext();
+    const app = await buildServer(ctx);
+    // Unauthenticated callers can choose any path; prom-client keeps one series
+    // per label set forever, so the raw path must never become a label.
+    await app.inject({ method: "GET", url: "/random-path-abc-123" });
+    await app.inject({ method: "GET", url: "/another-path-zzz-456" });
+    await app.close();
+
+    const exposition = await ctx.metrics.registry.metrics();
+    expect(exposition).toContain('route="unmatched"');
+    expect(exposition).not.toContain("random-path-abc-123");
+    expect(exposition).not.toContain("another-path-zzz-456");
   });
 });

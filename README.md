@@ -175,16 +175,18 @@ When nothing is found the request fails with:
 | --- | --- | --- |
 | `POST` | `/v1/chat/completions` | OpenAI Chat Completions: streaming and non-streaming, tools, images, `reasoning_effort`. |
 | `POST` | `/v1/responses` | OpenAI Responses API with its typed SSE event sequence. |
+| `POST` | `/v1/completions` | Legacy OpenAI completions: a prompt string (an array prompt requires `n: 1`) mapped to one user turn, streamed or buffered. |
 | `POST` | `/v1/messages` | Anthropic Messages: streaming and non-streaming, `thinking`, `tool_use`. |
 | `POST` | `/v1/messages/count_tokens` | Anthropic token-count estimate for a Messages body. |
 | `POST` | `/v1/embeddings` | Always `501` — OpenCode exposes no embedding model. |
 | `GET` | `/v1/models` | List models, with gateway extensions: `name`, `context_length`, `max_output_tokens`, `capabilities`, `reasoning`, `status`, `enabled`. |
 | `GET` | `/v1/models/{id}` | One model by `provider/model` or bare id. |
 | `GET` | `/health` | Liveness plus upstream readiness snapshot (public). |
-| `GET` | `/ready` | Readiness: `200` only when an upstream server and a model catalog are available (public). |
+| `GET` | `/ready` | Readiness from cached state: `200` only when an upstream server is resolved and a model catalog is already cached (public, never calls upstream). |
 | `GET` | `/healthz` | Minimal liveness alias (public). |
 | `GET` | `/metrics` | Prometheus exposition (requires a key unless `OPENCODE_METRICS_PUBLIC=true`). |
 | `GET` | `/admin/status` | Config, upstream, catalog and session-cache snapshot. |
+| `GET` | `/admin/config` | The effective configuration, with secrets redacted. |
 | `POST` | `/admin/models/refresh` | Force a model catalog reload. |
 | `GET` | `/admin/sessions` | List sticky sessions. |
 | `DELETE` | `/admin/sessions` | Drop every sticky session. |
@@ -480,9 +482,11 @@ Every variable, with types, defaults and security notes:
 
 * **`GET /health`** — liveness plus `upstream.ready` and `upstream.source`
   (`env`, `spawned`, `discovered`). Public, like `/ready` and `/healthz`.
-* **`GET /ready`** — `200` only when an upstream server answers and the model
-  catalog loads; `503` with `upstream.error` otherwise. Use it for container
-  readiness and load-balancer gating.
+* **`GET /ready`** — `200` only when an upstream endpoint is resolved and a model
+  catalog is already **cached**; `503` with `upstream.error` otherwise. It never
+  calls upstream, so an anonymous probe cannot trigger work: force a refresh with
+  the authenticated `POST /admin/models/refresh`. Use it for container readiness
+  and load-balancer gating.
 * **`GET /metrics`** — Prometheus text format from `prom-client`, prefix
   `opencode_api_`: `http_requests_total`, `http_request_duration_seconds`,
   `upstream_requests_total`, `upstream_request_duration_seconds`,
@@ -490,9 +494,10 @@ Every variable, with types, defaults and security notes:
   `session_cache_entries`, `event_stream_connected`, plus process defaults. Requires a key unless
   `OPENCODE_METRICS_PUBLIC=true`.
 * **`/admin/*`** — `/admin/status` (config, upstream binary and URL, catalog
-  counts, session count), `/admin/models/refresh`, `/admin/sessions` (list and
-  delete-all), `/admin/upstream/restart`. Authenticated; restrict them at the
-  proxy if you expose the gateway.
+  counts, session count), `/admin/config` (effective configuration with API keys
+  and the upstream password redacted), `/admin/models/refresh`, `/admin/sessions`
+  (list and delete-all), `/admin/upstream/restart`. Authenticated; restrict them
+  at the proxy if you expose the gateway.
 * **Request correlation.** Send `x-request-id` (up to 128 characters from
   `A-Za-z0-9._:-`) and the gateway echoes it on the response and uses it as the
   request id in its logs; anything else is replaced by a generated id. Streaming
@@ -606,7 +611,7 @@ opencode-api/                 # package name; the project is "OpenCode API"
 │   ├── adapter/
 │   │   ├── anthropic/       # /v1/messages, /v1/messages/count_tokens
 │   │   ├── common/          # reasoning mapping, tool bridge, usage maths
-│   │   └── openai/          # /v1/chat/completions, /v1/responses, /v1/models, /v1/embeddings
+│   │   └── openai/          # /v1/chat/completions, /v1/responses, /v1/completions, /v1/models, /v1/embeddings
 │   ├── http/                # SSE writer, client-disconnect signal
 │   ├── media/               # data URI, remote fetch, local path resolution
 │   ├── metrics/             # Prometheus registry
