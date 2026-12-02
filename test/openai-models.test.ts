@@ -2,8 +2,12 @@
  * Unit tests for the OpenAI-compatible model listing surface.
  */
 import { describe, expect, it } from "vitest";
+import { createLogger } from "../src/logger.js";
 import { buildServer } from "../src/server.js";
-import { createTestContext } from "./helpers/context.js";
+import type { OpencodeClient } from "../src/upstream/client.js";
+import { ModelRegistry } from "../src/upstream/models.js";
+import type { OpencodeAgentInfo } from "../src/types/opencode.js";
+import { createTestContext, defaultModels, testConfig } from "./helpers/context.js";
 
 const AUTH = { authorization: "Bearer test-key" };
 
@@ -103,6 +107,68 @@ describe("GET /v1/models", () => {
     const response = await app.inject({ method: "GET", url: "/v1/models" });
     expect(response.statusCode).toBe(401);
     await app.close();
+  });
+});
+
+describe("ModelRegistry catalogue loading", () => {
+  function registry(client: Partial<OpencodeClient>): ModelRegistry {
+    const config = testConfig({ modelCacheTtlMs: 60_000 });
+    return new ModelRegistry(client as unknown as OpencodeClient, config, createLogger(config));
+  }
+
+  const agent: OpencodeAgentInfo = { id: "build", name: "Build", mode: "primary", hidden: false, request: {} };
+
+  it("retries the model list when a cold server reports none", async () => {
+    const models = defaultModels();
+    let calls = 0;
+    const reg = registry({
+      listModels: async () => {
+        calls += 1;
+        return calls === 1 ? [] : models;
+      },
+      listProviders: async () => [],
+      listAgents: async () => [agent],
+    });
+
+    // `opencode serve` answers the first /api/model before its providers are
+    // registered; the old code cached that empty list for the whole TTL and
+    // every request failed with model_not_found.
+    const catalog = await reg.catalog();
+    expect(calls).toBeGreaterThan(1);
+    expect(catalog.models).toHaveLength(models.length);
+  });
+
+  it("does not cache an empty catalogue", async () => {
+    let calls = 0;
+    const reg = registry({
+      listModels: async () => {
+        calls += 1;
+        return [];
+      },
+      listProviders: async () => [],
+      listAgents: async () => [],
+    });
+
+    expect((await reg.catalog()).models).toHaveLength(0);
+    expect(reg.cached).toBeUndefined();
+
+    const callsAfterFirst = calls;
+    await reg.catalog();
+    expect(calls).toBeGreaterThan(callsAfterFirst);
+  });
+
+  it("still retries an empty agent list", async () => {
+    let agentCalls = 0;
+    const reg = registry({
+      listModels: async () => defaultModels(),
+      listProviders: async () => [],
+      listAgents: async () => {
+        agentCalls += 1;
+        return agentCalls === 1 ? [] : [agent];
+      },
+    });
+
+    expect((await reg.catalog()).agents).toHaveLength(1);
   });
 });
 
