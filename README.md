@@ -62,7 +62,7 @@ curl http://127.0.0.1:20123/health
 {
   "status": "ok",
   "service": "opencode-api",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "uptimeSeconds": 3,
   "upstream": { "ready": true, "source": "spawned" }
 }

@@ -706,7 +706,7 @@ Unknown ids return `404`:
 ```json
 {
   "service": "opencode-api",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "endpoints": [
     "POST /v1/chat/completions",
     "POST /v1/responses",
