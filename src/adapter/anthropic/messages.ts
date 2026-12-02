@@ -18,6 +18,7 @@ import { z } from "zod";
 
 import { completionDeps, type AppContext } from "../../context.js";
 import { ApiError, toAnthropicError, toApiError } from "../../errors.js";
+import { createDisconnectSignal } from "../../http/disconnect.js";
 import { SseWriter } from "../../http/sse.js";
 import { resolveAttachment } from "../../media/resolve.js";
 import type { CollectedCompletion } from "../../upstream/completion.js";
@@ -635,19 +636,6 @@ function headerValue(request: FastifyRequest, name: string): string | undefined 
   return undefined;
 }
 
-/** Abort the upstream call when the client goes away. */
-function abortOnClose(request: FastifyRequest): { signal: AbortSignal; dispose: () => void } {
-  const controller = new AbortController();
-  const onClose = (): void => controller.abort();
-  request.raw.on("close", onClose);
-  return {
-    signal: controller.signal,
-    dispose: () => {
-      request.raw.off("close", onClose);
-    },
-  };
-}
-
 /**
  * Stream one completion as Anthropic SSE.
  *
@@ -850,7 +838,7 @@ async function streamAnthropicMessage(
 
 export function registerAnthropicMessageRoutes(app: FastifyInstance, ctx: AppContext): void {
   app.post("/v1/messages", async (request, reply) => {
-    const abort = abortOnClose(request);
+    const abort = createDisconnectSignal(request, reply);
     try {
       const body = parseAnthropicMessagesBody(request.body);
       const resolved = await ctx.models.resolve(body.model);

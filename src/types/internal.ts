@@ -74,6 +74,22 @@ export interface ReasoningRequest {
   disabled?: boolean;
 }
 
+/**
+ * JSON output shape requested by the caller.
+ *
+ * OpenAI chat sends `response_format`, the Responses surface sends
+ * `text.format`. OpenCode cannot receive an output schema, so the gateway
+ * renders it into the prompt (see `buildPrompt`); it is a best-effort contract
+ * with the model, not a server-enforced one.
+ */
+export interface ResponseFormat {
+  type: "json_object" | "json_schema";
+  /** Schema name, when the caller supplied one. */
+  name?: string;
+  /** JSON Schema the reply should validate against. */
+  schema?: Record<string, unknown>;
+}
+
 /** A fully normalised completion request. */
 export interface InternalRequest {
   surface: Surface;
@@ -87,6 +103,8 @@ export interface InternalRequest {
   tools: ToolDefinition[];
   toolChoice?: "auto" | "none" | "required" | { name: string };
   reasoning?: ReasoningRequest;
+  /** Requested JSON output shape; rendered into the prompt. */
+  responseFormat?: ResponseFormat;
   temperature?: number;
   topP?: number;
   maxTokens?: number;

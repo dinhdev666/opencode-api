@@ -13,6 +13,7 @@ import { reasoningFromEffort } from "../common/reasoning.js";
 import type { Config } from "../../config.js";
 import { completionDeps, type AppContext } from "../../context.js";
 import { ApiError, toApiError, toOpenAiError } from "../../errors.js";
+import { createDisconnectSignal } from "../../http/disconnect.js";
 import { SseWriter } from "../../http/sse.js";
 import { resolveAttachment, type MediaSource } from "../../media/resolve.js";
 import {
@@ -21,6 +22,7 @@ import {
   type FinishReason,
   type InternalMessage,
   type InternalRequest,
+  type ResponseFormat,
   type ToolCall,
   type ToolDefinition,
   type Usage,
@@ -106,6 +108,25 @@ const toolChoiceSchema = z.union([
   }),
 ]);
 
+const responseFormatSchema = z.union([
+  z.object({ type: z.literal("text") }).passthrough(),
+  z.object({ type: z.literal("json_object") }).passthrough(),
+  z
+    .object({
+      type: z.literal("json_schema"),
+      json_schema: z
+        .object({
+          name: z.string().optional(),
+          description: z.string().optional(),
+          schema: z.record(z.string(), z.unknown()).optional(),
+          strict: z.boolean().optional(),
+        })
+        .passthrough()
+        .optional(),
+    })
+    .passthrough(),
+]);
+
 const chatRequestSchema = z.object({
   model: z.string().min(1),
   messages: z.array(messageSchema).min(1),
@@ -131,7 +152,7 @@ const chatRequestSchema = z.object({
   logit_bias: z.unknown().optional(),
   presence_penalty: z.unknown().optional(),
   frequency_penalty: z.unknown().optional(),
-  response_format: z.unknown().optional(),
+  response_format: responseFormatSchema.optional(),
 });
 
 type ChatRequest = z.infer<typeof chatRequestSchema>;
@@ -141,7 +162,6 @@ type ChatFile = z.infer<typeof filePartSchema>["file"];
 // ----------------------------------------------------------------- routes ---
 
 export function registerOpenAiChatRoutes(app: FastifyInstance, ctx: AppContext): void {
-  reasoningField = ctx.config.reasoningField;
   app.post("/v1/chat/completions", async (request, reply) => {
     const parsed = chatRequestSchema.safeParse(request.body);
     if (!parsed.success) throw invalidRequestFromZod(parsed.error);
@@ -158,26 +178,24 @@ export function registerOpenAiChatRoutes(app: FastifyInstance, ctx: AppContext):
     // even when the completion runner would only report them mid-stream.
     const resolved = await ctx.models.resolve(body.model);
 
-    const controller = new AbortController();
-    const onClose = (): void => controller.abort();
-    request.raw.on("close", onClose);
+    const abort = createDisconnectSignal(request, reply);
     try {
-      const internal = await buildRequest(body, request, resolved, ctx.config, controller.signal);
+      const internal = await buildRequest(body, request, resolved, ctx.config, abort.signal);
 
       if (body.stream !== true) {
         const collected = await ctx.completion.collect(internal, completionDeps(ctx), {
-          signal: controller.signal,
+          signal: abort.signal,
         });
-        return reply.send(chatCompletionBody(collected));
+        return reply.send(chatCompletionBody(collected, ctx.config.reasoningField));
       }
 
       await streamChat(ctx, internal, reply, {
         includeUsage: body.stream_options?.include_usage === true,
-        signal: controller.signal,
+        signal: abort.signal,
       });
       return reply;
     } finally {
-      request.raw.off("close", onClose);
+      abort.dispose();
     }
   });
 }
@@ -211,6 +229,9 @@ async function buildRequest(
 
   const reasoning = reasoningFromEffort(body.reasoning_effort) ?? reasoningFromEffort(body.reasoning?.effort);
   if (reasoning !== undefined) internal.reasoning = reasoning;
+
+  const responseFormat = toResponseFormat(body.response_format);
+  if (responseFormat !== undefined) internal.responseFormat = responseFormat;
 
   if (typeof body.temperature === "number") internal.temperature = body.temperature;
   if (typeof body.top_p === "number") internal.topP = body.top_p;
@@ -298,6 +319,18 @@ function toToolCalls(calls: ChatMessage["tool_calls"]): ToolCall[] {
     name: call.function.name,
     arguments: call.function.arguments && call.function.arguments.length > 0 ? call.function.arguments : "{}",
   }));
+}
+
+/** Map OpenAI `response_format` onto the internal JSON output request. */
+function toResponseFormat(format: ChatRequest["response_format"]): ResponseFormat | undefined {
+  if (format === undefined || format.type === "text") return undefined;
+  if (format.type === "json_object") return { type: "json_object" };
+  const spec = format.json_schema;
+  return {
+    type: "json_schema",
+    ...(spec?.name !== undefined ? { name: spec.name } : {}),
+    ...(spec?.schema !== undefined ? { schema: spec.schema } : {}),
+  };
 }
 
 function toToolDefinition(tool: z.infer<typeof toolSchema>): ToolDefinition {
@@ -399,7 +432,7 @@ function audioMime(format: string | undefined): string {
 
 // --------------------------------------------------------- non-streaming out ---
 
-function chatCompletionBody(collected: CollectedCompletion): Record<string, unknown> {
+function chatCompletionBody(collected: CollectedCompletion, field: ReasoningField): Record<string, unknown> {
   return {
     id: `chatcmpl-${randomUUID().replace(/-/g, "")}`,
     object: "chat.completion",
@@ -408,7 +441,7 @@ function chatCompletionBody(collected: CollectedCompletion): Record<string, unkn
     choices: [
       {
         index: 0,
-        message: messagePayload(collected),
+        message: messagePayload(collected, field),
         finish_reason: mapFinishReason(collected.finishReason),
       },
     ],
@@ -417,7 +450,7 @@ function chatCompletionBody(collected: CollectedCompletion): Record<string, unkn
   };
 }
 
-function messagePayload(collected: CollectedCompletion): Record<string, unknown> {
+function messagePayload(collected: CollectedCompletion, field: ReasoningField): Record<string, unknown> {
   const calls = collected.calls.map((call) => ({
     id: call.id,
     type: "function",
@@ -431,7 +464,7 @@ function messagePayload(collected: CollectedCompletion): Record<string, unknown>
 
   if (collected.reasoningEnabled && collected.reasoning.length > 0) {
     message["reasoning_content"] = collected.reasoning;
-    if (reasoningFieldMode() === "both") message["reasoning"] = collected.reasoning;
+    if (field === "both") message["reasoning"] = collected.reasoning;
   }
   return message;
 }
@@ -515,7 +548,7 @@ async function streamChat(
 
         case "reasoning_delta": {
           const delta: Record<string, string> = { reasoning_content: event.text };
-          if (reasoningFieldMode() === "both") delta["reasoning"] = event.text;
+          if (ctx.config.reasoningField === "both") delta["reasoning"] = event.text;
           ensure().send({ ...base, choices: [{ index: 0, delta, finish_reason: null }] });
           break;
         }
@@ -607,14 +640,12 @@ function mapFinishReason(reason: FinishReason): string {
 }
 
 /**
- * Where thinking output is reported. Set from `OPENCODE_REASONING_FIELD`
- * (`reasoning_content`, the DeepSeek-compatible default, or `both`).
+ * Where thinking output is reported, taken from `Config.reasoningField`
+ * (`OPENCODE_REASONING_FIELD`): `reasoning_content` (the DeepSeek-compatible
+ * default) or `both` (adds a `reasoning` alias). Read from the server config on
+ * every request so two gateways in one process cannot share the setting.
  */
-let reasoningField: "reasoning_content" | "both" = "reasoning_content";
-
-function reasoningFieldMode(): "reasoning_content" | "both" {
-  return reasoningField;
-}
+type ReasoningField = Config["reasoningField"];
 
 /**
  * Build an in-stream OpenAI error frame.

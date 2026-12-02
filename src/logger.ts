@@ -44,9 +44,3 @@ export function createLogger(config: Config): Logger {
   }
   return pino(options);
 }
-
-/** Logger used before configuration is available (module import time). */
-export const bootstrapLogger: Logger = pino({
-  level: process.env["OPENCODE_LOG_LEVEL"] ?? "info",
-  base: { service: "opencode-api" },
-});

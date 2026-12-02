@@ -196,6 +196,53 @@ describe("POST /v1/responses (non-streaming)", () => {
     expect(attachment?.data).toBe(PNG_BASE64);
   });
 
+  it("maps text.format onto the internal JSON output request", async () => {
+    const captured: InternalRequest[] = [];
+    const app = await makeApp({ onRun: (request) => captured.push(request) });
+
+    await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "hi", text: { format: { type: "json_object" } } },
+    });
+    await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: {
+        model: "opencode/deepseek-v4.1-flash-free",
+        input: "hi",
+        text: { format: { type: "json_schema", name: "answer", schema: { type: "object" } } },
+      },
+    });
+
+    expect(captured[0]?.responseFormat).toEqual({ type: "json_object" });
+    expect(captured[1]?.responseFormat).toEqual({ type: "json_schema", name: "answer", schema: { type: "object" } });
+  });
+
+  it("rejects an input_file that only carries a file_id", async () => {
+    const app = await makeApp();
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: {
+        model: "opencode/deepseek-v4.1-flash-free",
+        input: [
+          {
+            role: "user",
+            content: [{ type: "input_text", text: "read this" }, { type: "input_file", file_id: "file-abc" }],
+          },
+        ],
+      },
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: { code: string } }).error.code).toBe("unsupported_file_reference");
+  });
+
   it("turns instructions into a leading system message", async () => {
     let captured: InternalRequest | undefined;
     const app = await makeApp({ onRun: (request) => (captured = request) });
@@ -444,6 +491,7 @@ describe("POST /v1/responses (streaming)", () => {
       "response.reasoning_summary_part.added",
       "response.reasoning_summary_text.delta",
       "response.reasoning_summary_text.done",
+      "response.reasoning_summary_part.done",
       "response.output_item.added",
       "response.content_part.added",
       "response.output_text.delta",
@@ -558,6 +606,12 @@ describe("POST /v1/responses (streaming)", () => {
     const types = eventTypes(response.payload);
     expect(types).toContain("response.reasoning_summary_part.added");
     expect(types).toContain("response.reasoning_summary_text.done");
+    expect(types).toContain("response.reasoning_summary_part.done");
+    // The part must be closed after its text, before the closing response.
+    expect(types.indexOf("response.reasoning_summary_part.done")).toBeGreaterThan(
+      types.indexOf("response.reasoning_summary_text.done"),
+    );
+    expect(types.indexOf("response.reasoning_summary_part.done")).toBeLessThan(types.indexOf("response.completed"));
     const final = frames(response.payload).at(-1)?.json["response"] as ResponsePayload;
     expect(final.output).toHaveLength(1);
     expect(final.output[0]?.type).toBe("reasoning");

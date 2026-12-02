@@ -27,6 +27,7 @@ import { normaliseArguments } from "../common/tools.js";
 import { EMPTY_USAGE } from "../common/usage.js";
 import { completionDeps, type AppContext } from "../../context.js";
 import { ApiError, toApiError } from "../../errors.js";
+import { createDisconnectSignal } from "../../http/disconnect.js";
 import { SseWriter } from "../../http/sse.js";
 import { resolveAttachment, type MediaSource } from "../../media/resolve.js";
 import type {
@@ -36,6 +37,7 @@ import type {
   InternalMessage,
   InternalRequest,
   NativeToolActivity,
+  ResponseFormat,
   ToolCall,
   ToolDefinition,
   Usage,
@@ -61,6 +63,7 @@ const inputFilePart = z
     filename: z.string().optional(),
     file_data: z.string().optional(),
     file_url: z.string().optional(),
+    file_id: z.string().optional(),
   })
   .passthrough();
 const inputAudioPart = z
@@ -303,19 +306,21 @@ export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppCont
     }
 
     const body = parsed.data;
-    // Resolve the model before opening a stream so an unknown model is reported
-    // as an HTTP 404 rather than as an in-stream error event.
-    await ctx.models.resolve(body.model);
-    const prepared = await prepare(body, request, ctx);
-    const abort = createAbortSignal(request);
-
-    if (body.stream === true) {
-      await streamResponse(prepared, reply, ctx, abort.signal);
-      abort.dispose();
-      return reply;
-    }
+    // The signal exists before normalisation so media downloads started while
+    // mapping the input can be cancelled when the caller disconnects.
+    const abort = createDisconnectSignal(request, reply);
 
     try {
+      // Resolve the model before opening a stream so an unknown model is
+      // reported as an HTTP 404 rather than as an in-stream error event.
+      await ctx.models.resolve(body.model);
+      const prepared = await prepare(body, request, ctx, abort.signal);
+
+      if (body.stream === true) {
+        await streamResponse(prepared, reply, ctx, abort.signal);
+        return reply;
+      }
+
       const collected = await ctx.completion.collect(prepared.request, completionDeps(ctx), {
         signal: abort.signal,
       });
@@ -349,7 +354,12 @@ export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppCont
  * `instructions` becomes a leading `system` message; media parts are resolved
  * through the shared media pipeline and attached to their user message.
  */
-async function prepare(body: ResponsesRequest, request: FastifyRequest, ctx: AppContext): Promise<Prepared> {
+async function prepare(
+  body: ResponsesRequest,
+  request: FastifyRequest,
+  ctx: AppContext,
+  signal: AbortSignal,
+): Promise<Prepared> {
   const messages: InternalMessage[] = [];
   if (body.instructions !== undefined && body.instructions.length > 0) {
     messages.push({ role: "system", text: body.instructions });
@@ -358,7 +368,7 @@ async function prepare(body: ResponsesRequest, request: FastifyRequest, ctx: App
   if (typeof body.input === "string") {
     messages.push({ role: "user", text: body.input });
   } else {
-    messages.push(...(await mapInputItems(body.input, ctx)));
+    messages.push(...(await mapInputItems(body.input, ctx, signal)));
   }
 
   const tools: ToolDefinition[] = (body.tools ?? []).map((tool) => ({
@@ -369,6 +379,7 @@ async function prepare(body: ResponsesRequest, request: FastifyRequest, ctx: App
 
   const choice = mapToolChoice(body.tool_choice);
   const reasoning = reasoningFromEffort(body.reasoning?.effort);
+  const responseFormat = mapResponseFormat(body.text?.format);
   const conversationKey = headerValue(request, "x-conversation-id");
   const agent = headerValue(request, "x-opencode-agent");
 
@@ -380,6 +391,7 @@ async function prepare(body: ResponsesRequest, request: FastifyRequest, ctx: App
     tools,
     ...(choice !== undefined ? { toolChoice: choice } : {}),
     ...(reasoning !== undefined ? { reasoning } : {}),
+    ...(responseFormat !== undefined ? { responseFormat } : {}),
     ...(body.temperature !== undefined ? { temperature: body.temperature } : {}),
     ...(body.top_p !== undefined ? { topP: body.top_p } : {}),
     ...(body.max_output_tokens !== undefined ? { maxTokens: body.max_output_tokens } : {}),
@@ -412,7 +424,7 @@ async function prepare(body: ResponsesRequest, request: FastifyRequest, ctx: App
 }
 
 /** Map the `input` array onto internal messages, preserving order. */
-async function mapInputItems(items: InputItem[], ctx: AppContext): Promise<InternalMessage[]> {
+async function mapInputItems(items: InputItem[], ctx: AppContext, signal: AbortSignal): Promise<InternalMessage[]> {
   const messages: InternalMessage[] = [];
 
   for (const item of items) {
@@ -435,7 +447,7 @@ async function mapInputItems(items: InputItem[], ctx: AppContext): Promise<Inter
     }
     // `type` is optional on message items, so discriminate structurally here.
     if (typeof item.role !== "string" || item.content === undefined) continue;
-    messages.push(await mapMessageItem(item.role, item.content, ctx));
+    messages.push(await mapMessageItem(item.role, item.content, ctx, signal));
   }
 
   return messages;
@@ -446,6 +458,7 @@ async function mapMessageItem(
   role: "user" | "assistant" | "system" | "developer",
   content: string | ContentPart[],
   ctx: AppContext,
+  signal: AbortSignal,
 ): Promise<InternalMessage> {
   if (typeof content === "string") return { role, text: content };
 
@@ -465,6 +478,12 @@ async function mapMessageItem(
         media.push(urlSource(urlOf(part.image_url)));
         break;
       case "input_file": {
+        if (part.file_id !== undefined && part.file_data === undefined && part.file_url === undefined) {
+          throw ApiError.badRequest(
+            "`file_id` references are not supported: send `file_data` as base64/a data URI or a `file_url`.",
+            { code: "unsupported_file_reference", param: "input" },
+          );
+        }
         const source: MediaSource = {};
         if (part.file_data !== undefined) {
           if (isDataUri(part.file_data)) source.dataUri = part.file_data;
@@ -495,7 +514,7 @@ async function mapMessageItem(
   if (media.length > 0) {
     const attachments: Attachment[] = [];
     for (const source of media) {
-      attachments.push(await resolveAttachment(source, ctx.config));
+      attachments.push(await resolveAttachment(source, ctx.config, { signal }));
     }
     message.attachments = attachments;
   }
@@ -541,6 +560,17 @@ function contentToText(value: string | ContentPart[] | undefined): string {
     .join("\n");
 }
 
+/** Map the Responses `text.format` object onto the internal JSON output request. */
+function mapResponseFormat(format: z.infer<typeof textFormat> | undefined): ResponseFormat | undefined {
+  if (format === undefined || format.type === "text") return undefined;
+  if (format.type === "json_object") return { type: "json_object" };
+  return {
+    type: "json_schema",
+    ...(format.name !== undefined ? { name: format.name } : {}),
+    ...(format.schema !== undefined ? { schema: format.schema } : {}),
+  };
+}
+
 function mapToolChoice(value: unknown): InternalRequest["toolChoice"] | undefined {
   if (typeof value === "string") {
     if (value === "auto" || value === "none" || value === "required") return value;
@@ -566,30 +596,6 @@ function headerValue(request: FastifyRequest, name: string): string | undefined 
   if (typeof raw === "string" && raw.length > 0) return raw;
   const first = Array.isArray(raw) ? raw[0] : undefined;
   return first !== undefined && first.length > 0 ? first : undefined;
-}
-
-/**
- * Build the cancellation signal for one request.
- *
- * The abort controller is wired to `request.raw` `close`/`aborted`, which is how
- * Fastify surfaces a client disconnect. The listener is attached lazily (only
- * when streaming starts) and always removed by `dispose()`.
- */
-function createAbortSignal(request: FastifyRequest): { signal: AbortSignal; dispose: () => void } {
-  const controller = new AbortController();
-  const onClosed = (): void => controller.abort();
-  const raw = request.raw;
-  if (raw.aborted) controller.abort();
-  raw.on("aborted", onClosed);
-  raw.on("close", onClosed);
-
-  return {
-    signal: controller.signal,
-    dispose: () => {
-      raw.off("aborted", onClosed);
-      raw.off("close", onClosed);
-    },
-  };
 }
 
 // ------------------------------------------------------------------ payload ---
@@ -726,38 +732,44 @@ async function streamResponse(
 ): Promise<void> {
   const writer = new SseWriter(reply);
   ctx.metrics.activeStreams.inc({ surface: SURFACE });
-  writer.open();
-
-  const state: StreamState = {
-    id: newId("resp"),
-    sessionId: "",
-    agent: prepared.request.agent ?? "",
-    variant: null,
-    reusedSession: false,
-    nativeTools: [],
-    reasoningEnabled: false,
-    reasoningRequested: prepared.reasoningRequested,
-    reasoningId: newId("rs"),
-    reasoningStarted: false,
-    reasoningVisible: false,
-    reasoningText: "",
-    messageId: newId("msg"),
-    messageStarted: false,
-    text: "",
-    calls: [],
-    usage: null,
-    finishReason: "stop",
-  };
+  let opened = false;
 
   try {
+    writer.open();
+    opened = true;
+
+    const state: StreamState = {
+      id: newId("resp"),
+      sessionId: "",
+      agent: prepared.request.agent ?? "",
+      variant: null,
+      reusedSession: false,
+      nativeTools: [],
+      reasoningEnabled: false,
+      reasoningRequested: prepared.reasoningRequested,
+      reasoningId: newId("rs"),
+      reasoningStarted: false,
+      reasoningVisible: false,
+      reasoningText: "",
+      messageId: newId("msg"),
+      messageStarted: false,
+      text: "",
+      calls: [],
+      usage: null,
+      finishReason: "stop",
+    };
+
     const events = ctx.completion.run(prepared.request, completionDeps(ctx), { signal });
     await pipeEvents(events, writer, prepared, state);
   } catch (error) {
+    // A head that could not be written still has a status line to send, so the
+    // failure is rethrown for Fastify; only a started stream reports in-band.
+    if (!opened) throw error;
     const apiError = toApiError(error, "OpenCode completion failed.");
     writer.send(errorFrame(apiError, Number.MAX_SAFE_INTEGER), "error");
   } finally {
     ctx.metrics.activeStreams.dec({ surface: SURFACE });
-    writer.close();
+    if (opened) writer.close();
   }
 }
 
@@ -875,6 +887,17 @@ async function pipeEvents(
               text: state.reasoningText,
             },
             "response.reasoning_summary_text.done",
+          );
+          writer.send(
+            {
+              type: "response.reasoning_summary_part.done",
+              sequence_number: sequence++,
+              item_id: state.reasoningId,
+              output_index: reasoningOutputIndex(),
+              summary_index: 0,
+              part: { type: "summary_text", text: state.reasoningText },
+            },
+            "response.reasoning_summary_part.done",
           );
           break;
         }

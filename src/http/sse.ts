@@ -34,6 +34,10 @@ export class SseWriter {
   open(): void {
     const raw = this.#reply.raw;
     raw.writeHead(200, {
+      // `reply.hijack()` below stops Fastify from serialising the reply itself,
+      // so anything a hook attached (CORS, `x-request-id`, ...) has to be copied
+      // into the head explicitly; the SSE headers always win.
+      ...(this.#reply.getHeaders() as Record<string, string | number | readonly string[]>),
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache, no-transform",
       connection: "keep-alive",
@@ -100,8 +104,3 @@ export class SseWriter {
     this.#options.onClose?.();
   }
 }
-
-/** Standard SSE headers documented in the OpenAI and Anthropic references. */
-export const SSE_HEADERS: Record<string, string> = {
-  "cache-control": "no-cache, no-transform",
-};

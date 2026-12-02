@@ -3,6 +3,8 @@
  * OpenCode CLI (see docs/ARCHITECTURE.md sections 2 and 6).
  */
 import { describe, expect, it } from "vitest";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { ApiError } from "../src/errors.js";
 import { isPrivateHost } from "../src/media/resolve.js";
 import { buildServer } from "../src/server.js";
@@ -157,6 +159,44 @@ describe("reasoning field configuration", () => {
     expect(message?.["reasoning_content"]).toBe("thinking");
     expect(message?.["reasoning"]).toBe("thinking");
     await app.close();
+  });
+
+  it("keeps the reasoning field of each built server independent", async () => {
+    const script = (): CompletionEvent[] => [
+      { kind: "start", sessionId: "s", messageId: "m", model: "opencode/deepseek-v4.1-flash-free", reusedSession: false, reasoningEnabled: true },
+      { kind: "reasoning_delta", text: "thinking", ordinal: 0 },
+      { kind: "text_delta", text: "answer", ordinal: 0 },
+      { kind: "end", finishReason: "stop", usage: { inputTokens: 1, outputTokens: 1, reasoningTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 3 }, messageId: "m" },
+    ];
+    const payload = {
+      model: "opencode/deepseek-v4.1-flash-free",
+      messages: [{ role: "user", content: "hi" }],
+      reasoning_effort: "high",
+    };
+
+    // The second registration used to overwrite a module-level flag, changing
+    // the output of the first server.
+    const plain = await buildServer(createTestContext({ script }));
+    const both = await buildServer(createTestContext({ config: { reasoningField: "both" }, script }));
+
+    const plainMessage = (
+      (await plain.inject({ method: "POST", url: "/v1/chat/completions", headers: AUTH, payload })).json() as {
+        choices: Array<{ message: Record<string, unknown> }>;
+      }
+    ).choices[0]?.message;
+    const bothMessage = (
+      (await both.inject({ method: "POST", url: "/v1/chat/completions", headers: AUTH, payload })).json() as {
+        choices: Array<{ message: Record<string, unknown> }>;
+      }
+    ).choices[0]?.message;
+
+    expect(plainMessage?.["reasoning_content"]).toBe("thinking");
+    expect(plainMessage?.["reasoning"]).toBeUndefined();
+    expect(bothMessage?.["reasoning_content"]).toBe("thinking");
+    expect(bothMessage?.["reasoning"]).toBe("thinking");
+
+    await plain.close();
+    await both.close();
   });
 
   it("streams tool calls as complete argument chunks with finish_reason tool_calls", async () => {
@@ -362,6 +402,160 @@ describe("Anthropic messages surface (scripted)", () => {
   });
 });
 
+describe("request correlation id", () => {
+  it("echoes a caller-supplied x-request-id on a JSON response", async () => {
+    const ctx = createTestContext();
+    const app = await buildServer(ctx);
+    const response = await app.inject({
+      method: "GET",
+      url: "/v1/models",
+      headers: { ...AUTH, "x-request-id": "trace-42" },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["x-request-id"]).toBe("trace-42");
+    await app.close();
+  });
+
+  it("echoes the request id on a streamed response", async () => {
+    const ctx = createTestContext();
+    const app = await buildServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: { ...AUTH, "x-request-id": "trace-stream" },
+      payload: { model: MODEL, stream: true, messages: [{ role: "user", content: "hi" }] },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["x-request-id"]).toBe("trace-stream");
+    await app.close();
+  });
+
+  it("replaces an unsafe request id instead of echoing it", async () => {
+    const ctx = createTestContext();
+    const app = await buildServer(ctx);
+    const response = await app.inject({
+      method: "GET",
+      url: "/v1/models",
+      headers: { ...AUTH, "x-request-id": "bad value with spaces" },
+    });
+    expect(response.headers["x-request-id"]).not.toBe("bad value with spaces");
+    expect(response.headers["x-request-id"]).toMatch(/^[A-Za-z0-9._:-]{1,128}$/);
+    await app.close();
+  });
+});
+
+describe("streaming response headers", () => {
+  it("keeps the CORS headers a hook set on a streamed response", async () => {
+    const ctx = createTestContext({ config: { corsOrigins: ["*"] } });
+    const app = await buildServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: { ...AUTH, origin: "https://app.example" },
+      payload: { model: MODEL, stream: true, messages: [{ role: "user", content: "hi" }] },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["content-type"]).toContain("text/event-stream");
+    // The SSE writer hijacks the reply; headers set by the CORS hook must still
+    // be part of the response head the browser sees.
+    expect(response.headers["access-control-allow-origin"]).toBe("*");
+    expect(response.headers["vary"]).toBe("origin");
+    await app.close();
+  });
+});
+
+describe("responses media cancellation", () => {
+  it("cancels a media download when the client disconnects", async () => {
+    // A media server that streams a body and never finishes it: the only way the
+    // connection closes is the gateway aborting the fetch.
+    let markRequested: () => void = () => undefined;
+    const requested = new Promise<void>((resolve) => {
+      markRequested = resolve;
+    });
+    let markClosed: () => void = () => undefined;
+    const closed = new Promise<void>((resolve) => {
+      markClosed = resolve;
+    });
+    let closedSeen = false;
+
+    const media = http.createServer((_mediaRequest, mediaResponse) => {
+      mediaResponse.writeHead(200, { "content-type": "image/png" });
+      mediaResponse.write(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      mediaResponse.on("close", () => {
+        closedSeen = true;
+        markClosed();
+      });
+      markRequested();
+    });
+    await new Promise<void>((resolve) => media.listen(0, "127.0.0.1", resolve));
+    const mediaUrl = `http://127.0.0.1:${(media.address() as AddressInfo).port}/stream.png`;
+
+    const ctx = createTestContext({
+      config: { allowRemoteMediaUrls: true, allowPrivateMediaUrls: true, mediaFetchTimeoutMs: 30_000 },
+    });
+    const app = await buildServer(ctx);
+    await app.listen({ host: "127.0.0.1", port: 0 });
+    const gatewayPort = (app.server.address() as AddressInfo).port;
+
+    const request = http.request({
+      host: "127.0.0.1",
+      port: gatewayPort,
+      path: "/v1/responses",
+      method: "POST",
+      headers: { ...AUTH, "content-type": "application/json" },
+    });
+    request.on("error", () => undefined);
+    request.end(
+      JSON.stringify({
+        model: MODEL,
+        input: [
+          {
+            role: "user",
+            content: [
+              { type: "input_text", text: "look" },
+              { type: "input_file", file_url: mediaUrl },
+            ],
+          },
+        ],
+      }),
+    );
+
+    await requested;
+    request.destroy();
+    await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 5_000))]);
+    expect(closedSeen).toBe(true);
+
+    await app.close();
+    media.closeAllConnections();
+    await new Promise<void>((resolve) => media.close(() => resolve()));
+  });
+});
+
+describe("stream accounting", () => {
+  it("leaves no active stream behind after a streamed responses request", async () => {
+    const ctx = createTestContext({
+      script: () => [
+        { kind: "start", sessionId: "s", messageId: "m", model: MODEL, reusedSession: false, reasoningEnabled: false },
+        { kind: "error", error: new ApiError(502, "upstream_error", "boom") },
+      ],
+    });
+    const app = await buildServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: MODEL, input: "go", stream: true },
+    });
+    expect(response.statusCode).toBe(200);
+
+    const values = (await ctx.metrics.activeStreams.get()).values;
+    expect(values.every((entry) => entry.value === 0)).toBe(true);
+    await app.close();
+  });
+});
+
 describe("framework error handling", () => {
   it("reports a Fastify 4xx with its own status instead of 500", async () => {
     const ctx = createTestContext();
@@ -390,6 +584,16 @@ describe("adversarial input handling", () => {
     expect(isPrivateHost("metadata.google.internal")).toBe(true);
     expect(isPrivateHost("example.com")).toBe(false);
     expect(isPrivateHost(new URL("http://93.184.216.34/x").hostname)).toBe(false);
+    // Public DNS names that merely start with an IPv6 prefix are not addresses.
+    expect(isPrivateHost("fdic.gov")).toBe(false);
+    expect(isPrivateHost("fcbank.com")).toBe(false);
+    expect(isPrivateHost("feb.example.com")).toBe(false);
+    // Site-local, multicast, NAT64, 6to4 and IPv4-compatible literals are private.
+    expect(isPrivateHost(new URL("http://[fec0::1]/x").hostname)).toBe(true);
+    expect(isPrivateHost(new URL("http://[ff02::1]/x").hostname)).toBe(true);
+    expect(isPrivateHost(new URL("http://[64:ff9b::7f00:1]/x").hostname)).toBe(true);
+    expect(isPrivateHost(new URL("http://[2002:7f00:1::]/x").hostname)).toBe(true);
+    expect(isPrivateHost(new URL("http://[::127.0.0.1]/x").hostname)).toBe(true);
   });
 
   it("refuses to fetch a loopback attachment when private URLs are blocked", async () => {
