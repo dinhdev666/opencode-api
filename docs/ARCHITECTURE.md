@@ -66,6 +66,13 @@ opencode serve --hostname 127.0.0.1 --port <port>
   `video`. The gateway must **reject** unsupported modalities with HTTP 400.
 * There is exactly one provider in a default install: `opencode`
   (`@opencode/ai/providers/openai-compatible`), holding the free-tier models.
+* A freshly spawned `opencode serve` answers `/api/model` (and `/api/agent`) with
+  an empty list for a moment after reporting readiness. `ModelRegistry` retries
+  both lists briefly and never caches a catalogue without models, so a cold
+  gateway cannot serve `model_not_found` for a model that exists.
+* Re-verified against **opencode 2.4.3** (2026-12-02): spawn/readiness output,
+  `/api/model`, `/api/provider`, `/api/agent` and the model ids are unchanged
+  from 2.3.2; only the cold-start timing above differs in practice.
 
 ### 2.3 Sessions and prompts
 

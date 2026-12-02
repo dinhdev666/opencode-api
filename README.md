@@ -14,7 +14,7 @@ existing OpenAI or Anthropic SDK at it by changing only the base URL.
 * **Node.js >= 20.11** (verified on Node 26)
 * **pnpm** (the repository ships a `pnpm-lock.yaml`)
 * An installed **`opencode` CLI 2.x** on `PATH`, or an explicit path through
-  `OPENCODE_BIN` (verified against **2.3.2**)
+  `OPENCODE_BIN` (verified against **2.3.2** and **2.4.3**)
 * Network access for the OpenCode runtime to reach its model providers
 
 ## Quick start
@@ -643,6 +643,7 @@ opencode-api/                 # package name; the project is "OpenCode API"
 | No first token, then `504 timeout_error` | The model never produced a delta within `OPENCODE_FIRST_TOKEN_TIMEOUT_MS` | Raise `OPENCODE_FIRST_TOKEN_TIMEOUT_MS`, retry, or switch model; check `<OPENCODE_DATA_DIR>/logs/opencode-*.log`. |
 | Stream ends with an `error` frame and no output | Upstream step failed mid-stream | The HTTP status was already `200`; inspect the frame's `error.message`. Model-unavailable errors are transient. |
 | `EADDRINUSE` on startup | Port 20123 is taken | Set `PORT` (or stop the other process). The *internal* upstream port is separate and auto-retries. |
+| `404 model_not_found` for a model that `GET /v1/models` lists | A cold upstream had not registered its models yet and an old build cached the empty list | The gateway retries and never caches an empty catalogue; `GET /v1/models?refresh=true` forces an immediate reload |
 | `400 unsupported_modality` | The model cannot accept that media type | Pick a model whose `capabilities.input` includes it (`GET /v1/models`). |
 | `400` about attachment URI or file roots | Local files disabled, or the path escapes the allowed roots | Enable `OPENCODE_ALLOW_LOCAL_FILES` and/or add the directory to `OPENCODE_ALLOWED_FILE_ROOTS`. |
 | `501` from `/v1/embeddings` | Expected: OpenCode has no embedding model | Route embeddings to a dedicated provider. |
