@@ -1,0 +1,260 @@
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { loadConfig, resetConfigCache, type Config } from "../src/config.js";
+import { ApiError } from "../src/errors.js";
+import { buildDataUri, isPrivateHost, isWithinRoots, resolveAttachment } from "../src/media/resolve.js";
+import { extensionToMime, isAudio, isImage, isPdf, isTextual, isVideo, kindFromMime, sniffMime } from "../src/media/mime.js";
+
+/** 1x1 transparent PNG. */
+const PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+const PNG_BUFFER = Buffer.from(PNG_BASE64, "base64");
+
+function config(overrides: Partial<Config> = {}): Config {
+  resetConfigCache();
+  return loadConfig({
+    dataDir: os.tmpdir(),
+    workdir: os.tmpdir(),
+    logLevel: "silent",
+    metricsEnabled: false,
+    ...overrides,
+  } as Partial<Config>);
+}
+
+describe("mime helpers", () => {
+  it("classifies MIME families", () => {
+    expect(isImage("image/png")).toBe(true);
+    expect(isAudio("audio/mpeg")).toBe(true);
+    expect(isVideo("video/mp4")).toBe(true);
+    expect(isPdf("application/pdf")).toBe(true);
+    expect(isTextual("text/plain")).toBe(true);
+    expect(isImage("application/pdf")).toBe(false);
+  });
+
+  it("maps extensions to MIME types", () => {
+    expect(extensionToMime(".png")).toBe("image/png");
+    expect(extensionToMime("photo.JPEG")).toBe("image/jpeg");
+    expect(extensionToMime(".unknown")).toBeUndefined();
+  });
+
+  it("derives attachment kinds", () => {
+    expect(kindFromMime("image/webp")).toBe("image");
+    expect(kindFromMime("audio/wav")).toBe("audio");
+    expect(kindFromMime("video/webm")).toBe("video");
+    expect(kindFromMime("application/pdf")).toBe("document");
+    expect(kindFromMime("text/csv")).toBe("text");
+    expect(kindFromMime("application/zip")).toBe("binary");
+  });
+
+  it("sniffs magic bytes", () => {
+    expect(sniffMime(PNG_BUFFER)).toBe("image/png");
+    expect(sniffMime(Buffer.from("%PDF-1.7"))).toBe("application/pdf");
+    expect(sniffMime(Buffer.from("RIFF0000WAVE"))).toBe("audio/wav");
+    expect(sniffMime(Buffer.from("unknown"), "text/plain")).toBe("text/plain");
+    expect(sniffMime(Buffer.from("unknown"))).toBe("application/octet-stream");
+  });
+});
+
+describe("resolveAttachment", () => {
+  it("decodes a data URI", async () => {
+    const attachment = await resolveAttachment({ dataUri: `data:image/png;base64,${PNG_BASE64}` }, config());
+    expect(attachment.mime).toBe("image/png");
+    expect(attachment.kind).toBe("image");
+    expect(attachment.size).toBe(PNG_BUFFER.byteLength);
+    expect(attachment.data).toBe(PNG_BASE64);
+  });
+
+  it("decodes a bare base64 payload and sniffs the type", async () => {
+    const attachment = await resolveAttachment({ base64: PNG_BASE64, name: "picture" }, config());
+    expect(attachment.mime).toBe("image/png");
+    expect(attachment.kind).toBe("image");
+  });
+
+  it("prefers the sniffed type over a wrong declaration", async () => {
+    const attachment = await resolveAttachment(
+      { dataUri: `data:text/plain;base64,${PNG_BASE64}`, name: "trick.txt" },
+      config(),
+    );
+    expect(attachment.mime).toBe("image/png");
+  });
+
+  it("rejects malformed base64", async () => {
+    await expect(resolveAttachment({ base64: "!!!not-base64!!!" }, config())).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it("enforces the per-attachment size limit", async () => {
+    await expect(
+      resolveAttachment({ dataUri: `data:image/png;base64,${PNG_BASE64}` }, config({ maxAttachmentBytes: 10 })),
+    ).rejects.toMatchObject({ code: "attachment_too_large" });
+  });
+
+  it("rejects a source with no payload", async () => {
+    await expect(resolveAttachment({}, config())).rejects.toMatchObject({ code: "invalid_attachment" });
+  });
+
+  it("rejects multiple sources", async () => {
+    await expect(
+      resolveAttachment({ base64: PNG_BASE64, url: "https://example.com/x.png" }, config()),
+    ).rejects.toMatchObject({ code: "invalid_attachment" });
+  });
+
+  it("builds a data URI", () => {
+    expect(buildDataUri({ data: "AAAA", mime: "image/png" })).toBe("data:image/png;base64,AAAA");
+  });
+
+  describe("remote URLs", () => {
+    let server: http.Server;
+    let baseUrl: string;
+
+    beforeAll(async () => {
+      server = http.createServer((request, response) => {
+        if (request.url === "/image.png") {
+          response.writeHead(200, { "content-type": "image/png" });
+          response.end(PNG_BUFFER);
+          return;
+        }
+        if (request.url === "/no-type") {
+          response.writeHead(200);
+          response.end(PNG_BUFFER);
+          return;
+        }
+        if (request.url === "/big") {
+          response.writeHead(200, { "content-type": "image/png" });
+          response.end(Buffer.alloc(4096, 1));
+          return;
+        }
+        response.writeHead(404);
+        response.end();
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address() as AddressInfo;
+      baseUrl = `http://127.0.0.1:${address.port}`;
+    });
+
+    afterAll(async () => {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+
+    it("downloads and inlines remote media", async () => {
+      const attachment = await resolveAttachment(
+        { url: `${baseUrl}/image.png` },
+        config({ allowRemoteMediaUrls: true, allowPrivateMediaUrls: true }),
+      );
+      expect(attachment.mime).toBe("image/png");
+      expect(attachment.origin).toBe(`${baseUrl}/image.png`);
+      expect(attachment.size).toBe(PNG_BUFFER.byteLength);
+    });
+
+    it("falls back to sniffing when the server omits a content type", async () => {
+      const attachment = await resolveAttachment(
+        { url: `${baseUrl}/no-type` },
+        config({ allowPrivateMediaUrls: true }),
+      );
+      expect(attachment.mime).toBe("image/png");
+    });
+
+    it("rejects oversized downloads", async () => {
+      await expect(
+        resolveAttachment(
+          { url: `${baseUrl}/big` },
+          config({ allowPrivateMediaUrls: true, maxAttachmentBytes: 100 }),
+        ),
+      ).rejects.toMatchObject({ code: "attachment_too_large" });
+    });
+
+    it("refuses private addresses when configured", async () => {
+      await expect(
+        resolveAttachment({ url: `${baseUrl}/image.png` }, config({ allowPrivateMediaUrls: false })),
+      ).rejects.toMatchObject({ code: "private_media_blocked" });
+    });
+
+    it("refuses remote media when disabled", async () => {
+      await expect(
+        resolveAttachment({ url: `${baseUrl}/image.png` }, config({ allowRemoteMediaUrls: false })),
+      ).rejects.toMatchObject({ code: "remote_media_disabled" });
+    });
+
+    it("reports a failed download", async () => {
+      await expect(
+        resolveAttachment({ url: `${baseUrl}/missing.png` }, config({ allowPrivateMediaUrls: true })),
+      ).rejects.toMatchObject({ code: "attachment_download_failed" });
+    });
+  });
+
+  describe("local files", () => {
+    let workspace: string;
+    let outside: string;
+
+    beforeAll(async () => {
+      workspace = await fsp.mkdtemp(path.join(os.tmpdir(), "opencode-api-ws-"));
+      outside = await fsp.mkdtemp(path.join(os.tmpdir(), "opencode-api-outside-"));
+      await fsp.writeFile(path.join(workspace, "image.png"), PNG_BUFFER);
+      await fsp.writeFile(path.join(workspace, "notes.txt"), "hello");
+      await fsp.writeFile(path.join(outside, "secret.txt"), "nope");
+    });
+
+    afterAll(async () => {
+      await fsp.rm(workspace, { recursive: true, force: true });
+      await fsp.rm(outside, { recursive: true, force: true });
+    });
+
+    it("is disabled by default", async () => {
+      await expect(
+        resolveAttachment({ path: path.join(workspace, "image.png") }, config({ allowedFileRoots: [workspace] })),
+      ).rejects.toMatchObject({ code: "local_files_disabled" });
+    });
+
+    it("reads files inside an allowed root", async () => {
+      const attachment = await resolveAttachment(
+        { path: path.join(workspace, "image.png") },
+        config({ allowLocalFiles: true, allowedFileRoots: [workspace] }),
+      );
+      expect(attachment.mime).toBe("image/png");
+      expect(attachment.name).toBe("image.png");
+    });
+
+    it("refuses files outside the allowed roots", async () => {
+      await expect(
+        resolveAttachment(
+          { path: path.join(outside, "secret.txt") },
+          config({ allowLocalFiles: true, allowedFileRoots: [workspace] }),
+        ),
+      ).rejects.toMatchObject({ code: "attachment_path_forbidden" });
+    });
+
+    it("refuses missing files", async () => {
+      await expect(
+        resolveAttachment(
+          { path: path.join(workspace, "missing.png") },
+          config({ allowLocalFiles: true, allowedFileRoots: [workspace] }),
+        ),
+      ).rejects.toMatchObject({ code: "attachment_not_found" });
+    });
+  });
+});
+
+describe("host and path guards", () => {
+  it("detects private hosts", () => {
+    expect(isPrivateHost("localhost")).toBe(true);
+    expect(isPrivateHost("127.0.0.1")).toBe(true);
+    expect(isPrivateHost("10.1.2.3")).toBe(true);
+    expect(isPrivateHost("192.168.0.1")).toBe(true);
+    expect(isPrivateHost("172.20.0.1")).toBe(true);
+    expect(isPrivateHost("169.254.1.1")).toBe(true);
+    expect(isPrivateHost("::1")).toBe(true);
+    expect(isPrivateHost("api.openai.com")).toBe(false);
+    expect(isPrivateHost("8.8.8.8")).toBe(false);
+  });
+
+  it("checks path containment", () => {
+    const roots = [path.join(os.tmpdir(), "root")];
+    expect(isWithinRoots(path.join(roots[0] as string, "a", "b.png"), roots)).toBe(true);
+    expect(isWithinRoots(roots[0] as string, roots)).toBe(true);
+    expect(isWithinRoots(path.join(roots[0] as string, "..", "escape.png"), roots)).toBe(false);
+    expect(isWithinRoots(path.join(os.tmpdir(), "other", "x.png"), roots)).toBe(false);
+  });
+});

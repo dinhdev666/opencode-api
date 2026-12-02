@@ -1,0 +1,813 @@
+/**
+ * Completion orchestrator.
+ *
+ * Owns the entire lifecycle of one caller request: model resolution, thinking
+ * effort mapping, sticky-session selection, prompt composition, streaming of
+ * upstream events, cancellation and bookkeeping.
+ *
+ * Public API surfaces consume `runCompletion` and only translate the resulting
+ * event stream into their own wire format.
+ */
+import { resolveVariant, type VariantDecision } from "../adapter/common/reasoning.js";
+import { createToolBridge, renderTranscript, type ToolBridge } from "../adapter/common/tools.js";
+import { EMPTY_USAGE, addUsage, toUsage } from "../adapter/common/usage.js";
+import type { Config } from "../config.js";
+import { ApiError, toApiError } from "../errors.js";
+import type { Logger } from "../logger.js";
+import type { Metrics } from "../metrics/registry.js";
+import type {
+  Attachment,
+  CompletionEvent,
+  FinishReason,
+  InternalMessage,
+  InternalRequest,
+  NativeToolActivity,
+  ToolCall,
+  Usage,
+} from "../types/internal.js";
+import type {
+  OpencodeEvent,
+  OpencodeFinish,
+  OpencodeModelInfo,
+  OpencodePromptFileAttachment,
+  OpencodeStructuredError,
+} from "../types/opencode.js";
+import type { OpencodeClient } from "./client.js";
+import type { EventHub } from "./events.js";
+import type { ModelRegistry } from "./models.js";
+import { hashTools, type AcquireResult, type SessionStore } from "./sessions.js";
+
+export interface CompletionDeps {
+  client: OpencodeClient;
+  events: EventHub;
+  models: ModelRegistry;
+  sessions: SessionStore;
+  config: Config;
+  log: Logger;
+  metrics: Metrics;
+}
+
+export interface CompletionOptions {
+  signal?: AbortSignal;
+}
+
+interface Prepared {
+  request: InternalRequest;
+  resolved: { canonical: string; providerID: string; modelID: string };
+  modelInfo?: OpencodeModelInfo;
+  decision: VariantDecision;
+  bridge: ToolBridge;
+  agent: string;
+  acquire: AcquireResult;
+  sessionId: string;
+  reused: boolean;
+  promptText: string;
+  promptFiles: OpencodePromptFileAttachment[];
+  key: string;
+}
+
+/** Aggregated result of a non-streaming completion. */
+export interface CollectedCompletion {
+  text: string;
+  reasoning: string;
+  calls: ToolCall[];
+  finishReason: FinishReason;
+  usage: Usage;
+  sessionId: string;
+  messageId: string;
+  model: string;
+  agent: string;
+  variant?: string;
+  reasoningEnabled: boolean;
+  reusedSession: boolean;
+  nativeTools: NativeToolActivity[];
+  note?: string;
+}
+
+/**
+ * Run one completion, emitting normalised events.
+ *
+ * Errors raised while preparing (unknown model, unsupported modality) are
+ * thrown before any output; failures after the upstream turn has started are
+ * emitted as an `error` event so streaming callers can report them mid-stream.
+ */
+export async function* runCompletion(
+  request: InternalRequest,
+  deps: CompletionDeps,
+  options: CompletionOptions = {},
+): AsyncGenerator<CompletionEvent> {
+  const agent = request.agent ?? deps.config.agent;
+  const prepared = await prepare(request, deps, agent, { forceFresh: false });
+
+  try {
+    yield* execute(prepared, deps, options);
+  } catch (error) {
+    const apiError = toApiError(error, "OpenCode completion failed.");
+    if (prepared.reused && isStaleSession(apiError)) {
+      deps.log.info({ sessionId: prepared.sessionId }, "sticky session vanished upstream; replaying on a new session");
+      deps.sessions.invalidate(prepared.key, "stale-session", prepared.sessionId);
+      const fresh = await prepare(request, deps, agent, { forceFresh: true });
+      yield* execute(fresh, deps, options);
+      return;
+    }
+    deps.sessions.release(prepared.key, prepared.sessionId, false);
+    yield { kind: "error", error: apiError };
+  }
+}
+
+/** Run a completion and aggregate the events into a single response. */
+export async function collectCompletion(
+  request: InternalRequest,
+  deps: CompletionDeps,
+  options: CompletionOptions = {},
+): Promise<CollectedCompletion> {
+  const result: CollectedCompletion = {
+    text: "",
+    reasoning: "",
+    calls: [],
+    finishReason: "stop",
+    usage: { ...EMPTY_USAGE },
+    sessionId: "",
+    messageId: "",
+    model: request.model,
+    agent: request.agent ?? deps.config.agent,
+    reasoningEnabled: false,
+    reusedSession: false,
+    nativeTools: [],
+  };
+
+  for await (const event of runCompletion(request, deps, options)) {
+    switch (event.kind) {
+      case "start":
+        result.sessionId = event.sessionId;
+        result.messageId = event.messageId;
+        result.model = event.model;
+        result.agent = event.agent ?? result.agent;
+        result.variant = event.variant;
+        result.reasoningEnabled = event.reasoningEnabled;
+        result.reusedSession = event.reusedSession;
+        result.note = event.note;
+        break;
+      case "text_delta":
+        result.text += event.text;
+        break;
+      case "reasoning_delta":
+        result.reasoning += event.text;
+        break;
+      case "tool_calls":
+        result.calls.push(...event.calls);
+        break;
+      case "native_tool":
+        result.nativeTools.push(event.activity);
+        break;
+      case "usage":
+        result.usage = event.usage;
+        break;
+      case "end":
+        result.finishReason = event.finishReason;
+        result.usage = event.usage;
+        result.messageId = event.messageId || result.messageId;
+        break;
+      case "error":
+        throw event.error;
+      default:
+        break;
+    }
+  }
+
+  return result;
+}
+
+async function prepare(
+  request: InternalRequest,
+  deps: CompletionDeps,
+  agent: string,
+  options: { forceFresh: boolean },
+): Promise<Prepared> {
+  const { client, config, models, sessions } = deps;
+
+  const resolved = await models.resolve(request.model);
+  const modelInfo = resolved.info;
+  const variants = models.variantsOf(modelInfo);
+  const decision = resolveVariant({
+    available: variants,
+    reasoning: request.reasoning,
+    explicitVariant: request.variant,
+    mode: config.reasoningDefault,
+  });
+
+  validateAttachments(request, modelInfo, models);
+
+  const bridge = createToolBridge(request.tools, request.toolChoice);
+  const toolsHash = hashTools(request.tools);
+  const acquire = sessions.acquire({
+    key: options.forceFresh ? undefined : request.conversationKey,
+    model: resolved.canonical,
+    agent,
+    variant: decision.variant,
+    messages: request.messages,
+    toolsHash,
+  });
+
+  const key = options.forceFresh && request.conversationKey
+    ? `${request.conversationKey}:fresh:${Date.now().toString(36)}`
+    : acquire.key;
+
+  let sessionId = acquire.sessionId;
+  let reused = acquire.reused && !options.forceFresh;
+  if (!reused || !sessionId) {
+    const created = await client.createSession({
+      model: {
+        providerID: resolved.providerID,
+        id: resolved.modelID,
+        ...(decision.variant ? { variant: decision.variant } : {}),
+      },
+      agent,
+      title: deriveTitle(request.messages),
+      location: { directory: config.workdir },
+      metadata: { gateway: "opencode-api", surface: request.surface },
+      ...(permissionsFor(config, bridge.active) ? { permissions: permissionsFor(config, bridge.active) as never } : {}),
+    });
+    sessionId = created.id;
+    reused = false;
+  }
+
+  const { text, files } = buildPrompt(acquire.pending, bridge, config);
+
+  return {
+    request,
+    resolved: { canonical: resolved.canonical, providerID: resolved.providerID, modelID: resolved.modelID },
+    modelInfo,
+    decision,
+    bridge,
+    agent,
+    acquire: { ...acquire, pending: acquire.pending },
+    sessionId,
+    reused,
+    promptText: text,
+    promptFiles: files,
+    key,
+  };
+}
+
+async function* execute(
+  prepared: Prepared,
+  deps: CompletionDeps,
+  options: CompletionOptions,
+): AsyncGenerator<CompletionEvent> {
+  const { client, events, sessions, config, log, metrics } = deps;
+  const { sessionId, key, bridge } = prepared;
+
+  const queue = new EventQueue();
+  const unsubscribe = events.subscribe(sessionId, (event) => queue.push(event));
+  let sessionSettled = false;
+
+  try {
+    await events.ensureConnected(5_000);
+
+    yield {
+      kind: "start",
+      sessionId,
+      messageId: "",
+      model: prepared.resolved.canonical,
+      ...(prepared.decision.variant ? { variant: prepared.decision.variant } : {}),
+      agent: prepared.agent,
+      reusedSession: prepared.reused,
+      reasoningEnabled: prepared.decision.reasoningEnabled,
+      ...(prepared.decision.note ? { note: prepared.decision.note } : {}),
+    };
+
+    await client.prompt(sessionId, prepared.promptText, prepared.promptFiles);
+
+    const filter = bridge.active ? bridge.createFilter() : undefined;
+    const singleStep = bridge.active;
+    const collectedText: string[] = [];
+    const collectedReasoning: string[] = [];
+    const nativeTools: NativeToolActivity[] = [];
+    let usage: Usage = { ...EMPTY_USAGE };
+    let messageId = "";
+    let finishReason: FinishReason = "stop";
+    let rawFinish: string | undefined;
+    let sawText = false;
+    let stepCount = 0;
+    let bridgedToolCalls = 0;
+    const deadline = Date.now() + config.upstreamRequestTimeoutMs;
+    let firstTokenDeadline = Date.now() + config.upstreamFirstTokenTimeoutMs;
+
+    for (;;) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        await safeInterrupt(client, sessionId, log);
+        yield { kind: "error", error: ApiError.timeout("OpenCode did not finish the request in time.") };
+        return;
+      }
+      if (!sawText && Date.now() > firstTokenDeadline) {
+        await safeInterrupt(client, sessionId, log);
+        yield { kind: "error", error: ApiError.timeout("OpenCode produced no output before the first-token timeout.") };
+        return;
+      }
+
+      const next = await queue.next(Math.min(remaining, 1_000), options.signal);
+      if (next === "aborted") {
+        await safeInterrupt(client, sessionId, log);
+        yield { kind: "error", error: new ApiError(499, "timeout_error", "Client disconnected.") };
+        return;
+      }
+      if (next === "timeout") continue;
+
+      const event = next;
+      const data = event.data as Record<string, unknown>;
+      const eventMessageId = typeof data["assistantMessageID"] === "string" ? data["assistantMessageID"] : undefined;
+      if (eventMessageId && messageId === "") messageId = eventMessageId;
+
+      switch (event.type) {
+        case "session.step.started": {
+          stepCount += 1;
+          if (messageId === "" && typeof data["assistantMessageID"] === "string") {
+            messageId = data["assistantMessageID"];
+          }
+          if (config.agentMaxSteps !== undefined && stepCount > config.agentMaxSteps) {
+            log.warn({ sessionId, stepCount }, "agent step budget exhausted; ending the turn");
+            await safeInterrupt(client, sessionId, log);
+            yield* finalise();
+            return;
+          }
+          break;
+        }
+
+        case "session.text.delta": {
+          const delta = typeof data["delta"] === "string" ? data["delta"] : "";
+          if (delta === "") break;
+          sawText = true;
+          firstTokenDeadline = Date.now() + config.upstreamFirstTokenTimeoutMs;
+          const ordinal = numberValue(data["ordinal"]);
+          if (filter) {
+            const forwarded = filter.push(delta);
+            if (forwarded) {
+              collectedText.push(forwarded);
+              yield { kind: "text_delta", text: forwarded, ordinal };
+            }
+            const drained = filter.drainCalls();
+            if (drained.length > 0) {
+              bridgedToolCalls += drained.length;
+              yield { kind: "tool_calls", calls: drained };
+            }
+          } else {
+            collectedText.push(delta);
+            yield { kind: "text_delta", text: delta, ordinal };
+          }
+          break;
+        }
+
+        case "session.text.ended": {
+          const text = typeof data["text"] === "string" ? data["text"] : "";
+          yield { kind: "text_end", text, ordinal: numberValue(data["ordinal"]) };
+          break;
+        }
+
+        case "session.reasoning.delta": {
+          const delta = typeof data["delta"] === "string" ? data["delta"] : "";
+          if (delta === "") break;
+          sawText = true;
+          firstTokenDeadline = Date.now() + config.upstreamFirstTokenTimeoutMs;
+          collectedReasoning.push(delta);
+          if (prepared.decision.reasoningEnabled) {
+            yield { kind: "reasoning_delta", text: delta, ordinal: numberValue(data["ordinal"]) };
+          }
+          break;
+        }
+
+        case "session.reasoning.ended": {
+          if (prepared.decision.reasoningEnabled) {
+            yield {
+              kind: "reasoning_end",
+              text: typeof data["text"] === "string" ? data["text"] : "",
+              ordinal: numberValue(data["ordinal"]),
+            };
+          }
+          break;
+        }
+
+        case "session.tool.input.started": {
+          const activity: NativeToolActivity = {
+            id: stringValue(data["id"]),
+            name: stringValue(data["name"]),
+            status: "started",
+          };
+          nativeTools.push(activity);
+          yield { kind: "native_tool", activity };
+          break;
+        }
+
+        case "session.tool.called": {
+          const activity: NativeToolActivity = {
+            id: stringValue(data["id"]),
+            name: lastToolName(nativeTools, stringValue(data["id"])),
+            status: "called",
+            input: data["input"],
+          };
+          yield { kind: "native_tool", activity };
+          break;
+        }
+
+        case "session.tool.success": {
+          const activity: NativeToolActivity = {
+            id: stringValue(data["id"]),
+            name: lastToolName(nativeTools, stringValue(data["id"])),
+            status: "succeeded",
+          };
+          yield { kind: "native_tool", activity };
+          break;
+        }
+
+        case "session.tool.failed": {
+          const activity: NativeToolActivity = {
+            id: stringValue(data["id"]),
+            name: lastToolName(nativeTools, stringValue(data["id"])),
+            status: "failed",
+            error: structuredErrorMessage(data["error"]),
+          };
+          yield { kind: "native_tool", activity };
+          break;
+        }
+
+        case "session.step.ended": {
+          usage = addUsage(usage, toUsage(data["tokens"] as never));
+          finishReason = mapFinish(data["finish"] as OpencodeFinish | undefined);
+          rawFinish = typeof data["rawFinish"] === "string" ? data["rawFinish"] : undefined;
+          yield { kind: "usage", usage };
+          const nativeToolFinished = finishReason === "tool_calls";
+          if (singleStep && !nativeToolFinished) {
+            yield* finalise();
+            return;
+          }
+          break;
+        }
+
+        case "session.step.failed": {
+          const error = structuredError(data["error"]);
+          yield { kind: "error", error };
+          return;
+        }
+
+        case "session.execution.failed": {
+          const error = structuredError(data["error"]);
+          yield { kind: "error", error };
+          return;
+        }
+
+        case "session.execution.interrupted": {
+          yield* finalise();
+          return;
+        }
+
+        case "session.execution.succeeded":
+        case "session.execution.stopped":
+        case "session.idle": {
+          if (event.type === "session.idle" && typeof data["outcome"] === "string" && data["outcome"] === "failed") {
+            const error = structuredError(data["error"]);
+            yield { kind: "error", error };
+            return;
+          }
+          yield* finalise();
+          return;
+        }
+
+        default:
+          break;
+      }
+
+      async function* finalise(): AsyncGenerator<CompletionEvent> {
+        if (sessionSettled) return;
+        sessionSettled = true;
+
+        if (filter) {
+          const tail = filter.finish();
+          if (tail.text) {
+            collectedText.push(tail.text);
+            yield { kind: "text_delta", text: tail.text, ordinal: 0 };
+          }
+          if (tail.calls.length > 0) {
+            bridgedToolCalls += tail.calls.length;
+            yield { kind: "tool_calls", calls: tail.calls };
+          }
+        }
+
+        // Bridged tool calls always win: OpenAI and Anthropic clients decide how
+        // to continue from `finish_reason`/`stop_reason`. A `tool-calls` finish
+        // with no bridged call means the agent ran its own tool loop, which is
+        // reported as a normal stop.
+        if (bridgedToolCalls > 0) {
+          finishReason = "tool_calls";
+        } else if (finishReason === "tool_calls") {
+          finishReason = "stop";
+        }
+
+        const text = collectedText.join("");
+        const reasoning = collectedReasoning.join("");
+        if (text.length > 0) yield { kind: "text_end", text, ordinal: 0 };
+        if (reasoning.length > 0 && prepared.decision.reasoningEnabled) {
+          yield { kind: "reasoning_end", text: reasoning, ordinal: 0 };
+        }
+
+        metrics.completions.inc({
+          surface: prepared.request.surface,
+          model: prepared.resolved.canonical,
+          stream: String(prepared.request.stream),
+          finish_reason: finishReason,
+        });
+        metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "input" }, usage.inputTokens);
+        metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "output" }, usage.outputTokens);
+        if (usage.reasoningTokens > 0) {
+          metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "reasoning" }, usage.reasoningTokens);
+        }
+
+        sessions.commit(key, sessionId, {
+          model: prepared.resolved.canonical,
+          agent: prepared.agent,
+          variant: prepared.decision.variant,
+          messages: prepared.request.messages,
+          toolsHash: hashTools(prepared.request.tools),
+        });
+
+        yield {
+          kind: "end",
+          finishReason,
+          usage,
+          messageId,
+          ...(rawFinish ? { rawFinish } : {}),
+        };
+      }
+    }
+  } finally {
+    unsubscribe();
+    // The record is only cleared by `finalise()` when the turn completed. On any
+    // other exit — abort, timeout, upstream failure, or the consumer abandoning
+    // the generator — drop it, otherwise the record would stay `busy: true` and
+    // every later request for that conversation would be forced onto a fresh
+    // session (or, worse, blocked).
+    if (!sessionSettled) sessions.release(key, sessionId, false);
+  }
+}
+
+/**
+ * Compose the prompt text handed to OpenCode.
+ *
+ * The trailing turn becomes the prompt body (so attachments line up with it) and
+ * everything before it is replayed as a transcript.
+ */
+function buildPrompt(
+  pending: InternalMessage[],
+  bridge: ToolBridge,
+  config: Config,
+): { text: string; files: OpencodePromptFileAttachment[] } {
+  const sections: string[] = [];
+  if (bridge.active) sections.push(bridge.instructions);
+
+  const messages = [...pending];
+  const current = messages.pop();
+
+  if (messages.length > 0) {
+    sections.push(renderTranscript(messages));
+  }
+
+  if (current && (current.role === "user" || current.role === "system" || current.role === "developer")) {
+    sections.push(current.text);
+  } else if (current) {
+    // A trailing assistant or tool turn is a continuation request: replay it as
+    // history and ask for the next assistant message.
+    sections.push(renderTranscript([current]));
+    sections.push("Produce the next assistant message.");
+  }
+
+  const { files, omitted } = collectAttachments(pending, config);
+  if (omitted.length > 0) {
+    // Never forward an attachment that did not fit the combined budget; record
+    // the omission in the prompt so the model knows something is missing.
+    sections.push(
+      `[attachments omitted: ${omitted.join(", ")} - the request exceeded the ` +
+        `${config.maxAttachmentBytes}-byte combined attachment budget]`,
+    );
+  }
+
+  const text = sections.filter((section) => section.trim().length > 0).join("\n\n");
+  return { text: text.length > 0 ? text : "Continue.", files };
+}
+
+/**
+ * Collect the attachments to send upstream.
+ *
+ * Enforces both the per-request file count and the **combined** byte budget:
+ * an attachment that does not fit is dropped entirely (never truncated) and its
+ * name is reported back so the prompt can record the omission.
+ */
+function collectAttachments(
+  messages: InternalMessage[],
+  config: Config,
+): { files: OpencodePromptFileAttachment[]; omitted: string[] } {
+  const files: OpencodePromptFileAttachment[] = [];
+  const omitted: string[] = [];
+  let totalBytes = 0;
+
+  for (const message of messages) {
+    if (message.role !== "user") continue;
+    for (const attachment of message.attachments ?? []) {
+      const name = attachment.name ?? attachment.mime;
+      if (files.length + omitted.length >= config.maxAttachments) {
+        omitted.push(`${name} (over the ${config.maxAttachments}-file limit)`);
+        continue;
+      }
+      const size = attachment.size ?? Math.floor((attachment.data.length * 3) / 4);
+      if (totalBytes + size > config.maxAttachmentBytes) {
+        omitted.push(name);
+        continue;
+      }
+      totalBytes += size;
+      files.push(toPromptAttachment(attachment));
+    }
+  }
+
+  return { files, omitted };
+}
+
+/** Convert a resolved attachment into the OpenCode prompt attachment shape. */
+export function toPromptAttachment(attachment: Attachment): OpencodePromptFileAttachment {
+  return {
+    uri: toDataUri(attachment.data, attachment.mime),
+    source: { type: "inline" },
+    ...(attachment.name ? { name: attachment.name } : {}),
+  };
+}
+
+function toDataUri(data: string, mime: string): string {
+  return `data:${mime};base64,${data}`;
+}
+
+function validateAttachments(request: InternalRequest, info: OpencodeModelInfo | undefined, models: ModelRegistry): void {
+  if (!info) return;
+  const supported = new Set(info.capabilities.input.map((entry) => entry.toLowerCase()));
+  for (const message of request.messages) {
+    for (const attachment of message.attachments ?? []) {
+      const modality = modalityFor(attachment.kind);
+      if (modality === undefined) continue;
+      if (!models.supportsInput(info, modality)) {
+        throw ApiError.badRequest(
+          `Model '${info.modelID}' does not accept ${modality} input (supported: ${info.capabilities.input.join(", ")}).`,
+          { code: "unsupported_modality", param: "messages" },
+        );
+      }
+      void supported;
+    }
+  }
+}
+
+function modalityFor(kind: Attachment["kind"]): string | undefined {
+  switch (kind) {
+    case "image":
+      return "image";
+    case "audio":
+      return "audio";
+    case "video":
+      return "video";
+    case "document":
+      return "pdf";
+    case "text":
+      return "text";
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Built-in OpenCode tool actions denied for sessions whose tools are bridged
+ * through the prompt. Without this the model reaches for its own shell or web
+ * tools instead of emitting a bridged tool call.
+ */
+const BRIDGE_DENIED_ACTIONS = ["bash", "webfetch", "websearch", "edit", "write", "patch", "task", "skill"] as const;
+
+function permissionsFor(
+  config: Config,
+  bridgeActive: boolean,
+): { action: string; resource: string; effect: string }[] | undefined {
+  const rules: { action: string; resource: string; effect: string }[] = [...(config.agentPermissions ?? [])];
+  if (bridgeActive && config.toolBridgeDenyNativeTools) {
+    for (const action of BRIDGE_DENIED_ACTIONS) {
+      rules.push({ action, resource: "*", effect: "deny" });
+    }
+  }
+  return rules.length > 0 ? rules : undefined;
+}
+
+function deriveTitle(messages: InternalMessage[]): string {
+  const firstUser = messages.find((message) => message.role === "user");
+  const source = firstUser?.text ?? "opencode-api request";
+  const single = source.replace(/\s+/g, " ").trim();
+  return single.length > 60 ? `${single.slice(0, 57)}...` : single || "opencode-api request";
+}
+
+function mapFinish(finish: OpencodeFinish | undefined): FinishReason {
+  switch (finish) {
+    case "length":
+      return "length";
+    case "tool-calls":
+      return "tool_calls";
+    case "content-filter":
+      return "content_filter";
+    case "error":
+      return "error";
+    case "unknown":
+    case "stop":
+    case undefined:
+      return "stop";
+    default:
+      return "stop";
+  }
+}
+
+function structuredError(value: unknown): ApiError {
+  const record = (typeof value === "object" && value !== null ? value : {}) as OpencodeStructuredError;
+  const message = typeof record.message === "string" ? record.message : "OpenCode reported a failure.";
+  const status = typeof record.status === "number" ? record.status : undefined;
+  if (status === 429 || record.type === "provider.free-limit") {
+    return new ApiError(429, "rate_limit_error", message, {
+      code: record.type ?? "rate_limit_error",
+      upstreamStatus: status,
+      retryAfterMs: record.retryAfterMs,
+    });
+  }
+  if (status !== undefined && status >= 500) {
+    return new ApiError(503, "overloaded_error", message, { code: record.type ?? "upstream_error", upstreamStatus: status });
+  }
+  if (status !== undefined && status >= 400 && status < 500) {
+    return new ApiError(400, "invalid_request_error", message, { code: record.type ?? "invalid_request_error", upstreamStatus: status });
+  }
+  return new ApiError(502, "upstream_error", message, { code: record.type ?? "upstream_error", upstreamStatus: status });
+}
+
+function structuredErrorMessage(value: unknown): string {
+  return structuredError(value).message;
+}
+
+function isStaleSession(error: ApiError): boolean {
+  if (error.status !== 404) return false;
+  return /session/i.test(error.message) || error.upstreamStatus === 404;
+}
+
+async function safeInterrupt(client: OpencodeClient, sessionId: string, log: Logger): Promise<void> {
+  try {
+    await client.interrupt(sessionId);
+  } catch (error) {
+    log.debug({ err: error instanceof Error ? error.message : String(error) }, "could not interrupt upstream session");
+  }
+}
+
+function numberValue(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function stringValue(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function lastToolName(activities: NativeToolActivity[], id: string): string {
+  for (let index = activities.length - 1; index >= 0; index -= 1) {
+    const activity = activities[index];
+    if (activity && activity.id === id && activity.name) return activity.name;
+  }
+  return "";
+}
+
+/** Buffered bridge between the shared event hub and a single completion. */
+class EventQueue {
+  readonly #items: OpencodeEvent[] = [];
+  readonly #waiters: Array<(value: OpencodeEvent) => void> = [];
+
+  push(event: OpencodeEvent): void {
+    const waiter = this.#waiters.shift();
+    if (waiter) waiter(event);
+    else this.#items.push(event);
+  }
+
+  async next(timeoutMs: number, signal?: AbortSignal): Promise<OpencodeEvent | "timeout" | "aborted"> {
+    if (this.#items.length > 0) return this.#items.shift() as OpencodeEvent;
+    if (signal?.aborted) return "aborted";
+
+    return await new Promise<OpencodeEvent | "timeout" | "aborted">((resolve) => {
+      let settled = false;
+      const finish = (value: OpencodeEvent | "timeout" | "aborted"): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        const index = this.#waiters.indexOf(onEvent);
+        if (index !== -1) this.#waiters.splice(index, 1);
+        resolve(value);
+      };
+      const onEvent = (event: OpencodeEvent): void => finish(event);
+      const onAbort = (): void => finish("aborted");
+      const timer = setTimeout(() => finish("timeout"), Math.max(1, timeoutMs));
+      this.#waiters.push(onEvent);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+}

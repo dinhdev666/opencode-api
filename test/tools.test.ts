@@ -1,0 +1,247 @@
+import { describe, expect, it } from "vitest";
+import {
+  TOOL_CALL_CLOSE,
+  TOOL_CALL_OPEN,
+  ToolCallFilter,
+  createToolBridge,
+  normaliseArguments,
+  parseAssistantText,
+  parseToolCallBody,
+  renderToolResult,
+  renderTranscript,
+} from "../src/adapter/common/tools.js";
+import type { InternalMessage, ToolDefinition } from "../src/types/internal.js";
+
+const WEATHER: ToolDefinition = {
+  name: "get_weather",
+  description: "Look up the weather",
+  parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
+};
+
+function envelope(payload: unknown): string {
+  return `${TOOL_CALL_OPEN}\n${JSON.stringify(payload)}\n${TOOL_CALL_CLOSE}`;
+}
+
+describe("tool bridge instructions", () => {
+  it("is inactive without tools", () => {
+    const bridge = createToolBridge([]);
+    expect(bridge.active).toBe(false);
+    expect(bridge.instructions).toBe("");
+  });
+
+  it("is inactive when tool_choice is none", () => {
+    const bridge = createToolBridge([WEATHER], "none");
+    expect(bridge.active).toBe(false);
+  });
+
+  it("describes the tools and the protocol", () => {
+    const bridge = createToolBridge([WEATHER], "auto");
+    expect(bridge.active).toBe(true);
+    expect(bridge.instructions).toContain("get_weather");
+    expect(bridge.instructions).toContain(TOOL_CALL_OPEN);
+    expect(bridge.instructions).toContain(TOOL_CALL_CLOSE);
+    expect(bridge.instructions).toContain("Arguments JSON Schema");
+  });
+
+  it("reflects the requested tool choice", () => {
+    expect(createToolBridge([WEATHER], "required").instructions).toContain("requires a tool call");
+    expect(createToolBridge([WEATHER], { name: "get_weather" }).instructions).toContain("exactly one tool call");
+    expect(createToolBridge([WEATHER], { name: "unknown" }).instructions).toContain("unknown tool");
+  });
+});
+
+describe("parseToolCallBody", () => {
+  it("parses the canonical envelope payload", () => {
+    const calls = parseToolCallBody('{"name":"get_weather","arguments":{"city":"Hanoi"}}');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.name).toBe("get_weather");
+    expect(calls[0]?.arguments).toBe('{"city":"Hanoi"}');
+    expect(calls[0]?.id).toMatch(/^call_/);
+  });
+
+  it("parses an array of calls", () => {
+    const calls = parseToolCallBody('[{"name":"a","arguments":{}},{"name":"b","arguments":"{\\"x\\":1}"}]');
+    expect(calls.map((call) => call.name)).toEqual(["a", "b"]);
+    expect(calls[1]?.arguments).toBe('{"x":1}');
+  });
+
+  it("parses a tool_calls wrapper and the function nesting style", () => {
+    const wrapped = parseToolCallBody('{"tool_calls":[{"name":"a","arguments":{}}]}');
+    expect(wrapped.map((call) => call.name)).toEqual(["a"]);
+    const nested = parseToolCallBody('{"function":{"name":"b","arguments":"{}"}}');
+    expect(nested.map((call) => call.name)).toEqual(["b"]);
+  });
+
+  it("parses a single-key map form", () => {
+    const calls = parseToolCallBody('{"get_weather":{"city":"Hanoi"}}');
+    expect(calls[0]?.name).toBe("get_weather");
+    expect(calls[0]?.arguments).toBe('{"city":"Hanoi"}');
+  });
+
+  it("strips code fences and repairs trailing commas", () => {
+    const calls = parseToolCallBody('```json\n{"name":"a","arguments":{"x":1,},}\n```');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.arguments).toBe('{"x":1}');
+  });
+
+  it("returns nothing for unparsable payloads", () => {
+    expect(parseToolCallBody("not json at all")).toEqual([]);
+    expect(parseToolCallBody("")).toEqual([]);
+    expect(parseToolCallBody('{"arguments":{}}')).toEqual([]);
+  });
+});
+
+describe("normaliseArguments", () => {
+  it("keeps valid JSON strings", () => {
+    expect(normaliseArguments('{"a":1}')).toBe('{"a":1}');
+  });
+
+  it("stringifies objects", () => {
+    expect(normaliseArguments({ a: 1 })).toBe('{"a":1}');
+  });
+
+  it("wraps non-JSON strings", () => {
+    expect(JSON.parse(normaliseArguments("hello"))).toEqual({ input: "hello" });
+  });
+
+  it("defaults empty and missing values to an object", () => {
+    expect(normaliseArguments("")).toBe("{}");
+    expect(normaliseArguments(undefined)).toBe("{}");
+    expect(normaliseArguments(null)).toBe("{}");
+  });
+});
+
+describe("parseAssistantText", () => {
+  it("returns plain text untouched when no envelope is present", () => {
+    const parsed = parseAssistantText("Just an answer.");
+    expect(parsed.text).toBe("Just an answer.");
+    expect(parsed.calls).toEqual([]);
+  });
+
+  it("separates surrounding prose from the call", () => {
+    const parsed = parseAssistantText(`Let me check.\n${envelope({ name: "get_weather", arguments: { city: "Hanoi" } })}\n`);
+    expect(parsed.text.trim()).toBe("Let me check.");
+    expect(parsed.calls).toHaveLength(1);
+    expect(parsed.calls[0]?.name).toBe("get_weather");
+  });
+
+  it("supports two sequential calls", () => {
+    const parsed = parseAssistantText(
+      envelope({ name: "a", arguments: {} }) + envelope({ name: "b", arguments: {} }),
+    );
+    expect(parsed.calls.map((call) => call.name)).toEqual(["a", "b"]);
+  });
+
+  it("strips a code fence wrapped envelope", () => {
+    const parsed = parseAssistantText("```json\n" + envelope({ name: "a", arguments: { x: 1 } }) + "\n```");
+    expect(parsed.calls).toHaveLength(1);
+    expect(parsed.text.trim()).toBe("");
+  });
+});
+
+describe("ToolCallFilter", () => {
+  it("streams plain text with a bounded lookahead", () => {
+    const filter = new ToolCallFilter();
+    let out = "";
+    for (const chunk of ["Hel", "lo ", "wor", "ld"]) out += filter.push(chunk);
+    const tail = filter.finish();
+    expect(out + tail.text).toBe("Hello world");
+    expect(tail.calls).toEqual([]);
+  });
+
+  it("holds back a partial marker until it is resolved", () => {
+    const filter = new ToolCallFilter();
+    const partial = TOOL_CALL_OPEN.slice(0, 5);
+    const first = filter.push(`text ${partial}`);
+    expect(first).not.toContain(TOOL_CALL_OPEN);
+    // The partial marker turns out to be ordinary text: it must be released.
+    const second = filter.push("!! more");
+    const tail = filter.finish();
+    expect(first + second + tail.text).toContain(partial);
+    expect(tail.calls).toEqual([]);
+  });
+
+  it("extracts a call split across many deltas", () => {
+    const filter = new ToolCallFilter();
+    const payload = envelope({ name: "get_weather", arguments: { city: "Hanoi" } });
+    let text = "";
+    for (const char of payload) text += filter.push(char);
+    const tail = filter.finish();
+    expect(text + tail.text).toBe("");
+    expect(tail.calls).toHaveLength(1);
+    expect(tail.calls[0]?.name).toBe("get_weather");
+  });
+
+  it("emits text that precedes and follows a call", () => {
+    const filter = new ToolCallFilter();
+    let text = filter.push("before ");
+    text += filter.push(envelope({ name: "a", arguments: {} }));
+    text += filter.push(" after");
+    const tail = filter.finish();
+    expect((text + tail.text).trim()).toBe("before  after");
+    expect(tail.calls).toHaveLength(1);
+  });
+
+  it("drains calls as they complete so streaming can emit them in order", () => {
+    const filter = new ToolCallFilter();
+    filter.push(envelope({ name: "a", arguments: {} }));
+    expect(filter.drainCalls().map((call) => call.name)).toEqual(["a"]);
+    expect(filter.drainCalls()).toEqual([]);
+  });
+
+  it("surfaces an unterminated envelope as text instead of losing it", () => {
+    const filter = new ToolCallFilter();
+    const partial = `${TOOL_CALL_OPEN}{"name":"a"`;
+    const emitted = filter.push(partial);
+    const tail = filter.finish();
+    expect(emitted + tail.text).toContain('{"name":"a"');
+    expect(tail.calls).toEqual([]);
+  });
+
+  it("keeps an unparsable payload as text", () => {
+    const filter = new ToolCallFilter();
+    const emitted = filter.push(`${TOOL_CALL_OPEN}definitely not json${TOOL_CALL_CLOSE}`);
+    const tail = filter.finish();
+    expect(emitted + tail.text).toContain("definitely not json");
+    expect(tail.calls).toEqual([]);
+  });
+});
+
+describe("transcript rendering", () => {
+  it("renders every role", () => {
+    const messages: InternalMessage[] = [
+      { role: "system", text: "You are helpful." },
+      { role: "user", text: "Hi" },
+      { role: "assistant", text: "Hello", toolCalls: [{ id: "call_1", name: "get_weather", arguments: '{"city":"Hanoi"}' }] },
+      { role: "tool", text: "22C", toolCallId: "call_1", name: "get_weather" },
+    ];
+    const transcript = renderTranscript(messages);
+    expect(transcript).toContain("[system]\nYou are helpful.");
+    expect(transcript).toContain("[user]\nHi");
+    expect(transcript).toContain("get_weather");
+    expect(transcript).toContain("[tool result for get_weather]\n22C");
+    expect(transcript).toContain("earlier part of this conversation");
+  });
+
+  it("notes attachments instead of inlining their bytes", () => {
+    const transcript = renderTranscript([
+      {
+        role: "user",
+        text: "Look at this",
+        attachments: [{ data: "AAAA", mime: "image/png", kind: "image", name: "cat.png" }],
+      },
+    ]);
+    expect(transcript).toContain("[attached image: cat.png]");
+    expect(transcript).not.toContain("AAAA");
+  });
+
+  it("returns an empty string for an empty conversation", () => {
+    expect(renderTranscript([])).toBe("");
+  });
+
+  it("renders a single tool result turn", () => {
+    expect(renderToolResult({ role: "tool", text: "done", toolCallId: "call_1", name: "bash" })).toBe(
+      "[tool result for bash]\ndone",
+    );
+  });
+});

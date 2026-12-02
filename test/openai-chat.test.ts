@@ -1,0 +1,642 @@
+/**
+ * Unit tests for the OpenAI-compatible chat completions surface.
+ */
+import { afterEach, describe, expect, it } from "vitest";
+import { ApiError } from "../src/errors.js";
+import { buildServer } from "../src/server.js";
+import { EMPTY_USAGE, type CompletionEvent, type InternalRequest, type Usage } from "../src/types/internal.js";
+import { createTestContext, defaultScript, parseSse, parseSseJson, testConfig } from "./helpers/context.js";
+
+const AUTH = { authorization: "Bearer test-key" };
+const MODEL = "opencode/deepseek-v4.1-flash-free";
+
+const USAGE: Usage = { ...EMPTY_USAGE, inputTokens: 12, outputTokens: 4, totalTokens: 16 };
+
+interface Chunk {
+  id: string;
+  object: string;
+  created: number;
+  model: string;
+  choices: Array<{ index: number; delta: Record<string, unknown>; finish_reason: string | null }>;
+  usage?: Record<string, unknown>;
+}
+
+interface ChatMessageBody {
+  role: string;
+  content: string | null;
+  refusal?: string | null;
+  tool_calls?: unknown[];
+  reasoning_content?: string;
+  reasoning?: string;
+}
+
+interface ChatBody {
+  id: string;
+  object: string;
+  created: number;
+  model: string;
+  choices: Array<{
+    index: number;
+    finish_reason: string;
+    message: ChatMessageBody;
+  }>;
+  usage: Record<string, unknown>;
+  x_opencode: Record<string, unknown>;
+}
+
+function scriptOf(script: (request: InternalRequest) => CompletionEvent[]) {
+  return createTestContext({ script });
+}
+
+afterEach(() => {
+  delete process.env["OPENCODE_REASONING_FIELD"];
+});
+
+describe("POST /v1/chat/completions (non-streaming)", () => {
+  it("returns an OpenAI chat completion object", async () => {
+    const app = await buildServer(createTestContext({ script: (request) => defaultScript(request) }));
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }] },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as ChatBody;
+    expect(body.id).toMatch(/^chatcmpl-/);
+    expect(body.object).toBe("chat.completion");
+    expect(body.model).toBe(MODEL);
+    expect(body.created).toBeGreaterThan(0);
+    expect(body.choices).toHaveLength(1);
+    expect(body.choices[0]?.index).toBe(0);
+    expect(body.choices[0]?.finish_reason).toBe("stop");
+    expect(body.choices[0]?.message).toEqual({ role: "assistant", content: "Hello world", refusal: null });
+    expect(body.usage).toEqual({
+      prompt_tokens: 12,
+      completion_tokens: 4,
+      total_tokens: 16,
+      completion_tokens_details: { reasoning_tokens: 0 },
+      prompt_tokens_details: { cached_tokens: 0 },
+    });
+    expect(body.x_opencode).toMatchObject({
+      session_id: "ses_test",
+      agent: "build",
+      variant: null,
+      reused_session: false,
+      reasoning: { enabled: false, note: null },
+      native_tool_calls: [],
+    });
+
+    await app.close();
+  });
+
+  it("accepts and ignores unsupported OpenAI fields", async () => {
+    const app = await buildServer(createTestContext());
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Hi" }],
+        seed: 7,
+        logprobs: true,
+        top_logprobs: 3,
+        logit_bias: { "123": 1 },
+        presence_penalty: 0.5,
+        frequency_penalty: 0.25,
+        response_format: { type: "json_object" },
+        service_tier: "auto",
+        parallel_tool_calls: false,
+        user: "user-1",
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect((response.json() as ChatBody).choices[0]?.message.content).toBe("Hello world");
+    await app.close();
+  });
+
+  it("rejects n != 1 with 400", async () => {
+    const app = await buildServer(createTestContext());
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], n: 2 },
+    });
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as { error: { code: string; param: string } };
+    expect(body.error.param).toBe("n");
+    await app.close();
+  });
+
+  it("rejects an unknown model with 404", async () => {
+    const app = await buildServer(createTestContext());
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: "opencode/nope", messages: [{ role: "user", content: "Hi" }] },
+    });
+
+    expect(response.statusCode).toBe(404);
+    expect((response.json() as { error: { code: string } }).error.code).toBe("model_not_found");
+    await app.close();
+  });
+
+  it("rejects a body without messages", async () => {
+    const app = await buildServer(createTestContext());
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL },
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: { code: string } }).error.code).toBe("invalid_request");
+    await app.close();
+  });
+
+  it("includes cot-style reasoning_content when reasoning_effort is set", async () => {
+    const script = (request: InternalRequest): CompletionEvent[] => [
+      {
+        kind: "start",
+        sessionId: "ses_reason",
+        messageId: "msg_reason",
+        model: request.model,
+        variant: "high",
+        agent: "build",
+        reusedSession: false,
+        reasoningEnabled: true,
+      },
+      { kind: "reasoning_delta", text: "Think", ordinal: 0 },
+      { kind: "reasoning_delta", text: "ing", ordinal: 0 },
+      { kind: "text_delta", text: "Answer", ordinal: 0 },
+      { kind: "end", finishReason: "stop", usage: USAGE, messageId: "msg_reason" },
+    ];
+    const captured: InternalRequest[] = [];
+    const ctx = createTestContext({ script, onRun: (request) => captured.push(request) });
+
+    const app = await buildServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], reasoning_effort: "high" },
+    });
+
+    const body = response.json() as ChatBody;
+    expect(response.statusCode).toBe(200);
+    expect(captured[0]?.reasoning).toEqual({ enabled: true, effort: "high" });
+    expect(body.choices[0]?.message.reasoning_content).toBe("Thinking");
+    expect(body.choices[0]?.message.content).toBe("Answer");
+    expect(body.choices[0]?.message.reasoning).toBeUndefined();
+    expect(body.x_opencode["reasoning"]).toEqual({ enabled: true, note: null });
+
+    await app.close();
+  });
+
+  it("also emits the reasoning alias when OPENCODE_REASONING_FIELD=both", async () => {
+    process.env["OPENCODE_REASONING_FIELD"] = "both";
+    const script = (request: InternalRequest): CompletionEvent[] => [
+      {
+        kind: "start",
+        sessionId: "ses_reason",
+        messageId: "msg_reason",
+        model: request.model,
+        agent: "build",
+        reusedSession: false,
+        reasoningEnabled: true,
+      },
+      { kind: "reasoning_delta", text: "cot", ordinal: 0 },
+      { kind: "end", finishReason: "stop", usage: USAGE, messageId: "msg_reason" },
+    ];
+    const app = await buildServer(scriptOf(script));
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], reasoning: { effort: "low" } },
+    });
+
+    const message = (response.json() as ChatBody).choices[0]?.message;
+    expect(message?.reasoning_content).toBe("cot");
+    expect(message?.reasoning).toBe("cot");
+    await app.close();
+  });
+
+  it("parses tool calls from a scripted event stream", async () => {
+    const script = (request: InternalRequest): CompletionEvent[] => [
+      {
+        kind: "start",
+        sessionId: "ses_tools",
+        messageId: "msg_tools",
+        model: request.model,
+        agent: "build",
+        reusedSession: false,
+        reasoningEnabled: false,
+      },
+      { kind: "tool_calls", calls: [{ id: "call_1", name: "get_weather", arguments: '{"city":"Hanoi"}' }] },
+      { kind: "end", finishReason: "tool_calls", usage: USAGE, messageId: "msg_tools" },
+    ];
+    const captured: InternalRequest[] = [];
+    const ctx = createTestContext({ script, onRun: (request) => captured.push(request) });
+
+    const app = await buildServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Weather?" }],
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "get_weather",
+              description: "Look up the weather",
+              parameters: { type: "object", properties: { city: { type: "string" } } },
+            },
+          },
+        ],
+        tool_choice: "auto",
+      },
+    });
+
+    const body = response.json() as ChatBody;
+    expect(response.statusCode).toBe(200);
+    expect(body.choices[0]?.finish_reason).toBe("tool_calls");
+    expect(body.choices[0]?.message.content).toBeNull();
+    expect(body.choices[0]?.message.tool_calls).toEqual([
+      { id: "call_1", type: "function", function: { name: "get_weather", arguments: '{"city":"Hanoi"}' } },
+    ]);
+    expect(captured[0]?.tools).toEqual([
+      {
+        name: "get_weather",
+        description: "Look up the weather",
+        parameters: { type: "object", properties: { city: { type: "string" } } },
+      },
+    ]);
+
+    await app.close();
+  });
+
+  it("defaults tool parameters to an empty object schema", async () => {
+    const captured: InternalRequest[] = [];
+    const ctx = createTestContext({ onRun: (request) => captured.push(request) });
+    const app = await buildServer(ctx);
+
+    await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Hi" }],
+        tools: [{ type: "function", function: { name: "ping" } }],
+      },
+    });
+
+    expect(captured[0]?.tools).toEqual([{ name: "ping", parameters: { type: "object", properties: {} } }]);
+    await app.close();
+  });
+
+  it("resolves media content parts into attachments", async () => {
+    const captured: InternalRequest[] = [];
+    const ctx = createTestContext({ onRun: (request) => captured.push(request) });
+    const app = await buildServer(ctx);
+
+    const pngDataUri =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "what is this?" },
+              { type: "image_url", image_url: { url: pngDataUri, detail: "auto" } },
+              { type: "input_audio", input_audio: { data: Buffer.from("hello").toString("base64"), format: "wav" } },
+              { type: "file", file: { filename: "notes.txt", file_data: "data:text/plain;base64,aGVsbG8=" } },
+              { type: "document", document: { url: pngDataUri, filename: "shot.png" } },
+            ],
+          },
+        ],
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const message = captured[0]?.messages[0];
+    expect(message?.text).toBe("what is this?");    const attachments = message?.attachments ?? [];
+    expect(attachments).toHaveLength(4);
+    expect(attachments[0]).toMatchObject({ kind: "image", mime: "image/png" });
+    expect(attachments[1]?.kind).toBe("audio");
+    expect(attachments[2]?.name).toBe("notes.txt");
+    expect(attachments[3]?.name).toBe("shot.png");
+    expect(attachments[3]?.kind).toBe("image");
+
+    await app.close();
+  });
+
+  it("rejects a file part that only carries a file_id", async () => {
+    const app = await buildServer(createTestContext());
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: [{ type: "file", file: { file_id: "file-abc" } }] }],
+      },
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: { code: string } }).error.code).toBe("unsupported_file_reference");
+    await app.close();
+  });
+
+  it("normalises messages, headers and sampling fields into the internal request", async () => {
+    const captured: InternalRequest[] = [];
+    const ctx = createTestContext({ onRun: (request) => captured.push(request) });
+    const app = await buildServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: { ...AUTH, "x-conversation-id": "conv-1", "x-opencode-agent": "plan" },
+      payload: {
+        model: "deepseek-v4.1-flash-free",
+        messages: [
+          { role: "system", content: "be brief" },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "line one" },
+              { type: "text", text: "line two" },
+            ],
+          },
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [{ id: "call_9", type: "function", function: { name: "lookup", arguments: '{"q":"x"}' } }],
+          },
+          { role: "tool", tool_call_id: "call_9", name: "lookup", content: "42" },
+          { role: "user", content: "go" },
+        ],
+        temperature: 0.3,
+        top_p: 0.9,
+        max_completion_tokens: 128,
+        stop: "END",
+        tool_choice: { type: "function", function: { name: "lookup" } },
+        metadata: { trace: "t1" },
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const request = captured[0];
+    expect(request?.surface).toBe("openai.chat");
+    expect(request?.model).toBe(MODEL);
+    expect(request?.stream).toBe(false);
+    expect(request?.conversationKey).toBe("conv-1");
+    expect(request?.agent).toBe("plan");
+    expect(request?.temperature).toBe(0.3);
+    expect(request?.topP).toBe(0.9);
+    expect(request?.maxTokens).toBe(128);
+    expect(request?.stop).toEqual(["END"]);
+    expect(request?.toolChoice).toEqual({ name: "lookup" });
+    expect(request?.metadata).toEqual({ trace: "t1" });
+    expect(request?.messages).toHaveLength(5);
+    expect(request?.messages[1]?.text).toBe("line one\nline two");
+    expect(request?.messages[2]?.text).toBe("");
+    expect(request?.messages[2]?.toolCalls).toEqual([
+      { id: "call_9", name: "lookup", arguments: '{"q":"x"}' },
+    ]);
+    expect(request?.messages[3]).toMatchObject({ role: "tool", text: "42", toolCallId: "call_9", name: "lookup" });
+
+    await app.close();
+  });
+});
+
+describe("POST /v1/chat/completions (streaming)", () => {
+  it("emits the chunk sequence and terminates with [DONE]", async () => {
+    const app = await buildServer(createTestContext());
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Hi" }],
+        stream: true,
+        stream_options: { include_usage: true },
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["content-type"]).toContain("text/event-stream");
+
+    const frames = parseSse(response.body);
+    expect(frames.at(-1)?.data).toBe("[DONE]");
+
+    const chunks = parseSseJson<Chunk>(response.body).map((frame) => frame.json);
+    expect(chunks).toHaveLength(5);
+    expect(new Set(chunks.map((chunk) => chunk.id)).size).toBe(1);
+    expect(chunks.every((chunk) => chunk.object === "chat.completion.chunk")).toBe(true);
+    expect(chunks.every((chunk) => chunk.model === MODEL)).toBe(true);
+
+    expect(chunks[0]?.choices[0]?.delta).toEqual({ role: "assistant", content: "" });
+    expect(chunks[0]?.choices[0]?.finish_reason).toBeNull();
+    expect(chunks[1]?.choices[0]?.delta).toEqual({ content: "Hello" });
+    expect(chunks[2]?.choices[0]?.delta).toEqual({ content: " world" });
+    expect(chunks[3]?.choices[0]?.delta).toEqual({});
+    expect(chunks[3]?.choices[0]?.finish_reason).toBe("stop");
+    expect(chunks[4]?.choices).toEqual([]);
+    expect(chunks[4]?.usage).toMatchObject({ prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 });
+
+    await app.close();
+  });
+
+  it("omits the usage chunk unless stream_options.include_usage is set", async () => {
+    const app = await buildServer(createTestContext());
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], stream: true },
+    });
+
+    const chunks = parseSseJson<Chunk>(response.body).map((frame) => frame.json);
+    expect(chunks).toHaveLength(4);
+    expect(chunks.at(-1)?.choices[0]?.finish_reason).toBe("stop");
+    await app.close();
+  });
+
+  it("streams reasoning_content deltas", async () => {
+    const script = (request: InternalRequest): CompletionEvent[] => [
+      {
+        kind: "start",
+        sessionId: "ses_stream_reason",
+        messageId: "msg_stream_reason",
+        model: request.model,
+        agent: "build",
+        reusedSession: false,
+        reasoningEnabled: true,
+      },
+      { kind: "reasoning_delta", text: "why", ordinal: 0 },
+      { kind: "text_delta", text: "because", ordinal: 0 },
+      { kind: "end", finishReason: "stop", usage: USAGE, messageId: "msg_stream_reason" },
+    ];
+    const app = await buildServer(scriptOf(script));
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], stream: true, reasoning_effort: "high" },
+    });
+
+    const chunks = parseSseJson<Chunk>(response.body).map((frame) => frame.json);
+    expect(chunks[1]?.choices[0]?.delta).toEqual({ reasoning_content: "why" });
+    expect(chunks[2]?.choices[0]?.delta).toEqual({ content: "because" });
+    await app.close();
+  });
+
+  it("streams tool calls as complete argument chunks", async () => {
+    const script = (request: InternalRequest): CompletionEvent[] => [
+      {
+        kind: "start",
+        sessionId: "ses_stream_tools",
+        messageId: "msg_stream_tools",
+        model: request.model,
+        agent: "build",
+        reusedSession: false,
+        reasoningEnabled: false,
+      },
+      { kind: "tool_calls", calls: [{ id: "call_7", name: "lookup", arguments: '{"q":"x"}' }] },
+      { kind: "end", finishReason: "tool_calls", usage: USAGE, messageId: "msg_stream_tools" },
+    ];
+    const app = await buildServer(scriptOf(script));
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], stream: true },
+    });
+
+    const chunks = parseSseJson<Chunk>(response.body).map((frame) => frame.json);
+    expect(chunks[1]?.choices[0]?.delta).toEqual({
+      tool_calls: [{ index: 0, id: "call_7", type: "function", function: { name: "lookup", arguments: '{"q":"x"}' } }],
+    });
+    expect(chunks[2]?.choices[0]?.finish_reason).toBe("tool_calls");
+    await app.close();
+  });
+
+  it("reports a pre-stream failure with an HTTP status instead of a 200 SSE body", async () => {
+    const ctx = createTestContext({
+      script: () => {
+        throw new Error("upstream exploded");
+      },
+    });
+    const app = await buildServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], stream: true },
+    });
+
+    expect(response.statusCode).toBe(500);
+    expect((response.json() as { error: { type: string } }).error.type).toBe("api_error");
+    await app.close();
+  });
+
+  it("streams native OpenCode tool activity as a named extension event when enabled", async () => {
+    const script = (request: InternalRequest): CompletionEvent[] => [
+      {
+        kind: "start",
+        sessionId: "ses_native",
+        messageId: "msg_native",
+        model: request.model,
+        agent: "build",
+        reusedSession: false,
+        reasoningEnabled: false,
+      },
+      { kind: "native_tool", activity: { id: "tool_1", name: "bash", status: "called", input: { command: "ls" } } },
+      { kind: "text_delta", text: "done", ordinal: 0 },
+      { kind: "end", finishReason: "stop", usage: USAGE, messageId: "msg_native" },
+    ];
+    const ctx = createTestContext({ config: testConfig({ exposeNativeTools: true }), script });
+    const app = await buildServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], stream: true },
+    });
+
+    const frames = parseSse(response.body);
+    const native = frames.find((frame) => frame.event === "opencode.tool_call");
+    expect(native).toBeDefined();
+    expect(JSON.parse(native?.data ?? "{}")).toMatchObject({
+      type: "opencode.tool_call",
+      activity: { id: "tool_1", name: "bash" },
+    });
+
+    // Native activity never becomes an OpenAI tool call.
+    const chunks = parseSseJson<Chunk>(response.body)
+      .filter((frame) => frame.event === undefined)
+      .map((frame) => frame.json);
+    expect(chunks.some((chunk) => chunk.choices[0]?.delta?.["tool_calls"] !== undefined)).toBe(false);
+
+    await app.close();
+  });
+
+  it("reports an error frame when the stream fails after the first chunk", async () => {
+    const ctx = createTestContext({
+      script: (request: InternalRequest) => [
+        ...defaultScript(request),
+        { kind: "error", error: ApiError.unavailable("upstream exploded") },
+      ],
+    });
+    const app = await buildServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const frames = parseSseJson<{ error?: { message: string; type: string } }>(response.body);
+    expect(frames.at(-1)?.json.error?.message).toBe("upstream exploded");
+    expect(frames.at(-1)?.json.error?.type).toBe("api_error");
+    await app.close();
+  });
+});
+
+describe("POST /v1/embeddings", () => {
+  it("always answers 501 not_implemented_error", async () => {
+    const app = await buildServer(createTestContext());
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/embeddings",
+      headers: AUTH,
+      payload: { model: "text-embedding-3-small", input: "hello" },
+    });
+
+    expect(response.statusCode).toBe(501);
+    const body = response.json() as { error: { type: string; code: string } };
+    expect(body.error.code).toBe("not_implemented_error");
+    expect(body.error.type).toBe("invalid_request_error");
+
+    await app.close();
+  });
+});

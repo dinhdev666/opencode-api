@@ -1,0 +1,139 @@
+/**
+ * Fastify application assembly.
+ */
+import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
+import { registerOpenAiChatRoutes } from "./adapter/openai/chat.js";
+import { registerOpenAiEmbeddingRoutes } from "./adapter/openai/embeddings.js";
+import { registerOpenAiModelRoutes } from "./adapter/openai/models.js";
+import { registerOpenAiResponsesRoutes } from "./adapter/openai/responses.js";
+import { registerAnthropicCountTokenRoutes } from "./adapter/anthropic/countTokens.js";
+import { registerAnthropicMessageRoutes } from "./adapter/anthropic/messages.js";
+import { requireApiKey } from "./auth.js";
+import type { AppContext } from "./context.js";
+import { ApiError, toAnthropicError, toApiError, toOpenAiError } from "./errors.js";
+import { registerAdminRoutes } from "./routes/admin.js";
+import { registerHealthRoutes } from "./routes/health.js";
+import { registerMetricsRoutes } from "./routes/metrics.js";
+import { SERVICE_NAME, VERSION } from "./version.js";
+
+function isAnthropicSurface(request: FastifyRequest): boolean {
+  return (request.url.split("?")[0] ?? "").startsWith("/v1/messages");
+}
+
+export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
+  // Fastify parameterises `FastifyInstance` by the logger type; casting keeps
+  // every route module on the default `FastifyInstance` type without leaking
+  // pino's concrete `Logger` through the whole codebase.
+  const app = Fastify({
+    loggerInstance: ctx.log,
+    bodyLimit: ctx.config.bodyLimitBytes,
+    trustProxy: ctx.config.trustProxy,
+    // Upstream calls are long; never let Fastify cut a streaming response short.
+    requestTimeout: 0,
+    connectionTimeout: 0,
+  }) as unknown as FastifyInstance;
+
+  // ---------------------------------------------------------------- CORS ---
+  const allowedOrigins = new Set(ctx.config.corsOrigins);
+  const allowAnyOrigin = allowedOrigins.has("*");
+  app.addHook("onRequest", async (request, reply) => {
+    const origin = request.headers.origin;
+    if (typeof origin !== "string" || origin.length === 0) return;
+    if (allowAnyOrigin || allowedOrigins.has(origin)) {
+      reply.header("access-control-allow-origin", allowAnyOrigin ? "*" : origin);
+      reply.header("access-control-allow-headers", "authorization, content-type, x-api-key, x-conversation-id, x-opencode-agent, anthropic-version, anthropic-beta, openai-beta");
+      reply.header("access-control-allow-methods", "GET, POST, DELETE, OPTIONS");
+      reply.header("access-control-max-age", "86400");
+      reply.header("vary", "origin");
+    }
+    if (request.method === "OPTIONS") {
+      return reply.status(204).send();
+    }
+  });
+
+  // ---------------------------------------------------------------- auth ---
+  app.addHook("preHandler", requireApiKey(ctx.config));
+
+  // ------------------------------------------------------------- metrics ---
+  app.addHook("onResponse", async (request, reply) => {
+    const route = request.routeOptions?.url ?? request.url.split("?")[0] ?? "unknown";
+    const labels = { method: request.method, route, status: String(reply.statusCode) };
+    ctx.metrics.httpRequests.inc(labels);
+    const elapsed = reply.elapsedTime;
+    if (Number.isFinite(elapsed)) {
+      ctx.metrics.httpDuration.observe(labels, elapsed / 1000);
+    }
+  });
+
+  // --------------------------------------------------------------- errors ---
+  app.setErrorHandler((error, request, reply) => {
+    const validation = (error as { validation?: Array<{ instancePath?: string }> }).validation;
+    const message = error instanceof Error ? error.message : String(error);
+    const frameworkStatus = (error as { statusCode?: number }).statusCode;
+    const apiError =
+      error instanceof ApiError
+        ? error
+        : validation && validation.length > 0
+          ? ApiError.badRequest(message, { code: "invalid_request", param: validation[0]?.instancePath })
+          : typeof frameworkStatus === "number" && frameworkStatus >= 400 && frameworkStatus < 500
+            ? new ApiError(frameworkStatus, "invalid_request_error", message, {
+                code: (error as { code?: string }).code ?? "invalid_request",
+              })
+            : toApiError(error, "Internal server error while handling the request.");
+
+    if (apiError.status >= 500) {
+      request.log.error({ err: error, code: apiError.code }, "request failed");
+    } else {
+      request.log.debug({ code: apiError.code, message: apiError.message }, "request rejected");
+    }
+
+    if (apiError.retryAfterMs !== undefined && apiError.retryAfterMs > 0) {
+      reply.header("retry-after", String(Math.ceil(apiError.retryAfterMs / 1000)));
+    }
+
+    const status = apiError.status === 499 ? 499 : apiError.status;
+    if (isAnthropicSurface(request)) {
+      return reply.status(status).send(toAnthropicError(apiError));
+    }
+    return reply.status(status).send(toOpenAiError(apiError));
+  });
+
+  app.setNotFoundHandler((request, reply) => {
+    const error = ApiError.notFound(`No route for ${request.method} ${request.url.split("?")[0]}.`);
+    if (isAnthropicSurface(request)) return reply.status(404).send(toAnthropicError(error));
+    return reply.status(404).send(toOpenAiError(error));
+  });
+
+  // --------------------------------------------------------------- routes ---
+  registerHealthRoutes(app, ctx);
+  registerMetricsRoutes(app, ctx);
+  registerAdminRoutes(app, ctx);
+
+  registerOpenAiModelRoutes(app, ctx);
+  registerOpenAiChatRoutes(app, ctx);
+  registerOpenAiResponsesRoutes(app, ctx);
+  registerOpenAiEmbeddingRoutes(app, ctx);
+
+  registerAnthropicMessageRoutes(app, ctx);
+  registerAnthropicCountTokenRoutes(app, ctx);
+
+  app.get("/", async () => ({
+    service: SERVICE_NAME,
+    version: VERSION,
+    endpoints: [
+      "POST /v1/chat/completions",
+      "POST /v1/responses",
+      "POST /v1/messages",
+      "POST /v1/messages/count_tokens",
+      "GET  /v1/models",
+      "GET  /v1/models/{id}",
+      "POST /v1/embeddings",
+      "GET  /health",
+      "GET  /ready",
+      "GET  /metrics",
+      "GET  /admin/status",
+    ],
+  }));
+
+  return app;
+}

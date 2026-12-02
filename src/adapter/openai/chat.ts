@@ -1,0 +1,674 @@
+/**
+ * OpenAI-compatible chat completions surface (`POST /v1/chat/completions`).
+ *
+ * The adapter validates the OpenAI request body, normalises it into an
+ * `InternalRequest`, delegates to `ctx.completion`, and re-frames the resulting
+ * events as either a single `chat.completion` object or an SSE stream of
+ * `chat.completion.chunk` frames.
+ */
+import { randomUUID } from "node:crypto";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { z } from "zod";
+import { reasoningFromEffort } from "../common/reasoning.js";
+import type { Config } from "../../config.js";
+import { completionDeps, type AppContext } from "../../context.js";
+import { ApiError, toApiError, toOpenAiError } from "../../errors.js";
+import { SseWriter } from "../../http/sse.js";
+import { resolveAttachment, type MediaSource } from "../../media/resolve.js";
+import {
+  EMPTY_USAGE,
+  type Attachment,
+  type FinishReason,
+  type InternalMessage,
+  type InternalRequest,
+  type ToolCall,
+  type ToolDefinition,
+  type Usage,
+} from "../../types/internal.js";
+import type { CollectedCompletion } from "../../upstream/completion.js";
+import type { ResolvedModel } from "../../upstream/models.js";
+
+// --------------------------------------------------------------- validation ---
+
+const toolCallSchema = z.object({
+  id: z.string().optional(),
+  type: z.string().optional(),
+  function: z.object({
+    name: z.string().min(1),
+    arguments: z.string().optional(),
+  }),
+});
+
+const textPartSchema = z.object({ type: z.literal("text"), text: z.string() });
+
+const imagePartSchema = z.object({
+  type: z.literal("image_url"),
+  image_url: z.object({ url: z.string().min(1), detail: z.string().optional() }),
+});
+
+const audioPartSchema = z.object({
+  type: z.literal("input_audio"),
+  input_audio: z.object({ data: z.string().min(1), format: z.string().optional() }),
+});
+
+const videoPartSchema = z.object({
+  type: z.literal("video_url"),
+  video_url: z.object({ url: z.string().min(1) }),
+});
+
+const filePartSchema = z.object({
+  type: z.literal("file"),
+  file: z.object({
+    filename: z.string().optional(),
+    file_data: z.string().optional(),
+    file_id: z.string().optional(),
+    url: z.string().optional(),
+    mime_type: z.string().optional(),
+  }),
+});
+
+const documentPartSchema = z.object({
+  type: z.literal("document"),
+  document: z.record(z.string(), z.unknown()),
+});
+
+const contentPartSchema = z.union([
+  textPartSchema,
+  imagePartSchema,
+  audioPartSchema,
+  videoPartSchema,
+  filePartSchema,
+  documentPartSchema,
+]);
+
+const messageSchema = z.object({
+  role: z.enum(["system", "developer", "user", "assistant", "tool"]),
+  content: z.union([z.string(), z.array(contentPartSchema)]).nullish(),
+  tool_calls: z.array(toolCallSchema).optional(),
+  tool_call_id: z.string().optional(),
+  name: z.string().optional(),
+});
+
+const toolSchema = z.object({
+  type: z.string().optional(),
+  function: z.object({
+    name: z.string().min(1),
+    description: z.string().optional(),
+    parameters: z.unknown().optional(),
+  }),
+});
+
+const toolChoiceSchema = z.union([
+  z.enum(["auto", "none", "required"]),
+  z.object({
+    type: z.string().optional(),
+    function: z.object({ name: z.string().min(1) }),
+  }),
+]);
+
+const chatRequestSchema = z.object({
+  model: z.string().min(1),
+  messages: z.array(messageSchema).min(1),
+  stream: z.boolean().optional(),
+  stream_options: z.object({ include_usage: z.boolean().optional() }).optional(),
+  temperature: z.number().optional(),
+  top_p: z.number().optional(),
+  max_tokens: z.number().optional(),
+  max_completion_tokens: z.number().optional(),
+  stop: z.union([z.string(), z.array(z.string())]).optional(),
+  n: z.number().optional(),
+  reasoning_effort: z.string().optional(),
+  reasoning: z.object({ effort: z.string().optional() }).optional(),
+  tools: z.array(toolSchema).optional(),
+  tool_choice: toolChoiceSchema.optional(),
+  user: z.string().optional(),
+  metadata: z.unknown().optional(),
+  service_tier: z.string().optional(),
+  parallel_tool_calls: z.boolean().optional(),
+  // Accepted for compatibility and deliberately ignored.
+  seed: z.unknown().optional(),
+  logprobs: z.unknown().optional(),
+  logit_bias: z.unknown().optional(),
+  presence_penalty: z.unknown().optional(),
+  frequency_penalty: z.unknown().optional(),
+  response_format: z.unknown().optional(),
+});
+
+type ChatRequest = z.infer<typeof chatRequestSchema>;
+type ChatMessage = z.infer<typeof messageSchema>;
+type ChatFile = z.infer<typeof filePartSchema>["file"];
+
+// ----------------------------------------------------------------- routes ---
+
+export function registerOpenAiChatRoutes(app: FastifyInstance, ctx: AppContext): void {
+  reasoningField = ctx.config.reasoningField;
+  app.post("/v1/chat/completions", async (request, reply) => {
+    const parsed = chatRequestSchema.safeParse(request.body);
+    if (!parsed.success) throw invalidRequestFromZod(parsed.error);
+    const body = parsed.data;
+
+    if (body.n !== undefined && body.n !== 1) {
+      throw ApiError.badRequest("Only `n: 1` is supported by this gateway.", {
+        code: "invalid_request",
+        param: "n",
+      });
+    }
+
+    // Resolve before running so unknown/disabled models fail with an HTTP status
+    // even when the completion runner would only report them mid-stream.
+    const resolved = await ctx.models.resolve(body.model);
+
+    const controller = new AbortController();
+    const onClose = (): void => controller.abort();
+    request.raw.on("close", onClose);
+    try {
+      const internal = await buildRequest(body, request, resolved, ctx.config, controller.signal);
+
+      if (body.stream !== true) {
+        const collected = await ctx.completion.collect(internal, completionDeps(ctx), {
+          signal: controller.signal,
+        });
+        return reply.send(chatCompletionBody(collected));
+      }
+
+      await streamChat(ctx, internal, reply, {
+        includeUsage: body.stream_options?.include_usage === true,
+        signal: controller.signal,
+      });
+      return reply;
+    } finally {
+      request.raw.off("close", onClose);
+    }
+  });
+}
+
+// ------------------------------------------------------- request translation ---
+
+async function buildRequest(
+  body: ChatRequest,
+  request: FastifyRequest,
+  resolved: ResolvedModel,
+  config: Config,
+  signal: AbortSignal,
+): Promise<InternalRequest> {
+  const messages: InternalMessage[] = [];
+  for (const message of body.messages) {
+    messages.push(await toInternalMessage(message, config, signal));
+  }
+
+  const internal: InternalRequest = {
+    surface: "openai.chat",
+    model: resolved.canonical,
+    messages,
+    stream: body.stream === true,
+    tools: (body.tools ?? []).map(toToolDefinition),
+  };
+
+  if (resolved.variant !== undefined) internal.variant = resolved.variant;
+
+  const choice = toToolChoice(body.tool_choice);
+  if (choice !== undefined) internal.toolChoice = choice;
+
+  const reasoning = reasoningFromEffort(body.reasoning_effort) ?? reasoningFromEffort(body.reasoning?.effort);
+  if (reasoning !== undefined) internal.reasoning = reasoning;
+
+  if (typeof body.temperature === "number") internal.temperature = body.temperature;
+  if (typeof body.top_p === "number") internal.topP = body.top_p;
+
+  const maxTokens = body.max_completion_tokens ?? body.max_tokens;
+  if (typeof maxTokens === "number") internal.maxTokens = maxTokens;
+
+  const stop = normaliseStop(body.stop);
+  if (stop !== undefined && stop.length > 0) internal.stop = stop;
+
+  const conversationKey = headerValue(request, "x-conversation-id");
+  if (conversationKey !== undefined) internal.conversationKey = conversationKey;
+
+  const agent = headerValue(request, "x-opencode-agent");
+  if (agent !== undefined) internal.agent = agent;
+
+  if (isRecord(body.metadata)) internal.metadata = body.metadata;
+
+  return internal;
+}
+
+async function toInternalMessage(message: ChatMessage, config: Config, signal: AbortSignal): Promise<InternalMessage> {
+  const texts: string[] = [];
+  const attachments: Attachment[] = [];
+
+  if (typeof message.content === "string") {
+    texts.push(message.content);
+  } else if (Array.isArray(message.content)) {
+    for (const part of message.content) {
+      switch (part.type) {
+        case "text":
+          texts.push(part.text);
+          break;
+        case "image_url":
+          attachments.push(await resolveAttachment(mediaUrlSource(part.image_url.url), config, { signal }));
+          break;
+        case "video_url":
+          attachments.push(await resolveAttachment(mediaUrlSource(part.video_url.url), config, { signal }));
+          break;
+        case "input_audio":
+          attachments.push(
+            await resolveAttachment(
+              { base64: part.input_audio.data, mime: audioMime(part.input_audio.format) },
+              config,
+              { signal },
+            ),
+          );
+          break;
+        case "file":
+          attachments.push(await resolveAttachment(fileSource(part.file), config, { signal }));
+          break;
+        case "document":
+          attachments.push(await resolveAttachment(documentSource(part.document), config, { signal }));
+          break;
+        default:
+          break;
+      }
+    }
+  }
+
+  const internal: InternalMessage = {
+    role: message.role,
+    text: texts.filter((text) => text.length > 0).join("\n"),
+  };
+
+  if (attachments.length > 0) internal.attachments = attachments;
+
+  if (message.role === "assistant") {
+    const calls = toToolCalls(message.tool_calls);
+    if (calls.length > 0) internal.toolCalls = calls;
+  }
+
+  if (message.role === "tool") {
+    if (message.tool_call_id !== undefined) internal.toolCallId = message.tool_call_id;
+    if (message.name !== undefined) internal.name = message.name;
+  }
+
+  return internal;
+}
+
+function toToolCalls(calls: ChatMessage["tool_calls"]): ToolCall[] {
+  if (!calls) return [];
+  return calls.map((call) => ({
+    id: call.id && call.id.length > 0 ? call.id : `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`,
+    name: call.function.name,
+    arguments: call.function.arguments && call.function.arguments.length > 0 ? call.function.arguments : "{}",
+  }));
+}
+
+function toToolDefinition(tool: z.infer<typeof toolSchema>): ToolDefinition {
+  const parameters = isRecord(tool.function.parameters) ? tool.function.parameters : { type: "object", properties: {} };
+  const definition: ToolDefinition = { name: tool.function.name, parameters };
+  if (tool.function.description !== undefined) definition.description = tool.function.description;
+  return definition;
+}
+
+function toToolChoice(choice: ChatRequest["tool_choice"]): InternalRequest["toolChoice"] {
+  if (choice === undefined) return undefined;
+  if (typeof choice === "string") return choice;
+  return { name: choice.function.name };
+}
+
+/** Convert a `file` content part into a resolvable media source. */
+function fileSource(file: ChatFile): MediaSource {
+  const name = file.filename;
+  const data = file.file_data;
+  if (data !== undefined && data.length > 0) {
+    if (data.startsWith("data:")) return withName({ dataUri: data }, name);
+    return withName(file.mime_type !== undefined ? { base64: data, mime: file.mime_type } : { base64: data }, name);
+  }
+  if (file.url !== undefined && file.url.length > 0) return withName(mediaUrlSource(file.url), name);
+  if (file.file_id !== undefined && file.file_id.length > 0) {
+    throw ApiError.badRequest(
+      "`file_id` references are not supported: send `file_data` as a base64 payload or a data URI.",
+      { code: "unsupported_file_reference", param: "messages" },
+    );
+  }
+  throw ApiError.badRequest("A `file` content part must include `file_data` or `url`.", {
+    code: "invalid_request",
+    param: "messages",
+  });
+}
+
+/** Convert a `document` content part (plain or Anthropic-style `source`) into a media source. */
+function documentSource(document: Record<string, unknown>): MediaSource {
+  const nested = document["source"];
+  const source = isRecord(nested) ? nested : document;
+
+  const mime = stringField(source, "mime_type") ?? stringField(source, "mime") ?? stringField(source, "media_type");
+  const name = stringField(source, "filename") ?? stringField(source, "name");
+  const data = stringField(source, "data") ?? stringField(source, "base64") ?? stringField(source, "file_data");
+  const url = stringField(source, "url");
+  const path = stringField(source, "path");
+  const fileId = stringField(source, "file_id");
+  const mimePatch = mime !== undefined ? { mime } : {};
+
+  if (data !== undefined) {
+    return data.startsWith("data:")
+      ? withName({ dataUri: data }, name)
+      : withName({ base64: data, ...mimePatch }, name);
+  }
+  if (url !== undefined) return withName(mediaUrlSource(url, mimePatch), name);
+  if (path !== undefined) return withName({ path, ...mimePatch }, name);
+  if (fileId !== undefined) {
+    throw ApiError.badRequest(
+      "`file_id` references are not supported: send the document as base64 `data`, a data URI, or `url`.",
+      { code: "unsupported_file_reference", param: "messages" },
+    );
+  }
+  throw ApiError.badRequest("A `document` content part must include `url`, base64 `data`, or `path`.", {
+    code: "invalid_request",
+    param: "messages",
+  });
+}
+
+function withName(source: MediaSource, name: string | undefined): MediaSource {
+  return name !== undefined ? { ...source, name } : source;
+}
+
+/** `url` fields may carry a data URI, which must not be sent through the URL path. */
+function mediaUrlSource(url: string, extra: Partial<MediaSource> = {}): MediaSource {
+  return url.startsWith("data:") ? { dataUri: url, ...extra } : { url, ...extra };
+}
+
+/** OpenAI audio formats are short names (`wav`, `mp3`) or full MIME types. */
+function audioMime(format: string | undefined): string {
+  if (format === undefined || format.trim() === "") return "audio/wav";
+  const token = format.trim().toLowerCase();
+  if (token.includes("/")) return token;
+  const aliases: Record<string, string> = {
+    wav: "audio/wav",
+    wave: "audio/wav",
+    mp3: "audio/mpeg",
+    mpeg: "audio/mpeg",
+    m4a: "audio/mp4",
+    mp4: "audio/mp4",
+    webm: "audio/webm",
+    ogg: "audio/ogg",
+    opus: "audio/ogg",
+    flac: "audio/flac",
+    aac: "audio/aac",
+    pcm: "audio/pcm",
+  };
+  return aliases[token] ?? `audio/${token}`;
+}
+
+// --------------------------------------------------------- non-streaming out ---
+
+function chatCompletionBody(collected: CollectedCompletion): Record<string, unknown> {
+  return {
+    id: `chatcmpl-${randomUUID().replace(/-/g, "")}`,
+    object: "chat.completion",
+    created: unixSeconds(),
+    model: collected.model,
+    choices: [
+      {
+        index: 0,
+        message: messagePayload(collected),
+        finish_reason: mapFinishReason(collected.finishReason),
+      },
+    ],
+    usage: openAiUsage(collected.usage),
+    x_opencode: openCodeExtension(collected),
+  };
+}
+
+function messagePayload(collected: CollectedCompletion): Record<string, unknown> {
+  const calls = collected.calls.map((call) => ({
+    id: call.id,
+    type: "function",
+    function: { name: call.name, arguments: call.arguments },
+  }));
+
+  // OpenAI semantics: `content` is null when the model only produced tool calls.
+  const content = collected.text.length > 0 ? collected.text : calls.length > 0 ? null : "";
+  const message: Record<string, unknown> = { role: "assistant", content, refusal: null };
+  if (calls.length > 0) message["tool_calls"] = calls;
+
+  if (collected.reasoningEnabled && collected.reasoning.length > 0) {
+    message["reasoning_content"] = collected.reasoning;
+    if (reasoningFieldMode() === "both") message["reasoning"] = collected.reasoning;
+  }
+  return message;
+}
+
+/** Native OpenCode activity, exposed as a non-standard extension object. */
+function openCodeExtension(collected: CollectedCompletion): Record<string, unknown> {
+  return {
+    session_id: collected.sessionId,
+    agent: collected.agent,
+    variant: collected.variant ?? null,
+    reused_session: collected.reusedSession,
+    reasoning: { enabled: collected.reasoningEnabled, note: collected.note ?? null },
+    native_tool_calls: collected.nativeTools,
+  };
+}
+
+function openAiUsage(usage: Usage): Record<string, unknown> {
+  const total =
+    usage.totalTokens > 0 ? usage.totalTokens : usage.inputTokens + usage.outputTokens + usage.reasoningTokens;
+  return {
+    prompt_tokens: usage.inputTokens,
+    completion_tokens: usage.outputTokens,
+    total_tokens: total,
+    completion_tokens_details: { reasoning_tokens: usage.reasoningTokens },
+    prompt_tokens_details: { cached_tokens: usage.cacheReadTokens },
+  };
+}
+
+// ------------------------------------------------------------- streaming out ---
+
+interface StreamOptions {
+  includeUsage: boolean;
+  signal: AbortSignal;
+}
+
+async function streamChat(
+  ctx: AppContext,
+  request: InternalRequest,
+  reply: FastifyReply,
+  options: StreamOptions,
+): Promise<void> {
+  const id = `chatcmpl-${randomUUID().replace(/-/g, "")}`;
+  const created = unixSeconds();
+  const base = { id, object: "chat.completion.chunk", created, model: request.model };
+
+  let writer: SseWriter | undefined;
+  let started = false;
+  let finishReason: FinishReason = "stop";
+  let usage: Usage = { ...EMPTY_USAGE };
+  let toolIndex = 0;
+
+  // Headers are sent lazily so that a failure before the first event is still
+  // reported with a proper HTTP status instead of a 200 SSE body.
+  const ensure = (): SseWriter => {
+    if (writer === undefined) writer = new SseWriter(reply);
+    if (!started) {
+      started = true;
+      writer.open();
+      writer.send({
+        ...base,
+        choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }],
+      });
+    }
+    return writer;
+  };
+
+  ctx.metrics.activeStreams.inc({ surface: "openai.chat" });
+  try {
+    for await (const event of ctx.completion.run(request, completionDeps(ctx), { signal: options.signal })) {
+      switch (event.kind) {
+        case "start":
+          ensure();
+          break;
+
+        case "text_delta":
+          ensure().send({
+            ...base,
+            choices: [{ index: 0, delta: { content: event.text }, finish_reason: null }],
+          });
+          break;
+
+        case "reasoning_delta": {
+          const delta: Record<string, string> = { reasoning_content: event.text };
+          if (reasoningFieldMode() === "both") delta["reasoning"] = event.text;
+          ensure().send({ ...base, choices: [{ index: 0, delta, finish_reason: null }] });
+          break;
+        }
+
+        case "tool_calls": {
+          if (event.calls.length === 0) break;
+          const active = ensure();
+          for (const call of event.calls) {
+            active.send({
+              ...base,
+              choices: [{ index: 0, delta: { tool_calls: [streamToolCall(call, toolIndex)] }, finish_reason: null }],
+            });
+            toolIndex += 1;
+          }
+          break;
+        }
+
+        case "native_tool":
+          // Native tool activity is never an OpenAI `tool_call`; it is exposed
+          // as a named extension event and (non-streaming) in `x_opencode`.
+          if (ctx.config.exposeNativeTools) {
+            ensure().send({ type: "opencode.tool_call", activity: event.activity }, ctx.config.nativeToolEventName);
+          }
+          break;
+
+        case "usage":
+          usage = event.usage;
+          break;
+
+        case "end":
+          finishReason = event.finishReason;
+          usage = event.usage;
+          break;
+
+        case "error":
+          if (writer === undefined) throw event.error;
+          writer.send(openAiErrorFrame(event.error));
+          return;
+
+        default:
+          break;
+      }
+    }
+
+    const active = ensure();
+    active.send({
+      ...base,
+      choices: [{ index: 0, delta: {}, finish_reason: mapFinishReason(finishReason) }],
+    });
+    if (options.includeUsage) {
+      active.send({ ...base, choices: [], usage: openAiUsage(usage) });
+    }
+    active.send("[DONE]");
+  } catch (error) {
+    const apiError = toApiError(error, "The chat completion stream failed.");
+    if (writer === undefined) throw apiError;
+    writer.send(openAiErrorFrame(apiError));
+  } finally {
+    writer?.close();
+    ctx.metrics.activeStreams.dec({ surface: "openai.chat" });
+  }
+}
+
+function streamToolCall(call: ToolCall, index: number): Record<string, unknown> {
+  return {
+    index,
+    id: call.id,
+    type: "function",
+    function: { name: call.name, arguments: call.arguments },
+  };
+}
+
+// ------------------------------------------------------------------ helpers ---
+
+function mapFinishReason(reason: FinishReason): string {
+  switch (reason) {
+    case "length":
+      return "length";
+    case "tool_calls":
+      return "tool_calls";
+    case "content_filter":
+      return "content_filter";
+    case "stop":
+    case "error":
+    case "cancelled":
+    default:
+      return "stop";
+  }
+}
+
+/**
+ * Where thinking output is reported. Set from `OPENCODE_REASONING_FIELD`
+ * (`reasoning_content`, the DeepSeek-compatible default, or `both`).
+ */
+let reasoningField: "reasoning_content" | "both" = "reasoning_content";
+
+function reasoningFieldMode(): "reasoning_content" | "both" {
+  return reasoningField;
+}
+
+/**
+ * Build an in-stream OpenAI error frame.
+ *
+ * Headers are already committed by the time a mid-stream failure happens, so the
+ * rate-limit hint that would normally be a `retry-after` header is carried in the
+ * frame itself as the non-standard `retry_after_ms` field.
+ */
+function openAiErrorFrame(error: ApiError): Record<string, unknown> {
+  const body = toOpenAiError(error) as unknown as Record<string, unknown>;
+  if (error.retryAfterMs !== undefined && error.retryAfterMs > 0) {
+    body["retry_after_ms"] = error.retryAfterMs;
+  }
+  return body;
+}
+
+function invalidRequestFromZod(error: z.ZodError): ApiError {
+  const issue = error.issues[0];
+  if (issue === undefined) return ApiError.badRequest("Invalid request body.", { code: "invalid_request" });
+  const path = issue.path.map((segment) => String(segment)).join(".");
+  return ApiError.badRequest(path === "" ? issue.message : `${issue.message} (at ${path})`, {
+    code: "invalid_request",
+    param: path === "" ? undefined : path,
+  });
+}
+
+function normaliseStop(stop: string | string[] | undefined): string[] | undefined {
+  if (stop === undefined) return undefined;
+  if (typeof stop === "string") return stop.length > 0 ? [stop] : [];
+  return stop.filter((entry) => entry.length > 0);
+}
+
+function headerValue(request: FastifyRequest, name: string): string | undefined {
+  const raw = request.headers[name];
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed === "" ? undefined : trimmed;
+  }
+  if (Array.isArray(raw)) {
+    const first = raw[0];
+    return typeof first === "string" && first.trim() !== "" ? first.trim() : undefined;
+  }
+  return undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stringField(record: Record<string, unknown>, key: string): string | undefined {
+  const value = record[key];
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function unixSeconds(): number {
+  return Math.floor(Date.now() / 1000);
+}

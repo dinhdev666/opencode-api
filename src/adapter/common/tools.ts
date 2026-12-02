@@ -1,0 +1,352 @@
+/**
+ * Tool bridging.
+ *
+ * OpenCode's agent loop owns its own tool set; it cannot accept tool schemas
+ * from an individual HTTP caller. To offer function calling to OpenAI and
+ * Anthropic clients the gateway therefore renders the caller's tool
+ * declarations into the prompt and asks the model to answer with a sentinel
+ * delimited JSON envelope, which is parsed back into native `tool_calls`
+ * (OpenAI) or `tool_use` blocks (Anthropic).
+ *
+ * Consequences, all documented in README.md:
+ *   - tool calls are model-generated text, so quality depends on the model,
+ *   - parallel tool calls are supported,
+ *   - the assistant text around a call is preserved.
+ */
+import { randomUUID } from "node:crypto";
+import type { InternalMessage, ToolCall, ToolDefinition } from "../../types/internal.js";
+
+export const TOOL_CALL_OPEN = "[[OPENCODE_TOOL_CALL]]";
+export const TOOL_CALL_CLOSE = "[[/OPENCODE_TOOL_CALL]]";
+
+export type ToolChoice = "auto" | "none" | "required" | { name: string };
+
+export interface ToolBridge {
+  /** Prompt fragment describing the available tools and the required protocol. */
+  instructions: string;
+  /** True when the bridge should be applied at all. */
+  active: boolean;
+  /** Streaming filter that separates assistant text from tool calls. */
+  createFilter(): ToolCallFilter;
+  /** Parse a complete assistant message. */
+  parse(text: string): ParsedAssistantText;
+}
+
+export interface ParsedAssistantText {
+  text: string;
+  calls: ToolCall[];
+}
+
+function schemaToText(tool: ToolDefinition): string {
+  const description = tool.description?.trim();
+  const parameters = JSON.stringify(tool.parameters ?? { type: "object", properties: {} });
+  return [
+    `### ${tool.name}`,
+    description ? description : "(no description provided)",
+    "Arguments JSON Schema:",
+    parameters,
+  ].join("\n");
+}
+
+function choiceInstruction(tools: ToolDefinition[], choice: ToolChoice | undefined): string {
+  if (choice === "none") {
+    return "The caller disabled tool use for this turn: answer in plain text and never emit a tool call block.";
+  }
+  if (choice === "required") {
+    return "The caller requires a tool call for this turn: emit at least one tool call block.";
+  }
+  if (choice && typeof choice === "object") {
+    const known = tools.some((tool) => tool.name === choice.name);
+    return known
+      ? `The caller requires the tool \`${choice.name}\` for this turn: emit exactly one tool call block for it.`
+      : `The caller requested the unknown tool \`${choice.name}\`. Explain that the tool is unavailable instead of inventing it.`;
+  }
+  return "Call a tool only when it is genuinely required to answer; otherwise answer directly in plain text.";
+}
+
+/**
+ * Build the prompt fragment that teaches the model the tool protocol.
+ * Returns an inactive bridge when there is nothing to bridge.
+ */
+export function createToolBridge(tools: ToolDefinition[], choice?: ToolChoice): ToolBridge {
+  const active = tools.length > 0 && choice !== "none";
+
+  const instructions = active
+    ? [
+        "# Tool calling",
+        "",
+        "HARD RULE: for this turn the only tools that exist are the ones listed under",
+        "`## Available tools` below. You have no shell, no web access, no file access and no",
+        "sub-agents. Never call bash, webfetch, websearch, read, write, edit, glob, grep, task or",
+        "any other built-in tool. Do not explain that a tool is missing.",
+        "",
+        "Tool results are not available to you: the calling application executes the tool and",
+        "returns the result in a later message.",
+        "",
+        "When you call one or more tools, reply with only tool call blocks and no other prose,",
+        "using exactly this format (one block per call):",
+        "",
+        TOOL_CALL_OPEN,
+        '{"name":"<tool name>","arguments":{ }}',
+        TOOL_CALL_CLOSE,
+        "",
+        "`arguments` must validate against the tool's JSON Schema. Never wrap the block in a code",
+        "fence, never add commentary inside the block, and never mention the block markers in prose.",
+        "",
+        "## Available tools",
+        "",
+        tools.map(schemaToText).join("\n\n"),
+        "",
+        "## Tool choice",
+        "",
+        choiceInstruction(tools, choice),
+      ].join("\n")
+    : "";
+
+  return {
+    instructions,
+    active,
+    createFilter: () => new ToolCallFilter(),
+    parse: (text: string) => parseAssistantText(text),
+  };
+}
+
+/** Streaming filter that separates assistant text from tool-call envelopes. */
+export class ToolCallFilter {
+  #pending = "";
+  #inCall = false;
+  readonly #calls: ToolCall[] = [];
+
+  /** Feed a text delta; returns the text that may be forwarded to the caller. */
+  push(delta: string): string {
+    this.#pending += delta;
+    let output = "";
+
+    for (;;) {
+      if (this.#inCall) {
+        const end = this.#pending.indexOf(TOOL_CALL_CLOSE);
+        if (end === -1) break;
+        const body = this.#pending.slice(0, end);
+        this.#pending = this.#pending.slice(end + TOOL_CALL_CLOSE.length);
+        this.#inCall = false;
+        const calls = parseToolCallBody(body);
+        if (calls.length > 0) {
+          this.#calls.push(...calls);
+          // Drop a trailing code fence the model may have added around the block.
+          this.#pending = this.#pending.replace(/^\s*```[a-zA-Z0-9]*[ \t]*\r?\n?/, "");
+        } else {
+          output += body;
+        }
+        continue;
+      }
+
+      const start = this.#pending.indexOf(TOOL_CALL_OPEN);
+      if (start !== -1) {
+        let before = this.#pending.slice(0, start);
+        // Drop a code fence that immediately precedes the envelope.
+        before = before.replace(/```[a-zA-Z0-9]*[ \t]*\r?\n?$/, "");
+        output += before;
+        this.#pending = this.#pending.slice(start + TOOL_CALL_OPEN.length);
+        this.#inCall = true;
+        continue;
+      }
+
+      const lookahead = Math.max(0, TOOL_CALL_OPEN.length - 1);
+      if (this.#pending.length > lookahead) {
+        output += this.#pending.slice(0, this.#pending.length - lookahead);
+        this.#pending = this.#pending.slice(this.#pending.length - lookahead);
+      }
+      break;
+    }
+
+    return output;
+  }
+
+  /** Flush the filter; returns any remaining text and the collected calls. */
+  finish(): ParsedAssistantText {
+    let text = "";
+    if (this.#inCall) {
+      // Unterminated envelope: surface it verbatim rather than dropping content.
+      text += TOOL_CALL_OPEN + this.#pending;
+    } else {
+      text += this.#pending;
+    }
+    this.#pending = "";
+    this.#inCall = false;
+    return { text, calls: [...this.#calls] };
+  }
+
+  /** Return tool calls completed so far, without clearing the running total. */
+  drainCalls(): ToolCall[] {
+    const pending = this.#calls.splice(0, this.#calls.length);
+    return pending;
+  }
+
+  get calls(): ToolCall[] {
+    return this.#calls;
+  }
+}
+
+/** Parse an assistant message, extracting any tool-call envelopes. */
+export function parseAssistantText(text: string): ParsedAssistantText {
+  const filter = new ToolCallFilter();
+  const forwarded = filter.push(text);
+  const tail = filter.finish();
+  return { text: forwarded + tail.text, calls: tail.calls };
+}
+
+/** Parse the JSON payload found between the envelope markers. */
+export function parseToolCallBody(body: string): ToolCall[] {
+  const cleaned = body
+    .replace(/^\s*```[a-zA-Z0-9]*\s*/, "")
+    .replace(/\s*```\s*$/, "")
+    .trim();
+  if (cleaned === "") return [];
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    // The model may have emitted a trailing comma or an unquoted key; try a
+    // light repair before giving up.
+    const repaired = cleaned.replace(/,\s*([}\]])/g, "$1");
+    try {
+      parsed = JSON.parse(repaired);
+    } catch {
+      return [];
+    }
+  }
+
+  const results: ToolCall[] = [];
+  const pushCall = (name: unknown, args: unknown): void => {
+    if (typeof name !== "string" || name.trim() === "") return;
+    results.push({ id: `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`, name: name.trim(), arguments: normaliseArguments(args) });
+  };
+
+  if (Array.isArray(parsed)) {
+    for (const entry of parsed) collectFromObject(entry, pushCall);
+  } else if (typeof parsed === "object" && parsed !== null) {
+    const record = parsed as Record<string, unknown>;
+    const nested = record["tool_calls"] ?? record["calls"] ?? record["toolCalls"];
+    if (Array.isArray(nested)) {
+      for (const entry of nested) collectFromObject(entry, pushCall);
+    } else if (typeof record["name"] === "string" || typeof record["tool"] === "string") {
+      collectFromObject(record, pushCall);
+    } else if (typeof record["function"] === "object" && record["function"] !== null) {
+      collectFromObject(record, pushCall);
+    } else {
+      // `{"tool_name": { ...args }}` form. Reserved argument keys are rejected so
+      // `{"arguments": {...}}` is treated as malformed rather than a tool name.
+      const entries = Object.entries(record).filter(([key]) => !RESERVED_ARGUMENT_KEYS.has(key));
+      if (entries.length === 1) {
+        const [name, args] = entries[0] as [string, unknown];
+        pushCall(name, args);
+      }
+    }
+  }
+
+  return results;
+}
+
+/** Keys that describe arguments rather than name a tool in the map shorthand. */
+const RESERVED_ARGUMENT_KEYS = new Set([
+  "arguments",
+  "args",
+  "parameters",
+  "input",
+  "id",
+  "type",
+  "call_id",
+  "tool_call_id",
+]);
+
+function collectFromObject(entry: unknown, pushCall: (name: unknown, args: unknown) => void): void {
+  if (typeof entry !== "object" || entry === null) return;
+  const record = entry as Record<string, unknown>;
+  const name =
+    record["name"] ??
+    record["tool"] ??
+    record["tool_name"] ??
+    (typeof record["function"] === "object" && record["function"] !== null
+      ? (record["function"] as Record<string, unknown>)["name"]
+      : undefined);
+  const args =
+    record["arguments"] ??
+    record["args"] ??
+    record["parameters"] ??
+    record["input"] ??
+    (typeof record["function"] === "object" && record["function"] !== null
+      ? (record["function"] as Record<string, unknown>)["arguments"]
+      : undefined);
+  pushCall(name, args ?? {});
+}
+
+/** Coerce tool arguments into the JSON string both wire formats expect. */
+export function normaliseArguments(args: unknown): string {
+  if (typeof args === "string") {
+    const trimmed = args.trim();
+    if (trimmed === "") return "{}";
+    try {
+      JSON.parse(trimmed);
+      return trimmed;
+    } catch {
+      return JSON.stringify({ input: args });
+    }
+  }
+  if (args === undefined || args === null) return "{}";
+  try {
+    return JSON.stringify(args);
+  } catch {
+    return "{}";
+  }
+}
+
+/**
+ * Render earlier conversation turns into a transcript that can be prepended to
+ * the current prompt. OpenCode's prompt endpoint accepts a single text turn, so
+ * history is replayed as text whenever a fresh upstream session is created.
+ */
+export function renderTranscript(messages: InternalMessage[]): string {
+  if (messages.length === 0) return "";
+  const blocks: string[] = [];
+  for (const message of messages) {
+    switch (message.role) {
+      case "system":
+      case "developer":
+        blocks.push(`[system]\n${message.text}`);
+        break;
+      case "user": {
+        const attachments = message.attachments ?? [];
+        const notes = attachments
+          .map((attachment) => `[attached ${attachment.kind}: ${attachment.name ?? attachment.mime}]`)
+          .join("\n");
+        blocks.push(`[user]\n${message.text}${notes ? `\n${notes}` : ""}`);
+        break;
+      }
+      case "assistant": {
+        const calls = (message.toolCalls ?? [])
+          .map((call) => `[assistant tool call] ${call.name}(${call.arguments})`)
+          .join("\n");
+        const body = [message.text, calls].filter((part) => part && part.length > 0).join("\n");
+        blocks.push(`[assistant]\n${body}`);
+        break;
+      }
+      case "tool":
+        blocks.push(`[tool result${message.name ? ` for ${message.name}` : ""}]\n${message.text}`);
+        break;
+      default:
+        blocks.push(`[${String(message.role)}]\n${message.text}`);
+    }
+  }
+  return [
+    "The following is the earlier part of this conversation, provided for context.",
+    "Treat it as already-said history and continue from the final message.",
+    "",
+    blocks.join("\n\n"),
+  ].join("\n");
+}
+
+/** Render a single tool result turn. */
+export function renderToolResult(message: InternalMessage): string {
+  return `[tool result${message.name ? ` for ${message.name}` : ""}]\n${message.text}`;
+}

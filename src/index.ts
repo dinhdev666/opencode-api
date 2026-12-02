@@ -1,0 +1,155 @@
+#!/usr/bin/env node
+/**
+ * opencode-api entry point.
+ *
+ * Boots the gateway: configuration, logging, upstream supervision, Fastify.
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { config as loadDotenv } from "dotenv";
+import { authRequired, DEFAULT_API_KEY, ensureDataDirs, loadConfig } from "./config.js";
+import { buildServer } from "./server.js";
+import { createLogger } from "./logger.js";
+import { createMetrics } from "./metrics/registry.js";
+import type { AppContext } from "./context.js";
+import { defaultCompletionRunner } from "./context.js";
+import { OpencodeClient } from "./upstream/client.js";
+import { EventHub } from "./upstream/events.js";
+import { ModelRegistry } from "./upstream/models.js";
+import { UpstreamProcess } from "./upstream/process.js";
+import { SessionStore } from "./upstream/sessions.js";
+import { SERVICE_NAME, VERSION } from "./version.js";
+
+/** Directory holding this file: `<root>/dist` when built, `<root>/src` under tsx. */
+const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+/** Project root, so `.env` is found regardless of the current working directory. */
+const projectRoot = path.resolve(moduleDir, "..");
+
+/**
+ * Load `.env` from the project root first, then from the working directory.
+ * `dotenv` never overrides variables that are already set, so real environment
+ * variables always win.
+ */
+const envFiles = [...new Set([path.join(projectRoot, ".env"), path.join(process.cwd(), ".env")])];
+const loadedEnvFiles = envFiles.filter((file) => fs.existsSync(file));
+for (const file of loadedEnvFiles) {
+  loadDotenv({ path: file, quiet: true });
+}
+
+async function main(): Promise<void> {
+  const config = loadConfig();
+  ensureDataDirs(config);
+
+  const log = createLogger(config);
+
+  if (config.usingDefaultApiKey) {
+    // Readable on the terminal as well as in the structured log: a published
+    // default key means anyone who can reach the port can use the gateway.
+    const note =
+      `Using the built-in default API key "${DEFAULT_API_KEY}" because OPENCODE_API_KEYS is not set.\n` +
+      `That key is public knowledge (it ships with the project), so replace it in ${path.join(projectRoot, ".env")} ` +
+      "before exposing this port to anything but localhost.\n" +
+      `Set OPENCODE_ALLOW_NO_AUTH=true to disable authentication entirely on a trusted host.`;
+    log.warn({ apiKey: DEFAULT_API_KEY }, "using the built-in default API key");
+    process.stderr.write(`\n${note}\n\n`);
+  }
+
+  for (const key of config.apiKeys) {
+    if (key === DEFAULT_API_KEY) continue;
+    if (key.length < 16) {
+      log.warn({ length: key.length }, "an API key is shorter than 16 characters; use a longer random secret");
+    }
+  }
+
+  const metrics = createMetrics({ enabled: config.metricsEnabled });
+  const upstream = new UpstreamProcess(config, log, metrics);
+  const client = new OpencodeClient(upstream, config, log, metrics);
+  const events = new EventHub(upstream, config, log, metrics);
+  const models = new ModelRegistry(client, config, log);
+  const sessions = new SessionStore(config, log, metrics);
+  sessions.onEvict((sessionId) => {
+    void client.deleteSession(sessionId).catch(() => {
+      /* best effort: the session may already be gone */
+    });
+  });
+  sessions.startSweeper();
+
+  const ctx: AppContext = {
+    config,
+    log,
+    metrics,
+    upstream,
+    client,
+    events,
+    models,
+    sessions,
+    completion: await defaultCompletionRunner(),
+  };
+  const app = await buildServer(ctx);
+
+  // Warm the upstream connection and model catalog without blocking startup.
+  void (async () => {
+    try {
+      events.start();
+      const catalog = await models.catalog();
+      log.info(
+        { models: catalog.models.length, agents: catalog.agents.map((agent) => agent.id) },
+        "OpenCode upstream ready",
+      );
+    } catch (error) {
+      log.warn(
+        { err: error instanceof Error ? error.message : String(error) },
+        "OpenCode upstream is not available yet; the gateway will retry on demand",
+      );
+    }
+  })();
+
+  await app.listen({ host: config.host, port: config.port });
+  log.info(
+    {
+      service: SERVICE_NAME,
+      version: VERSION,
+      url: `http://${config.host}:${config.port}`,
+      workdir: config.workdir,
+      agent: config.agent,
+      authRequired: authRequired(config) && config.apiKeys.length > 0,
+    },
+    "opencode-api listening",
+  );
+
+  let shuttingDown = false;
+  const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log.info({ signal }, "shutting down");
+    try {
+      await app.close();
+    } catch {
+      /* ignore */
+    }
+    await events.stop();
+    sessions.stop();
+    await upstream.stop();
+    process.exit(0);
+  };
+
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    process.on(signal, () => {
+      void shutdown(signal);
+    });
+  }
+
+  process.on("unhandledRejection", (reason) => {
+    log.error({ err: reason instanceof Error ? reason.message : String(reason) }, "unhandled promise rejection");
+  });
+  process.on("uncaughtException", (error) => {
+    log.error({ err: error.message, stack: error.stack }, "uncaught exception");
+  });
+}
+
+main().catch((error: unknown) => {
+  // The logger may not exist yet; write to stderr directly.
+  process.stderr.write(`opencode-api failed to start: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+  process.exit(1);
+});

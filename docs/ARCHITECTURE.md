@@ -1,0 +1,338 @@
+# OpenCode API — architecture and internal contract
+
+This document is the frozen interface contract for the codebase. Every module
+below has a single owner; the public function signatures in this file must not be
+changed without updating all call sites.
+
+## 1. What the gateway does
+
+`opencode-api` exposes the AI models that the **OpenCode CLI 2.x** runtime can
+reach through three industry-standard HTTP surfaces:
+
+| Surface | Endpoints |
+| --- | --- |
+| OpenAI chat | `POST /v1/chat/completions` |
+| OpenAI responses | `POST /v1/responses` |
+| OpenAI models | `GET /v1/models`, `GET /v1/models/{id}` |
+| OpenAI embeddings | `POST /v1/embeddings` (explicitly unsupported → 501) |
+| Anthropic messages | `POST /v1/messages` |
+| Anthropic tokens | `POST /v1/messages/count_tokens` |
+| Operations | `GET /health`, `GET /ready`, `GET /metrics`, `/admin/*` |
+
+Default listen address: `http://127.0.0.1:20123`.
+
+## 2. Upstream facts (verified against opencode 2.3.2)
+
+Everything in this section was verified by running the CLI and calling the API.
+
+### 2.1 Starting a private server
+
+```
+opencode serve --hostname 127.0.0.1 --port <port>
+```
+
+* The `serve` subcommand **rejects** `--standalone`; do not pass it.
+* stdout contains:
+  * `server listening on http://127.0.0.1:<port>`
+  * `server password <random>`
+* It does **not** overwrite `~/.local/state/opencode/service.json` (that file
+  belongs to the background service started by the TUI).
+* Every API route except `/openapi.json`, `/doc` and the SPA shell requires
+  authentication: `Authorization: Basic base64("opencode:<password>")`.
+* API routes live under `/api/*`. `/api/model` is a cheap authenticated probe.
+
+### 2.2 Models
+
+`GET /api/model` returns `{ location, data: ModelInfo[] }` where each entry has:
+
+```jsonc
+{
+  "id": "deepseek-v4.1-flash-free",
+  "modelID": "deepseek-v4.1-flash-free",
+  "providerID": "opencode",
+  "name": "DeepSeek V4.1 Flash Free",
+  "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"], "temperature": true },
+  "variants": [{ "id": "low" }, { "id": "high" }, { "id": "max" }],
+  "limit": { "context": 200000, "output": 8192 },
+  "status": "active",
+  "enabled": true
+}
+```
+
+* `variants[].id` is the **thinking-effort variant**; `default` is implicit.
+  Observed ladders: `low,high,max` / `minimal,low,medium,high,xhigh,max` /
+  `none,high` / no variants at all.
+* `capabilities.input` lists accepted modalities: `text`, `image`, `audio`,
+  `video`. The gateway must **reject** unsupported modalities with HTTP 400.
+* There is exactly one provider in a default install: `opencode`
+  (`@opencode/ai/providers/openai-compatible`), holding the free-tier models.
+
+### 2.3 Sessions and prompts
+
+```http
+POST /api/session
+{ "model": {"providerID":"opencode","id":"<model>","variant":"<variant>"},
+  "agent":"build", "title":"...", "location":{"directory":"<abs path>"},
+  "permissions":[{"action":"*","resource":"*","effect":"allow"}] }
+→ 200 { "data": { "id": "ses_...", ... } }
+```
+
+```http
+POST /api/session/{id}/prompt
+{ "text": "...", "files": [ { "uri": "...", "source": {"type":"inline"}, "name": "x.png" } ] }
+→ 200 { "data": { "id": "msg_..." } }
+```
+
+**Attachment URI rule (critical).** `uri` must be either
+
+* a `data:<mime>;base64,<payload>` URI, or
+* a `file://` URI.
+
+Plain `http(s)://` URLs are rejected with
+`Unsupported attachment URI: <url>` (HTTP 400). The gateway therefore fetches
+remote media itself and inlines it as a data URI. `source` is optional; the
+server normalises attachments to `{data, mime, source}` internally.
+
+`POST /api/session/{id}/generate` with `{prompt}` performs a **raw provider call**
+with no agent prompt and no tools (≈100 input tokens) but it does not stream, has
+no multi-turn memory and accepts no attachments. `OpencodeClient.generate()` wraps
+it as an escape hatch, but the gateway does not use it on any request path:
+`count_tokens` returns a documented `chars / 4` estimate instead, because a real
+count would cost a provider round trip per call.
+
+### 2.4 Event stream
+
+`GET /api/event` is a global SSE stream (all sessions of the server). Frames look
+like `data: {"id":...,"type":"session.text.delta","data":{...}}` — the SSE `event:`
+field is **not** used; the discriminator is the `type` field inside the JSON.
+A `: heartbeat` comment frame is sent periodically, and the first frame is
+`server.connected`.
+
+Event types the gateway consumes:
+
+| Event | Payload of interest |
+| --- | --- |
+| `session.step.started` | `sessionID`, `assistantMessageID`, `agent`, `model` |
+| `session.text.delta` | `sessionID`, `assistantMessageID`, `ordinal`, `delta` |
+| `session.text.ended` | …, `text` |
+| `session.reasoning.delta` | …, `ordinal`, `delta` |
+| `session.reasoning.ended` | …, `text` |
+| `session.tool.input.started` | `id`, `name` |
+| `session.tool.called` | `id`, `input`, `executed` |
+| `session.tool.success` / `session.tool.failed` | `id`, `content` / `error` |
+| `session.step.ended` | `finish`, `rawFinish`, `cost`, `tokens` |
+| `session.step.failed` | `error` |
+| `session.execution.succeeded` / `.failed` / `.interrupted` | `error?` |
+| `session.idle` | `outcome` |
+
+`finish` is one of `stop | length | tool-calls | content-filter | error | unknown`.
+`tokens` is `{ input, output, reasoning, cache: { read, write } }`.
+
+The stream is documented as volatile: a slow consumer overflows and fails it, and
+events during a disconnect are lost. `EventHub` reconnects with backoff and
+notifies subscribers so in-flight completions can reconcile.
+
+### 2.5 Free-tier limits
+
+Free models are rate limited per model and per window. The upstream returns a
+structured error:
+
+```json
+{ "type": "provider.free-limit", "status": 429, "message": "Free usage limit reached...",
+  "retryAfterMs": 57704000 }
+```
+
+`fromUpstreamError()` maps this to HTTP 429 with a `retry-after` header. Some
+models can return `503 ServiceUnavailableError` ("Model is unavailable") — mapped
+to `overloaded_error`.
+
+## 3. Request pipeline
+
+```
+client → Fastify route (surface adapter)
+       → InternalRequest                     (src/types/internal.ts)
+       → runCompletion()                     (src/upstream/completion.ts)
+            ├─ ModelRegistry.resolve()        model + capabilities
+            ├─ resolveVariant()               reasoning_effort → variant
+            ├─ SessionStore.acquire()         sticky session or fresh replay
+            ├─ OpencodeClient.createSession() when not reusing
+            ├─ EventHub.subscribe()           before prompting
+            ├─ OpencodeClient.prompt()
+            └─ normalised CompletionEvent stream
+       → surface adapter re-frames events as OpenAI/Anthropic SSE or JSON
+```
+
+`runCompletion()` is the single source of truth for model behaviour: every
+surface must consume it and must not talk to `OpencodeClient` directly for
+completion work.
+
+## 4. Module ownership and public API
+
+### 4.1 `src/types/internal.ts` (frozen)
+
+`Surface`, `Attachment`, `AttachmentKind`, `ToolDefinition`, `ToolCall`,
+`InternalMessage`, `ReasoningRequest`, `InternalRequest`, `Usage`,
+`FinishReason`, `NativeToolActivity`, `CompletionEvent`.
+
+### 4.2 `src/errors.ts` (frozen)
+
+```ts
+class ApiError extends Error {
+  status: number; kind: ErrorKind; code: string; param?: string;
+  upstreamStatus?: number; retryAfterMs?: number;
+}
+ApiError.badRequest/unauthorized/forbidden/notFound/notImplemented/timeout/internal/unavailable
+toOpenAiError(error): OpenAiErrorBody
+toAnthropicError(error): AnthropicErrorBody
+fromUpstreamError(input): ApiError
+toApiError(value, fallbackMessage?): ApiError
+```
+
+### 4.3 `src/upstream/*` (frozen)
+
+```ts
+class UpstreamProcess { resolve(): Promise<UpstreamEndpoint>; status(); invalidate(reason); stop(); markStale(reason) }
+class OpencodeClient  { request<T>(path, options): Promise<T>; listModels(); listProviders(); listAgents();
+                        createSession(payload); getSession(id); getMessages(id); prompt(id, text, files);
+                        interrupt(id); deleteSession(id); generate(id, prompt, opts); ping() }
+class EventHub        { start(); stop(); ensureConnected(timeoutMs); subscribe(sessionId, listener); onReconnect(cb) }
+class ModelRegistry   { catalog(force?); list(); agents(); providers(); find(name); resolve(name);
+                        variantsOf(info); supportsInput(info, modality) }
+class SessionStore    { acquire(input): AcquireResult; commit(key, sessionId, input); release(key, keep?);
+                        invalidate(key, reason); clear(); sweep(); list(); size(); onEvict(handler) }
+runCompletion(request, deps, options?): AsyncGenerator<CompletionEvent>
+collectCompletion(request, deps, options?): Promise<CollectedCompletion>
+hashTools(tools): string
+```
+
+### 4.4 `src/adapter/common/*` (frozen)
+
+```ts
+// reasoning.ts
+EFFORT_ORDER, normaliseEffort(v), effortFromBudget(n), budgetFromEffort(e),
+supportsReasoning(variants), resolveVariant(input): VariantDecision,
+reasoningFromEffort(v), reasoningFromThinking(obj)
+
+// tools.ts
+TOOL_CALL_OPEN, TOOL_CALL_CLOSE, createToolBridge(tools, choice): ToolBridge,
+parseAssistantText(text): {text, calls}, parseToolCallBody(body): ToolCall[],
+normaliseArguments(args): string, renderTranscript(messages): string,
+renderToolResult(message): string, class ToolCallFilter
+
+// usage.ts
+EMPTY_USAGE, toUsage(tokens), addUsage(a, b), estimateTokens(text), estimateConversationTokens(parts)
+```
+
+### 4.5 `src/media/*` (owned by the media workstream)
+
+```ts
+// resolve.ts
+export interface MediaSource { url?: string; dataUri?: string; base64?: string; mime?: string;
+                               path?: string; name?: string; }
+export function resolveAttachment(source: MediaSource, config: Config, opts?: { signal?: AbortSignal }):
+  Promise<Attachment>;
+export function kindFromMime(mime: string): AttachmentKind;
+export function sniffMime(buffer: Buffer, fallback?: string): string;
+export function buildDataUri(attachment: Pick<Attachment, "data" | "mime">): string;
+
+// mime.ts
+export function isImage(mime: string): boolean;
+export function isAudio(mime: string): boolean;
+export function isVideo(mime: string): boolean;
+export function isPdf(mime: string): boolean;
+export function isTextual(mime: string): boolean;
+export function extensionToMime(extension: string): string | undefined;
+```
+
+Rules: reject `http(s)` when `config.allowRemoteMediaUrls` is false; reject
+private/loopback hosts when `config.allowPrivateMediaUrls` is false; reject local
+paths when `config.allowLocalFiles` is false and when the resolved real path is
+outside `config.allowedFileRoots`; enforce `config.maxAttachmentBytes` while
+streaming the download (do not buffer unbounded).
+
+### 4.6 Surface adapters
+
+Each module exports exactly one registration function and owns its whole file.
+
+```ts
+// src/adapter/openai/chat.ts
+export function registerOpenAiChatRoutes(app: FastifyInstance, ctx: AppContext): void; // POST /v1/chat/completions
+
+// src/adapter/openai/responses.ts
+export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppContext): void; // POST /v1/responses
+
+// src/adapter/openai/models.ts
+export function registerOpenAiModelRoutes(app: FastifyInstance, ctx: AppContext): void; // GET /v1/models, /v1/models/:id
+
+// src/adapter/openai/embeddings.ts
+export function registerOpenAiEmbeddingRoutes(app: FastifyInstance, ctx: AppContext): void; // POST /v1/embeddings
+
+// src/adapter/anthropic/messages.ts
+export function registerAnthropicMessageRoutes(app: FastifyInstance, ctx: AppContext): void; // POST /v1/messages
+
+// src/adapter/anthropic/countTokens.ts
+export function registerAnthropicCountTokenRoutes(app: FastifyInstance, ctx: AppContext): void; // POST /v1/messages/count_tokens
+```
+
+Shared helpers each adapter may use:
+
+* `ctx.completion.run(request, completionDeps(ctx), { signal })` → `AsyncGenerator<CompletionEvent>`
+* `ctx.completion.collect(request, completionDeps(ctx), { signal })` → `Promise<CollectedCompletion>`
+* `completionDeps(ctx)` from `src/context.ts`
+* `SseWriter` from `src/http/sse.ts`
+* `ApiError` from `src/errors.ts` (throw it; the global error handler renders the
+  right shape — Anthropic shape for `/v1/messages*`, OpenAI shape otherwise)
+* `resolveAttachment` from `src/media/resolve.ts`
+
+**Never import `runCompletion` directly.** Always go through `ctx.completion`, so
+tests can substitute a scripted runner (`test/helpers/context.ts`).
+
+## 5. Conventions
+
+* ESM only. **Every relative import must end in `.js`** (NodeNext resolution).
+* TypeScript `strict` + `noUncheckedIndexedAccess`. No `any`; use `unknown` and narrow.
+* All code, comments, JSDoc, log messages, error messages, tests and docs are in **English**.
+* Validation uses `zod` (`z.object({...}).safeParse(body)`), and on failure throw
+  `ApiError.badRequest(message, { code: "invalid_request", param })`.
+* Never call `fetch` to the OpenCode server directly; use `ctx.client`.
+* Never call the model provider directly; use `runCompletion`/`collectCompletion`.
+* Streaming handlers must:
+  * create the `SseWriter` only after validation succeeds,
+  * pass `{ signal }` from `request.raw` `close` events into `runCompletion`,
+  * always `close()` the writer,
+  * increment `ctx.metrics.activeStreams` and decrement it in `finally`.
+* Tests live in `test/**/*.test.ts` and run with `vitest`. Unit tests must not
+  require a live OpenCode server; use the fakes in `test/helpers/`.
+
+## 6. Response-shaping decisions already taken
+
+* Reasoning is surfaced only when the caller asks (`reasoning_effort`,
+  `thinking`, or `OPENCODE_REASONING_DEFAULT=always`).
+* OpenAI chat: reasoning is returned as `reasoning_content` on the message and on
+  deltas (DeepSeek-compatible). An extra `reasoning` alias is emitted when
+  `OPENCODE_REASONING_FIELD=both` (read from `Config.reasoningField`).
+* Anthropic: `/v1/messages` accepts `thinking: { type, budget_tokens }` — the
+  documented Anthropic shape — and additionally tolerates a non-standard
+  `thinking.effort` / top-level `reasoning_effort` as a convenience. Reasoning
+  becomes a `thinking` content block with a deterministic `signature`.
+* When a request declares client `tools`, the created session is given `deny`
+  permission rules for OpenCode's built-in actions (`bash`, `webfetch`,
+  `websearch`, `edit`, `write`, `patch`, `task`, `skill`), merged on top of
+  `OPENCODE_AGENT_PERMISSIONS`. Verified live: without the rules the agent loops
+  through its own tools and never emits a bridged call; with them the model
+  answers with the tool-call envelope. Controlled by
+  `OPENCODE_TOOL_BRIDGE_DENY_NATIVE_TOOLS` (default `true`).
+* Bridged tool calls always set `finish_reason: "tool_calls"` /
+  `stop_reason: "tool_use"`, even when the upstream turn finished with `stop`,
+  because the envelope is plain assistant text.
+* Native OpenCode tool activity is **not** part of the OpenAI/Anthropic contract.
+  It is attached as an `x_opencode` extension object in the final payload and, when
+  `OPENCODE_EXPOSE_NATIVE_TOOLS=true`, also streamed as `opencode.tool_call` SSE
+  events.
+* Client tools are bridged through the prompt (see `src/adapter/common/tools.ts`);
+  the classic OpenAI `tool_calls` / Anthropic `tool_use` shapes are produced from
+  the parsed envelope.
+* `POST /v1/embeddings` always answers `501 not_implemented_error` because no
+  embedding model is exposed by OpenCode.
+* Model names accept both `provider/model` and the bare `model` id, plus an
+  optional `#variant` suffix and `OPENCODE_MODEL_ALIASES` indirection.

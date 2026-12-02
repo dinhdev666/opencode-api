@@ -1,0 +1,743 @@
+# OpenCode API — HTTP API reference
+
+The gateway exposes seven public endpoints under a single origin. The default
+listen address is `http://127.0.0.1:20123`.
+
+| Method | Path | Compatibility |
+| --- | --- | --- |
+| `POST` | `/v1/chat/completions` | OpenAI Chat Completions |
+| `POST` | `/v1/responses` | OpenAI Responses |
+| `POST` | `/v1/messages` | Anthropic Messages |
+| `POST` | `/v1/messages/count_tokens` | Anthropic token counting |
+| `POST` | `/v1/embeddings` | OpenAI Embeddings (always `501`) |
+| `GET` | `/v1/models` | OpenAI Models |
+| `GET` | `/v1/models/{id}` | OpenAI Models (also accepts `provider/model` unencoded) |
+
+Everything else (`/health`, `/ready`, `/healthz`, `/metrics`, `/admin/*`, `/`) is
+operational and documented in the README.
+
+## Extensions
+
+| Name | Kind | Meaning |
+| --- | --- | --- |
+| `x_opencode` | response field | Non-standard object attached to every completion payload: `session_id`, `agent`, `variant`, `reused_session`, and `native_tool_calls` (an array on the OpenAI surfaces, a count on the Anthropic surface) plus `reasoning: {enabled, note}` on `/v1/chat/completions`. |
+| `x-conversation-id` | request header | Explicit sticky-session key. Requests carrying the same value reuse the same upstream OpenCode session while their message prefix still matches. |
+| `x-opencode-agent` | request header | Run this request with a specific OpenCode agent instead of `OPENCODE_AGENT`. |
+| `reasoning_effort` | request field | Non-standard on `/v1/messages`: an OpenAI-style alias for `thinking`. Ignored when `thinking` is present. |
+| `opencode.tool_call` | SSE event name | Native OpenCode tool activity (OpenAI chat surface only), emitted when `OPENCODE_EXPOSE_NATIVE_TOOLS=true`. Note that a request which declares `tools` runs with OpenCode's built-in actions denied (`OPENCODE_TOOL_BRIDGE_DENY_NATIVE_TOOLS=true`, the default), so native activity is normally empty for bridged turns. |
+
+Authentication is required on every endpoint in the table above. Send one of
+`Authorization: Bearer <key>`, `x-api-key: <key>`,
+`Authorization: Basic <base64(key:)>`. The default key is **`sk-dummy-123`** when
+`OPENCODE_API_KEYS` is not configured; set your own before exposing the gateway.
+Query-string keys (`?api_key=`) are deliberately **not** supported because request
+URLs are logged. `/`, `/health`, `/ready` and `/healthz` are exempt (and `/metrics`
+when `OPENCODE_METRICS_PUBLIC=true`).
+
+> **Reading this reference.** Request fields are validated with `zod`; unknown
+> JSON fields are ignored, matching the permissive behaviour of the OpenAI and
+> Anthropic servers. Every field listed below is one the adapters actually
+> honour. A malformed body is rejected with `400 invalid_request_error` naming
+> the offending field in `param`.
+
+## 1. `POST /v1/chat/completions`
+
+### Request
+
+| Field | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `model` | string | — | Required. `provider/model`, bare model id, optional `#variant` suffix. The model is resolved **before** the response starts, so an unknown or disabled model always yields a JSON `404`/`400`, never a broken stream. |
+| `messages` | array | — | Required, at least one. Roles `system`, `developer`, `user`, `assistant`, `tool`. |
+| `messages[].content` | string \| array \| null | — | String, or parts: `text`, `image_url`, `video_url`, `input_audio`, `file`, `document`. |
+| `messages[].content[].image_url.url` | string | — | `data:` URI or `http(s)://` URL (remote URLs are fetched and inlined). A bare filesystem path is not accepted here. |
+| `messages[].content[].video_url.url` | string | — | Same two forms. |
+| `messages[].content[].input_audio` | `{data, format}` | — | `format` is `wav`, `mp3`, `m4a`, `mp4`, `webm`, `ogg`, `opus`, `flac`, `aac`, `pcm` or a full MIME type. |
+| `messages[].content[].file` | `{filename?, file_data?, url?, mime_type?}` | — | `file_data` is base64 or a `data:` URI; `file_id` is rejected with `unsupported_file_reference`. |
+| `messages[].content[].document` | object | — | Accepts `{url}`, `{data}`, `{path}` or an Anthropic-style nested `{source:{media_type,data}}`. |
+| `messages[].tool_calls` | array | — | Assistant tool calls echoed back by the client. |
+| `messages[].tool_call_id` | string | — | Required on `role: "tool"` messages. |
+| `messages[].name` | string | — | Optional tool name on `role: "tool"`. |
+| `stream` | boolean | `false` | Emit SSE frames instead of one JSON body. |
+| `stream_options.include_usage` | boolean | `false` | Append a usage-only chunk (with `choices: []`) before `[DONE]`. |
+| `tools` | array | *(none)* | OpenAI declarations `{type:"function",function:{name,description,parameters}}`. Bridged through the prompt. |
+| `tool_choice` | `auto` \| `none` \| `required` \| `{type:"function",function:{name}}` | `auto` | Rendered into the bridge instructions. |
+| `reasoning_effort` | string | *(unset)* | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` plus aliases (`off`, `min`, `maximum`, ...). |
+| `reasoning.effort` | string | *(unset)* | Used when `reasoning_effort` is absent. |
+| `max_tokens` / `max_completion_tokens` | number | *(unset)* | `max_completion_tokens` wins. Recorded, not enforced upstream: OpenCode's agent owns the generation budget. |
+| `temperature`, `top_p` | number | *(unset)* | Accepted; sent upstream only for models whose capabilities advertise temperature support. |
+| `stop` | string \| string[] | *(unset)* | Accepted. Empty strings are dropped. |
+| `n` | number | `1` | **Only `1` is supported**; anything else returns `400 invalid_request`. |
+| `user`, `metadata`, `service_tier`, `parallel_tool_calls` | — | — | Accepted; not forwarded. `metadata` is carried on the internal request for logging. |
+| `seed`, `logprobs`, `logit_bias`, `presence_penalty`, `frequency_penalty`, `response_format` | — | — | Accepted and deliberately ignored. |
+
+### Response (`stream: false`)
+
+```json
+{
+  "id": "chatcmpl-3f1c9d2a4b5e4c0f8a7d6e5b4a3c2d1e",
+  "object": "chat.completion",
+  "created": 1764662000,
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Hello! How can I help?",
+        "refusal": null,
+        "reasoning_content": "The user greeted me, so a short greeting is enough."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 12,
+    "completion_tokens": 9,
+    "total_tokens": 21,
+    "completion_tokens_details": { "reasoning_tokens": 6 },
+    "prompt_tokens_details": { "cached_tokens": 0 }
+  },
+  "x_opencode": {
+    "session_id": "ses_01J...",
+    "agent": "build",
+    "variant": "high",
+    "reused_session": false,
+    "reasoning": { "enabled": true, "note": null },
+    "native_tool_calls": []
+  }
+}
+```
+
+* `content` is `null` when the model produced only tool calls, matching OpenAI
+  semantics; `tool_calls` is then present.
+* `reasoning_content` is present only when reasoning was requested and surfaced.
+  With `OPENCODE_REASONING_FIELD=both` an identical `reasoning` field is emitted
+  alongside it (the chat adapter reads that variable directly).
+* `finish_reason` is `stop`, `length`, `tool_calls` or `content_filter`; the
+  internal `error`/`cancelled` reasons are reported as `stop`.
+* `x_opencode.native_tool_calls` lists native OpenCode tool activity as
+  `{id, name, status, input?, error?}` with `status` in `started`, `called`,
+  `succeeded`, `failed`.
+
+### Streaming (`stream: true`)
+
+Headers: `content-type: text/event-stream; charset=utf-8`,
+`cache-control: no-cache, no-transform`, `x-accel-buffering: no`. A
+`: keep-alive` comment is written every 15 s. Frames carry the SSE `data:` field
+only — the discriminator is inside the JSON, exactly like OpenAI.
+
+```
+data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":1764662000,"model":"opencode/deepseek-v4.1-flash-free","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":1764662000,"model":"opencode/deepseek-v4.1-flash-free","choices":[{"index":0,"delta":{"reasoning_content":"The user greeted me, "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":1764662000,"model":"opencode/deepseek-v4.1-flash-free","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":1764662000,"model":"opencode/deepseek-v4.1-flash-free","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+```
+
+With `stream_options.include_usage: true` the usage chunk precedes `[DONE]`:
+
+```
+data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":1764662000,"model":"opencode/deepseek-v4.1-flash-free","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":9,"total_tokens":21,"completion_tokens_details":{"reasoning_tokens":6},"prompt_tokens_details":{"cached_tokens":0}}}
+
+data: [DONE]
+```
+
+A bridged tool call is withheld from the text stream and appears as a
+tool-call chunk with a monotonically increasing `index`:
+
+```
+data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":1764662000,"model":"opencode/deepseek-v4.1-flash-free","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_9a1b...","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Hanoi\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":1764662000,"model":"opencode/deepseek-v4.1-flash-free","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+```
+
+Native tool activity, when `OPENCODE_EXPOSE_NATIVE_TOOLS=true`, uses the named
+event from `OPENCODE_NATIVE_TOOL_EVENT`:
+
+```
+event: opencode.tool_call
+data: {"type":"opencode.tool_call","activity":{"id":"toolu_01J...","name":"read","status":"called","input":{"filePath":"/workspace/notes.md"}}}
+```
+
+The stream head is written lazily. A failure raised before the first frame is
+reported with a real HTTP status; after that the status is already `200`, so
+errors must be read from the final frame:
+
+```
+data: {"error":{"message":"OpenCode did not finish the request in time.","type":"api_error","code":"timeout_error","param":null}}
+```
+
+### Errors
+
+```json
+{
+  "error": {
+    "message": "Model 'gpt-9' was not found. Call GET /v1/models for the list of available models.",
+    "type": "invalid_request_error",
+    "code": "model_not_found",
+    "param": "model"
+  }
+}
+```
+
+| Status | `type` | Typical `code` |
+| --- | --- | --- |
+| `400` | `invalid_request_error` | `invalid_request`, `model_disabled`, `unsupported_modality`, `unsupported_file_reference`, `invalid_attachment`, `attachment_too_large`, `attachment_download_failed`, `local_files_disabled`, `attachment_not_found`, `attachment_path_forbidden`, `remote_media_disabled`, `private_media_blocked` |
+| `401` | `invalid_request_error` | `authentication_error` |
+| `403` | `invalid_request_error` | `permission_error` |
+| `404` | `invalid_request_error` | `model_not_found` |
+| `429` | `rate_limit_error` | `provider.free-limit`, `rate_limit_error` (with `retry-after` header, in seconds) |
+| `499` | — | client disconnected before the response started |
+| `501` | `invalid_request_error` | `not_implemented_error` |
+| `502` | `api_error` | `upstream_error` |
+| `503` | `api_error` | `overloaded_error`, `upstream_unavailable`, `upstream_unreachable` |
+| `504` | `api_error` | `timeout_error` |
+
+### curl
+
+```bash
+curl http://127.0.0.1:20123/v1/chat/completions \
+  -H "Authorization: Bearer $OPENCODE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "opencode/deepseek-v4.1-flash-free",
+    "messages": [{"role": "user", "content": "Say hello in one short sentence."}]
+  }'
+```
+
+```bash
+curl -N http://127.0.0.1:20123/v1/chat/completions \
+  -H "Authorization: Bearer $OPENCODE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"opencode/deepseek-v4.1-flash-free","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"Count to five."}]}'
+```
+
+## 2. `POST /v1/responses`
+
+OpenAI Responses-style surface. It shares model resolution, media handling,
+reasoning mapping and tool bridging with the chat endpoint.
+
+### Request
+
+| Field | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `model` | string | — | Required. Same naming rules as chat. |
+| `input` | string \| array | — | Required. A plain string, or items: `message` (`{role, content}`, `type` optional), `function_call`, `function_call_output`, `item_reference`. Roles: `user`, `assistant`, `system`, `developer`. |
+| `input[].content` parts | — | — | `input_text`, `output_text`, `summary_text` (text is used), `refusal` (the refusal text is used), `input_image`, `input_file`, `input_audio`, `video_url`. |
+| `instructions` | string | *(unset)* | Prepended as a `system` turn. |
+| `stream` | boolean | `false` | Emit the typed SSE sequence. |
+| `tools` | array | *(none)* | Flat function tools `{type:"function",name,description,parameters}`. |
+| `tool_choice` | `auto` \| `none` \| `required` \| `{type:"function",name}` | `auto` | Bridged into the prompt; echoed back as `auto`, `none`, `required` or `function:<name>`. |
+| `reasoning.effort` | string | *(unset)* | Same ladder as `reasoning_effort`. `reasoning.summary` is echoed only. |
+| `max_output_tokens`, `temperature`, `top_p`, `metadata`, `parallel_tool_calls`, `truncation` | — | — | Accepted and echoed back. `parallel_tool_calls` defaults to `true`; `truncation` defaults to `"disabled"`. |
+| `previous_response_id` | string | *(unset)* | Accepted and ignored — the gateway keeps no response store, so callers must resend the full `input`. Echoed as `null`. |
+| `store` | boolean | `false` | Accepted and ignored; nothing is persisted. Echoed as given. |
+| `text.format`, `include`, `service_tier`, `top_logprobs`, `user` | — | — | Accepted for compatibility; no effect. |
+
+`item_reference` items are skipped (they point at stored responses the gateway
+does not keep). `function_call` items become assistant tool calls;
+`function_call_output` items become `role: "tool"` turns.
+
+### Response (`stream: false`)
+
+```json
+{
+  "id": "resp_9f2c1d4b8a7e6f5c4d3b2a1908f7e6d5",
+  "object": "response",
+  "created_at": 1764662000,
+  "status": "completed",
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "output": [
+    {
+      "id": "rs_...",
+      "type": "reasoning",
+      "summary": [{ "type": "summary_text", "text": "The user greeted me." }],
+      "content": [{ "type": "reasoning_text", "text": "The user greeted me." }]
+    },
+    {
+      "id": "msg_...",
+      "type": "message",
+      "status": "completed",
+      "role": "assistant",
+      "content": [{ "type": "output_text", "text": "Hello! How can I help?", "annotations": [] }]
+    }
+  ],
+  "output_text": "Hello! How can I help?",
+  "usage": {
+    "input_tokens": 12,
+    "output_tokens": 9,
+    "total_tokens": 21,
+    "input_tokens_details": { "cached_tokens": 0 },
+    "output_tokens_details": { "reasoning_tokens": 6 }
+  },
+  "parallel_tool_calls": true,
+  "tool_choice": "auto",
+  "tools": [],
+  "temperature": null,
+  "top_p": null,
+  "reasoning": { "effort": null, "summary": null },
+  "metadata": {},
+  "incomplete_details": null,
+  "error": null,
+  "instructions": null,
+  "max_output_tokens": null,
+  "previous_response_id": null,
+  "store": false,
+  "truncation": "disabled",
+  "x_opencode": {
+    "session_id": "ses_01J...",
+    "agent": "build",
+    "variant": null,
+    "reused_session": false,
+    "native_tool_calls": []
+  }
+}
+```
+
+* `status` is `in_progress`, `completed`, or `incomplete` when the upstream
+  stopped because of the output-length limit. `incomplete_details` is then
+  `{"reason":"max_output_tokens"}`.
+* The `reasoning` output item is emitted only when reasoning was surfaced; both
+  `summary` and `content` carry the same text.
+* Bridged tool calls are appended as output items in order:
+
+  ```json
+  {
+    "id": "fc_...",
+    "type": "function_call",
+    "status": "completed",
+    "call_id": "call_9a1b...",
+    "name": "get_weather",
+    "arguments": "{\"city\":\"Hanoi\"}"
+  }
+  ```
+
+### Streaming (`stream: true`)
+
+The Responses surface sets the SSE `event:` field and repeats the type inside
+the JSON. `sequence_number` is a monotonically increasing counter.
+
+```
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_...","object":"response","status":"in_progress","model":"opencode/deepseek-v4.1-flash-free","output":[],"x_opencode":{"session_id":"","agent":"build","variant":null,"reused_session":false,"native_tool_calls":[]}}}
+
+event: response.in_progress
+data: {"type":"response.in_progress","sequence_number":1,"response":{...}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"msg_...","type":"message","status":"in_progress","role":"assistant","content":[]}}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","sequence_number":3,"item_id":"msg_...","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":4,"item_id":"msg_...","output_index":0,"content_index":0,"delta":"Hello"}
+
+event: response.output_text.done
+data: {"type":"response.output_text.done","sequence_number":5,"item_id":"msg_...","output_index":0,"content_index":0,"text":"Hello! How can I help?"}
+
+event: response.content_part.done
+data: {"type":"response.content_part.done","sequence_number":6,"item_id":"msg_...","output_index":0,"content_index":0,"part":{"type":"output_text","text":"Hello! How can I help?","annotations":[]}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":7,"output_index":0,"item":{"id":"msg_...","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Hello! How can I help?","annotations":[]}]}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":8,"response":{"id":"resp_...","object":"response","status":"completed","model":"opencode/deepseek-v4.1-flash-free","output":[...],"output_text":"Hello! How can I help?","usage":{"input_tokens":12,"output_tokens":9,"total_tokens":21,"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":6}},"x_opencode":{...}}}
+```
+
+* `response.created` and `response.in_progress` are always the first two frames,
+  even before the upstream turn has been assigned a session.
+* Reasoning deltas use `response.reasoning_summary_part.added`,
+  `response.reasoning_summary_text.delta` and `response.reasoning_summary_text.done`;
+  the closing item appears as `response.output_item.done` with
+  `output_index: 0`.
+* The message item occupies `output_index: 1` when a reasoning item precedes it.
+* Tool calls are emitted at the end of the stream as
+  `response.output_item.added` (status `in_progress`), one
+  `response.function_call_arguments.delta` carrying the whole argument string,
+  `response.function_call_arguments.done`, then `response.output_item.done` with
+  status `completed`.
+* A length-limited turn ends with `event: response.incomplete` instead of
+  `response.completed`.
+* Failures end with `event: error` and a flat error object:
+
+  ```
+  event: error
+  data: {"type":"error","code":"upstream_error","message":"OpenCode reported a failure.","param":null,"sequence_number":9}
+  ```
+
+### Errors
+
+The OpenAI error shape (same table as `/v1/chat/completions`). Because `/v1/responses`
+maps to the OpenAI shape, unlike `/v1/messages`, a bad body is
+`400 {"error":{"type":"invalid_request_error", ...}}`.
+
+### curl
+
+```bash
+curl http://127.0.0.1:20123/v1/responses \
+  -H "Authorization: Bearer $OPENCODE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"opencode/deepseek-v4.1-flash-free","instructions":"Be concise.","input":"Say hello."}'
+```
+
+## 3. `POST /v1/messages`
+
+Anthropic Messages API.
+
+### Request
+
+| Field | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `model` | string | — | Required. Resolved before the response starts (unknown models → `404 not_found_error`). |
+| `messages` | array | — | Required, at least one. Roles `user` and `assistant` only. |
+| `messages[].content` | string \| array | — | Blocks: `text`, `image`, `document`, `audio`, `video`, `tool_use`, `tool_result`, `thinking`, `redacted_thinking`. |
+| `image` block | `{source}` | — | `{type:"base64",media_type,data}` or `{type:"url",url}`. |
+| `document` block | `{source, title?, context?}` | — | base64, url, or `{type:"text",data}` for inline plain text (which is folded into the prompt text instead of being fetched). |
+| `audio` block (extension) | `{source:{type:"base64",media_type,data}}` | — | Non-standard; base64 sources only. |
+| `video` block (extension) | `{source}` | — | Non-standard; base64 or url sources. |
+| `tool_use` block | `{id,name,input}` | — | Assistant messages only; `input` is serialised to the argument string. |
+| `tool_result` block | `{tool_use_id, content?, is_error?}` | — | User messages only. `content` is a string or `text`/`image`/`document` blocks (non-text blocks are noted as omitted). |
+| `thinking` / `redacted_thinking` blocks | — | — | Accepted for multi-turn replay compatibility and ignored: the gateway cannot store provider-side thinking state. |
+| `max_tokens` | number | — | Required (the Anthropic schema requires it). |
+| `system` | string \| array | *(unset)* | Array form accepts `{type:"text",text}` blocks. Joined with blank lines. |
+| `stream` | boolean | `false` | Emit the Anthropic SSE sequence. |
+| `thinking` | object | *(unset)* | `{type:"enabled",budget_tokens}` or `{type:"disabled"}`. (The adapter validates `budget_tokens`; use the top-level `reasoning_effort` for a named effort.) |
+| `reasoning_effort` | string | *(unset)* | Extension: OpenAI-style alias for `thinking`. Ignored when `thinking` is present. |
+| `tools` | array | *(none)* | `{name,description,input_schema}`. Bridged through the prompt. |
+| `tool_choice` | `{type:"auto"}` \| `{type:"any"}` \| `{type:"none"}` \| `{type:"tool",name}` | auto | `any` maps to a required call, `tool` to a named call. |
+| `temperature`, `top_p`, `stop_sequences`, `metadata.user_id` | — | *(unset)* | Accepted; `metadata` is carried for logging. |
+| `top_k`, `service_tier`, `container`, `mcp_servers` | — | — | Accepted and ignored. |
+| `cache_control` | object | — | Accepted on text/image/document/tool blocks and ignored. |
+
+### Response (`stream: false`)
+
+```json
+{
+  "id": "msg_3f1c9d2a4b5e4c0f8a7d6e5b",
+  "type": "message",
+  "role": "assistant",
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "content": [
+    { "type": "thinking", "thinking": "The user greeted me.", "signature": "b3BlbmNvZGUtYXBpOm1zZ18zZjFjOWQyYTRiNWU0YzBmOGE3ZDZlNWI=" },
+    { "type": "text", "text": "Hello! How can I help?" }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 12,
+    "output_tokens": 9,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0
+  },
+  "x_opencode": {
+    "session_id": "ses_01J...",
+    "agent": "build",
+    "variant": "high",
+    "reused_session": false,
+    "native_tool_calls": 0
+  }
+}
+```
+
+* `stop_reason` is `end_turn`, `max_tokens` (length limit), `tool_use` (tool
+  calls were offered and produced), `refusal` (content filter) or `null`.
+  `stop_sequence` is always `null`.
+* A `thinking` block is emitted only when reasoning was requested and surfaced.
+  Its `signature` is `base64("opencode-api:<message id>")` — a deterministic
+  placeholder, not a cryptographic attestation.
+* `x_opencode.native_tool_calls` is a **count** on this surface.
+* Bridged tool calls become `tool_use` blocks `{type:"tool_use",id,name,input}`
+  where `input` is the parsed arguments object (an empty object when the
+  arguments are not a JSON object).
+* An empty `content` array is possible if the model produced nothing.
+
+### Streaming (`stream: true`)
+
+```
+event: message_start
+data: {"type":"message_start","message":{"id":"msg_...","type":"message","role":"assistant","model":"opencode/deepseek-v4.1-flash-free","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"The user greeted me."}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hello"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":9,"input_tokens":12,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}
+
+event: message_stop
+data: {"type":"message_stop"}
+```
+
+Tool calls are emitted after the text blocks, each as its own block:
+
+```
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"call_9a1b...","name":"get_weather","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"city\":\"Hanoi\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+```
+
+Anthropic always carries a text block, so a tool-only turn streams an empty text
+block (`content_block_start` + `content_block_stop`) before the tool block.
+Errors after the stream starts are delivered as an `error` event, and a failure
+raised before the first frame is reported with a real HTTP status:
+
+```
+event: error
+data: {"type":"error","error":{"type":"overloaded_error","message":"Model is unavailable"}}
+```
+
+### Errors
+
+Anthropic shape, selected by the request path (`/v1/messages*`):
+
+```json
+{
+  "type": "error",
+  "error": {
+    "type": "invalid_request_error",
+    "message": "Model 'gpt-9' was not found. Call GET /v1/models for the list of available models."
+  }
+}
+```
+
+| Status | `error.type` |
+| --- | --- |
+| `400` | `invalid_request_error` |
+| `401` | `authentication_error` |
+| `403` | `permission_error` |
+| `404` | `not_found_error` |
+| `429` | `rate_limit_error` (with `retry-after` header) |
+| `502` | `api_error` |
+| `503` | `overloaded_error` |
+| `504` | `timeout_error` |
+
+### curl
+
+```bash
+curl http://127.0.0.1:20123/v1/messages \
+  -H "x-api-key: $OPENCODE_API_KEY" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "opencode/deepseek-v4.1-flash-free",
+    "max_tokens": 256,
+    "messages": [{"role": "user", "content": "Say hello."}]
+  }'
+```
+
+## 4. `POST /v1/messages/count_tokens`
+
+Estimates the prompt size of a Messages request without running it. The body is
+the same as `POST /v1/messages` except that `max_tokens` is optional. The model
+is still resolved, so an unknown model returns `404`.
+
+### Response
+
+```json
+{
+  "input_tokens": 42,
+  "x_opencode": { "estimated": true, "method": "chars/4" }
+}
+```
+
+The number is an **approximation**: OpenCode exposes no tokenizer endpoint, so
+the gateway estimates `characters / 4` over every message, the system prompt and
+the tool JSON schemas, plus a small per-message overhead, and never reports less
+than `1`. Media blocks are not downloaded for this endpoint; they contribute a
+short placeholder instead. The `x_opencode` object marks the value as an
+estimate so callers can decide whether it is accurate enough.
+
+### Errors
+
+Anthropic shape, same status table as `/v1/messages`.
+
+### curl
+
+```bash
+curl http://127.0.0.1:20123/v1/messages/count_tokens \
+  -H "x-api-key: $OPENCODE_API_KEY" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"opencode/deepseek-v4.1-flash-free","messages":[{"role":"user","content":"Count these tokens."}]}'
+```
+
+## 5. `POST /v1/embeddings`
+
+Always answers `501`, with no model resolution and no upstream call:
+
+```json
+{
+  "error": {
+    "message": "Embeddings are not supported: the OpenCode runtime does not expose an embedding model.",
+    "type": "invalid_request_error",
+    "code": "not_implemented_error",
+    "param": null
+  }
+}
+```
+
+OpenCode's catalog contains chat/completion models only — there is no embedding
+model to route to, and OpenCode offers no embeddings API. Answering `501`
+explicitly (rather than a confusing `404`) tells clients to stop retrying and
+keeps them from storing meaningless vectors. Point embedding workloads at a
+dedicated provider.
+
+```bash
+curl -i http://127.0.0.1:20123/v1/embeddings \
+  -H "Authorization: Bearer $OPENCODE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"text-embedding-3-small","input":"hello"}'
+```
+
+## 6. `GET /v1/models`
+
+Returns every model the OpenCode server exposes, sorted by canonical id. The
+non-OpenAI fields are gateway extensions placed next to the standard keys.
+
+```json
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "opencode/deepseek-v4.1-flash-free",
+      "object": "model",
+      "created": 1792195200000,
+      "owned_by": "opencode",
+      "name": "DeepSeek V4.1 Flash Free",
+      "context_length": 200000,
+      "max_output_tokens": 8192,
+      "capabilities": {
+        "tools": true,
+        "input": ["text", "image"],
+        "output": ["text"],
+        "temperature": true
+      },
+      "reasoning": {
+        "supported": true,
+        "efforts": ["low", "high", "max"],
+        "default_effort": "high"
+      },
+      "status": "active",
+      "enabled": true
+    }
+  ]
+}
+```
+
+* `reasoning.efforts` lists only the variants that parse as a known thinking
+  effort, in ladder order (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
+  `max`). A model with no ladder reports `supported: false`, `efforts: []`,
+  `default_effort: null`. The implicit `default` variant is not listed.
+* `reasoning.default_effort` is the effort the gateway selects when a caller asks
+  for reasoning without naming one (the nearest effort to `medium`, preferring
+  the higher of two equidistant options).
+* `created` is copied from the upstream `time.released` field — which OpenCode
+  2.3.2 reports in **milliseconds**, not the seconds OpenAI specifies — falling
+  back to the current Unix time in seconds when the field is missing or zero.
+* The list is cached for `OPENCODE_MODEL_CACHE_TTL_MS` (default 5 min). Add
+  `?refresh=true` to force a catalog reload (`GET /v1/models?refresh=true`).
+
+### curl
+
+```bash
+curl "http://127.0.0.1:20123/v1/models" -H "Authorization: Bearer $OPENCODE_API_KEY"
+curl "http://127.0.0.1:20123/v1/models?refresh=true" -H "Authorization: Bearer $OPENCODE_API_KEY"
+```
+
+## 7. `GET /v1/models/{id}`
+
+Returns one entry in exactly the same shape as a member of the list.
+
+The id may be `provider/model`, a bare model id, an alias, or a `model#variant`
+reference. Because model ids contain `/`, both forms work without escaping:
+
+```bash
+curl http://127.0.0.1:20123/v1/models/opencode/deepseek-v4.1-flash-free \
+  -H "Authorization: Bearer $OPENCODE_API_KEY"
+
+curl http://127.0.0.1:20123/v1/models/deepseek-v4.1-flash-free \
+  -H "Authorization: Bearer $OPENCODE_API_KEY"
+```
+
+Unknown ids return `404`:
+
+```json
+{
+  "error": {
+    "message": "Model 'nope' was not found. Call GET /v1/models for the list of available models.",
+    "type": "invalid_request_error",
+    "code": "model_not_found",
+    "param": "model"
+  }
+}
+```
+
+## Gateway root
+
+`GET /` is unauthenticated and returns the endpoint index:
+
+```json
+{
+  "service": "opencode-api",
+  "version": "0.1.0",
+  "endpoints": [
+    "POST /v1/chat/completions",
+    "POST /v1/responses",
+    "POST /v1/messages",
+    "POST /v1/messages/count_tokens",
+    "GET  /v1/models",
+    "GET  /v1/models/{id}",
+    "POST /v1/embeddings",
+    "GET  /health",
+    "GET  /ready",
+    "GET  /metrics",
+    "GET  /admin/status"
+  ]
+}
+```
+
+## Streaming mechanics
+
+* SSE payloads are UTF-8 JSON; a payload containing newlines is split across
+  repeated `data:` lines, exactly as the OpenAI and Anthropic clients expect.
+* A comment frame `: keep-alive` is sent every 15 s on every stream.
+* The chat and Anthropic surfaces defer writing the response head until the first
+  frame, so pre-flight failures (unknown model, bad body, disabled media) still
+  return a proper JSON error with an HTTP status. `/v1/responses` opens the
+  stream immediately and therefore reports pre-flight failures as an `error`
+  frame.
+* The gateway already sends `x-accel-buffering: no`; use `curl -N` and disable
+  any proxy buffering when testing.
+* A client disconnect aborts the upstream turn: the gateway interrupts the
+  OpenCode session and releases the sticky session slot. In non-streaming mode a
+  cancelled request surfaces as `499`.
+* Sessions are reused only when the client resends a conversation whose prefix
+  matches what the upstream session already holds. Pass `x-conversation-id` to
+  make the key explicit, or set `OPENCODE_SESSION_CACHE=false` to disable reuse.

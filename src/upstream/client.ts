@@ -1,0 +1,288 @@
+/**
+ * Thin, typed HTTP client for the OpenCode server API.
+ */
+import type { Config } from "../config.js";
+import { ApiError, fromUpstreamError } from "../errors.js";
+import type { Logger } from "../logger.js";
+import type { Metrics } from "../metrics/registry.js";
+import type {
+  OpencodeAgentInfo,
+  OpencodeEnvelope,
+  OpencodeListEnvelope,
+  OpencodeMessage,
+  OpencodeModelInfo,
+  OpencodePromptFileAttachment,
+  OpencodePromptRequest,
+  OpencodeProviderInfo,
+  OpencodeSessionCreateRequest,
+  OpencodeSessionInfo,
+  OpencodeStructuredError,
+  OpencodeTokenUsage,
+} from "../types/opencode.js";
+import { authHeaders, type UpstreamEndpoint, type UpstreamProcess } from "./process.js";
+
+export interface RequestOptions {
+  method?: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
+  body?: unknown;
+  query?: Record<string, string | number | undefined | null>;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  /** Metric label describing the logical operation. */
+  operation: string;
+}
+
+interface UpstreamErrorEnvelope {
+  _tag?: string;
+  message?: string;
+  field?: string;
+  status?: number;
+  retryAfterMs?: number;
+}
+
+function buildUrl(base: string, path: string, query: RequestOptions["query"]): string {
+  const url = new URL(base + path);
+  if (query) {
+    for (const [key, value] of Object.entries(query)) {
+      if (value === undefined || value === null) continue;
+      url.searchParams.set(key, String(value));
+    }
+  }
+  return url.toString();
+}
+
+export class OpencodeClient {
+  readonly #process: UpstreamProcess;
+  readonly #log: Logger;
+  readonly #metrics: Metrics;
+  readonly #config: Config;
+
+  constructor(upstream: UpstreamProcess, config: Config, log: Logger, metrics: Metrics) {
+    this.#process = upstream;
+    this.#config = config;
+    this.#log = log;
+    this.#metrics = metrics;
+  }
+
+  get config(): Config {
+    return this.#config;
+  }
+
+  async endpoint(): Promise<UpstreamEndpoint> {
+    return this.#process.resolve();
+  }
+
+  /** Perform a JSON request against the OpenCode API. */
+  async request<T>(path: string, options: RequestOptions): Promise<T> {
+    const endpoint = await this.#process.resolve();
+    const url = buildUrl(endpoint.url, path, options.query);
+    const method = options.method ?? "GET";
+    const timeoutMs = options.timeoutMs ?? this.#config.upstreamRequestTimeoutMs;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("upstream timeout")), timeoutMs);
+    const onAbort = (): void => controller.abort(options.signal?.reason);
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const startedAt = process.hrtime.bigint();
+    let outcome = "success";
+
+    try {
+      const response = await fetch(url, {
+        method,
+        headers: {
+          ...authHeaders(endpoint.password),
+          ...(options.body === undefined ? {} : { "content-type": "application/json" }),
+          accept: "application/json",
+        },
+        body: options.body === undefined ? undefined : JSON.stringify(options.body),
+        signal: controller.signal,
+      });
+
+      duration(this.#metrics, options.operation, startedAt);
+
+      if (response.status === 401) {
+        outcome = "unauthorized";
+        this.#process.markStale("OpenCode rejected the gateway credentials.");
+        throw ApiError.unavailable(
+          "OpenCode rejected the gateway credentials. Restart the gateway or re-run `opencode serve`.",
+          { code: "upstream_unauthorized" },
+        );
+      }
+
+      const text = await response.text();
+
+      if (!response.ok) {
+        outcome = `http_${response.status}`;
+        const parsed = safeParse<UpstreamErrorEnvelope>(text);
+        throw fromUpstreamError({
+          type: parsed?._tag ?? `http_${response.status}`,
+          message: parsed?.message ?? text.slice(0, 500) ?? response.statusText,
+          status: response.status,
+          response: { body: text },
+          retryAfterMs: parsed?.retryAfterMs,
+        });
+      }
+
+      if (text.length === 0) return undefined as T;
+      const parsed = safeParse<T>(text);
+      if (parsed === undefined) {
+        outcome = "invalid_json";
+        throw ApiError.unavailable("OpenCode returned a malformed JSON response.", {
+          code: "upstream_invalid_json",
+          upstreamStatus: response.status,
+          upstreamBody: text.slice(0, 500),
+        });
+      }
+      return parsed;
+    } catch (error) {
+      if (error instanceof ApiError) {
+        this.#metrics.upstreamRequests.inc({ operation: options.operation, outcome });
+        throw error;
+      }
+      const reason = error instanceof Error ? error.message : String(error);
+      const aborted = options.signal?.aborted === true;
+      outcome = aborted ? "aborted" : "network_error";
+      this.#metrics.upstreamRequests.inc({ operation: options.operation, outcome });
+      if (aborted) {
+        throw new ApiError(499, "timeout_error", "Client closed the request.", { cause: error });
+      }
+      this.#process.markStale(`Upstream request failed: ${reason}`);
+      throw ApiError.unavailable(`Could not reach the OpenCode server: ${reason}`, {
+        code: "upstream_unreachable",
+        cause: error,
+      });
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+      if (outcome === "success") {
+        this.#metrics.upstreamRequests.inc({ operation: options.operation, outcome });
+      }
+    }
+  }
+
+  async listModels(): Promise<OpencodeModelInfo[]> {
+    const response = await this.request<OpencodeListEnvelope<OpencodeModelInfo> & { location?: unknown }>(
+      "/api/model",
+      { operation: "model.list" },
+    );
+    return response.data ?? [];
+  }
+
+  async listProviders(): Promise<OpencodeProviderInfo[]> {
+    const response = await this.request<OpencodeListEnvelope<OpencodeProviderInfo>>("/api/provider", {
+      operation: "provider.list",
+    });
+    return response.data ?? [];
+  }
+
+  async listAgents(): Promise<OpencodeAgentInfo[]> {
+    const response = await this.request<OpencodeListEnvelope<OpencodeAgentInfo>>("/api/agent", {
+      operation: "agent.list",
+    });
+    return response.data ?? [];
+  }
+
+  async createSession(payload: OpencodeSessionCreateRequest): Promise<OpencodeSessionInfo> {
+    const response = await this.request<OpencodeEnvelope<OpencodeSessionInfo>>("/api/session", {
+      method: "POST",
+      body: payload,
+      operation: "session.create",
+    });
+    return response.data;
+  }
+
+  async getSession(sessionId: string): Promise<OpencodeSessionInfo> {
+    const response = await this.request<OpencodeEnvelope<OpencodeSessionInfo>>(
+      `/api/session/${encodeURIComponent(sessionId)}`,
+      { operation: "session.get" },
+    );
+    return response.data;
+  }
+
+  async getMessages(sessionId: string): Promise<OpencodeMessage[]> {
+    const response = await this.request<OpencodeListEnvelope<OpencodeMessage>>(
+      `/api/session/${encodeURIComponent(sessionId)}/message`,
+      { operation: "session.messages" },
+    );
+    return response.data ?? [];
+  }
+
+  async prompt(
+    sessionId: string,
+    text: string,
+    files: OpencodePromptFileAttachment[] = [],
+  ): Promise<{ id: string }> {
+    const payload: OpencodePromptRequest = { text };
+    if (files.length > 0) payload.files = files;
+    const response = await this.request<OpencodeEnvelope<{ id: string }>>(
+      `/api/session/${encodeURIComponent(sessionId)}/prompt`,
+      { method: "POST", body: payload, operation: "session.prompt" },
+    );
+    return response.data;
+  }
+
+  async interrupt(sessionId: string): Promise<void> {
+    await this.request<unknown>(`/api/session/${encodeURIComponent(sessionId)}/interrupt`, {
+      method: "POST",
+      body: {},
+      operation: "session.interrupt",
+      timeoutMs: 15_000,
+    });
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    await this.request<unknown>(`/api/session/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+      operation: "session.delete",
+      timeoutMs: 15_000,
+    });
+  }
+
+  /**
+   * Single-shot generation that bypasses the agent loop. Used by
+   * `count_tokens` estimates and by callers that explicitly request
+   * `x-opencode-raw-generation`.
+   */
+  async generate(
+    sessionId: string,
+    prompt: string,
+    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<{ text: string; tokens?: OpencodeTokenUsage; cost?: number }> {
+    const response = await this.request<
+      OpencodeEnvelope<{ text: string; tokens?: OpencodeTokenUsage; cost?: number }>
+    >(`/api/session/${encodeURIComponent(sessionId)}/generate`, {
+      method: "POST",
+      body: { prompt },
+      operation: "session.generate",
+      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
+    return response.data;
+  }
+
+  /** Cheap reachability probe used by `/ready`. */
+  async ping(): Promise<boolean> {
+    try {
+      await this.request<unknown>("/api/model", { operation: "ping", timeoutMs: 5_000 });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function safeParse<T>(text: string): T | undefined {
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return undefined;
+  }
+}
+
+function duration(metrics: Metrics, operation: string, startedAt: bigint): void {
+  const seconds = Number(process.hrtime.bigint() - startedAt) / 1e9;
+  metrics.upstreamDuration.observe({ operation }, seconds);
+}
+
+/** Re-exported so callers can build errors from upstream payloads. */
+export type { OpencodeStructuredError };

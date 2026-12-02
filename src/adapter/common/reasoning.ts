@@ -1,0 +1,225 @@
+/**
+ * Mapping between OpenAI `reasoning_effort` / Anthropic `thinking.budget_tokens`
+ * and the thinking-effort variants OpenCode exposes per model.
+ */
+import type { ReasoningRequest } from "../../types/internal.js";
+
+/** Ordered thinking-effort ladder, weakest first. */
+export const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type Effort = (typeof EFFORT_ORDER)[number];
+
+/** Upstream variant id that means "no explicit thinking effort". */
+export const DEFAULT_VARIANT = "default";
+
+export interface VariantDecision {
+  /** Variant to send upstream, if any. */
+  variant?: string;
+  /** True when the request asked for thinking and the model supports it. */
+  reasoningEnabled: boolean;
+  /** Effort actually selected, if any. */
+  effort?: Effort;
+  /** Variant ids the model accepts (`default` included). */
+  available: string[];
+  /** Human-readable explanation, surfaced through response metadata and logs. */
+  note?: string;
+}
+
+export interface ResolveVariantInput {
+  available: string[];
+  reasoning?: ReasoningRequest;
+  /** Variant requested explicitly through `model#variant`. */
+  explicitVariant?: string;
+  /** Server-wide policy for reasoning output. */
+  mode: "off" | "on-request" | "always";
+}
+
+/** Normalise the many spellings clients use for thinking effort. */
+export function normaliseEffort(value: string | undefined): Effort | undefined {
+  if (!value) return undefined;
+  const token = value.trim().toLowerCase().replace(/[\s_-]/g, "");
+  if (token === "") return undefined;
+  const aliases: Record<string, Effort> = {
+    none: "none",
+    off: "none",
+    disabled: "none",
+    false: "none",
+    minimal: "minimal",
+    min: "minimal",
+    lowest: "minimal",
+    low: "low",
+    medium: "medium",
+    mid: "medium",
+    default: "medium",
+    normal: "medium",
+    high: "high",
+    xhigh: "xhigh",
+    extrahigh: "xhigh",
+    veryhigh: "xhigh",
+    max: "max",
+    maximum: "max",
+    highest: "max",
+  };
+  return aliases[token];
+}
+
+/** Bucket an Anthropic thinking budget into an effort label. */
+export function effortFromBudget(budgetTokens: number): Effort {
+  if (!Number.isFinite(budgetTokens) || budgetTokens <= 0) return "minimal";
+  if (budgetTokens < 2_000) return "minimal";
+  if (budgetTokens < 6_000) return "low";
+  if (budgetTokens < 16_000) return "medium";
+  if (budgetTokens < 40_000) return "high";
+  if (budgetTokens < 80_000) return "xhigh";
+  return "max";
+}
+
+/** Bucket an effort back into a representative token budget. */
+export function budgetFromEffort(effort: Effort): number {
+  switch (effort) {
+    case "none":
+      return 0;
+    case "minimal":
+      return 1_024;
+    case "low":
+      return 4_000;
+    case "medium":
+      return 12_000;
+    case "high":
+      return 32_000;
+    case "xhigh":
+      return 64_000;
+    case "max":
+      return 128_000;
+    default:
+      return 12_000;
+  }
+}
+
+/** Pick the closest variant a model actually offers. */
+function nearestVariant(available: string[], effort: Effort): string | undefined {
+  const ladder = available
+    .filter((variant) => variant !== DEFAULT_VARIANT)
+    .map((variant) => ({ variant, effort: normaliseEffort(variant) }))
+    .filter((entry): entry is { variant: string; effort: Effort } => entry.effort !== undefined);
+  if (ladder.length === 0) return undefined;
+
+  const targetIndex = EFFORT_ORDER.indexOf(effort);
+  let best = ladder[0] as { variant: string; effort: Effort };
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (const entry of ladder) {
+    const distance = Math.abs(EFFORT_ORDER.indexOf(entry.effort) - targetIndex);
+    if (distance < bestDistance) {
+      best = entry;
+      bestDistance = distance;
+    }
+  }
+  // Prefer a variant at or above the requested effort when tied.
+  const tied = ladder.filter(
+    (entry) => Math.abs(EFFORT_ORDER.indexOf(entry.effort) - targetIndex) === bestDistance,
+  );
+  const atOrAbove = tied.find((entry) => EFFORT_ORDER.indexOf(entry.effort) >= targetIndex);
+  return (atOrAbove ?? best).variant;
+}
+
+/** True when the model exposes at least one real thinking-effort variant. */
+export function supportsReasoning(available: string[]): boolean {
+  return available.some((variant) => variant !== DEFAULT_VARIANT && normaliseEffort(variant) !== undefined);
+}
+
+/**
+ * Decide which upstream variant to use and whether reasoning output should be
+ * surfaced to the caller.
+ */
+export function resolveVariant(input: ResolveVariantInput): VariantDecision {
+  const available = [...new Set([DEFAULT_VARIANT, ...input.available])];
+  const reasoning = input.reasoning;
+  const wantsReasoning = reasoning !== undefined && reasoning.enabled && reasoning.disabled !== true;
+
+  if (input.explicitVariant !== undefined && input.explicitVariant !== "") {
+    if (available.includes(input.explicitVariant)) {
+      return {
+        variant: input.explicitVariant,
+        reasoningEnabled: wantsReasoning || input.mode === "always",
+        effort: normaliseEffort(input.explicitVariant),
+        available,
+        note: `variant '${input.explicitVariant}' requested through the model name`,
+      };
+    }
+    return {
+      reasoningEnabled: wantsReasoning,
+      available,
+      note: `variant '${input.explicitVariant}' is not available for this model; using the provider default`,
+    };
+  }
+
+  if (input.mode === "off") {
+    return { reasoningEnabled: false, available, note: "reasoning is disabled by server configuration" };
+  }
+
+  if (!wantsReasoning && input.mode !== "always") {
+    return { reasoningEnabled: false, available, note: "no thinking effort requested" };
+  }
+
+  if (!supportsReasoning(available)) {
+    return {
+      reasoningEnabled: false,
+      available,
+      note: "the selected model does not expose thinking-effort variants",
+    };
+  }
+
+  let effort: Effort;
+  if (reasoning?.budgetTokens !== undefined && reasoning.effort === undefined) {
+    effort = effortFromBudget(reasoning.budgetTokens);
+  } else if (reasoning?.effort !== undefined) {
+    effort = normaliseEffort(reasoning.effort) ?? "medium";
+  } else {
+    effort = "medium";
+  }
+
+  if (effort === "none") {
+    return {
+      reasoningEnabled: false,
+      available,
+      note: "thinking effort resolved to 'none'",
+    };
+  }
+
+  const variant = nearestVariant(available, effort);
+  if (!variant) {
+    return { reasoningEnabled: false, available, note: "no matching thinking-effort variant" };
+  }
+
+  return {
+    variant,
+    reasoningEnabled: true,
+    effort,
+    available,
+    note: variant === effort ? undefined : `thinking effort '${effort}' mapped to variant '${variant}'`,
+  };
+}
+
+/** Build a normalised reasoning request from an OpenAI `reasoning_effort` value. */
+export function reasoningFromEffort(effort: string | undefined | null): ReasoningRequest | undefined {
+  if (effort === undefined || effort === null || effort === "") return undefined;
+  const normalised = normaliseEffort(effort);
+  if (normalised === "none") return { enabled: false, effort: "none", disabled: true };
+  return { enabled: true, effort: normalised ?? effort.toLowerCase() };
+}
+
+/** Build a normalised reasoning request from an Anthropic `thinking` object. */
+export function reasoningFromThinking(
+  thinking: { type?: string; budget_tokens?: number; effort?: string } | undefined | null,
+): ReasoningRequest | undefined {
+  if (!thinking) return undefined;
+  const type = thinking.type?.toLowerCase();
+  if (type === "disabled") return { enabled: false, disabled: true };
+  if (typeof thinking.budget_tokens === "number") {
+    return { enabled: true, budgetTokens: thinking.budget_tokens };
+  }
+  if (typeof thinking.effort === "string") {
+    return { enabled: true, effort: thinking.effort };
+  }
+  if (type === "enabled") return { enabled: true, effort: "medium" };
+  return undefined;
+}

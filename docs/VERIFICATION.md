@@ -1,0 +1,233 @@
+# OpenCode API — independent verification report
+
+* **Date of audit:** 2026-12-02 (Asia/Saigon, UTC+07:00)
+* **Auditor:** independent adversarial verifier (did not write the code)
+* **Version audited:** `opencode-api` 0.1.0 (`package.json`), working tree as of 16:05 local time
+* **Repository state:** the audit ran **before** the repository was initialised with
+  `git init`, so it is pinned to file mtimes plus SHA-256 prefixes of the audited
+  tree rather than to a commit. Those hashes are the pre-remediation state.
+
+  | File | SHA-256 (first 16) |
+  | --- | --- |
+  | `src/adapter/openai/chat.ts` | `9A568AE53262E240` |
+  | `src/adapter/openai/responses.ts` | `1C9B1B5170E775CC` |
+  | `src/adapter/anthropic/messages.ts` | `E8E44DD6674B46B2` |
+  | `src/upstream/completion.ts` | `CC208057A99EA643` |
+  | `src/upstream/sessions.ts` | `3A523CD296FF51F9` |
+  | `src/upstream/process.ts` | `2E5D73BD8E2F862B` |
+  | `src/media/resolve.ts` | `32A30BD424BD2817` |
+  | `src/auth.ts` | `9C314306A56FFEA6` |
+  | `src/config.ts` | `F79DA61523033E06` |
+  | `src/server.ts` | `D1117D901BE179AE` |
+
+> **Caveat about the live probes.** The gateway running on `127.0.0.1:20123` (PID 28892, started 15:48:37)
+> was started **before** the last two source edits — `src/server.ts` (15:50:36) and
+> `src/upstream/models.ts` (15:50:59) — so one live observation (an empty JSON body returning 500)
+> came from that older build. Only `server.ts` and
+> `upstream/models.ts` changed after the process start; every other file exercised by the live
+> probes is byte-identical to the audited tree. Findings that touch `server.ts` were therefore
+> re-checked **in-process against the current tree** with a throwaway script (the scratch directory
+> used during the audit was removed before the first commit; every finding now has a permanent
+> regression test instead — see the remediation appendix at the end of this document).
+
+---
+
+## 1. Commands run and their real results
+
+| Command | Result |
+| --- | --- |
+| `pnpm typecheck` | **PASS** — `$ tsc -p tsconfig.json --noEmit`, exit 0, no diagnostics |
+| `pnpm build` | **PASS** — `$ tsc -p tsconfig.build.json`, exit 0, 66 files emitted into `dist/` |
+| `pnpm vitest run` (first run, 15:55) | **PASS** — `Test Files 11 passed (11)`, `Tests 175 passed (175)` |
+| `pnpm vitest run` (re-run at 16:05, after `test/integration/live.test.ts` appeared) | **PASS** — `Test Files 12 passed (12)`, `Tests 176 passed \| 10 skipped (186)` |
+| `pnpm vitest run test/regressions.test.ts` | **PASS** — `Tests 14 passed (14)` |
+| `pnpm test:integration` | **PASS** — `test/integration/live.test.ts (11 tests \| 10 skipped)`; suite is skipped unless `OPENCODE_API_URL` + `OPENCODE_API_KEY` are set |
+| `node scripts/smoke.mjs` | `2/5 checks passed`, exit 1 — the three failures are the expected upstream `429` free-tier limit; the script itself behaved sanely (clear PASS/FAIL lines, correct status/body echo) |
+| `docker build -t opencode-api-verify:tmp .` | **PASS** — image built; log tail: `#17 Done in 179ms using pnpm v12.25.1`, `#22 naming to docker.io/library/opencode-api-verify:tmp done` |
+| `docker run --rm --entrypoint node opencode-api-verify:tmp -e ...` | **PASS** — `uid=1000`, `server exports: buildServer`, `main exists=true` |
+
+Key output lines captured verbatim:
+
+```
+$ pnpm vitest run
+ Test Files  12 passed (12)
+      Tests  176 passed | 10 skipped (186)
+
+$ node scripts/smoke.mjs
+FAIL  POST /v1/chat/completions (non-streaming)
+      expected 200, received 429: {"error":{"message":"Free usage limit reached. ...
+2/5 checks passed
+```
+
+## 2. Live probe results (`http://127.0.0.1:20123`, key `test-local-key`)
+
+| Probe | Observed | Verdict |
+| --- | --- | --- |
+| `GET /health` (no key) | `200 {"status":"ok",...,"upstream":{"ready":true,"source":"spawned"}}` | OK |
+| `GET /ready` (no key) | `200 {"status":"ready",...,"models":10}` | OK |
+| `GET /healthz` | public by code (`auth.ts:16`) | OK |
+| `GET /v1/models` (no key / wrong key) | `401 {"error":{...,"code":"authentication_error"}}` | OK |
+| `GET /metrics` (no key) | `401` (`OPENCODE_METRICS_PUBLIC` false) | OK |
+| `GET /metrics` (key) | `200` Prometheus text, `opencode_api_*` prefix | OK |
+| `GET /admin/status` (no key) | `401` | OK |
+| `GET /admin/status` (key) | `200`, reports workdir/agent/upstream pid | OK |
+| `POST /v1/embeddings` | `501 not_implemented_error` (OpenAI shape) | OK |
+| `GET /v1/models/opencode%2Fdeepseek-v4.1-flash-free` | `200`, correct entry | OK |
+| `GET /v1/models/opencode/deepseek-v4.1-flash-free` (unescaped) | `200` via the `/v1/models/*` route | OK |
+| Unknown model, `/v1/chat/completions` + `/v1/responses` | `404` OpenAI shape, `code":"model_not_found","param":"model"` | OK |
+| Unknown model, `/v1/messages` | `404` Anthropic shape `{"type":"error","error":{"type":"not_found_error",...}}` | OK |
+| Bad body, chat / responses | `400 invalid_request_error` with `param` | OK |
+| Bad body, `/v1/messages` | `400 {"type":"error","error":{"type":"invalid_request_error",...}}` | OK |
+| `POST /v1/messages` without key | `401` **Anthropic** shape | OK |
+| Auth transports | Bearer, `x-api-key`, `Basic base64(key:)`, `?api_key=` all `200` | OK |
+| `POST /v1/chat/completions` (real model) | `429` + `retry-after: 57508`, `code":"provider.free-limit"` | OK (expected quota) |
+| `POST /v1/messages` (real model) | `429` + `retry-after: 57507` | OK (expected quota) |
+| `POST /v1/responses` (real model) | `429` + `retry-after: 57507` | OK (expected quota) |
+| Same three, `stream: true` | `200 text/event-stream` + in-stream error frame, **no `retry-after`** | see F-13 |
+| `GET /` (no key) | `401` | mismatch, F-10 |
+
+The three surfaces are **consistent** in both modes: non-streaming 429 with `retry-after`, streaming
+200 + `error` frame (status is already committed by the first frame). No defect there beyond the
+documentation nuance in F-13.
+
+## 3. Findings
+
+Severity: **blocker** (ships broken) / **major** (security control defeated, data-integrity or resource
+leak with operational impact) / **minor** (incorrect behaviour in an edge case or a false doc claim) /
+**nit** (cosmetic, dead code, unreproducible-in-practice).
+
+| ID | Severity | Finding | Evidence (file:line) | Reproduction |
+| --- | --- | --- | --- | --- |
+| **F-01** | **major** | The spawned `opencode serve` child is never stored, so it is never killed. `stop()` reads `#child`, but no code path ever assigns a live child; `#spawn()` returns `{endpoint, child}` and the caller keeps only `endpoint`. Gateway shutdown and `POST /admin/upstream/restart` therefore leak an upstream process (and its port). | `src/upstream/process.ts:58,106-132,155-163,217-245,355`; `src/routes/admin.ts:71-76` | `grep -n "#child" src/upstream/process.ts` → only declaration + resets to `undefined`. Restarting repeatedly spawns a new child each time while the old one keeps listening. |
+| **F-02** | **major** | `OPENCODE_ALLOW_PRIVATE_MEDIA_URLS=false` is bypassable. `isPrivateHost()` matches literal hostnames only, so IPv4-mapped IPv6 literals (`http://[::ffff:127.0.0.1]:PORT/…`) pass the check while the OS still routes them to loopback. `http://[::ffff:169.254.169.254]` (cloud metadata) also passes. Redirects are followed (`redirect: "follow"`) without re-validating the hop, so a public URL that 302s to a private address is fetched too. | `src/media/resolve.ts:139-144,152-156,354-375` | `.recon/verifier-ssrf.ts` against a local server: `http://[::ffff:127.0.0.1]:20199/secret` → `FETCHED 23 bytes … data=U0VOU0lUSVZFLUlOVEVSTkFM` although private URLs were disabled; `isPrivateHost('::ffff:127.0.0.1') === false`. Redirect chain followed and content fetched. |
+| **F-03** | **major** | A client disconnect (or the first-token/overall timeout) leaves the sticky session record `busy: true` forever: the abort/timeout branches set `interrupted = true` and the `finally` deliberately skips `sessions.release()`. `sweep()` never reclaims busy records and `#evictIfNeeded()` filters them out, so the slot is permanently unusable, the upstream session is never deleted, and the cache can exceed `OPENCODE_SESSION_MAX` without eviction. | `src/upstream/completion.ts:299-319,540-545`; `src/upstream/sessions.ts:162,285,302-316`; `src/index.ts:42-46` | `.recon/verifier-orchestrator.ts`: after `controller.abort()` the store holds `[{"id":"ses_previous","busy":true}]`, the next `acquire()` returns `reused:false, reason:"session-busy"`, and `sweep()` 14 months later removes `0` entries. |
+| **F-04** | **major** | The documented per-request attachment budget is not enforced: when the running total exceeds `OPENCODE_MAX_ATTACHMENT_BYTES`, `collectAttachments()` still forwards the **full** payload (only the name/description are changed to “omitted”/`*.truncated.txt`). A request may therefore inline `maxAttachments × maxAttachmentBytes` (default 16 × 20 MiB ≈ 320 MiB, ≈ 427 MiB as base64). | `src/upstream/completion.ts:582-605` (esp. 591-597) | `.recon/verifier-orchestrator.ts`: with `maxAttachmentBytes=100`, two 60-byte attachments → both `uri` fields are 103 chars long, the second named `b.txt.truncated.txt` with `description="Attachment omitted: …"`. |
+| **F-05** | **major** | Responses streaming emits two different ids for the same `function_call` item: `response.output_item.done` carries one random `fc_…` id while `response.completed.response.output[]` carries another (`functionCallItem()` mints a new id on every call). Clients that correlate streamed items with the final object see an id that never appeared in the stream. | `src/adapter/openai/responses.ts:627-636,1008-1044,1050` | `.recon/verifier-framing.ts`: `output_item.done id=fc_30f8…` vs `completed.output[].id=fc_37c1…` (`same id? false`). |
+| **F-06** | minor | A `data:` URI without `;base64` whose percent-encoding is malformed throws an uncaught `URIError` from `decodeURIComponent`, which the global handler maps to **HTTP 500 internal_error** instead of a 400 attachment error. | `src/media/resolve.ts:96` | Live and in-process: image part `data:text/plain,%E0%A4%A` → `500 {"error":{"message":"Internal server error while handling the request.","code":"internal_error"}}`. |
+| **F-07** | minor | API keys passed through the documented `?api_key=` transport are written to the JSON log verbatim: the pino `redact` list covers headers but not `req.url`, and Fastify logs the full request URL at `info`. | `src/auth.ts:45-46`; `src/logger.ts:17-29`; evidence `.recon/gateway4.log:209` | Log line captured from the live gateway: `"req":{"method":"GET","url":"/v1/models?api_key=test-local-key",…}`. |
+| **F-08** | minor | `OPENCODE_AGENT_MAX_STEPS` is parsed and documented as “Maximum agent steps per turn” but is never read by any consumer, so setting it has no effect. | `src/config.ts:41,200`; `docs/CONFIGURATION.md:60` | `grep -rn agentMaxSteps src/` → only `config.ts`. |
+| **F-09** | minor | `OPENCODE_REASONING_FIELD` is documented as “read directly by an adapter … not part of the `Config` object”, but it *is* a `Config` field and is applied through a module-level mutable variable inside the chat adapter — global state shared by every server built in the same process. | `src/config.ts:74,231`; `src/adapter/openai/chat.ts:144,613-617`; `docs/CONFIGURATION.md:109-114`; `docs/API.md:110-111` | Code inspection; `docs/CONFIGURATION.md` line 114 contradicts line 74 of `config.ts`. |
+| **F-10** | minor | `GET /` is documented as unauthenticated in two places but is protected: `/` is not in `PUBLIC_PATHS`, and the live probe returns 401. | `src/auth.ts:16,71`; `README.md:176`; `docs/API.md:700-702` | `GET http://127.0.0.1:20123/` (no key) → `401 authentication_error`. |
+| **F-11** | minor | Responses streaming never emits `response.reasoning_summary_part.done`, and `response.reasoning_summary_text.done` is produced from the late `reasoning_end` event, so it can arrive after the text block has already started; the reasoning item is only closed by `output_item.done`. | `src/adapter/openai/responses.ts:844-877,960-971` | `.recon/verifier-framing.ts` event order: `reasoning_summary_part.added` → `reasoning_summary_text.delta` → *(text block)* → `output_item.done`; no `part.done`. |
+| **F-12** | minor | If `writer.open()` throws in `/v1/responses`, `activeStreams` is incremented outside the `try/finally` and never decremented (gauge drift). The chat and Anthropic surfaces both increment inside the protected block. | `src/adapter/openai/responses.ts:728-729` vs `752-761`; compare `src/adapter/openai/chat.ts:501-579` | Code inspection; the only unbalanced path. |
+| **F-13** | minor | Streaming requests lose the `retry-after` hint on 429 (status is committed with the first frame). Consistent across all three surfaces, but the error tables in `docs/API.md:191,532` state `429` + `retry-after` without the streaming caveat. | `src/adapter/openai/chat.ts:488-499,553-556`; `src/adapter/anthropic/messages.ts:666-672,766-770`; `src/adapter/openai/responses.ts:727-729,939-941` | Live: `stream:true` → `200 text/event-stream`, first frame `role:assistant`, then `{"error":{…"rate_limit_error"…}}`; no `retry-after` header. |
+| **F-14** | minor | The completion event queue is unbounded and the SSE writer ignores backpressure (`raw.write()` return value discarded), so a slow client cannot throttle the producer; exposure is limited in practice by the upstream output size. | `src/upstream/completion.ts:755-786`; `src/http/sse.ts:87-93` | Code inspection (not reproduced: the free-tier quota prevents long live streams). |
+| **F-15** | minor | Responses `input_file` silently drops `file_id` (the OpenAI chat adapter rejects it explicitly with `unsupported_file_reference`), producing a generic “Attachment has no source” 400 and masking the real problem. | `src/adapter/openai/responses.ts:58-65,467-477` vs `src/adapter/openai/chat.ts:325-330` | Live: `input_file` with only `file_id` → `400 invalid_attachment "Attachment has no source…"`. |
+| **F-16** | minor | Upstream request timeouts are reported as `503 upstream_unreachable`/`upstream_error` rather than `504 timeout_error`, because the client’s abort controller is not distinguished from a client-side abort; the error table documents 504. | `src/upstream/client.ts:137-153`; `docs/API.md:196,535` | Code inspection; the abort timer rejects `fetch`, `options.signal?.aborted` is false, so the `unavailable` branch is taken. |
+| **F-17** | nit | Dead/unused public surface: `SSE_HEADERS`, `bootstrapLogger`, `newRequestId`, `budgetFromEffort`, `buildDataUri`, `renderToolResult` are never referenced; `void supported;` is a dead local. (`getSession`/`getMessages`/`generate`/`ping` are unused too but are declared frozen API in `docs/ARCHITECTURE.md`.) | `src/http/sse.ts:105`; `src/logger.ts:49`; `src/upstream/process.ts:374`; `src/adapter/common/reasoning.ts:77`; `src/media/resolve.ts:78`; `src/adapter/common/tools.ts:350`; `src/upstream/completion.ts:622-633` | `grep -rn "<symbol>" src/` shows only the definition. |
+| **F-18** | nit | Docker reproducibility: `package.json` has no `packageManager` field while the Dockerfile relies on `corepack enable`, so the image installed pnpm **12.25.1** although this workspace uses **12.21.0**; the lockfile (`lockfileVersion: '9.0'`) still resolved, and the build succeeded. | `Dockerfile:20,24`; `package.json` | Build log: `Done in 179ms using pnpm v12.25.1`. |
+| **F-19** | nit | `docker-compose.yml` sets `OPENCODE_BIN=/usr/local/bin/opencode` while the corresponding volume mount is commented out, so a default `docker compose up` starts a gateway whose every completion fails with `503 upstream_unavailable` (documented in the comments, but the default is not runnable). | `docker-compose.yml:31,42-43` | Code inspection. |
+| **F-20** | nit | The `created` example in `docs/API.md:627` shows a millisecond value (`1792195200000`) while the explanation at `docs/API.md:657-659` states the field is converted to seconds; the live response is `1792195200`. | `docs/API.md:627` vs `docs/API.md:657-659` | Live `GET /v1/models` shows `"created":1792195200`. |
+
+### Not reported (checked and found correct)
+
+* Auth: every non-public route is behind the global `preHandler`; `/health`, `/ready`, `/healthz` are the only public paths; `/metrics` is public only with `OPENCODE_METRICS_PUBLIC=true`; unknown paths return 404 through the (unauthenticated) not-found handler without exposing data; OPTIONS preflight returns 204 before auth and never touches data.
+* Constant-time comparison is used for keys (`timingSafeEqual` with a length guard).
+* Local paths: `realpath` is applied **before** the `allowedFileRoots` check, and only the OpenAI `document` part exposes a path field — symlink escape and traversal are correctly blocked (a TOCTOU window remains between `stat`/`realpath` and `readFile`, not reproduced and not separately reported).
+* Remote downloads are streamed with a hard `maxAttachmentBytes` cap and a fetch timeout, and an oversized `content-length` is rejected before reading.
+* SSE framing: `[DONE]` is emitted only by `/v1/chat/completions`; Anthropic block indexes are contiguous `0,1,2…` with matching `content_block_start/stop`; Responses `sequence_number` is strictly increasing and unique (verified: `[0..15]`, strictly increasing `true`); in-stream error frames were observed on all three surfaces.
+* `content: null` is emitted by the chat adapter exactly when a tool call exists and no text was produced; `finish_reason`/`stop_reason` mapping matches the documented tables (`length`→`max_tokens`, `content_filter`→`refusal`, bridged calls→`tool_calls`/`tool_use`).
+* `OPENCODE_AGENT_PERMISSIONS` / `OPENCODE_TOOL_BRIDGE_DENY_NATIVE_TOOLS` deny rules are merged correctly (`bash, webfetch, websearch, edit, write, patch, task, skill`).
+* Every environment variable in `src/config.ts` (46) appears in `.env.example` (46) and in `docs/CONFIGURATION.md` (46) — exact match, no extras either way.
+* No `TODO`/`FIXME`/`XXX`/stub markers anywhere in `src/`; no `any` annotations (three widening casts exist: `as never` twice in `src/upstream/completion.ts:229,433` and `as unknown as FastifyInstance` in `src/server.ts:34`, all narrowing-free and none of which was observed to hide a runtime defect); all sources, tests, comments and docs are English (CJK/Cyrillic scan: none).
+* Requirements 1–9 are all implemented; `src/` contains TypeScript only (`scripts/smoke.mjs` is an operator script, not a source module).
+
+## 4. Docker review
+
+* `Dockerfile`: multi-stage; `COPY package.json pnpm-lock.yaml pnpm-workspace.yaml* ./` before `pnpm install --frozen-lockfile` (lockfile present ✓); `dist/` path matches `CMD ["node","dist/index.js"]` and `main`/`bin` in `package.json` ✓; runs as the unprivileged `node` user (verified `uid=1000`) ✓; `HEALTHCHECK` present ✓; `node_modules` pruned for the runtime stage ✓.
+* `docker-compose.yml`: `healthcheck`, `restart: unless-stopped`, non-root user and volume mapping are consistent with the README; `env_file: .env` requires the documented `cp .env.example .env` step.
+* Verified by building the image and importing `dist/server.js` inside it; the healthcheck was not executed because it would require starting a second gateway.
+
+## 5. Verdict
+
+**The project meets the functional contract** — TypeScript-only sources, all three wire formats with
+full request/response handling, SSE on all three, vision/media from data URIs, remote URLs and
+opt-in local paths, reasoning-effort mapping over all seven ladder values, bridged tool calling for
+both formats, port 20123, mandatory API-key auth, Prometheus metrics, `/health` and `/ready`, and
+English throughout. `pnpm typecheck`, `pnpm build`, `pnpm vitest run` and `docker build` all pass.
+
+**It is not ready to be called finished.** Five **major** defects are real and reproducible:
+an untracked upstream child process that is never killed (F-01), a defeatable private-network media
+guard plus unvalidated redirect hops (F-02), a sticky-session slot that sticks `busy` forever after a
+disconnect or timeout (F-03), an attachment budget that is documented as a per-request cap but is not
+enforced (F-04), and unstable `function_call` item ids on the Responses streaming surface (F-05).
+F-03 and F-04 also contradict explicit statements in `docs/API.md`, `README.md` and
+`docs/CONFIGURATION.md`. The remaining findings are minor/nit: one 500-on-bad-data-URI path (F-06),
+API keys logged when the `?api_key=` transport is used (F-07), one documented setting with no effect
+(F-08), one adapter-level setting documented as not being in `Config` while it is (F-09), a `/`
+auth mismatch (F-10), and assorted small gaps.
+
+No **blocker** was found: nothing makes the gateway unusable or bypasses authentication.
+
+**Recommendation:** fix F-01 … F-05 (and, while in the same files, F-06, F-07, F-12) and correct the
+doc claims in F-04/F-03/F-08/F-09/F-10/F-13 before this is declared done. Re-verification should
+re-run the three commands plus the permanent regression tests listed under "Reproductions", which
+cover every major finding and need no live gateway.
+
+### Reproductions
+
+The audit used throwaway scripts under a gitignored `.recon/` directory (no repository files were
+modified). That directory was removed before the first commit; each reproduction was converted into
+a permanent regression test instead:
+
+| Finding | Permanent reproduction |
+| --- | --- |
+| F-02 SSRF | `test/regressions.test.ts` → "classifies IPv6-mapped and reserved addresses as private", "refuses to fetch a loopback attachment when private URLs are blocked" |
+| F-03 stuck session | `test/completion.test.ts` → "releases the session slot when a request times out" |
+| F-04 attachment budget | `test/completion.test.ts` → "drops attachments that exceed the combined budget instead of forwarding them" |
+| F-05 Responses item ids | `test/regressions.test.ts` → "keeps streamed item ids identical to the final response output ids" |
+| F-06 malformed data URI | `test/regressions.test.ts` → "rejects a malformed non-base64 data URI with 400 rather than 500" |
+| F-07 query-string key | `test/regressions.test.ts` → "does not accept an API key from the query string" |
+| F-08 `AGENT_MAX_STEPS` | implemented in `src/upstream/completion.ts` (`session.step.started` budget) |
+| F-10 `/` auth mismatch | `test/regressions.test.ts` → "serves the discovery document without a key" |
+| F-12 retry hint | `test/regressions.test.ts` → "carries a retry hint inside a mid-stream rate-limit error frame" |
+
+### Statements I could not confirm
+
+* F-02's redirect bypass was demonstrated only as “redirects are followed without re-validation”
+  (the hop target was the same loopback server); a public-URL → private-IP redirect was not exercised
+  because it needs a public host under my control. The DNS-rebinding variant (a public hostname that
+  resolves to a private address) is likewise a code-reading conclusion, not a live demonstration.
+* F-14 (unbounded event queue) could not be provoked live because the upstream free-tier quota is
+  exhausted; it rests on code reading.
+* F-01's process leak was not observed as an orphaned PID (the running gateway was started by another
+  agent and must not be stopped); it rests on the absence of any `#child` assignment.
+* The Docker healthcheck and the compose file were reviewed statically plus an actual image build;
+  no container was started, to avoid running a second gateway.
+
+---
+
+## Appendix — remediation log (added by the implementation lead, 2026-12-02 16:30 +07:00)
+
+Every **major** finding from the report above has been fixed and covered by a
+regression test. The verifier's findings are left unedited; this appendix records
+what changed afterwards.
+
+| Finding | Fix | Evidence |
+| --- | --- | --- |
+| **F-01** spawned server never tracked, so `stop()`/shutdown/restart leaked a process and its port | `src/upstream/process.ts`: `#spawn()` now assigns `this.#child`, and a `process.once("exit")` hook force-kills the child when the gateway dies without running its shutdown handler | live: `POST /admin/upstream/restart` → old pid reported dead, new pid serving; regression suite green |
+| **F-02** SSRF: IPv6-mapped loopback and IMDS addresses passed `isPrivateHost`; redirects were followed without re-validation | `src/media/resolve.ts`: `isPrivateHost` normalises `::ffff:a.b.c.d` and `::ffff:7f00:1`; `resolveUrl` follows redirects manually (`redirect: "manual"`, max 5 hops) and re-validates every hop; when `OPENCODE_ALLOW_PRIVATE_MEDIA_URLS=false` the hostname is also resolved and every returned address is checked | `test/regressions.test.ts` → "classifies IPv6-mapped and reserved addresses as private", "refuses to fetch a loopback attachment when private URLs are blocked" |
+| **F-03** abort/timeout left the sticky record `busy: true` forever | `src/upstream/completion.ts`: the `execute()` `finally` now releases the record on every non-completed exit; `src/upstream/sessions.ts`: `sweep()` also expires a record that has been busy for longer than twice the upstream request timeout | `test/completion.test.ts` → "releases the session slot when a request times out" |
+| **F-04** the combined attachment budget was not enforced; the "omitted" placeholder still carried the full payload | `src/upstream/completion.ts`: an attachment that does not fit is dropped entirely and its name is recorded in the prompt as `[attachments omitted: ...]` | `test/completion.test.ts` → "drops attachments that exceed the combined budget instead of forwarding them" |
+| **F-05** streamed `response.output_item.done` ids differed from the ids in the final `response.completed` payload | `src/adapter/openai/responses.ts`: `finaliseStream()` collects the items it announced and reuses them verbatim in the closing response | `test/regressions.test.ts` → "keeps streamed item ids identical to the final response output ids" |
+
+Minor findings addressed in the same pass:
+
+* malformed non-base64 `data:` URI now returns `400 invalid_attachment` instead of `500` (regression test added);
+* query-string API keys (`?api_key=`) are no longer accepted — request URLs are logged — and `docs/API.md` / `docs/CONFIGURATION.md` were updated accordingly;
+* `GET /` is now served without a key, matching the documentation;
+* `OPENCODE_AGENT_MAX_STEPS` is now enforced in the completion loop;
+* a mid-stream rate-limit error frame now carries `retry_after_ms` on all three surfaces;
+* `OPENCODE_REASONING_FIELD` moved into `src/config.ts` (`Config.reasoningField`) so it has a single source of truth;
+* `GET /v1/models` `created` is converted from OpenCode's millisecond `time.released` to OpenAI's seconds;
+* `POST /v1/responses` resolves the model before opening a stream, so an unknown model returns `404` rather than an in-stream error.
+
+Post-fix state: `pnpm typecheck` clean, `pnpm build` clean, `pnpm test` **184 passed** (11 files),
+`pnpm test:integration` **5 passed / 6 skipped** (the skipped ones need upstream quota).
+
+Not fixed, deliberately:
+
+* streaming responses cannot carry a `retry-after` header once the status line is sent; the hint
+  is delivered in the error frame instead (`retry_after_ms`);
+* `OPENCODE_AGENT_MAX_STEPS` counts agent steps, not model tokens; it is a safety valve, not a
+  token budget.

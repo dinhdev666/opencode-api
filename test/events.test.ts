@@ -1,0 +1,185 @@
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { afterEach, describe, expect, it } from "vitest";
+import { createLogger } from "../src/logger.js";
+import { createMetrics } from "../src/metrics/registry.js";
+import { EventHub } from "../src/upstream/events.js";
+import type { UpstreamProcess } from "../src/upstream/process.js";
+import type { OpencodeEvent } from "../src/types/opencode.js";
+import { testConfig } from "./helpers/context.js";
+
+interface Fixture {
+  hub: EventHub;
+  url: string;
+  close: () => Promise<void>;
+  connectionCount: () => number;
+}
+
+/** Start a fake `/api/event` server and point an EventHub at it. */
+async function fixture(writeFrames: (response: http.ServerResponse, connection: number) => () => void): Promise<Fixture> {
+  let connections = 0;
+  const cleanups: Array<() => void> = [];
+
+  const server = http.createServer((request, response) => {
+    if (!request.url?.startsWith("/api/event")) {
+      response.writeHead(404);
+      response.end();
+      return;
+    }
+    connections += 1;
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    cleanups.push(writeFrames(response, connections));
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address() as AddressInfo;
+  const url = `http://127.0.0.1:${address.port}`;
+
+  const config = testConfig();
+  const log = createLogger(config);
+  const metrics = createMetrics({ enabled: false });
+  const upstream = {
+    resolve: async () => ({ url, password: undefined, source: "env" as const }),
+  } as unknown as UpstreamProcess;
+
+  const hub = new EventHub(upstream, config, log, metrics);
+
+  return {
+    hub,
+    url,
+    connectionCount: () => connections,
+    close: async () => {
+      for (const cleanup of cleanups) cleanup();
+      await hub.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+function frame(event: OpencodeEvent): string {
+  return `data: ${JSON.stringify(event)}\n\n`;
+}
+
+const active: Fixture[] = [];
+
+afterEach(async () => {
+  while (active.length > 0) {
+    const item = active.pop();
+    if (item) await item.close();
+  }
+});
+
+describe("EventHub", () => {
+  it("dispatches events to the listener registered for the session", async () => {
+    const item = await fixture((response) => {
+      response.write(frame({ id: "e0", type: "server.connected", data: {} }));
+      response.write(": heartbeat\n\n");
+      response.write(frame({ id: "e1", type: "session.text.delta", data: { sessionID: "ses_1", delta: "a" } }));
+      response.write(frame({ id: "e2", type: "session.text.delta", data: { sessionID: "ses_2", delta: "b" } }));
+      response.write(frame({ id: "e3", type: "session.text.delta", data: { sessionID: "ses_1", delta: "c" } }));
+      return () => undefined;
+    });
+    active.push(item);
+
+    const received: Array<{ type: string; delta: unknown }> = [];
+    item.hub.subscribe("ses_1", (event) => {
+      received.push({ type: event.type, delta: (event.data as { delta?: unknown }).delta });
+    });
+    item.hub.start();
+
+    await waitFor(() => received.length >= 2);
+    expect(received).toEqual([
+      { type: "session.text.delta", delta: "a" },
+      { type: "session.text.delta", delta: "c" },
+    ]);
+  });
+
+  it("reports connectivity after server.connected", async () => {
+    const item = await fixture((response) => {
+      response.write(frame({ id: "e0", type: "server.connected", data: {} }));
+      return () => undefined;
+    });
+    active.push(item);
+
+    expect(await item.hub.ensureConnected(2_000)).toBe(true);
+    expect(item.hub.connected).toBe(true);
+  });
+
+  it("stops delivering to an unsubscribed listener", async () => {
+    const item = await fixture((response) => {
+      const timer = setInterval(() => {
+        response.write(frame({ id: `e${Date.now()}`, type: "session.text.delta", data: { sessionID: "ses_1", delta: "x" } }));
+      }, 20);
+      return () => clearInterval(timer);
+    });
+    active.push(item);
+
+    let count = 0;
+    const unsubscribe = item.hub.subscribe("ses_1", () => {
+      count += 1;
+    });
+    item.hub.start();
+
+    await waitFor(() => count > 0);
+    unsubscribe();
+    const seen = count;
+    await delay(120);
+    expect(count).toBe(seen);
+  });
+
+  it("ignores malformed frames instead of failing the stream", async () => {
+    const item = await fixture((response) => {
+      response.write("data: {not json}\n\n");
+      response.write(": comment only\n\n");
+      response.write("data: \n\n");
+      response.write(frame({ id: "e1", type: "session.text.delta", data: { sessionID: "ses_1", delta: "ok" } }));
+      return () => undefined;
+    });
+    active.push(item);
+
+    const received: OpencodeEvent[] = [];
+    item.hub.subscribe("ses_1", (event) => received.push(event));
+    item.hub.start();
+
+    await waitFor(() => received.length === 1);
+    expect(received[0]?.type).toBe("session.text.delta");
+  });
+
+  it("reconnects after the stream drops and notifies subscribers", async () => {
+    const item = await fixture((response, connection) => {
+      response.write(frame({ id: "e0", type: "server.connected", data: {} }));
+      response.write(frame({ id: "e1", type: "session.text.delta", data: { sessionID: "ses_1", delta: `conn${connection}` } }));
+      if (connection === 1) {
+        const timer = setTimeout(() => response.end(), 30);
+        return () => clearTimeout(timer);
+      }
+      return () => undefined;
+    });
+    active.push(item);
+
+    let reconnects = 0;
+    item.hub.onReconnect(() => {
+      reconnects += 1;
+    });
+    const deltas: unknown[] = [];
+    item.hub.subscribe("ses_1", (event) => deltas.push((event.data as { delta?: unknown }).delta));
+    item.hub.start();
+
+    await waitFor(() => reconnects > 0 && deltas.includes("conn2"), 8_000);
+    expect(deltas).toContain("conn1");
+    expect(deltas).toContain("conn2");
+  });
+});
+
+async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await delay(10);
+  }
+  throw new Error("timed out waiting for condition");
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}

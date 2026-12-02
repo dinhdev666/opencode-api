@@ -1,0 +1,393 @@
+import { describe, expect, it } from "vitest";
+import { createLogger } from "../src/logger.js";
+import { createMetrics } from "../src/metrics/registry.js";
+import { collectCompletion, runCompletion, type CompletionDeps } from "../src/upstream/completion.js";
+import { EventHub, type EventListener } from "../src/upstream/events.js";
+import { ModelRegistry } from "../src/upstream/models.js";
+import { SessionStore } from "../src/upstream/sessions.js";
+import { TOOL_CALL_CLOSE, TOOL_CALL_OPEN } from "../src/adapter/common/tools.js";
+import type { CompletionEvent, InternalRequest } from "../src/types/internal.js";
+import type { OpencodeEvent } from "../src/types/opencode.js";
+import type { OpencodeClient } from "../src/upstream/client.js";
+import { defaultModels, testConfig } from "./helpers/context.js";
+
+interface Harness {
+  deps: CompletionDeps;
+  sessions: SessionStore;
+  createSessionCalls: Array<Record<string, unknown>>;
+  promptCalls: Array<{ sessionId: string; text: string; files: unknown[] }>;
+}
+
+/**
+ * Build completion dependencies whose upstream is a scripted event source.
+ * The script runs as soon as `prompt()` is called, exactly like the real server.
+ */
+function harness(
+  script: (sessionId: string, call: number) => OpencodeEvent[],
+  configOverrides: Parameters<typeof testConfig>[0] = {},
+): Harness {
+  const config = testConfig({ modelCacheTtlMs: 60_000, ...configOverrides });
+  const log = createLogger(config);
+  const metrics = createMetrics({ enabled: false });
+
+  const listeners = new Map<string, Set<EventListener>>();
+  const createSessionCalls: Array<Record<string, unknown>> = [];
+  const promptCalls: Array<{ sessionId: string; text: string; files: unknown[] }> = [];
+  let callCount = 0;
+
+  const events = {
+    subscribe(sessionId: string, listener: EventListener) {
+      const set = listeners.get(sessionId) ?? new Set<EventListener>();
+      set.add(listener);
+      listeners.set(sessionId, set);
+      return () => {
+        set.delete(listener);
+      };
+    },
+    ensureConnected: async () => true,
+    start: () => undefined,
+    stop: async () => undefined,
+    onReconnect: () => () => undefined,
+  } as unknown as EventHub;
+
+  const client = {
+    async listModels() {
+      return defaultModels();
+    },
+    async listProviders() {
+      return [];
+    },
+    async listAgents() {
+      return [{ id: "build", name: "Build", mode: "primary", hidden: false, request: {} }];
+    },
+    async createSession(payload: Record<string, unknown>) {
+      createSessionCalls.push(payload);
+      return { id: "ses_test", projectID: "p", cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: 0, updated: 0 }, location: { directory: "/tmp" } };
+    },
+    async prompt(sessionId: string, text: string, files: unknown[] = []) {
+      promptCalls.push({ sessionId, text, files });
+      const scripted = script(sessionId, callCount++);
+      queueMicrotask(() => {
+        for (const event of scripted) {
+          for (const listener of listeners.get(sessionId) ?? []) listener(event);
+        }
+      });
+      return { id: "msg_user" };
+    },
+    async interrupt() {
+      return undefined;
+    },
+    async deleteSession() {
+      return undefined;
+    },
+  } as unknown as OpencodeClient;
+
+  const models = new ModelRegistry(client, config, log);
+  const sessions = new SessionStore(config, log, metrics);
+
+  return { deps: { client, events, models, sessions, config, log, metrics }, sessions, createSessionCalls, promptCalls };
+}
+
+function event(type: string, data: Record<string, unknown>): OpencodeEvent {
+  return { id: `evt_${type}`, type, data: { sessionID: "ses_test", ...data } };
+}
+
+function request(overrides: Partial<InternalRequest> = {}): InternalRequest {
+  return {
+    surface: "openai.chat",
+    model: "opencode/seaglass-alpha-free",
+    messages: [{ role: "user", text: "Hello" }],
+    stream: false,
+    tools: [],
+    ...overrides,
+  };
+}
+
+/** A canonical single-step turn. */
+function simpleTurn(text: string, finish = "stop"): OpencodeEvent[] {
+  return [
+    event("session.step.started", { assistantMessageID: "msg_a1", agent: "build", model: { providerID: "opencode", id: "seaglass-alpha-free" }, started: 0 }),
+    event("session.text.started", { assistantMessageID: "msg_a1", ordinal: 0 }),
+    ...text.split(" ").map((word, index) => event("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: index === 0 ? word : ` ${word}` })),
+    event("session.step.ended", { assistantMessageID: "msg_a1", finish, tokens: { input: 100, output: 5, reasoning: 0, cache: { read: 10, write: 0 } } }),
+    event("session.execution.succeeded", { assistantMessageID: "msg_a1" }),
+  ];
+}
+
+describe("collectCompletion", () => {
+  it("aggregates text, usage and the finish reason", async () => {
+    const { deps } = harness(() => simpleTurn("Hello world"));
+    const result = await collectCompletion(request(), deps);
+
+    expect(result.text).toBe("Hello world");
+    expect(result.finishReason).toBe("stop");
+    expect(result.usage.inputTokens).toBe(100);
+    expect(result.usage.outputTokens).toBe(5);
+    expect(result.usage.cacheReadTokens).toBe(10);
+    expect(result.usage.totalTokens).toBe(105);
+    expect(result.messageId).toBe("msg_a1");
+    expect(result.agent).toBe("build");
+  });
+
+  it("maps an upstream length finish", async () => {
+    const { deps } = harness(() => simpleTurn("truncated", "length"));
+    const result = await collectCompletion(request(), deps);
+    expect(result.finishReason).toBe("length");
+  });
+
+  it("applies the requested thinking-effort variant", async () => {
+    const { deps, createSessionCalls } = harness(() => simpleTurn("ok"));
+    await collectCompletion(request({ reasoning: { enabled: true, effort: "high" } }), deps);
+    const model = createSessionCalls[0]?.["model"] as { variant?: string } | undefined;
+    expect(model?.variant).toBe("high");
+  });
+
+  it("suppresses reasoning output when the caller did not ask for it", async () => {
+    const { deps } = harness(() => [
+      event("session.step.started", { assistantMessageID: "msg_a1" }),
+      event("session.reasoning.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "secret thinking" }),
+      event("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "answer" }),
+      event("session.step.ended", { assistantMessageID: "msg_a1", finish: "stop", tokens: { input: 1, output: 1, reasoning: 9, cache: { read: 0, write: 0 } } }),
+      event("session.execution.succeeded", { assistantMessageID: "msg_a1" }),
+    ]);
+    const result = await collectCompletion(request(), deps);
+    expect(result.text).toBe("answer");
+    // Reasoning is dropped entirely when the caller did not request it.
+    expect(result.reasoning).toBe("");
+    expect(result.reasoningEnabled).toBe(false);
+  });
+
+  it("surfaces reasoning when thinking effort was requested", async () => {
+    const { deps } = harness(() => [
+      event("session.step.started", { assistantMessageID: "msg_a1" }),
+      event("session.reasoning.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "step by step" }),
+      event("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "4" }),
+      event("session.step.ended", { assistantMessageID: "msg_a1", finish: "stop", tokens: { input: 1, output: 1, reasoning: 9, cache: { read: 0, write: 0 } } }),
+      event("session.execution.succeeded", { assistantMessageID: "msg_a1" }),
+    ]);
+    const result = await collectCompletion(request({ reasoning: { enabled: true, effort: "medium" } }), deps);
+    expect(result.reasoningEnabled).toBe(true);
+    expect(result.reasoning).toBe("step by step");
+  });
+
+  it("turns a prompt-level tool envelope into tool calls", async () => {
+    const envelope = `${TOOL_CALL_OPEN}{"name":"get_weather","arguments":{"city":"Hanoi"}}${TOOL_CALL_CLOSE}`;
+    const { deps } = harness(() => simpleTurn(`Let me check ${envelope}`));
+    const result = await collectCompletion(
+      request({
+        tools: [{ name: "get_weather", description: "weather", parameters: { type: "object" } }],
+        toolChoice: "auto",
+      }),
+      deps,
+    );
+    expect(result.calls).toHaveLength(1);
+    expect(result.calls[0]?.name).toBe("get_weather");
+    expect(result.calls[0]?.arguments).toBe('{"city":"Hanoi"}');
+    expect(result.text.trim()).toBe("Let me check");
+    // The upstream turn finishes with `stop`; the bridged call must still be
+    // reported as `tool_calls` so clients continue the tool loop.
+    expect(result.finishReason).toBe("tool_calls");
+  });
+
+  it("forwards the tool protocol in the prompt", async () => {
+    const { deps, promptCalls } = harness(() => simpleTurn("ok"));
+    await collectCompletion(
+      request({ tools: [{ name: "get_weather", description: "weather", parameters: { type: "object" } }] }),
+      deps,
+    );
+    expect(promptCalls[0]?.text).toContain("# Tool calling");
+    expect(promptCalls[0]?.text).toContain("get_weather");
+    expect(promptCalls[0]?.text).toContain("Hello");
+  });
+
+  it("replays earlier turns as a transcript on the first request", async () => {
+    const { deps, promptCalls } = harness(() => simpleTurn("4"));
+    await collectCompletion(
+      request({
+        messages: [
+          { role: "system", text: "Be brief." },
+          { role: "user", text: "Hi" },
+          { role: "assistant", text: "Hello" },
+          { role: "user", text: "What is 2+2?" },
+        ],
+      }),
+      deps,
+    );
+    const text = promptCalls[0]?.text ?? "";
+    expect(text).toContain("[system]\nBe brief.");
+    expect(text).toContain("[assistant]\nHello");
+    expect(text.trimEnd().endsWith("What is 2+2?")).toBe(true);
+  });
+
+  it("sends attachments from every user turn as inline data URIs", async () => {
+    const { deps, promptCalls } = harness(() => simpleTurn("ok"));
+    await collectCompletion(
+      request({
+        model: "opencode/deepseek-v4.1-flash-free",
+        messages: [
+          { role: "user", text: "look", attachments: [{ data: "AAAA", mime: "image/png", kind: "image", name: "a.png" }] },
+          { role: "assistant", text: "nice" },
+          { role: "user", text: "and now", attachments: [{ data: "BBBB", mime: "image/jpeg", kind: "image", name: "b.jpg" }] },
+        ],
+      }),
+      deps,
+    );
+    const files = promptCalls[0]?.files as Array<{ uri: string; name?: string }> | undefined;
+    expect(files).toHaveLength(2);
+    expect(files?.[0]?.uri).toBe("data:image/png;base64,AAAA");
+    expect(files?.[1]?.name).toBe("b.jpg");
+  });
+
+  it("rejects an unsupported modality before contacting the upstream", async () => {
+    const { deps, createSessionCalls } = harness(() => simpleTurn("ok"));
+    await expect(
+      collectCompletion(
+        request({
+          model: "opencode/big-pickle",
+          messages: [
+            { role: "user", text: "look", attachments: [{ data: "AAAA", mime: "image/png", kind: "image", name: "a.png" }] },
+          ],
+        }),
+        deps,
+      ),
+    ).rejects.toMatchObject({ status: 400, code: "unsupported_modality" });
+    expect(createSessionCalls).toHaveLength(0);
+  });
+
+  it("rejects an unknown model before contacting the upstream", async () => {
+    const { deps, createSessionCalls } = harness(() => simpleTurn("ok"));
+    await expect(collectCompletion(request({ model: "opencode/nope" }), deps)).rejects.toMatchObject({ status: 404 });
+    expect(createSessionCalls).toHaveLength(0);
+  });
+
+  it("maps an upstream rate limit to HTTP 429 with a retry hint", async () => {
+    const { deps } = harness(() => [
+      event("session.step.started", { assistantMessageID: "msg_a1" }),
+      event("session.step.failed", {
+        assistantMessageID: "msg_a1",
+        error: { type: "provider.free-limit", message: "Free usage limit reached.", status: 429, retryAfterMs: 60_000 },
+      }),
+    ]);
+    await expect(collectCompletion(request(), deps)).rejects.toMatchObject({
+      status: 429,
+      kind: "rate_limit_error",
+      retryAfterMs: 60_000,
+    });
+  });
+
+  it("reports an upstream server failure as 503", async () => {
+    const { deps } = harness(() => [
+      event("session.step.started", { assistantMessageID: "msg_a1" }),
+      event("session.execution.failed", { error: { type: "provider.error", message: "boom", status: 502 } }),
+    ]);
+    await expect(collectCompletion(request(), deps)).rejects.toMatchObject({ status: 503 });
+  });
+
+  it("exposes native OpenCode tool activity separately", async () => {
+    const { deps } = harness(() => [
+      event("session.step.started", { assistantMessageID: "msg_a1" }),
+      event("session.tool.input.started", { assistantMessageID: "msg_a1", id: "tool_1", name: "bash" }),
+      event("session.tool.called", { assistantMessageID: "msg_a1", id: "tool_1", input: { command: "ls" }, executed: true }),
+      event("session.tool.success", { assistantMessageID: "msg_a1", id: "tool_1", executed: true }),
+      event("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "done" }),
+      event("session.step.ended", { assistantMessageID: "msg_a1", finish: "stop", tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } }),
+      event("session.execution.succeeded", { assistantMessageID: "msg_a1" }),
+    ]);
+    const result = await collectCompletion(request(), deps);
+    expect(result.nativeTools.map((activity) => activity.status)).toEqual(["started", "called", "succeeded"]);
+    expect(result.nativeTools[1]?.input).toEqual({ command: "ls" });
+    expect(result.calls).toEqual([]);
+  });
+});
+
+describe("runCompletion streaming", () => {
+  it("emits deltas in order followed by a single end event", async () => {
+    const { deps } = harness(() => simpleTurn("one two three"));
+    const kinds: CompletionEvent[] = [];
+    for await (const item of runCompletion(request({ stream: true }), deps)) kinds.push(item);
+
+    expect(kinds[0]?.kind).toBe("start");
+    expect(kinds.at(-1)?.kind).toBe("end");
+    expect(kinds.filter((item) => item.kind === "end")).toHaveLength(1);
+
+    const text = kinds
+      .filter((item): item is Extract<CompletionEvent, { kind: "text_delta" }> => item.kind === "text_delta")
+      .map((item) => item.text)
+      .join("");
+    expect(text).toBe("one two three");
+  });
+
+  it("reuses a sticky session for the next turn and only sends the new message", async () => {
+    const { deps, promptCalls, createSessionCalls } = harness(() => simpleTurn("Hi there"));
+
+    await collectCompletion(request({ conversationKey: "conv-1", messages: [{ role: "user", text: "Hello" }] }), deps);
+    await collectCompletion(
+      request({
+        conversationKey: "conv-1",
+        messages: [
+          { role: "user", text: "Hello" },
+          { role: "assistant", text: "Hi there" },
+          { role: "user", text: "How are you?" },
+        ],
+      }),
+      deps,
+    );
+
+    expect(createSessionCalls).toHaveLength(1);
+    expect(promptCalls).toHaveLength(2);
+    expect(promptCalls[1]?.text).not.toContain("Hello");
+    expect(promptCalls[1]?.text).toContain("How are you?");
+  });
+
+  it("drops attachments that exceed the combined budget instead of forwarding them", async () => {
+    const big = "A".repeat(400); // ~300 decoded bytes
+    const messages: InternalRequest["messages"] = [
+      {
+        role: "user",
+        text: "two files",
+        attachments: [
+          { data: big, mime: "image/png", kind: "image", name: "a.png", size: 300 },
+          { data: big, mime: "image/png", kind: "image", name: "b.png", size: 300 },
+        ],
+      },
+    ];
+
+    const tight = harness(() => simpleTurn("ok"), { maxAttachmentBytes: 350 });
+    await collectCompletion(request({ model: "opencode/deepseek-v4.1-flash-free", messages }), tight.deps);
+
+    const files = tight.promptCalls[0]?.files as Array<{ uri: string }> | undefined;
+    expect(files).toHaveLength(1);
+    expect(files?.[0]?.uri).toBe(`data:image/png;base64,${big}`);
+    expect(tight.promptCalls[0]?.text).toContain("attachments omitted: b.png");
+    // The omitted payload must never be forwarded, not even in a placeholder.
+    expect(JSON.stringify(files)).not.toContain("b.png");
+  });
+
+  it("releases the session slot when a request times out", async () => {
+    const { deps, sessions } = harness(
+      () => [event("session.step.started", { assistantMessageID: "msg_a1" })],
+      { upstreamRequestTimeoutMs: 400, upstreamFirstTokenTimeoutMs: 400 },
+    );
+
+    const started = Date.now();
+    await expect(
+      collectCompletion(
+        request({ conversationKey: "timeout-conv", messages: [{ role: "user", text: "hang" }] }),
+        deps,
+      ),
+    ).rejects.toMatchObject({ status: 504 });
+    expect(Date.now() - started).toBeLessThan(10_000);
+
+    // After the failed turn the conversation key must not be stuck as busy; a
+    // fresh request has to be able to start a new upstream session.
+    const next = sessions.acquire({
+      key: "timeout-conv",
+      model: "opencode/seaglass-alpha-free",
+      agent: "build",
+      messages: [{ role: "user", text: "hang" }],
+      toolsHash: "none",
+    });
+    expect(next.reason).not.toBe("session-busy");
+    expect(sessions.list().every((record) => !record.busy)).toBe(true);
+  });
+});

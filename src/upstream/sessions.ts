@@ -1,0 +1,429 @@
+/**
+ * Sticky session cache.
+ *
+ * OpenAI and Anthropic clients resend the full conversation on every request.
+ * Reusing the OpenCode session that already holds that prefix avoids replaying
+ * the entire transcript (and re-uploading every attachment) on each turn, while
+ * an explicit prefix check keeps the optimisation from ever changing semantics:
+ * whenever the stored prefix does not match, the gateway falls back to a fresh
+ * session and replays the conversation.
+ *
+ * Records are grouped by a conversation root key (the first message plus model,
+ * agent and tool-set fingerprint). Several sessions may share a root, which
+ * keeps two clients that opened with the same prompt from evicting each other;
+ * the prefix check picks the right candidate.
+ */
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { Config } from "../config.js";
+import type { Logger } from "../logger.js";
+import type { Metrics } from "../metrics/registry.js";
+import type { InternalMessage } from "../types/internal.js";
+
+/** Maximum number of cached sessions sharing one conversation root. */
+const MAX_CANDIDATES_PER_ROOT = 4;
+
+export interface SessionRecord {
+  key: string;
+  sessionId: string;
+  model: string;
+  agent: string;
+  variant?: string;
+  /** Number of client messages already present in the upstream session. */
+  deliveredCount: number;
+  /** Hash over the first `deliveredCount` client messages. */
+  prefixHash: string;
+  createdAt: number;
+  lastUsedAt: number;
+  busy: boolean;
+  reusedCount: number;
+}
+
+export interface AcquireInput {
+  key?: string;
+  model: string;
+  agent: string;
+  variant?: string;
+  messages: InternalMessage[];
+  /** Fingerprint of the tool definitions, so sessions are not shared across tool sets. */
+  toolsHash: string;
+}
+
+export interface AcquireResult {
+  sessionId?: string;
+  reused: boolean;
+  /** Messages that still need to be delivered upstream. */
+  pending: InternalMessage[];
+  /** All messages of this request, in order. */
+  messages: InternalMessage[];
+  key: string;
+  /** Why the cached session was or was not used. */
+  reason: string;
+}
+
+export class SessionStore {
+  readonly #config: Config;
+  readonly #log: Logger;
+  readonly #metrics: Metrics;
+  readonly #records = new Map<string, SessionRecord[]>();
+  #sweepTimer?: NodeJS.Timeout;
+  #saveTimer?: NodeJS.Timeout;
+  #onEvict?: (sessionId: string) => void;
+
+  constructor(config: Config, log: Logger, metrics: Metrics) {
+    this.#config = config;
+    this.#log = log;
+    this.#metrics = metrics;
+    if (config.sessionPersist) this.#load();
+    this.#publishGauges();
+  }
+
+  onEvict(handler: (sessionId: string) => void): void {
+    this.#onEvict = handler;
+  }
+
+  startSweeper(intervalMs = 60_000): void {
+    if (this.#sweepTimer) return;
+    this.#sweepTimer = setInterval(() => this.sweep(), intervalMs);
+    this.#sweepTimer.unref?.();
+  }
+
+  stop(): void {
+    if (this.#sweepTimer) clearInterval(this.#sweepTimer);
+    if (this.#saveTimer) clearTimeout(this.#saveTimer);
+    this.#sweepTimer = undefined;
+    if (this.#config.sessionPersist) this.#save();
+  }
+
+  /** Total number of cached sessions. */
+  size(): number {
+    let total = 0;
+    for (const candidates of this.#records.values()) total += candidates.length;
+    return total;
+  }
+
+  list(): SessionRecord[] {
+    const flat: SessionRecord[] = [];
+    for (const candidates of this.#records.values()) flat.push(...candidates);
+    return flat.sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+  }
+
+  /**
+   * Decide whether an existing upstream session can serve this request.
+   *
+   * Returns the pending messages and the key that must be passed to `commit`
+   * once the completion has been produced.
+   */
+  acquire(input: AcquireInput): AcquireResult {
+    const key = input.key ?? deriveKey(input);
+    const messages = input.messages;
+
+    if (!this.#config.sessionCacheEnabled) {
+      return { reused: false, pending: messages, messages, key, reason: "cache-disabled" };
+    }
+    if (messages.length === 0) {
+      return { reused: false, pending: messages, messages, key, reason: "empty-conversation" };
+    }
+
+    const candidates = this.#records.get(key);
+    if (!candidates || candidates.length === 0) {
+      return { reused: false, pending: messages, messages, key, reason: "no-record" };
+    }
+
+    let sawBusy = false;
+    let sawModelChange = false;
+    let sawShrink = false;
+
+    for (const record of candidates) {
+      if (record.busy) {
+        sawBusy = true;
+        continue;
+      }
+      if (record.model !== input.model || record.agent !== input.agent || record.variant !== input.variant) {
+        sawModelChange = true;
+        continue;
+      }
+      if (record.deliveredCount > messages.length) {
+        sawShrink = true;
+        continue;
+      }
+      const prefix = messages.slice(0, record.deliveredCount);
+      if (hashMessages(prefix) !== record.prefixHash) continue;
+
+      let pending = messages.slice(record.deliveredCount);
+      // The client echoes back the assistant turn the upstream session already
+      // contains; sending it again would duplicate the turn.
+      while (pending.length > 0 && pending[0]?.role === "assistant") {
+        pending = pending.slice(1);
+      }
+      if (pending.length === 0) continue;
+
+      record.busy = true;
+      record.lastUsedAt = Date.now();
+      return {
+        sessionId: record.sessionId,
+        reused: true,
+        pending,
+        messages,
+        key,
+        reason: "prefix-match",
+      };
+    }
+
+    const reason = sawBusy
+      ? "session-busy"
+      : sawModelChange
+        ? "model-or-agent-changed"
+        : sawShrink
+          ? "conversation-shrank"
+          : "prefix-mismatch";
+
+    return { reused: false, pending: messages, messages, key, reason };
+  }
+
+  /** Record the upstream session that now holds this conversation. */
+  commit(key: string, sessionId: string, input: AcquireInput): void {
+    const candidates = this.#records.get(key) ?? [];
+    const existing = candidates.find((record) => record.sessionId === sessionId);
+
+    const record: SessionRecord = {
+      key,
+      sessionId,
+      model: input.model,
+      agent: input.agent,
+      variant: input.variant,
+      deliveredCount: input.messages.length,
+      prefixHash: hashMessages(input.messages),
+      createdAt: existing?.createdAt ?? Date.now(),
+      lastUsedAt: Date.now(),
+      busy: false,
+      reusedCount: existing?.reusedCount ?? 0,
+    };
+
+    const others = candidates.filter((candidate) => candidate.sessionId !== sessionId);
+    others.unshift(record);
+
+    // Drop the oldest sessions that share this root.
+    while (others.length > MAX_CANDIDATES_PER_ROOT) {
+      const dropped = others.pop();
+      if (dropped) this.#notifyEvict(dropped.sessionId);
+    }
+
+    this.#records.set(key, others);
+    this.#evictIfNeeded();
+    this.#publishGauges();
+    this.#scheduleSave();
+  }
+
+  /**
+   * Clear the busy flag after a completion.
+   *
+   * When `keep` is false the session is dropped as well, which is what happens
+   * after a failed turn.
+   */
+  release(key: string, sessionId?: string, keep = true): void {
+    const candidates = this.#records.get(key);
+    if (!candidates) return;
+
+    const remaining: SessionRecord[] = [];
+    for (const record of candidates) {
+      const targeted = sessionId === undefined || record.sessionId === sessionId;
+      if (!targeted) {
+        remaining.push(record);
+        continue;
+      }
+      if (keep) {
+        remaining.push({ ...record, busy: false });
+      } else {
+        this.#notifyEvict(record.sessionId);
+      }
+    }
+
+    if (remaining.length === 0) this.#records.delete(key);
+    else this.#records.set(key, remaining);
+
+    this.#publishGauges();
+    this.#scheduleSave();
+  }
+
+  /** Drop a session after an upstream failure so the next call starts clean. */
+  invalidate(key: string, reason: string, sessionId?: string): void {
+    const candidates = this.#records.get(key);
+    if (!candidates) return;
+
+    const remaining = candidates.filter((record) => {
+      const targeted = sessionId === undefined || record.sessionId === sessionId;
+      if (!targeted) return true;
+      this.#log.debug({ key, sessionId: record.sessionId, reason }, "dropping sticky session");
+      this.#notifyEvict(record.sessionId);
+      return false;
+    });
+
+    if (remaining.length === 0) this.#records.delete(key);
+    else this.#records.set(key, remaining);
+
+    this.#publishGauges();
+    this.#scheduleSave();
+  }
+
+  clear(): number {
+    const removed = this.size();
+    for (const candidates of this.#records.values()) {
+      for (const record of candidates) this.#notifyEvict(record.sessionId);
+    }
+    this.#records.clear();
+    this.#publishGauges();
+    this.#scheduleSave();
+    return removed;
+  }
+
+  sweep(now = Date.now()): number {
+    let removed = 0;
+    // A record can only stay busy while a request is in flight. Anything busy for
+    // longer than the upstream timeout budget is the remains of a crashed turn
+    // and must not be kept alive by the busy check.
+    const staleBusyMs = Math.max(this.#config.sessionTtlMs, this.#config.upstreamRequestTimeoutMs * 2 + 60_000);
+    for (const [key, candidates] of this.#records) {
+      const remaining = candidates.filter((record) => {
+        const idleFor = now - record.lastUsedAt;
+        if (record.busy && idleFor <= staleBusyMs) return true;
+        if (!record.busy && idleFor <= this.#config.sessionTtlMs) return true;
+        this.#notifyEvict(record.sessionId);
+        removed += 1;
+        return false;
+      });
+      if (remaining.length === 0) this.#records.delete(key);
+      else this.#records.set(key, remaining);
+    }
+    if (removed > 0) {
+      this.#log.debug({ removed }, "expired sticky sessions");
+      this.#publishGauges();
+      this.#scheduleSave();
+    }
+    return removed;
+  }
+
+  #evictIfNeeded(): void {
+    const max = this.#config.sessionMaxEntries;
+    if (this.size() <= max) return;
+
+    const ordered = this.list()
+      .filter((record) => !record.busy)
+      .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+
+    let overflow = this.size() - max;
+    for (const record of ordered) {
+      if (overflow <= 0) break;
+      this.#remove(record.key, record.sessionId);
+      overflow -= 1;
+    }
+  }
+
+  #remove(key: string, sessionId: string): void {
+    const candidates = this.#records.get(key);
+    if (!candidates) return;
+    const remaining = candidates.filter((record) => record.sessionId !== sessionId);
+    if (remaining.length === 0) this.#records.delete(key);
+    else this.#records.set(key, remaining);
+    this.#notifyEvict(sessionId);
+  }
+
+  #notifyEvict(sessionId: string): void {
+    try {
+      this.#onEvict?.(sessionId);
+    } catch {
+      /* eviction hooks must not break request handling */
+    }
+  }
+
+  #publishGauges(): void {
+    let busy = 0;
+    for (const record of this.list()) if (record.busy) busy += 1;
+    this.#metrics.sessionCache.set({ state: "entries" }, this.size());
+    this.#metrics.sessionCache.set({ state: "busy" }, busy);
+  }
+
+  #persistPath(): string {
+    return path.join(this.#config.dataDir, "sessions.json");
+  }
+
+  #load(): void {
+    try {
+      const raw = fs.readFileSync(this.#persistPath(), "utf8");
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed !== "object" || parsed === null) return;
+      const now = Date.now();
+      let restored = 0;
+      for (const value of Object.values(parsed as Record<string, unknown>)) {
+        if (typeof value !== "object" || value === null) continue;
+        const record = value as SessionRecord;
+        if (typeof record.sessionId !== "string" || typeof record.prefixHash !== "string") continue;
+        if (now - (record.lastUsedAt ?? 0) > this.#config.sessionTtlMs) continue;
+        const candidates = this.#records.get(record.key) ?? [];
+        candidates.push({ ...record, busy: false });
+        this.#records.set(record.key, candidates);
+        restored += 1;
+      }
+      if (restored > 0) this.#log.info({ restored }, "restored sticky sessions from disk");
+    } catch {
+      /* no persisted state yet */
+    }
+  }
+
+  #scheduleSave(): void {
+    if (!this.#config.sessionPersist) return;
+    if (this.#saveTimer) clearTimeout(this.#saveTimer);
+    this.#saveTimer = setTimeout(() => this.#save(), 1_000);
+    this.#saveTimer.unref?.();
+  }
+
+  #save(): void {
+    if (!this.#config.sessionPersist) return;
+    try {
+      fs.mkdirSync(this.#config.dataDir, { recursive: true });
+      const payload: Record<string, SessionRecord> = {};
+      for (const record of this.list()) {
+        payload[`${record.key}:${record.sessionId}`] = { ...record, busy: false };
+      }
+      fs.writeFileSync(this.#persistPath(), JSON.stringify(payload), "utf8");
+    } catch (error) {
+      this.#log.warn({ err: error instanceof Error ? error.message : String(error) }, "could not persist sessions");
+    }
+  }
+}
+
+/**
+ * Stable conversation key derived from the request when no explicit key is sent.
+ *
+ * Only the first message is used, because it is the one turn that never changes
+ * as a conversation grows. Two conversations that share an opening prompt end up
+ * under the same root but are disambiguated by the prefix check in `acquire`.
+ */
+export function deriveKey(input: AcquireInput): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        model: input.model,
+        agent: input.agent,
+        variant: input.variant ?? null,
+        tools: input.toolsHash,
+        root: input.messages[0] ?? null,
+      }),
+    )
+    .digest("hex")
+    .slice(0, 32);
+}
+
+export function hashMessages(messages: InternalMessage[]): string {
+  return createHash("sha256").update(JSON.stringify(messages)).digest("hex");
+}
+
+/** Stable hash of tool definitions, used to keep sessions tool-set specific. */
+export function hashTools(tools: { name: string; description?: string; parameters: unknown }[]): string {
+  if (tools.length === 0) return "none";
+  const normalised = tools
+    .map((tool) => ({ name: tool.name, description: tool.description ?? "", parameters: tool.parameters }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  return createHash("sha256").update(JSON.stringify(normalised)).digest("hex").slice(0, 16);
+}

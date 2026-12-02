@@ -1,0 +1,148 @@
+# OpenCode API — configuration reference
+
+Every setting is read from the process environment at startup. The gateway also
+loads a `.env` file from the current working directory (`dotenv`); values already
+present in the real environment win.
+
+An empty value is treated as "not set": `OPENCODE_AGENT=""` behaves exactly like
+an unset `OPENCODE_AGENT`. List variables are comma separated, with surrounding
+whitespace trimmed and empty entries dropped.
+
+Paths starting with `~` are expanded to the home directory and then resolved
+against the current working directory.
+
+This table is derived from `src/config.ts`; no other variable is read.
+
+## HTTP server
+
+| Variable | Type | Default | Description | Security implication |
+| --- | --- | --- | --- | --- |
+| `HOST` | string | `127.0.0.1` | Interface the gateway binds. | Anything other than a loopback address exposes the API (and the OpenCode agent) to the network. Set `0.0.0.0` only inside a container or behind a proxy. |
+| `PORT` | integer 1–65535 | `20123` | TCP port to listen on. | — |
+| `OPENCODE_MAX_BODY_BYTES` | integer ≥ 1024 | `67108864` (64 MiB) | Maximum request body size. | Raising it widens the memory-exhaustion surface; base64 media inflates bodies by ~33%. |
+| `OPENCODE_TRUST_PROXY` | boolean | `false` | Trust `x-forwarded-*` headers for the client address. | Enable only when a proxy you control terminates the connection; otherwise clients can spoof their address in logs and metrics. |
+| `OPENCODE_CORS_ORIGINS` | CSV list | *(empty)* | Allowed browser origins; `*` allows all. | `*` lets any web page call the gateway with a user's key. Prefer an explicit list. |
+
+## Authentication
+
+| Variable | Type | Default | Description | Security implication |
+| --- | --- | --- | --- | --- |
+| `OPENCODE_API_KEYS` | CSV list | `sk-dummy-123` | Keys accepted from callers. When unset, the built-in development key `sk-dummy-123` is used and a warning is logged at startup. | The default key is public knowledge (it ships in `.env.example` and the README). Set your own secret before exposing the port; rotate by listing old and new keys together. |
+| `OPENCODE_API_KEY` | string | *(unset)* | Single-key alias appended to `OPENCODE_API_KEYS`. | Same as above; convenient for local use only. |
+| `OPENCODE_ALLOW_NO_AUTH` | boolean | `false` | Accept every caller, ignoring keys. | Full unauthenticated access to every model and to the OpenCode agent. Use only on a trusted loopback host. |
+| `OPENCODE_METRICS_PUBLIC` | boolean | `false` | Exempt `GET /metrics` from authentication. | Metrics expose model names, route traffic and token volumes. |
+
+Keys are presented as `Authorization: Bearer <key>`, `x-api-key: <key>`,
+`Authorization: Basic <base64(key:)>` (key as the username). Query-string keys (`?api_key=`) are deliberately **not** supported because request URLs end up in access logs.
+`GET /`, `GET /health`, `GET /ready` and `GET /healthz` are always public.
+
+`pnpm setup` writes `.env` (keeping `sk-dummy-123`); `pnpm setup -- --random` writes
+a freshly generated 32-byte secret instead, and `--random --force` replaces an
+existing custom key.
+
+## Upstream OpenCode server
+
+| Variable | Type | Default | Description | Security implication |
+| --- | --- | --- | --- | --- |
+| `OPENCODE_SERVER_URL` | URL | *(unset)* | Explicit OpenCode server. When set, the gateway never spawns one and fails if the URL is unreachable. | Point only at a server you control; the gateway sends prompts and attachments to it. |
+| `OPENCODE_SERVER_PASSWORD` | string | *(unset)* | Password of the explicit server (`Authorization: Basic opencode:<password>`). | Secret; required for any non-loopback server. |
+| `OPENCODE_AUTOSTART` | boolean | `true` | Spawn a private `opencode serve` when no explicit server is configured. | The child process inherits the gateway's environment, including its own provider credentials. |
+| `OPENCODE_BIN` | path | *(unset)* | Full path to the OpenCode CLI executable. | Prefer an absolute path to a binary you installed; the gateway executes it. |
+| `OPENCODE_INTERNAL_HOST` | string | `127.0.0.1` | Hostname for the private server. | Binding it to a public interface would expose an authenticated-only upstream to the network. |
+| `OPENCODE_INTERNAL_PORT` | integer 1–65535 | `20124` | First port tried for the private server; the gateway retries the next nine ports if it is busy. | — |
+| `OPENCODE_SERVER_ARGS` | CSV list | *(empty)* | Extra arguments appended to `opencode serve --hostname ... --port ...`. | Passing `--standalone` breaks startup (rejected by opencode 2.x). |
+| `OPENCODE_START_TIMEOUT_MS` | integer ≥ 1000 | `30000` | Time allowed for the private server to report readiness. | — |
+| `OPENCODE_REQUEST_TIMEOUT_MS` | integer ≥ 1000 | `600000` | Wall-clock budget for one upstream turn; on expiry the session is interrupted. | — |
+| `OPENCODE_FIRST_TOKEN_TIMEOUT_MS` | integer ≥ 1000 | `180000` | Budget for the first text/reasoning delta of a turn. | — |
+
+## Agent and workspace
+
+| Variable | Type | Default | Description | Security implication |
+| --- | --- | --- | --- | --- |
+| `OPENCODE_WORKDIR` | path | `<OPENCODE_DATA_DIR>/workspace` | Directory handed to OpenCode as the session location. | The agent runs with its tools inside this directory. Point it at a scratch directory, never at a source tree or your home directory. |
+| `OPENCODE_AGENT` | string | `build` | OpenCode agent used for API-driven turns. | `build` can edit files and run commands in `OPENCODE_WORKDIR`. Choose a read-only agent for untrusted callers. |
+| `OPENCODE_AGENT_MAX_STEPS` | integer > 0 | *(unset)* | Maximum agent steps per turn. | A cap limits how much work (and cost) one request can trigger. |
+| `OPENCODE_AGENT_PERMISSIONS` | JSON array | *(unset)* | Permission rules `[{action, resource, effect}]` applied to every API session. | A rule of `{"action":"*","resource":"*","effect":"allow"}` grants the agent unrestricted tool access. Deny rules are the safer default. Must be valid JSON or the gateway refuses to start. |
+
+## Gateway state, sticky sessions and models
+
+| Variable | Type | Default | Description | Security implication |
+| --- | --- | --- | --- | --- |
+| `OPENCODE_DATA_DIR` | path | `./.opencode-api` | Gateway state directory: upstream logs, optional session file. | May contain upstream log output; treat as sensitive. |
+| `OPENCODE_SESSION_CACHE` | boolean | `true` | Reuse the OpenCode session that already holds the conversation prefix. | Reuse is strictly prefix-checked; a mismatch replays the conversation on a fresh session. Disable for fully stateless routing. |
+| `OPENCODE_SESSION_TTL_MS` | integer ≥ 1000 | `1800000` (30 min) | Idle lifetime of a cached session. | Longer lifetimes keep session state in memory longer. |
+| `OPENCODE_SESSION_MAX` | integer ≥ 1 | `500` | Maximum cached sessions (least recently used are evicted). | — |
+| `OPENCODE_SESSION_PERSIST` | boolean | `false` | Persist the session cache to `<OPENCODE_DATA_DIR>/sessions.json`. | The file records session ids and message prefixes; keep the data directory private. |
+| `OPENCODE_MODEL_CACHE_TTL_MS` | integer ≥ 1000 | `300000` (5 min) | Model catalog cache lifetime. | — |
+| `OPENCODE_MODEL_ALIASES` | JSON object | *(unset)* | Alias map applied before resolution, e.g. `{"gpt-4o":"opencode/big-pickle"}`. | Aliases can silently redirect a familiar name to another provider model. Must be valid JSON or the gateway refuses to start. |
+
+## Media and vision input
+
+| Variable | Type | Default | Description | Security implication |
+| --- | --- | --- | --- | --- |
+| `OPENCODE_ALLOW_LOCAL_FILES` | boolean | `false` | Allow attachments addressed by local file path. | Reading local files on behalf of a remote caller is a file-disclosure primitive. Keep it off unless callers are trusted. |
+| `OPENCODE_ALLOWED_FILE_ROOTS` | CSV list of paths | `OPENCODE_WORKDIR` | Roots a local path must resolve inside (after `realpath`). | Widen this only to directories that are safe to read. |
+| `OPENCODE_ALLOW_REMOTE_MEDIA_URLS` | boolean | `true` | Fetch `http(s)://` media server-side and inline it as a data URI. | The gateway performs the request, so it can reach hosts the caller cannot. |
+| `OPENCODE_ALLOW_PRIVATE_MEDIA_URLS` | boolean | `true` | Allow remote media on private, loopback and link-local addresses. | **Set to `false` on any multi-user deployment.** Leaving it `true` is an SSRF primitive against the host network and cloud metadata endpoints. |
+| `OPENCODE_MAX_ATTACHMENT_BYTES` | integer ≥ 1 | `20971520` (20 MiB) | Maximum decoded size of one attachment and of all attachments combined in a request. | Bounds memory per request. |
+| `OPENCODE_MAX_ATTACHMENTS` | integer ≥ 1 | `16` | Maximum attachments forwarded per request. | — |
+| `OPENCODE_MEDIA_FETCH_TIMEOUT_MS` | integer ≥ 100 | `15000` | Timeout for one remote media download. | — |
+
+Media accept only `data:` URIs, `http(s)://` URLs and (opt-in) local paths;
+uploads are always inlined for OpenCode as a `data:` URI. See the README section
+"Vision and media input".
+
+## Reasoning, tools and observability
+
+| Variable | Type | Default | Description | Security implication |
+| --- | --- | --- | --- | --- |
+| `OPENCODE_REASONING_DEFAULT` | `off` \| `on-request` \| `always` | `on-request` | Server-wide policy for thinking effort. Unrecognised values fall back to `on-request`. | `always` selects a thinking variant even when the caller did not ask, raising cost and latency. |
+| `OPENCODE_TOOL_BRIDGE_DENY_NATIVE_TOOLS` | boolean | `true` | When a request declares client tools, add `deny` permission rules for OpenCode's built-in actions (`bash`, `webfetch`, `websearch`, `edit`, `write`, `patch`, `task`, `skill`) so the model emits a bridged tool call instead of running its own tools. | **Keep `true`.** Setting it to `false` lets a request that declares any tool also drive the agent's shell, web and file tools. The deny rules are merged on top of `OPENCODE_AGENT_PERMISSIONS` for that session only. |
+| `OPENCODE_EXPOSE_NATIVE_TOOLS` | boolean | `false` | Stream native OpenCode tool activity as SSE events (see `OPENCODE_NATIVE_TOOL_EVENT`). | Native tool payloads can reveal file paths and command input/output from the agent's workspace. |
+| `OPENCODE_NATIVE_TOOL_EVENT` | string | `opencode.tool_call` | SSE event name used for native tool activity. | — |
+| `OPENCODE_LOG_LEVEL` | string | `info` | Pino level: `fatal`, `error`, `warn`, `info`, `debug`, `trace`. | `debug`/`trace` may log prompts and upstream payloads. |
+| `OPENCODE_LOG_PRETTY` | boolean | `true` when stdout is a TTY | Pretty-print logs instead of JSON lines. | — |
+| `OPENCODE_METRICS_ENABLED` | boolean | `true` | Enable Prometheus collection; when false, `GET /metrics` answers `404`. | — |
+| `OPENCODE_INSTANCE_ID` | string | `opencode-api-<pid>` | Identifier for this gateway instance. | — |
+
+Boolean values accept `1/true/yes/on/enabled` and `0/false/no/off/disabled`
+(case-insensitive). Any other value falls back to the default.
+
+## Adapter-level settings
+
+These are read directly by an adapter rather than by `src/config.ts`, so they are
+not part of the `Config` object.
+
+| Variable | Type | Default | Description | Security implication |
+| --- | --- | --- | --- | --- |
+| `OPENCODE_REASONING_FIELD` | `reasoning_content` \| `both` | `reasoning_content` | `POST /v1/chat/completions` only: when `both`, the chat adapter emits an extra `reasoning` alias next to `reasoning_content` on messages and deltas. | — |
+
+## Environment variables read by other libraries
+
+`dotenv` loads `.env` in the working directory. The upstream launcher inherits the
+gateway's full environment (so the OpenCode CLI sees its own provider
+credentials), and the CLI discovery code reads `PATH`, `APPDATA`,
+`LOCALAPPDATA`, `PNPM_HOME`, `NVM_BIN`, `VOLTA_HOME`, `XDG_STATE_HOME` and
+`XDG_CONFIG_HOME` when searching for the executable and a background server
+descriptor.
+
+## Startup validation
+
+The gateway exits with code 1 (before it listens) when:
+
+1. no key is configured and `OPENCODE_ALLOW_NO_AUTH` is not `true`;
+2. `OPENCODE_AGENT_PERMISSIONS` is set but is not a JSON array;
+3. `OPENCODE_MODEL_ALIASES` is set but is not a JSON object.
+
+## Recommended hardening for a reachable deployment
+
+```dotenv
+HOST=127.0.0.1
+OPENCODE_ALLOW_NO_AUTH=false
+OPENCODE_ALLOW_PRIVATE_MEDIA_URLS=false
+OPENCODE_ALLOW_LOCAL_FILES=false
+OPENCODE_AGENT_PERMISSIONS=[{"action":"*","resource":"*","effect":"ask"}]
+OPENCODE_EXPOSE_NATIVE_TOOLS=false
+OPENCODE_METRICS_PUBLIC=false
+OPENCODE_CORS_ORIGINS=https://your-app.example
+```

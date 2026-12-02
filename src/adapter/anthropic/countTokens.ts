@@ -1,0 +1,78 @@
+/**
+ * Anthropic token-counting surface: `POST /v1/messages/count_tokens`.
+ *
+ * IMPORTANT — the count is an approximation. OpenCode exposes no tokenizer
+ * endpoint (`POST /api/session/{id}/generate` is the closest thing and still
+ * requires a live session), so the gateway cannot reproduce Anthropic's exact
+ * tokenizer. Instead it reports `characters / 4` (see `estimateTokens` and
+ * `estimateConversationTokens` in `src/adapter/common/usage.ts`) over the
+ * rendered text of every message, the system prompt and the tool JSON schemas,
+ * plus a small per-message overhead.
+ *
+ * Every response carries a non-standard `x_opencode` object that marks the value
+ * as an estimate (`estimated: true`, `method: "chars/4"`) so callers can decide
+ * whether an approximate budget check is good enough for them.
+ */
+import type { FastifyInstance } from "fastify";
+
+import type { AppContext } from "../../context.js";
+import type { InternalRequest } from "../../types/internal.js";
+import { estimateConversationTokens, estimateTokens } from "../common/usage.js";
+import {
+  parseAnthropicCountTokensBody,
+  toInternalRequest,
+  type AnthropicCountTokensBody,
+} from "./messages.js";
+
+/** Overhead charged per tool declaration, mirroring the message overhead. */
+const TOOL_OVERHEAD_TOKENS = 4;
+
+/**
+ * Estimate the prompt size of a normalised Anthropic request.
+ *
+ * The conversation contributes one part per message (with the per-part overhead
+ * built into `estimateConversationTokens`), then every tool declaration
+ * contributes its name, description and JSON Schema.
+ */
+export function estimateRequestTokens(request: InternalRequest): number {
+  const parts: string[] = [];
+  for (const message of request.messages) {
+    const fragments: string[] = [];
+    if (message.text.length > 0) fragments.push(message.text);
+    for (const call of message.toolCalls ?? []) {
+      fragments.push(`${call.name} ${call.arguments}`);
+    }
+    parts.push(fragments.join("\n"));
+  }
+
+  const conversationTokens = estimateConversationTokens(parts);
+  const toolTokens = request.tools.reduce(
+    (total, tool) =>
+      total + estimateTokens(`${tool.name}\n${tool.description ?? ""}\n${JSON.stringify(tool.parameters)}`) +
+      TOOL_OVERHEAD_TOKENS,
+    0,
+  );
+
+  // Counts are documented as "at least one token", never zero.
+  return Math.max(1, conversationTokens + toolTokens);
+}
+
+export function registerAnthropicCountTokenRoutes(app: FastifyInstance, ctx: AppContext): void {
+  app.post("/v1/messages/count_tokens", async (request, reply) => {
+    const body: AnthropicCountTokensBody = parseAnthropicCountTokensBody(request.body);
+    // Unknown models must still fail with 404 even though nothing is executed.
+    const resolved = await ctx.models.resolve(body.model);
+
+    const internal = await toInternalRequest(body, {
+      ctx,
+      model: resolved.canonical,
+      variant: resolved.variant,
+      resolveMedia: false,
+    });
+
+    return reply.status(200).send({
+      input_tokens: estimateRequestTokens(internal),
+      x_opencode: { estimated: true, method: "chars/4" },
+    });
+  });
+}
