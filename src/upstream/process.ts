@@ -7,7 +7,6 @@
  *   3. a background OpenCode service discovered through `service.json`.
  */
 import { type ChildProcessByStdio, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Readable } from "node:stream";
@@ -18,7 +17,16 @@ import type { Metrics } from "../metrics/registry.js";
 import { findOpencodeBinary, isProcessAlive, readServiceDescriptor } from "./discovery.js";
 
 /** The child process shape produced by spawning with `stdio: ["ignore","pipe","pipe"]`. */
-type SpawnedChild = ChildProcessByStdio<null, Readable, Readable>;
+export type SpawnedChild = ChildProcessByStdio<null, Readable, Readable>;
+
+/** Starts the OpenCode server; injectable so tests can script the lifecycle. */
+export type SpawnChildFn = (command: string, args: string[]) => SpawnedChild;
+
+/** Test seams for `UpstreamProcess`. Production code leaves both unset. */
+export interface UpstreamProcessOptions {
+  spawn?: SpawnChildFn;
+  findBinary?: (explicit?: string) => string | undefined;
+}
 
 export type EndpointSource = "env" | "spawned" | "discovered";
 
@@ -53,6 +61,8 @@ export class UpstreamProcess {
   readonly #config: Config;
   readonly #log: Logger;
   readonly #metrics: Metrics;
+  readonly #spawnChild: SpawnChildFn;
+  readonly #findBinary: (explicit?: string) => string | undefined;
 
   #endpoint?: UpstreamEndpoint;
   #child?: SpawnedChild;
@@ -63,11 +73,30 @@ export class UpstreamProcess {
   #binary?: string;
   #exitHookInstalled = false;
 
-  constructor(config: Config, log: Logger, metrics: Metrics) {
+  constructor(
+    config: Config,
+    log: Logger,
+    metrics: Metrics,
+    options: UpstreamProcessOptions = {},
+  ) {
     this.#config = config;
     this.#log = log;
     this.#metrics = metrics;
-    this.#binary = findOpencodeBinary(config.upstreamBin);
+    this.#findBinary = options.findBinary ?? findOpencodeBinary;
+    this.#spawnChild =
+      options.spawn ??
+      ((command, args) =>
+        spawn(command, args, {
+          cwd: config.workdir,
+          env: {
+            ...process.env,
+            OPENCODE_DISABLE_AUTOUPDATE: "1",
+            NO_COLOR: "1",
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
+        }) as SpawnedChild);
+    this.#binary = this.#findBinary(config.upstreamBin);
   }
 
   get binary(): string | undefined {
@@ -130,6 +159,27 @@ export class UpstreamProcess {
         resolve();
       }
     });
+  }
+
+  /**
+   * Take ownership of a freshly spawned server.
+   *
+   * Exactly one child is supervised at a time. If the previous child is still
+   * alive when a replacement arrives (a restart after `markStale()`, or an admin
+   * restart that already dropped the endpoint), it is killed first: otherwise
+   * the gateway would lose the only handle to a process that keeps listening on
+   * the internal port.
+   */
+  #adopt(child: SpawnedChild): void {
+    const previous = this.#child;
+    this.#child = child;
+    if (!previous || previous === child || previous.exitCode !== null) return;
+    this.#log.warn({ pid: previous.pid }, "terminating the previous OpenCode server before starting a new one");
+    try {
+      previous.kill("SIGKILL");
+    } catch {
+      /* already gone */
+    }
   }
 
   async #resolveInternal(): Promise<UpstreamEndpoint> {
@@ -216,8 +266,11 @@ export class UpstreamProcess {
   }
 
   async #spawn(): Promise<SpawnResult> {
+    // A previous `stop()` set this flag so the exit of the process it killed is
+    // not reported as a crash. A fresh spawn starts a new supervision cycle.
+    this.#stopping = false;
     if (!this.#binary) {
-      this.#binary = findOpencodeBinary(this.#config.upstreamBin);
+      this.#binary = this.#findBinary(this.#config.upstreamBin);
     }
     if (!this.#binary) {
       throw new Error(
@@ -238,7 +291,7 @@ export class UpstreamProcess {
         const spawned = await this.#spawnOnPort(port, logDir);
         // Track the child so `stop()` and shutdown can terminate it; without
         // this every restart would leak a server process and its port.
-        this.#child = spawned.child;
+        this.#adopt(spawned.child);
         this.#installExitHook();
         return spawned;
       } catch (error) {
@@ -262,16 +315,7 @@ export class UpstreamProcess {
 
     this.#log.debug({ binary: this.#binary, args }, "spawning OpenCode server");
 
-    const child = spawn(this.#binary as string, args, {
-      cwd: this.#config.workdir,
-      env: {
-        ...process.env,
-        OPENCODE_DISABLE_AUTOUPDATE: "1",
-        NO_COLOR: "1",
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    }) as SpawnedChild;
+    const child = this.#spawnChild(this.#binary as string, args);
 
     const logStream = fs.createWriteStream(path.join(logDir, `opencode-${port}.log`), { flags: "a" });
 
@@ -348,7 +392,7 @@ export class UpstreamProcess {
           );
           return;
         }
-        this.#onChildExit(code, signal);
+        this.#onChildExit(child, code, signal);
       });
     });
   }
@@ -372,8 +416,16 @@ export class UpstreamProcess {
     });
   }
 
-  #onChildExit(code: number | null, signal: NodeJS.Signals | null): void {
+  /**
+   * React to the death of a supervised server.
+   *
+   * Only the child that is currently tracked may reset the gateway state: an old
+   * child that was replaced and exits late must not clear the endpoint or the
+   * handle of its successor.
+   */
+  #onChildExit(child: SpawnedChild, code: number | null, signal: NodeJS.Signals | null): void {
     if (this.#stopping) return;
+    if (this.#child !== child) return;
     this.#log.error({ code, signal }, "OpenCode server process exited");
     this.#lastError = `OpenCode server exited (code=${code ?? "null"}, signal=${signal ?? "null"})`;
     this.#endpoint = undefined;
@@ -393,9 +445,4 @@ export function authHeaders(password: string | undefined): Record<string, string
   if (!password) return {};
   const token = Buffer.from(`opencode:${password}`, "utf8").toString("base64");
   return { authorization: `Basic ${token}` };
-}
-
-/** Stable identifier used for request correlation across upstream sessions. */
-export function newRequestId(): string {
-  return randomUUID();
 }

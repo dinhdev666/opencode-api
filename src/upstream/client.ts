@@ -79,7 +79,11 @@ export class OpencodeClient {
     const timeoutMs = options.timeoutMs ?? this.#config.upstreamRequestTimeoutMs;
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error("upstream timeout")), timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error("upstream timeout"));
+    }, timeoutMs);
     const onAbort = (): void => controller.abort(options.signal?.reason);
     options.signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -141,10 +145,19 @@ export class OpencodeClient {
       }
       const reason = error instanceof Error ? error.message : String(error);
       const aborted = options.signal?.aborted === true;
-      outcome = aborted ? "aborted" : "network_error";
+      outcome = aborted ? "aborted" : timedOut ? "timeout" : "network_error";
       this.#metrics.upstreamRequests.inc({ operation: options.operation, outcome });
       if (aborted) {
         throw new ApiError(499, "timeout_error", "Client closed the request.", { cause: error });
+      }
+      if (timedOut) {
+        // The abort came from this client's own timer, not from the caller, so
+        // this is a gateway timeout (504), not an unreachable upstream (503).
+        this.#process.markStale(`Upstream request timed out: ${reason}`);
+        throw ApiError.timeout(`OpenCode did not answer within ${timeoutMs} ms.`, {
+          code: "upstream_timeout",
+          cause: error,
+        });
       }
       this.#process.markStale(`Upstream request failed: ${reason}`);
       throw ApiError.unavailable(`Could not reach the OpenCode server: ${reason}`, {
