@@ -15,6 +15,8 @@ export interface Metrics {
   readonly activeStreams: Gauge<"surface">;
   readonly upstreamRestarts: Counter<"reason">;
   readonly sessionCache: Gauge<"state">;
+  /** 1 while the global upstream event stream is connected, 0 otherwise. */
+  readonly eventStream: Gauge;
 }
 
 export function createMetrics(options: { enabled: boolean; prefix?: string } = { enabled: true }): Metrics {
@@ -90,6 +92,12 @@ export function createMetrics(options: { enabled: boolean; prefix?: string } = {
     registers: [registry],
   });
 
+  const eventStream = new Gauge({
+    name: `${prefix}event_stream_connected`,
+    help: "1 while the upstream event stream is connected, 0 otherwise.",
+    registers: [registry],
+  });
+
   return {
     registry,
     httpRequests,
@@ -101,5 +109,6 @@ export function createMetrics(options: { enabled: boolean; prefix?: string } = {
     activeStreams,
     upstreamRestarts,
     sessionCache,
+    eventStream,
   };
 }

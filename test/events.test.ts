@@ -145,6 +145,38 @@ describe("EventHub", () => {
     expect(received[0]?.type).toBe("session.text.delta");
   });
 
+  it("releases every concurrent ensureConnected waiter", async () => {
+    const item = await fixture((response) => {
+      const timer = setTimeout(() => response.write(frame({ id: "e0", type: "server.connected", data: {} })), 120);
+      return () => clearTimeout(timer);
+    });
+    active.push(item);
+
+    const started = Date.now();
+    const results = await Promise.all([
+      item.hub.ensureConnected(3_000),
+      item.hub.ensureConnected(3_000),
+      item.hub.ensureConnected(3_000),
+    ]);
+
+    expect(results).toEqual([true, true, true]);
+    // Every waiter must be released when the stream connects, not just the last
+    // one registered (which used to leave the others blocked for the timeout).
+    expect(Date.now() - started).toBeLessThan(1_500);
+  });
+
+  it("resolves pending ensureConnected waiters when the hub stops", async () => {
+    const item = await fixture(() => () => undefined);
+    active.push(item);
+
+    const pending = item.hub.ensureConnected(5_000);
+    await delay(30);
+    const started = Date.now();
+    await item.hub.stop();
+    expect(await pending).toBe(false);
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
   it("reconnects after the stream drops and notifies subscribers", async () => {
     const item = await fixture((response, connection) => {
       response.write(frame({ id: "e0", type: "server.connected", data: {} }));

@@ -25,9 +25,10 @@ export class EventHub {
   #controller?: AbortController;
   #running = false;
   #connected = false;
-  #connectPromise?: Promise<void>;
-  #resolveConnected?: () => void;
   #reconnectDelayMs = 250;
+
+  /** Callers waiting for the next connection, released together. */
+  readonly #waiters = new Set<() => void>();
 
   readonly #listeners = new Map<string, Set<EventListener>>();
   readonly #reconnectListeners = new Set<ReconnectListener>();
@@ -55,6 +56,9 @@ export class EventHub {
     this.#controller?.abort();
     this.#controller = undefined;
     this.#connected = false;
+    // Nobody is going to be connected any more: release every waiter instead of
+    // leaving them to time out.
+    this.#notifyWaiters();
   }
 
   /** Resolve once the stream is established, or after `timeoutMs`. */
@@ -62,15 +66,15 @@ export class EventHub {
     this.start();
     if (this.#connected) return true;
     await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        this.#resolveConnected = undefined;
-        resolve();
-      }, timeoutMs);
-      this.#resolveConnected = () => {
+      // Several completions can wait for the same connection; every waiter must
+      // be released, not just the most recent one.
+      const wait = (): void => {
         clearTimeout(timer);
-        this.#resolveConnected = undefined;
+        this.#waiters.delete(wait);
         resolve();
       };
+      const timer = setTimeout(wait, timeoutMs);
+      this.#waiters.add(wait);
     });
     return this.#connected;
   }
@@ -110,7 +114,7 @@ export class EventHub {
         const wasConnected = this.#connected;
         this.#connected = false;
         if (wasConnected) {
-          this.#metrics.sessionCache.set({ state: "event_stream" }, 0);
+          this.#metrics.eventStream.set(0);
           for (const listener of this.#reconnectListeners) {
             try {
               listener();
@@ -162,6 +166,13 @@ export class EventHub {
     }
   }
 
+  /** Release every caller waiting for a connection. */
+  #notifyWaiters(): void {
+    const waiters = [...this.#waiters];
+    this.#waiters.clear();
+    for (const wake of waiters) wake();
+  }
+
   #handleFrame(frame: string): void {
     if (frame.length === 0) return;
     const dataLines: string[] = [];
@@ -192,8 +203,8 @@ export class EventHub {
 
     if (parsed.type === "server.connected") {
       this.#connected = true;
-      this.#metrics.sessionCache.set({ state: "event_stream" }, 1);
-      this.#resolveConnected?.();
+      this.#metrics.eventStream.set(1);
+      this.#notifyWaiters();
       return;
     }
 
