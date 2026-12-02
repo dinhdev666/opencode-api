@@ -670,6 +670,10 @@ non-OpenAI fields are gateway extensions placed next to the standard keys.
   back to the current Unix time in seconds when the field is missing or zero.
 * The list is cached for `OPENCODE_MODEL_CACHE_TTL_MS` (default 5 min). Add
   `?refresh=true` to force a catalog reload (`GET /v1/models?refresh=true`).
+* A cold `opencode serve` reports readiness before its providers are
+  registered, so the first `/api/model` answer can be an empty list. The gateway
+  retries briefly and **never caches an empty catalogue**, so the models appear as
+  soon as the provider registers them instead of failing for the whole TTL.
 
 ### curl
 
