@@ -444,45 +444,72 @@ const MIME_SAMPLE_EXTENSIONS: Record<string, string> = {
 export function isPrivateHost(hostname: string): boolean {
   let host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
 
-  // IPv6-mapped IPv4, in either the dotted form (`::ffff:127.0.0.1`) or the
+  // IPv4-mapped IPv6, in either the dotted form (`::ffff:127.0.0.1`) or the
   // normalised hex form WHATWG URL produces (`::ffff:7f00:1`).
-  if (host.startsWith("::ffff:")) {
-    const tail = host.slice("::ffff:".length);
-    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(tail)) {
-      host = tail;
-    } else {
-      const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
-      if (hex) {
-        const high = Number.parseInt(hex[1] as string, 16);
-        const low = Number.parseInt(hex[2] as string, 16);
-        host = `${(high >> 8) & 0xff}.${high & 0xff}.${(low >> 8) & 0xff}.${low & 0xff}`;
-      }
-    }
-  }
+  const mapped = embeddedIpv4(host);
+  if (mapped !== undefined) host = mapped;
 
-  if (host === "localhost" || host.endsWith(".localhost") || host === "::1" || host.endsWith(".local")) return true;
-  if (host === "0.0.0.0" || host === "::" || host === "[::]") return true;
-  if (host.endsWith(".internal") || host.endsWith(".home.arpa")) return true;
+  // DNS names get the name-based checks only: a hostname that merely starts
+  // with `fc`, `fd` or `fe` (fcbank.com, fdic.gov, ...) is not an IPv6 range.
+  if (!host.includes(":")) return isPrivateHostname(host);
+  return isPrivateIpv6(host);
+}
 
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (ipv4) {
-    const [a, b] = ipv4.slice(1, 5).map((part) => Number(part)) as [number, number, number, number];
-    if (a === 10) return true;
-    if (a === 127) return true;
-    if (a === 0) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 192 && b === 0) return true;
-    if (a === 198 && (b === 18 || b === 19)) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    if (a >= 224) return true;
-    return false;
-  }
+/** Convert `::ffff:a.b.c.d` / `::ffff:xxxx:yyyy` / `::xxxx:yyyy` to dotted IPv4. */
+function embeddedIpv4(host: string): string | undefined {
+  const mapped = /^::ffff:(.+)$/.exec(host);
+  const tail = mapped?.[1] ?? /^::([0-9a-f]{1,4}:[0-9a-f]{1,4})$/.exec(host)?.[1];
+  if (tail === undefined) return undefined;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(tail)) return tail;
+  const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+  if (!hex) return undefined;
+  const high = Number.parseInt(hex[1] as string, 16);
+  const low = Number.parseInt(hex[2] as string, 16);
+  return `${(high >> 8) & 0xff}.${high & 0xff}.${(low >> 8) & 0xff}.${low & 0xff}`;
+}
 
-  // IPv6 unique-local (fc00::/7), link-local (fe80::/10) and unspecified.
+function isPrivateHostname(host: string): boolean {
+  if (host === "") return false;
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".home.arpa")) return true;
+  const octets = parseIpv4(host);
+  return octets !== undefined && isPrivateIpv4(octets);
+}
+
+function parseIpv4(host: string): [number, number, number, number] | undefined {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!match) return undefined;
+  const octets = match.slice(1, 5).map((part) => Number(part));
+  if (octets.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return undefined;
+  return octets as [number, number, number, number];
+}
+
+function isPrivateIpv4(octets: readonly [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  // Multicast (224/4), reserved (240/4) and the limited broadcast address.
+  if (a >= 224) return true;
+  return false;
+}
+
+function isPrivateIpv6(host: string): boolean {
+  if (net.isIP(host) !== 6) return false;
+  if (host === "::" || host === "::1") return true;
+  // Unique-local fc00::/7 and link-local fe80::/10.
   if (host.startsWith("fc") || host.startsWith("fd")) return true;
-  if (host.startsWith("fe8") || host.startsWith("fe9") || host.startsWith("fea") || host.startsWith("feb")) return true;
+  if (/^fe[89ab]/.test(host)) return true;
+  // Deprecated site-local fec0::/10 and multicast ff00::/8.
+  if (/^fe[c-f]/.test(host)) return true;
+  if (host.startsWith("ff")) return true;
+  // Transition mechanisms that can carry another address family: NAT64
+  // (64:ff9b::/96) and 6to4 (2002::/16).
+  if (host.startsWith("64:ff9b:") || host.startsWith("2002:")) return true;
   return false;
 }
 

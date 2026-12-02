@@ -1,6 +1,8 @@
 /**
  * Fastify application assembly.
  */
+import { randomUUID } from "node:crypto";
+import type { IncomingHttpHeaders } from "node:http";
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { registerOpenAiChatRoutes } from "./adapter/openai/chat.js";
 import { registerOpenAiEmbeddingRoutes } from "./adapter/openai/embeddings.js";
@@ -20,6 +22,22 @@ function isAnthropicSurface(request: FastifyRequest): boolean {
   return (request.url.split("?")[0] ?? "").startsWith("/v1/messages");
 }
 
+/**
+ * Characters a caller-supplied request id may contain.
+ *
+ * The value ends up in response headers and in every log line for the request,
+ * so anything outside this set (or longer than 128 characters) is replaced by a
+ * generated id instead of being echoed.
+ */
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/** Use the caller's `x-request-id` when it is safe, otherwise generate one. */
+function resolveRequestId(headers: IncomingHttpHeaders): string {
+  const header = headers["x-request-id"];
+  const value = Array.isArray(header) ? header[0] : header;
+  return typeof value === "string" && REQUEST_ID_PATTERN.test(value) ? value : randomUUID();
+}
+
 export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   // Fastify parameterises `FastifyInstance` by the logger type; casting keeps
   // every route module on the default `FastifyInstance` type without leaking
@@ -28,10 +46,17 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     loggerInstance: ctx.log,
     bodyLimit: ctx.config.bodyLimitBytes,
     trustProxy: ctx.config.trustProxy,
+    // Correlate gateway logs with the caller's own trace id when it sends one.
+    genReqId: (raw) => resolveRequestId(raw.headers),
     // Upstream calls are long; never let Fastify cut a streaming response short.
     requestTimeout: 0,
     connectionTimeout: 0,
   }) as unknown as FastifyInstance;
+
+  // Every response — JSON, error and SSE alike — carries the request id.
+  app.addHook("onRequest", async (request, reply) => {
+    reply.header("x-request-id", request.id);
+  });
 
   // ---------------------------------------------------------------- CORS ---
   const allowedOrigins = new Set(ctx.config.corsOrigins);

@@ -200,6 +200,32 @@ describe("collectCompletion", () => {
     expect(promptCalls[0]?.text).toContain("Hello");
   });
 
+  it("renders the requested JSON output format into the prompt", async () => {
+    const { deps, promptCalls } = harness(() => simpleTurn('{"ok":true}'));
+    await collectCompletion(
+      request({
+        responseFormat: {
+          type: "json_schema",
+          name: "answer",
+          schema: { type: "object", properties: { ok: { type: "boolean" } } },
+        },
+      }),
+      deps,
+    );
+
+    const text = promptCalls[0]?.text ?? "";
+    expect(text).toContain("# Response format");
+    expect(text).toContain("single valid JSON value");
+    expect(text).toContain("Schema name: answer");
+    expect(text).toContain('"ok"');
+  });
+
+  it("adds no JSON instruction when the caller did not ask for one", async () => {
+    const { deps, promptCalls } = harness(() => simpleTurn("ok"));
+    await collectCompletion(request(), deps);
+    expect(promptCalls[0]?.text).not.toContain("# Response format");
+  });
+
   it("replays earlier turns as a transcript on the first request", async () => {
     const { deps, promptCalls } = harness(() => simpleTurn("4"));
     await collectCompletion(

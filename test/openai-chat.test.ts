@@ -52,6 +52,37 @@ afterEach(() => {
   delete process.env["OPENCODE_REASONING_FIELD"];
 });
 
+describe("response_format", () => {
+  it("maps the JSON output formats onto the internal request", async () => {
+    const captured: Array<InternalRequest | undefined> = [];
+    const app = await buildServer(createTestContext({ onRun: (request) => captured.push(request) }));
+    const send = async (response_format: unknown): Promise<void> => {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: AUTH,
+        payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], response_format },
+      });
+      expect(response.statusCode).toBe(200);
+    };
+
+    await send({ type: "json_object" });
+    await send({
+      type: "json_schema",
+      json_schema: { name: "answer", schema: { type: "object", properties: { ok: { type: "boolean" } } } },
+    });
+    await send({ type: "text" });
+
+    expect(captured[0]?.responseFormat).toEqual({ type: "json_object" });
+    expect(captured[1]?.responseFormat).toEqual({
+      type: "json_schema",
+      name: "answer",
+      schema: { type: "object", properties: { ok: { type: "boolean" } } },
+    });
+    expect(captured[2]?.responseFormat).toBeUndefined();
+  });
+});
+
 describe("POST /v1/chat/completions (non-streaming)", () => {
   it("returns an OpenAI chat completion object", async () => {
     const app = await buildServer(createTestContext({ script: (request) => defaultScript(request) }));

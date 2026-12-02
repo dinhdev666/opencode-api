@@ -13,6 +13,7 @@ import { createToolBridge, renderTranscript, type ToolBridge } from "../adapter/
 import { EMPTY_USAGE, addUsage, toUsage } from "../adapter/common/usage.js";
 import type { Config } from "../config.js";
 import { ApiError, toApiError } from "../errors.js";
+import { buildDataUri } from "../media/resolve.js";
 import type { Logger } from "../logger.js";
 import type { Metrics } from "../metrics/registry.js";
 import type {
@@ -22,6 +23,7 @@ import type {
   InternalMessage,
   InternalRequest,
   NativeToolActivity,
+  ResponseFormat,
   ToolCall,
   Usage,
 } from "../types/internal.js";
@@ -232,7 +234,7 @@ async function prepare(
     reused = false;
   }
 
-  const { text, files } = buildPrompt(acquire.pending, bridge, config);
+  const { text, files } = buildPrompt(acquire.pending, bridge, request.responseFormat, config);
 
   return {
     request,
@@ -559,10 +561,13 @@ async function* execute(
 function buildPrompt(
   pending: InternalMessage[],
   bridge: ToolBridge,
+  responseFormat: ResponseFormat | undefined,
   config: Config,
 ): { text: string; files: OpencodePromptFileAttachment[] } {
   const sections: string[] = [];
   if (bridge.active) sections.push(bridge.instructions);
+  const formatSection = renderResponseFormat(responseFormat);
+  if (formatSection) sections.push(formatSection);
 
   const messages = [...pending];
   const current = messages.pop();
@@ -592,6 +597,30 @@ function buildPrompt(
 
   const text = sections.filter((section) => section.trim().length > 0).join("\n\n");
   return { text: text.length > 0 ? text : "Continue.", files };
+}
+
+/**
+ * Render the caller's JSON output request into a prompt section.
+ *
+ * OpenCode has no per-request output-schema control, so — exactly like the tool
+ * bridge — the contract is carried by the prompt and depends on the model
+ * following it.
+ */
+function renderResponseFormat(format: ResponseFormat | undefined): string {
+  if (!format) return "";
+  const lines = [
+    "# Response format",
+    "",
+    "Reply with a single valid JSON value and nothing else: no prose before or after it,",
+    "no Markdown code fence and no commentary. The calling application parses the whole",
+    "reply as JSON.",
+  ];
+  if (format.type === "json_schema") {
+    lines.push("", "The value must validate against this JSON Schema:");
+    lines.push("", format.name ? `Schema name: ${format.name}` : "Schema name: (unnamed)");
+    lines.push("", JSON.stringify(format.schema ?? { type: "object" }, null, 2));
+  }
+  return lines.join("\n");
 }
 
 /**
@@ -633,19 +662,14 @@ function collectAttachments(
 /** Convert a resolved attachment into the OpenCode prompt attachment shape. */
 export function toPromptAttachment(attachment: Attachment): OpencodePromptFileAttachment {
   return {
-    uri: toDataUri(attachment.data, attachment.mime),
+    uri: buildDataUri(attachment),
     source: { type: "inline" },
     ...(attachment.name ? { name: attachment.name } : {}),
   };
 }
 
-function toDataUri(data: string, mime: string): string {
-  return `data:${mime};base64,${data}`;
-}
-
 function validateAttachments(request: InternalRequest, info: OpencodeModelInfo | undefined, models: ModelRegistry): void {
   if (!info) return;
-  const supported = new Set(info.capabilities.input.map((entry) => entry.toLowerCase()));
   for (const message of request.messages) {
     for (const attachment of message.attachments ?? []) {
       const modality = modalityFor(attachment.kind);
@@ -656,7 +680,6 @@ function validateAttachments(request: InternalRequest, info: OpencodeModelInfo |
           { code: "unsupported_modality", param: "messages" },
         );
       }
-      void supported;
     }
   }
 }
