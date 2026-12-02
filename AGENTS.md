@@ -33,7 +33,12 @@ pnpm typecheck        # must stay clean
 pnpm build            # tsc emit into dist/
 pnpm test             # unit tests, no network or CLI needed
 pnpm test:integration # needs a running gateway + real upstream quota
+pnpm lint:commits     # commitlint on your last local commit
 ```
+
+`main` is protected: never commit to it directly. Work on a branch
+(`feat/...`, `fix/...`, `docs/...`), push it, and open a pull request — CI
+(`.github/workflows/ci.yml`) must pass before it can be merged.
 
 Never start another server on port 20123 while one is running, and prefer
 `app.inject()` through `buildServer(ctx)` over real sockets in tests.
@@ -128,4 +133,5 @@ These were verified against `opencode serve` 2.3.2; re-read
 5. No secrets, no debug logging, no commented-out code, no scratch files
    (`.recon/`, `dist/`, `.opencode-api/` are ignored and should not be committed).
 6. Commit with a Conventional Commit message, as described in
-   `CONTRIBUTING.md` (for example `fix(sessions): release the slot after a timeout`).
+   `CONTRIBUTING.md` (for example `fix(sessions): release the slot after a timeout`);
+   `pnpm lint:commits` checks it against `commitlint.config.mjs`.

@@ -563,6 +563,7 @@ The compose file maps `20123:20123`, reads `.env`, mounts
 | `pnpm test` | Unit tests (excludes `test/integration/**`). |
 | `pnpm test:integration` | Integration tests against a live gateway/upstream. |
 | `pnpm test:all` | Everything. |
+| `pnpm lint:commits` | Lint the latest commit message against `commitlint.config.mjs`. |
 | `pnpm smoke` | Run `scripts/smoke.mjs` against a running gateway. |
 
 `pnpm smoke` reads `OPENCODE_API_URL` (default `http://127.0.0.1:20123`) and
@@ -626,16 +627,21 @@ opencode-api/                 # package name; the project is "OpenCode API"
 
 ## Contributing
 
-Bug reports and pull requests are welcome. Start with
+Bug reports and pull requests are welcome. `main` is protected: changes land
+through a pull request from a branch (`feat/...`, `fix/...`, `docs/...`) and only
+after the GitHub Actions CI workflow passes, so `main` cannot be pushed to
+directly.
+
+Start with
 [CONTRIBUTING.md](CONTRIBUTING.md) — it covers the development workflow, the
 coding standards and the **commit message convention** (Conventional Commits,
-enforced by review). [AGENTS.md](AGENTS.md) is the condensed version for AI
-coding agents.
+enforced by `commitlint.config.mjs` in CI). [AGENTS.md](AGENTS.md) is the
+condensed version for AI coding agents.
 
 Before opening a pull request:
 
 ```bash
-pnpm typecheck && pnpm build && pnpm test
+pnpm typecheck && pnpm build && pnpm test && pnpm lint:commits
 ```
 
 ## Author

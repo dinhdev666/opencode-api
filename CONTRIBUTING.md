@@ -22,7 +22,14 @@ Run the same checks CI would run before opening a pull request:
 pnpm typecheck
 pnpm build
 pnpm test
+pnpm lint:commits   # lints your latest local commit message
 ```
+
+Every push to `main` and every pull request runs the same steps in GitHub
+Actions (`.github/workflows/ci.yml`). The `commit-messages` job lints every
+commit the pull request adds, plus the pull request title, against
+`commitlint.config.mjs` — a branch that does not satisfy the convention below
+cannot be merged.
 
 `pnpm test:integration` additionally needs a running gateway and consumes real
 upstream quota; it is skipped unless `OPENCODE_API_URL` and `OPENCODE_API_KEY` are
@@ -71,7 +78,9 @@ set.
 
 This project follows [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/).
 The format is not optional: release notes and change grouping are generated from
-it, and reviewers rely on the type to triage.
+it, reviewers rely on the type to triage, and CI rejects a commit that does not
+parse. The exact rules are in `commitlint.config.mjs`; run `pnpm lint:commits` to
+check your latest local commit before pushing.
 
 ### Format
 
