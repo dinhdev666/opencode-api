@@ -57,17 +57,33 @@ export class ModelRegistry {
         this.#client.listProviders().catch(() => [] as OpencodeProviderInfo[]),
         this.#client.listAgents().catch(() => [] as OpencodeAgentInfo[]),
       ]);
-      // A freshly started OpenCode server can answer `/api/agent` with an empty
-      // list before its built-in agents are registered; retry once instead of
-      // caching that empty result for the whole TTL.
-      const resolvedAgents =
-        agents.length === 0 ? await this.#retryAgents() : agents;
-      const catalog: ModelCatalog = { models, providers, agents: resolvedAgents, fetchedAt: Date.now() };
-      this.#catalog = catalog;
-      this.#log.debug(
-        { models: models.length, agents: resolvedAgents.length },
-        "refreshed model catalog",
-      );
+      // A freshly started OpenCode server reports readiness before its providers
+      // and built-in agents are registered, so the first `/api/model` or
+      // `/api/agent` call can answer an empty list. Retry briefly instead of
+      // caching that answer for the whole TTL.
+      const settled = await this.#retryEmpty(models, agents);
+      const catalog: ModelCatalog = {
+        models: settled.models,
+        providers,
+        agents: settled.agents,
+        fetchedAt: Date.now(),
+      };
+      // An empty model list is never a usable catalogue: do not cache it, so the
+      // next request picks the models up as soon as the provider registers them
+      // (previously every request failed with `model_not_found` for the full
+      // cache TTL).
+      this.#catalog = catalog.models.length > 0 ? catalog : undefined;
+      if (catalog.models.length === 0) {
+        this.#log.warn(
+          { agents: catalog.agents.length },
+          "OpenCode reported no models; the catalogue will be retried on the next request",
+        );
+      } else {
+        this.#log.debug(
+          { models: catalog.models.length, agents: catalog.agents.length },
+          "refreshed model catalog",
+        );
+      }
       return catalog;
     })().finally(() => {
       this.#inFlight = undefined;
@@ -76,17 +92,41 @@ export class ModelRegistry {
     return this.#inFlight;
   }
 
-  async #retryAgents(): Promise<OpencodeAgentInfo[]> {
-    for (const delayMs of [500, 1_500]) {
+  /**
+   * Re-read the parts of the catalogue that can arrive empty right after the
+   * server starts.
+   *
+   * Both lists are retried independently, with short delays, so a cold start
+   * costs at most about a second before the caller sees the real answer.
+   */
+  async #retryEmpty(
+    models: OpencodeModelInfo[],
+    agents: OpencodeAgentInfo[],
+  ): Promise<{ models: OpencodeModelInfo[]; agents: OpencodeAgentInfo[] }> {
+    let currentModels = models;
+    let currentAgents = agents;
+
+    for (const delayMs of [250, 750]) {
+      if (currentModels.length > 0 && currentAgents.length > 0) break;
       await new Promise((resolve) => setTimeout(resolve, delayMs));
-      try {
-        const agents = await this.#client.listAgents();
-        if (agents.length > 0) return agents;
-      } catch {
-        /* keep retrying */
+
+      if (currentModels.length === 0) {
+        try {
+          currentModels = await this.#client.listModels();
+        } catch {
+          /* keep retrying */
+        }
+      }
+      if (currentAgents.length === 0) {
+        try {
+          currentAgents = await this.#client.listAgents();
+        } catch {
+          /* keep retrying */
+        }
       }
     }
-    return [];
+
+    return { models: currentModels, agents: currentAgents };
   }
 
   async list(): Promise<OpencodeModelInfo[]> {
