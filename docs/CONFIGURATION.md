@@ -100,6 +100,7 @@ uploads are always inlined for OpenCode as a `data:` URI. See the README section
 | `OPENCODE_TOOL_BRIDGE_DENY_NATIVE_TOOLS` | boolean | `true` | When a request declares client tools, add `deny` permission rules for OpenCode's built-in actions (`bash`, `webfetch`, `websearch`, `edit`, `write`, `patch`, `task`, `skill`) so the model emits a bridged tool call instead of running its own tools. | **Keep `true`.** Setting it to `false` lets a request that declares any tool also drive the agent's shell, web and file tools. The deny rules are merged on top of `OPENCODE_AGENT_PERMISSIONS` for that session only. |
 | `OPENCODE_EXPOSE_NATIVE_TOOLS` | boolean | `false` | Stream native OpenCode tool activity as SSE events (see `OPENCODE_NATIVE_TOOL_EVENT`). | Native tool payloads can reveal file paths and command input/output from the agent's workspace. |
 | `OPENCODE_NATIVE_TOOL_EVENT` | string | `opencode.tool_call` | SSE event name used for native tool activity. | — |
+| `OPENCODE_REASONING_FIELD` | `reasoning_content` \| `both` | `reasoning_content` | `POST /v1/chat/completions` only: when `both`, the adapter emits an extra `reasoning` alias next to `reasoning_content` on messages and deltas. Read into `Config.reasoningField`. | — |
 | `OPENCODE_LOG_LEVEL` | string | `info` | Pino level: `fatal`, `error`, `warn`, `info`, `debug`, `trace`. | `debug`/`trace` may log prompts and upstream payloads. |
 | `OPENCODE_LOG_PRETTY` | boolean | `true` when stdout is a TTY | Pretty-print logs instead of JSON lines. | — |
 | `OPENCODE_METRICS_ENABLED` | boolean | `true` | Enable Prometheus collection; when false, `GET /metrics` answers `404`. | — |
@@ -107,15 +108,6 @@ uploads are always inlined for OpenCode as a `data:` URI. See the README section
 
 Boolean values accept `1/true/yes/on/enabled` and `0/false/no/off/disabled`
 (case-insensitive). Any other value falls back to the default.
-
-## Adapter-level settings
-
-These are read directly by an adapter rather than by `src/config.ts`, so they are
-not part of the `Config` object.
-
-| Variable | Type | Default | Description | Security implication |
-| --- | --- | --- | --- | --- |
-| `OPENCODE_REASONING_FIELD` | `reasoning_content` \| `both` | `reasoning_content` | `POST /v1/chat/completions` only: when `both`, the chat adapter emits an extra `reasoning` alias next to `reasoning_content` on messages and deltas. | — |
 
 ## Environment variables read by other libraries
 
@@ -130,9 +122,13 @@ descriptor.
 
 The gateway exits with code 1 (before it listens) when:
 
-1. no key is configured and `OPENCODE_ALLOW_NO_AUTH` is not `true`;
-2. `OPENCODE_AGENT_PERMISSIONS` is set but is not a JSON array;
-3. `OPENCODE_MODEL_ALIASES` is set but is not a JSON object.
+1. `OPENCODE_AGENT_PERMISSIONS` is set but is not a JSON array;
+2. `OPENCODE_MODEL_ALIASES` is set but is not a JSON object.
+
+A missing key is **not** fatal: with neither `OPENCODE_API_KEYS` nor
+`OPENCODE_API_KEY` set, the gateway starts with the built-in development key
+`sk-dummy-123` and logs a warning. Every variable is otherwise clamped to its
+documented bounds, and an unrecognised boolean/value falls back to the default.
 
 ## Recommended hardening for a reachable deployment
 

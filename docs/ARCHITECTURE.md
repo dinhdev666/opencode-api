@@ -171,8 +171,9 @@ completion work.
 ### 4.1 `src/types/internal.ts` (frozen)
 
 `Surface`, `Attachment`, `AttachmentKind`, `ToolDefinition`, `ToolCall`,
-`InternalMessage`, `ReasoningRequest`, `InternalRequest`, `Usage`,
-`FinishReason`, `NativeToolActivity`, `CompletionEvent`.
+`InternalMessage`, `ReasoningRequest`, `ResponseFormat`,
+`InternalRequest`, `Usage`, `FinishReason`, `NativeToolActivity`,
+`CompletionEvent`.
 
 ### 4.2 `src/errors.ts` (frozen)
 
@@ -279,7 +280,10 @@ Shared helpers each adapter may use:
 * `ctx.completion.run(request, completionDeps(ctx), { signal })` → `AsyncGenerator<CompletionEvent>`
 * `ctx.completion.collect(request, completionDeps(ctx), { signal })` → `Promise<CollectedCompletion>`
 * `completionDeps(ctx)` from `src/context.ts`
-* `SseWriter` from `src/http/sse.ts`
+* `SseWriter` from `src/http/sse.ts` (its head merges `reply.getHeaders()`,
+  because `reply.hijack()` bypasses Fastify's serialiser)
+* `createDisconnectSignal(request, reply)` from `src/http/disconnect.ts` — the
+  only supported way to turn a client disconnect into an `AbortSignal`
 * `ApiError` from `src/errors.ts` (throw it; the global error handler renders the
   right shape — Anthropic shape for `/v1/messages*`, OpenAI shape otherwise)
 * `resolveAttachment` from `src/media/resolve.ts`
@@ -298,7 +302,9 @@ tests can substitute a scripted runner (`test/helpers/context.ts`).
 * Never call the model provider directly; use `runCompletion`/`collectCompletion`.
 * Streaming handlers must:
   * create the `SseWriter` only after validation succeeds,
-  * pass `{ signal }` from `request.raw` `close` events into `runCompletion`,
+  * pass the `createDisconnectSignal()` signal into `runCompletion` (`request.raw`
+    `close` fires when the body has been read on Node >= 16, so it is not a
+    disconnect signal),
   * always `close()` the writer,
   * increment `ctx.metrics.activeStreams` and decrement it in `finally`.
 * Tests live in `test/**/*.test.ts` and run with `vitest`. Unit tests must not
@@ -336,3 +342,13 @@ tests can substitute a scripted runner (`test/helpers/context.ts`).
   embedding model is exposed by OpenCode.
 * Model names accept both `provider/model` and the bare `model` id, plus an
   optional `#variant` suffix and `OPENCODE_MODEL_ALIASES` indirection.
+* Every response carries `x-request-id`: a caller-supplied value that matches
+  `[A-Za-z0-9._:-]{1,128}`, otherwise a generated id. It is the Fastify request
+  id, so it also correlates the log lines of one request.
+* JSON output is bridged through the prompt, exactly like tool calling:
+  `response_format` (chat) and `text.format` (responses) become a
+  `# Response format` prompt section (`InternalRequest.responseFormat`). Nothing
+  validates the reply server-side.
+* Client disconnects are detected from the response connection
+  (`src/http/disconnect.ts`); an in-flight turn is interrupted, the sticky slot
+  is released and a pending media download is aborted.

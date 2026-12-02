@@ -414,6 +414,23 @@ Limitations, stated plainly:
 Bridged tools and native tools can appear in the same turn: the model may call
 your tool while the OpenCode agent independently uses its own.
 
+## JSON output mode
+
+JSON output is bridged through the prompt for the same reason function calling is
+— OpenCode accepts no per-request output schema:
+
+| Surface | Field | Values |
+| --- | --- | --- |
+| `/v1/chat/completions` | `response_format` | `{"type":"json_object"}`, `{"type":"json_schema","json_schema":{name,schema}}` |
+| `/v1/responses` | `text.format` | `{"type":"json_object"}`, `{"type":"json_schema",name,schema}` |
+
+`{"type":"text"}` and an absent field leave the prompt unchanged. The gateway
+adds a `# Response format` prompt section asking for a single valid JSON value
+and, for a schema, for a value that validates against it. This is a model
+contract, not a server-enforced one: nothing validates the reply, so a model that
+ignores the instruction can still answer in prose. Validate the result on the
+client when it matters.
+
 ## Model naming
 
 | Form | Example | Resolves to |
@@ -470,12 +487,16 @@ Every variable, with types, defaults and security notes:
   `opencode_api_`: `http_requests_total`, `http_request_duration_seconds`,
   `upstream_requests_total`, `upstream_request_duration_seconds`,
   `tokens_total`, `completions_total`, `active_streams`, `upstream_restarts_total`,
-  `session_cache_entries`, plus process defaults. Requires a key unless
+  `session_cache_entries`, `event_stream_connected`, plus process defaults. Requires a key unless
   `OPENCODE_METRICS_PUBLIC=true`.
 * **`/admin/*`** — `/admin/status` (config, upstream binary and URL, catalog
   counts, session count), `/admin/models/refresh`, `/admin/sessions` (list and
   delete-all), `/admin/upstream/restart`. Authenticated; restrict them at the
   proxy if you expose the gateway.
+* **Request correlation.** Send `x-request-id` (up to 128 characters from
+  `A-Za-z0-9._:-`) and the gateway echoes it on the response and uses it as the
+  request id in its logs; anything else is replaced by a generated id. Streaming
+  responses carry it too.
 * **Sticky sessions.** OpenAI and Anthropic clients resend the whole
   conversation on every call. The gateway recognises the prefix it has already
   delivered upstream and continues the same OpenCode session instead of
@@ -488,7 +509,9 @@ Every variable, with types, defaults and security notes:
   `OPENCODE_SESSION_CACHE=false` for fully stateless routing.
 * **Free-tier rate limits.** The bundled free models are limited per model and
   per window upstream. The gateway answers `429` with a `retry-after` header in
-  seconds and repeats the upstream message; back off for that long. Transient
+  seconds and repeats the upstream message; back off for that long. A stream
+  that already sent its first frame cannot add a header, so the same hint is
+  repeated as `retry_after_ms` inside the error frame. Transient
   `503 ServiceUnavailableError` ("Model is unavailable") is mapped to
   `overloaded_error`. Neither is a gateway bug — switch model or wait.
 
@@ -558,7 +581,7 @@ The compose file maps `20123:20123`, reads `.env`, mounts
 | --- | --- |
 | `pnpm setup` | Write `.env` (keeps `sk-dummy-123`; `-- --random` generates a strong key instead). |
 | `pnpm dev` | Start with `tsx watch` and reload on change. |
-| `pnpm build` | Type-check-free emit with `tsc -p tsconfig.build.json` into `dist/`. |
+| `pnpm build` | Type-check and emit `src/` into `dist/` with `tsc -p tsconfig.build.json`. |
 | `pnpm typecheck` | `tsc -p tsconfig.json --noEmit`. |
 | `pnpm test` | Unit tests (excludes `test/integration/**`). |
 | `pnpm test:integration` | Integration tests against a live gateway/upstream. |
@@ -584,7 +607,7 @@ opencode-api/                 # package name; the project is "OpenCode API"
 │   │   ├── anthropic/       # /v1/messages, /v1/messages/count_tokens
 │   │   ├── common/          # reasoning mapping, tool bridge, usage maths
 │   │   └── openai/          # /v1/chat/completions, /v1/responses, /v1/models, /v1/embeddings
-│   ├── http/                # SSE writer
+│   ├── http/                # SSE writer, client-disconnect signal
 │   ├── media/               # data URI, remote fetch, local path resolution
 │   ├── metrics/             # Prometheus registry
 │   ├── routes/              # health, metrics, admin
