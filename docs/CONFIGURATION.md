@@ -25,13 +25,13 @@ variable. (Discovery and the spawned CLI read the variables listed in
 | `PORT` | integer 1–65535 | `20123` | TCP port to listen on. | — |
 | `OPENCODE_MAX_BODY_BYTES` | integer ≥ 1024 | `67108864` (64 MiB) | Maximum request body size. | Raising it widens the memory-exhaustion surface; base64 media inflates bodies by ~33%. |
 | `OPENCODE_TRUST_PROXY` | boolean | `false` | Trust `x-forwarded-*` headers for the client address. | Enable only when a proxy you control terminates the connection; otherwise clients can spoof their address in logs and metrics. |
-| `OPENCODE_CORS_ORIGINS` | CSV list | *(empty)* | Allowed browser origins; `*` allows all. | `*` lets any web page call the gateway with a user's key. Prefer an explicit list. |
+| `OPENCODE_CORS_ORIGINS` | CSV list | *(empty)* | Allowed browser origins; `*` allows all. An allowed origin receives `access-control-allow-headers` covering this gateway's headers plus the ones the official OpenAI and Anthropic SDKs send (`openai-organization`, `openai-project`, `x-stainless-*`, `anthropic-dangerous-direct-browser-access`), and `access-control-expose-headers: x-request-id`. | `*` lets any web page call the gateway with a user's key. Prefer an explicit list. |
 
 ## Authentication
 
 | Variable | Type | Default | Description | Security implication |
 | --- | --- | --- | --- | --- |
-| `OPENCODE_API_KEYS` | CSV list | `sk-dummy-123` | Keys accepted from callers. When unset, the built-in development key `sk-dummy-123` is used and a warning is logged at startup. When set but empty (`OPENCODE_API_KEYS=","`) the gateway refuses to start instead of silently accepting the public default. | The default key is public knowledge (it ships in `.env.example` and the README). Set your own secret before exposing the port; rotate by listing old and new keys together. |
+| `OPENCODE_API_KEYS` | CSV list | `sk-dummy-123` | Keys accepted from callers. When unset, the built-in development key `sk-dummy-123` is used. When the published key is among the accepted keys — either because nothing was configured or because it is listed explicitly, as `.env.example` ships it — a warning is logged at startup and `GET /admin/config` reports `auth.usingDefaultApiKey: true`. When set but empty (`OPENCODE_API_KEYS=","`) the gateway refuses to start instead of silently accepting the public default. | The default key is public knowledge (it ships in `.env.example` and the README). Set your own secret before exposing the port; rotate by listing old and new keys together. |
 | `OPENCODE_API_KEY` | string | *(unset)* | Single-key alias appended to `OPENCODE_API_KEYS`. | Same as above; convenient for local use only. |
 | `OPENCODE_ALLOW_NO_AUTH` | boolean | `false` | Accept every caller, ignoring keys. | Full unauthenticated access to every model and to the OpenCode agent. Use only on a trusted loopback host. |
 | `OPENCODE_METRICS_PUBLIC` | boolean | `false` | Exempt `GET /metrics` from authentication. | Metrics expose model names, route traffic and token volumes. |
@@ -76,7 +76,7 @@ existing custom key.
 | `OPENCODE_SESSION_CACHE` | boolean | `true` | Reuse the OpenCode session that already holds the conversation prefix. | Reuse is strictly prefix-checked; a mismatch replays the conversation on a fresh session. Disable for fully stateless routing. |
 | `OPENCODE_SESSION_TTL_MS` | integer ≥ 1000 | `1800000` (30 min) | Idle lifetime of a cached session. | Longer lifetimes keep session state in memory longer. |
 | `OPENCODE_SESSION_MAX` | integer ≥ 1 | `500` | Maximum cached sessions (least recently used are evicted). | — |
-| `OPENCODE_SESSION_PERSIST` | boolean | `false` | Persist the session cache to `<OPENCODE_DATA_DIR>/sessions.json`. | The file records session ids and message prefixes; keep the data directory private. |
+| `OPENCODE_SESSION_PERSIST` | boolean | `false` | Persist the session cache to `<OPENCODE_DATA_DIR>/sessions.json`. | The file records session ids, message prefixes and the `OPENCODE_INSTANCE_ID` of the writer. A `ses_*` id is only valid inside the upstream server that created it, so a file written by another instance is ignored on load; because the default instance id contains the gateway pid, a restart starts with an empty cache. Pin `OPENCODE_INSTANCE_ID` to keep the cache across restarts — only correct for a long-lived upstream (`OPENCODE_SERVER_URL`). Keep the data directory private. |
 | `OPENCODE_MODEL_CACHE_TTL_MS` | integer ≥ 1000 | `300000` (5 min) | Model catalog cache lifetime. | — |
 | `OPENCODE_MODEL_ALIASES` | JSON object | *(unset)* | Alias map applied before resolution, e.g. `{"gpt-4o":"opencode/big-pickle"}`. | Aliases can silently redirect a familiar name to another provider model. Must be a JSON object of string values or the gateway refuses to start. |
 
@@ -84,12 +84,12 @@ existing custom key.
 
 | Variable | Type | Default | Description | Security implication |
 | --- | --- | --- | --- | --- |
-| `OPENCODE_ALLOW_LOCAL_FILES` | boolean | `false` | Allow attachments addressed by local file path. | Reading local files on behalf of a remote caller is a file-disclosure primitive. Keep it off unless callers are trusted. |
-| `OPENCODE_ALLOWED_FILE_ROOTS` | CSV list of paths | `OPENCODE_WORKDIR` | Roots a local path must resolve inside (after `realpath`). | Widen this only to directories that are safe to read. |
+| `OPENCODE_ALLOW_LOCAL_FILES` | boolean | `false` | Allow attachments addressed by local file path. The file is read through one `O_NOFOLLOW` handle after the roots check, and an unreadable file answers 400 `invalid_attachment`. | Reading local files on behalf of a remote caller is a file-disclosure primitive. Keep it off unless callers are trusted, and make sure the allowed roots contain no untrusted writers (hard links inside a root and a swapped parent directory are not closed by `realpath`). |
+| `OPENCODE_ALLOWED_FILE_ROOTS` | CSV list of paths | `OPENCODE_WORKDIR` | Roots a local path must resolve inside (after `realpath`). The read itself uses one `O_NOFOLLOW` handle, but hard links inside a root and a swapped parent directory are not closed. | Widen this only to directories that are safe to read, with no untrusted writers. |
 | `OPENCODE_ALLOW_REMOTE_MEDIA_URLS` | boolean | `true` | Fetch `http(s)://` media server-side and inline it as a data URI. | The gateway performs the request, so it can reach hosts the caller cannot. |
 | `OPENCODE_ALLOW_PRIVATE_MEDIA_URLS` | boolean | `true` | Allow remote media on private, loopback and link-local addresses. | **Set to `false` on any multi-user deployment.** Leaving it `true` is an SSRF primitive against the host network and cloud metadata endpoints. |
-| `OPENCODE_MAX_ATTACHMENT_BYTES` | integer ≥ 1 | `20971520` (20 MiB) | Maximum decoded size of one attachment and of all attachments combined in a request. | Bounds memory per request. |
-| `OPENCODE_MAX_ATTACHMENTS` | integer ≥ 1 | `16` | Maximum attachments forwarded per request. | — |
+| `OPENCODE_MAX_ATTACHMENT_BYTES` | integer ≥ 1 | `20971520` (20 MiB) | Maximum decoded size of one attachment and of all attachments combined in a request, enforced while media is resolved and again before it is forwarded. | Bounds memory per request. |
+| `OPENCODE_MAX_ATTACHMENTS` | integer ≥ 1 | `16` | Maximum attachments resolved and forwarded per request. Media beyond the cap is never fetched, and the prompt records what was dropped. | — |
 | `OPENCODE_MEDIA_FETCH_TIMEOUT_MS` | integer ≥ 100 | `15000` | Timeout for one remote media download. | — |
 
 Media accept only `data:` URIs, `http(s)://` URLs and (opt-in) local paths;
@@ -106,9 +106,9 @@ uploads are always inlined for OpenCode as a `data:` URI. See the README section
 | `OPENCODE_NATIVE_TOOL_EVENT` | string | `opencode.tool_call` | SSE event name used for native tool activity. | — |
 | `OPENCODE_REASONING_FIELD` | `reasoning_content` \| `both` | `reasoning_content` | `POST /v1/chat/completions` only: when `both`, the adapter emits an extra `reasoning` alias next to `reasoning_content` on messages and deltas. Read into `Config.reasoningField`. | — |
 | `OPENCODE_LOG_LEVEL` | string | `info` | Pino level: `fatal`, `error`, `warn`, `info`, `debug`, `trace`. | `debug`/`trace` may log prompts and upstream payloads. |
-| `OPENCODE_LOG_PRETTY` | boolean | `true` when stdout is a TTY | Pretty-print logs instead of JSON lines. | — |
+| `OPENCODE_LOG_PRETTY` | boolean | `true` when stdout is a TTY | Pretty-print logs instead of JSON lines. | Needs `pino-pretty`, which is a dev dependency; without it the gateway falls back to JSON instead of failing. |
 | `OPENCODE_METRICS_ENABLED` | boolean | `true` | Enable Prometheus collection; when false, `GET /metrics` answers `404`. | — |
-| `OPENCODE_INSTANCE_ID` | string | `opencode-api-<pid>` | Identifier for this gateway instance. | — |
+| `OPENCODE_INSTANCE_ID` | string | `opencode-api-<pid>` | Identifier for this gateway instance. Also the fingerprint of the persisted session cache (`OPENCODE_SESSION_PERSIST`). | Changing it invalidates the persisted session cache. |
 
 Boolean values accept `1/true/yes/on/enabled` and `0/false/no/off/disabled`
 (case-insensitive). Any other value falls back to the default.
@@ -139,8 +139,11 @@ The gateway exits with code 1 (before it listens) when:
 
 A missing key is **not** fatal: with neither `OPENCODE_API_KEYS` nor
 `OPENCODE_API_KEY` set, the gateway starts with the built-in development key
-`sk-dummy-123` and logs a warning. Every variable is otherwise clamped to its
-documented bounds, and an unrecognised boolean/integer falls back to the default.
+`sk-dummy-123` and logs a warning. The same warning is logged when the published
+key is configured explicitly — including the `.env.example` default that
+`pnpm setup` copies — because in that case the port is just as unprotected.
+Every variable is otherwise clamped to its documented bounds, and an unrecognised
+boolean/integer falls back to the default.
 
 ## Recommended hardening for a reachable deployment
 

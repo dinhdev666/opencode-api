@@ -73,8 +73,9 @@ These were verified against `opencode serve` 2.3.2; re-read
   `http(s)` URLs are rejected, so remote media must be fetched and inlined.
 * `/api/event` is a single global SSE stream; frames are `data: {json}` with the
   discriminator **inside** the JSON (`type`), plus `: heartbeat` comments. The
-  stream is volatile — handle reconnects by reconciling from
-  `GET /api/session/{id}/message`.
+  stream is volatile. A mid-turn reconnect is **not** reconciled from
+  `GET /api/session/{id}/message`: `runCompletion` keeps a 5 s grace window for
+  the terminal event and otherwise fails the turn with `503 event_stream_lost`.
 * `time.released` is in **milliseconds**; OpenAI's `created` is in seconds.
 * The free tier answers `429 provider.free-limit` with `retryAfterMs`. A live test
   failing with 429 is an environment problem, not a code defect — do not "fix"
