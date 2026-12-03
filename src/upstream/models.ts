@@ -34,6 +34,18 @@ export class ModelRegistry {
 
   #catalog?: ModelCatalog;
   #inFlight?: Promise<ModelCatalog>;
+  /**
+   * When the upstream first answered with no models while a catalogue was being
+   * retained.
+   *
+   * A single empty answer must not discard a good catalogue (the server reports
+   * readiness before its providers register), but a catalogue retained forever
+   * would keep `/ready` ready and `/v1/models` listing models the upstream no
+   * longer serves. The age of this timestamp bounds the retention: once the TTL
+   * has elapsed since the first empty answer the retained catalogue is dropped
+   * and the real empty answer is cached. Cleared by any non-empty answer.
+   */
+  #emptySince?: number;
 
   constructor(client: OpencodeClient, config: Config, log: Logger) {
     this.#client = client;
@@ -74,25 +86,47 @@ export class ModelRegistry {
       // cache TTL). A single empty answer — a forced refresh
       // (`GET /v1/models?refresh=1`, `POST /admin/models/refresh`) or a TTL
       // expiry, both of which bypass the cache — must not discard a good
-      // catalogue either: keep the previous one and let the TTL decide when it
-      // expires, while still returning the real (empty) answer to the caller.
-      // One transient upstream hiccup otherwise turned every model call into
+      // catalogue either: keep the previous one for a bounded grace window,
+      // while still returning the real (empty) answer to the caller. One
+      // transient upstream hiccup otherwise turned every model call into
       // `404 model_not_found` until a non-empty answer happened to load.
       if (catalog.models.length > 0) {
         this.#catalog = catalog;
+        this.#emptySince = undefined;
         this.#log.debug(
           { models: catalog.models.length, agents: catalog.agents.length },
           "refreshed model catalog",
         );
       } else if (this.#catalog) {
-        // Refresh the retained catalogue's timestamp: every request would
-        // otherwise see the entry as expired, re-read the empty answer and pay
-        // `#retryEmpty()` again while the provider is still cold.
-        this.#catalog = { ...this.#catalog, fetchedAt: catalog.fetchedAt };
-        this.#log.warn(
-          { agents: catalog.agents.length, retained: this.#catalog.models.length },
-          "OpenCode reported no models; keeping the previous catalogue",
-        );
+        // Age of the retention window, anchored on the last empty answer. A
+        // permanently empty upstream is masked for one TTL; a *repeated* empty
+        // answer inside that window re-anchors it, so two consecutive polls
+        // never drop the catalogue between them. A cold start with nothing to
+        // fall back on is not tracked here at all: it keeps retrying on every
+        // request instead of serving an empty catalogue for a whole TTL.
+        this.#emptySince ??= catalog.fetchedAt;
+        if (catalog.fetchedAt - this.#emptySince < this.#config.modelCacheTtlMs) {
+          // Refresh the retained catalogue's timestamp: every request would
+          // otherwise see the entry as expired, re-read the empty answer and pay
+          // `#retryEmpty()` again while the provider is still cold.
+          this.#catalog = { ...this.#catalog, fetchedAt: catalog.fetchedAt };
+          this.#log.warn(
+            { agents: catalog.agents.length, retained: this.#catalog.models.length },
+            "OpenCode reported no models; keeping the previous catalogue",
+          );
+        } else {
+          // Past the grace window the real answer becomes the catalogue, so
+          // `/ready`, `/v1/models` and `resolve()` stop reporting models the
+          // upstream no longer serves. The clock restarts so the retained
+          // catalogue can still cover the next window if the upstream recovers
+          // and goes empty again.
+          this.#catalog = catalog;
+          this.#emptySince = catalog.fetchedAt;
+          this.#log.warn(
+            { agents: catalog.agents.length },
+            "OpenCode reported no models; dropping the retained catalogue",
+          );
+        }
       } else {
         this.#log.warn(
           { agents: catalog.agents.length },

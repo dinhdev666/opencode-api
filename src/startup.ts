@@ -40,6 +40,34 @@ export function isLoopbackHost(host: string): boolean {
 }
 
 /**
+ * Fatal-note text for the fail-open quickstart: `HOST=0.0.0.0` plus the API key
+ * that ships with the repository.
+ *
+ * `.env.example` contains `OPENCODE_API_KEYS=sk-dummy-123` and the container
+ * image hard-codes `HOST=0.0.0.0`, so the documented
+ * `cp .env.example .env && docker compose up` used to publish a reachable
+ * gateway whose only credential is printed in the repository. A warning is not
+ * enough: the caller of this helper refuses to start.
+ *
+ * `undefined` means "start normally": the bind host is loopback, authentication
+ * is disabled on purpose, or a real key is configured.
+ */
+export function defaultKeyExposureError(config: {
+  host: string;
+  usingDefaultApiKey: boolean;
+  allowNoAuth: boolean;
+}): string | undefined {
+  if (!config.usingDefaultApiKey || config.allowNoAuth) return undefined;
+  if (isLoopbackHost(config.host)) return undefined;
+  return (
+    `Refusing to start: HOST=${config.host} is reachable from the network and the gateway still accepts the ` +
+    `built-in default API key "${DEFAULT_API_KEY}", which is published with the project.\n` +
+    "Set OPENCODE_API_KEYS to a secret value (see .env.example), or bind HOST=127.0.0.1, " +
+    "or set OPENCODE_ALLOW_NO_AUTH=true on a trusted host."
+  );
+}
+
+/**
  * Warning printed when remote media may target private addresses on a host that
  * is reachable from the network.
  *

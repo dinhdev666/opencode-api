@@ -13,7 +13,7 @@ import { createMetrics, type Metrics } from "../src/metrics/registry.js";
 import type { CompletionEvent, InternalRequest } from "../src/types/internal.js";
 import type { OpencodeEvent } from "../src/types/opencode.js";
 import type { OpencodeClient } from "../src/upstream/client.js";
-import { collectCompletion, runCompletion, type CompletionDeps } from "../src/upstream/completion.js";
+import { collectCompletion, runCompletion, MAX_QUEUED_EVENTS, type CompletionDeps } from "../src/upstream/completion.js";
 import type { EventHub, EventListener } from "../src/upstream/events.js";
 import { ModelRegistry } from "../src/upstream/models.js";
 import { SessionStore } from "../src/upstream/sessions.js";
@@ -179,6 +179,100 @@ describe("runCompletion after an event-stream reconnect", () => {
     expect(failure.error.code).toBe("event_stream_lost");
     expect(failure.error.status).toBe(503);
     expect(harnessed.interruptCalls).toEqual([SESSION_ID]);
+  });
+
+  it("fails the turn with event_stream_lost when the queued frame budget overflows", async () => {
+    // The queue between the shared hub and one completion is bounded: a consumer
+    // parked on a client that stopped reading must not let the hub grow the heap
+    // at the upstream frame rate. Reaching the cap drops a frame, which is the
+    // same kind of hole a reconnect leaves, so the turn fails loudly.
+    const harnessed = harness(
+      () => [event("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "partial" })],
+      { upstreamRequestTimeoutMs: 30_000, upstreamFirstTokenTimeoutMs: 30_000 },
+    );
+
+    const received: CompletionEvent[] = [];
+    const iterator = runCompletion(request(), harnessed.deps);
+    const first = await iterator.next();
+    expect(first.done).toBe(false);
+    if (first.done === true) throw new Error("expected a start event");
+    received.push(first.value);
+
+    // Park the consumer on the 1 s wait, then push past the cap while it cannot
+    // dequeue: the first `MAX_QUEUED_EVENTS` frames are queued, the next one is
+    // rejected and flips the overflow flag.
+    const parked = iterator.next();
+    for (let index = 0; index <= MAX_QUEUED_EVENTS; index += 1) {
+      harnessed.emit(event("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "x" }));
+    }
+
+    const next = await parked;
+    expect(next.done).toBe(false);
+    if (next.done === true) throw new Error("expected an error event");
+    received.push(next.value);
+
+    const failure = received.at(-1);
+    if (failure?.kind !== "error") throw new Error("expected an error event");
+    expect(failure.error.code).toBe("event_stream_lost");
+    expect(failure.error.status).toBe(503);
+    expect(harnessed.interruptCalls).toEqual([SESSION_ID]);
+
+    // The abort path must drop the sticky slot, exactly like a real gap.
+    await iterator.return(undefined);
+    expect(harnessed.sessions.list()).toHaveLength(0);
+  });
+
+  it("drains a burst below the queue cap in order without failing the turn", async () => {
+    // The queue is drained with a read cursor instead of `shift()`, and the cap
+    // must leave a legitimate burst untouched: a healthy turn queued behind one
+    // slow frame still completes with every delta in order.
+    const harnessed = harness(
+      () => [event("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "partial" })],
+      { upstreamRequestTimeoutMs: 30_000, upstreamFirstTokenTimeoutMs: 30_000 },
+    );
+
+    const iterator = runCompletion(request(), harnessed.deps);
+    const first = await iterator.next();
+    if (first.done === true) throw new Error("expected a start event");
+
+    // Park the consumer on its 1 s wait, then queue a burst well below the cap
+    // while it cannot dequeue. The parked wait itself consumes the scripted
+    // frame, so the queue holds exactly `burst` frames when it resumes.
+    const parked = iterator.next();
+    const burst = MAX_QUEUED_EVENTS / 2;
+    for (let index = 0; index < burst; index += 1) {
+      harnessed.emit(event("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "x" }));
+    }
+    const resumed = await parked;
+    if (resumed.done === true) throw new Error("expected a queued event");
+    expect(resumed.value.kind).toBe("text_delta");
+
+    // Drain the queued burst; the first frame is the one the parked wait took.
+    let drained = 1;
+    let failure: CompletionEvent | undefined;
+    while (drained < burst) {
+      const step = await iterator.next();
+      if (step.done === true) break;
+      if (step.value.kind === "error") failure = step.value;
+      if (step.value.kind === "text_delta") drained += 1;
+    }
+    expect(failure).toBeUndefined();
+    expect(drained).toBe(burst);
+
+    // Terminate the turn cleanly: a bounded queue must not fail a burst that
+    // stayed under the cap, and the terminal event must still arrive. The
+    // generator only removes its queue waiter once a `next()` call resolves, so
+    // the terminal frame is emitted from a timer after the wait is registered.
+    let terminal: CompletionEvent | undefined;
+    while (terminal === undefined) {
+      const pending = iterator.next();
+      setTimeout(() => harnessed.emit(event("session.execution.succeeded", { assistantMessageID: "msg_a1" })), 20);
+      const step = await pending;
+      if (step.done === true) break;
+      if (step.value.kind === "end" || step.value.kind === "error") terminal = step.value;
+    }
+    expect(terminal?.kind).toBe("end");
+    await iterator.return(undefined);
   });
 
   it("reports the same gap as a generic timeout when the reconnect is not observed", async () => {

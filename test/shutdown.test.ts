@@ -7,6 +7,8 @@
  */
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_DRAIN_MS, shutdown, type ShutdownApp, type ShutdownDeps } from "../src/http/shutdown.js";
+import { buildServer } from "../src/server.js";
+import { createTestContext } from "./helpers/context.js";
 
 interface Stub {
   deps: ShutdownDeps;
@@ -108,5 +110,23 @@ describe("shutdown", () => {
 
   it("keeps a 10 second default drain", () => {
     expect(DEFAULT_DRAIN_MS).toBe(10_000);
+  });
+
+  it("resolves for an app that never called listen() and still stops the upstream", async () => {
+    const s = stub();
+    // A signal handled between `buildServer()` and `app.listen()` (the cold-start
+    // window COR-10 covers) must still reach every stop hook instead of hanging
+    // on the drain.
+    const app = await buildServer(createTestContext());
+    try {
+      await expect(shutdown(s.deps, app, 25)).resolves.toBeUndefined();
+
+      expect(s.events).toHaveBeenCalledTimes(1);
+      expect(s.sessions).toHaveBeenCalledTimes(1);
+      expectUpstreamHookCalledOnce(s);
+    } finally {
+      // Harmless if `shutdown()` already closed it.
+      await app.close().catch(() => undefined);
+    }
   });
 });

@@ -13,9 +13,10 @@ import { registerAnthropicCountTokenRoutes } from "./adapter/anthropic/countToke
 import { registerAnthropicMessageRoutes } from "./adapter/anthropic/messages.js";
 import { requireApiKey } from "./auth.js";
 import type { AppContext } from "./context.js";
+import type { Config } from "./config.js";
 import { ApiError, toAnthropicError, toApiError, toOpenAiError } from "./errors.js";
 import { createRateLimiters, requireRateLimit } from "./http/rateLimit.js";
-import { applyRequestTimeout } from "./http/timeout.js";
+import { applyRequestTimeout, armBodyDeadline, clearBodyDeadline } from "./http/timeout.js";
 import { registerAdminRoutes } from "./routes/admin.js";
 import { registerHealthRoutes } from "./routes/health.js";
 import { registerMetricsRoutes } from "./routes/metrics.js";
@@ -41,6 +42,28 @@ function resolveRequestId(headers: IncomingHttpHeaders): string {
   return typeof value === "string" && REQUEST_ID_PATTERN.test(value) ? value : randomUUID();
 }
 
+/**
+ * `Config.trustProxy` in the shape Fastify actually honours.
+ *
+ * Fastify's option parser only understands a boolean, a string (or string
+ * list) of addresses/CIDRs and a function — a *number* is not one of its cases
+ * and is silently dropped, which would make `OPENCODE_TRUST_PROXY=2` trust
+ * nothing at all. A hop count is therefore compiled into the function form,
+ * where hop `0` is the immediate peer, so `hop < hops` trusts exactly the
+ * configured number of proxies.
+ *
+ * `true` means "trust every hop", and that is precisely the value that lets a
+ * caller forge the address the rate limiter buckets on.
+ */
+function fastifyTrustProxy(
+  value: Config["trustProxy"],
+): boolean | string | string[] | ((address: string, hop: number) => boolean) {
+  if (typeof value === "number") return (_address: string, hop: number): boolean => hop < value;
+  // A readonly string list needs a copy: Fastify types its option as mutable.
+  if (typeof value !== "boolean") return [...value];
+  return value;
+}
+
 export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   // Fastify parameterises `FastifyInstance` by the logger type; casting keeps
   // every route module on the default `FastifyInstance` type without leaking
@@ -48,7 +71,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   const app = Fastify({
     loggerInstance: ctx.log,
     bodyLimit: ctx.config.bodyLimitBytes,
-    trustProxy: ctx.config.trustProxy,
+    trustProxy: fastifyTrustProxy(ctx.config.trustProxy),
     // Correlate gateway logs with the caller's own trace id when it sends one.
     genReqId: (raw) => resolveRequestId(raw.headers),
     // Upstream calls are long; never let Fastify cut a streaming response short.
@@ -125,17 +148,20 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   });
 
   // ---------------------------------------------------------------- auth ---
+  // The limiter pair is built first because the authenticator charges the
+  // failed-authentication bucket on its rejection path.
+  const limiters = createRateLimiters(ctx.config);
+
   // `onRequest`, not `preHandler`: Fastify parses the body between `preParsing`
   // and `preHandler`, so a `preHandler` authenticator lets an anonymous caller
   // make the gateway buffer and JSON-parse up to `bodyLimitBytes`. Registered
   // after the CORS hooks above, so a preflight is still answered without a key.
-  app.addHook("onRequest", requireApiKey(ctx.config));
+  app.addHook("onRequest", requireApiKey(ctx.config, limiters));
 
   // --------------------------------------------------------- rate limit ---
   // Beside `requireApiKey`, and for the same reason an `onRequest` hook: the
   // limiter charges the caller before any body is read, and `/admin/*` has a
   // separate bucket.
-  const limiters = createRateLimiters(ctx.config);
   app.addHook(
     "onRequest",
     requireRateLimit(ctx.config, limiters, (scope) => {
@@ -144,10 +170,19 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   );
 
   // ------------------------------------------------------------- timeout ---
+  // Body receipt is bounded before Fastify reads a single byte: the deadline is
+  // armed in `preParsing` and cancelled as soon as the body is complete, so a
+  // caller cannot dribble a body forever while the gateway buffers it.
+  app.addHook("preParsing", async (request, reply) => {
+    armBodyDeadline(request, reply, ctx.config);
+  });
+
   // Buffered routes get a bounded socket timeout; streaming routes stay
   // unbounded so a long SSE answer is never cut off. This must stay a
-  // `preHandler` because the bound depends on the parsed request body.
+  // `preHandler` because the bound depends on the parsed request body. Clearing
+  // the body deadline here is what keeps it off a long `stream: true` response.
   app.addHook("preHandler", async (request, reply) => {
+    clearBodyDeadline(request);
     applyRequestTimeout(request, reply, ctx.config);
   });
 
@@ -183,6 +218,14 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
 
     if (apiError.status >= 500) {
       request.log.error({ err: error, code: apiError.code }, "request failed");
+    } else if (apiError.status === 401) {
+      // An authentication rejection is an audit event, not debug noise: it must
+      // be visible at the default `info` level. Neither the presented credential
+      // nor any header is logged — only the request id and the route.
+      request.log.warn(
+        { requestId: request.id, method: request.method, route: request.routeOptions?.url ?? "unmatched" },
+        "request rejected: authentication failed",
+      );
     } else {
       request.log.debug({ code: apiError.code, message: apiError.message }, "request rejected");
     }

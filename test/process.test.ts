@@ -6,17 +6,24 @@
  * without launching the CLI.
  */
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
+import path from "node:path";
 import { PassThrough } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ApiError } from "../src/errors.js";
-import { createLogger } from "../src/logger.js";
+import { createLogger, type Logger } from "../src/logger.js";
 import { createMetrics, type Metrics } from "../src/metrics/registry.js";
+import { OpencodeClient } from "../src/upstream/client.js";
 import {
   OutputTail,
   StderrTail,
   UpstreamProcess,
   readinessScans,
+  redactUpstreamSecret,
+  type ProbeResult,
   type SpawnedChild,
 } from "../src/upstream/process.js";
 import { testConfig } from "./helpers/context.js";
@@ -55,6 +62,8 @@ interface Harness {
   process: UpstreamProcess;
   children: FakeChild[];
   metrics: Metrics;
+  config: ReturnType<typeof testConfig>;
+  log: Logger;
 }
 
 interface HarnessOptions {
@@ -67,7 +76,18 @@ interface HarnessOptions {
   ready?: boolean;
   /** Write this text to stderr right before (or instead of) readiness. */
   stderr?: string;
+  /** Write the stderr text in these pieces, as separate chunks. */
+  stderrChunks?: string[];
+  /** Announce this URL instead of one derived from `--port`. */
+  announceUrl?: string;
   upstreamStartTimeoutMs?: number;
+  /** Explicit upstream server; bypasses the spawn path. */
+  upstreamUrl?: string;
+  upstreamPassword?: string;
+  /** Override the readiness probe instead of performing a real request. */
+  probe?: (endpoint: { url: string; password?: string }) => Promise<ProbeResult>;
+  /** Log directory root; defaults to the OS temp directory. */
+  dataDir?: string;
   /** Keep discovery away from whatever `opencode serve` runs on this machine. */
   discover?: () => Promise<{ url: string; password?: string; source: "env" | "spawned" | "discovered" } | undefined>;
 }
@@ -93,10 +113,12 @@ function harness(options: HarnessOptions = {}): Harness {
   const readyMs = options.readyMs ?? 0;
   const children: FakeChild[] = [];
   const config = testConfig({
-    dataDir: os.tmpdir(),
+    dataDir: options.dataDir ?? os.tmpdir(),
     workdir: os.tmpdir(),
     upstreamAutostart: true,
     upstreamStartTimeoutMs: options.upstreamStartTimeoutMs ?? 2_000,
+    ...(options.upstreamUrl === undefined ? {} : { upstreamUrl: options.upstreamUrl }),
+    ...(options.upstreamPassword === undefined ? {} : { upstreamPassword: options.upstreamPassword }),
   });
   const log = createLogger(config);
   const metrics = createMetrics({ enabled: false });
@@ -104,15 +126,20 @@ function harness(options: HarnessOptions = {}): Harness {
   const process = new UpstreamProcess(config, log, metrics, {
     findBinary: () => "/fake/opencode",
     discover: options.discover ?? (async () => undefined),
+    ...(options.probe === undefined ? {} : { probe: options.probe }),
     spawn: (_command, args) => {
       const child = new FakeChild(4_000 + children.length);
       children.push(child);
       const port = args[args.indexOf("--port") + 1] ?? "0";
+      const url = options.announceUrl ?? `http://127.0.0.1:${port}`;
+      for (const piece of options.stderrChunks ?? []) {
+        if (piece.length > 0) child.stderr.write(piece);
+      }
       if (options.stderr !== undefined) child.stderr.write(options.stderr);
       if (options.ready !== false) {
         const announce = (): void => {
           if (readyMs !== "never") {
-            child.stdout.write(`server listening on http://127.0.0.1:${port}\n`);
+            child.stdout.write(`server listening on ${url}\n`);
             child.stdout.write("server password fake-password\n");
           }
         };
@@ -126,10 +153,32 @@ function harness(options: HarnessOptions = {}): Harness {
     },
   });
 
-  return { process, children, metrics };
+  return { process, children, metrics, config, log };
 }
 
 const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 10));
+
+/**
+ * Resolve and return the rejection reason.
+ *
+ * `resolve()` is typed to return an endpoint, so the failure has to be narrowed
+ * by hand; every caller asserts on the `ApiError` it carries.
+ */
+async function resolveFailure(target: UpstreamProcess): Promise<ApiError> {
+  return (await target.resolve().catch((reason: unknown) => reason)) as ApiError;
+}
+
+/** Read a file once the async write stream behind it has flushed. */
+async function readFileEventually(file: string): Promise<string> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (fs.existsSync(file)) {
+      const text = fs.readFileSync(file, "utf8");
+      if (text.length > 0) return text;
+    }
+    await tick();
+  }
+  return "";
+}
 
 describe("UpstreamProcess", () => {
   it("terminates the previous server when a respawn replaces it", async () => {
@@ -372,5 +421,306 @@ describe("UpstreamProcess", () => {
     const stderr = new StderrTail(3);
     for (let index = 0; index < 10; index += 1) stderr.push(`line ${index}\n`);
     expect(stderr.lines).toEqual(["line 7", "line 8", "line 9"]);
+  });
+});
+
+// ------------------------------------------------------------------- SEC-01 ---
+
+describe("redactUpstreamSecret", () => {
+  it("masks the password marker and a leaked Basic credential, and nothing else", () => {
+    expect(redactUpstreamSecret("server password super-secret")).toBe("server password [redacted]");
+    expect(redactUpstreamSecret("Server Password  hunter2\n")).toBe("Server Password  [redacted]\n");
+    expect(redactUpstreamSecret("Authorization: Basic b3BlbmNvZGU6aHVudGVyMg==")).toBe(
+      "Authorization: Basic [redacted]",
+    );
+    // Ordinary diagnostics stay verbatim: masking must be narrow.
+    expect(redactUpstreamSecret("server listening on http://127.0.0.1:20124")).toBe(
+      "server listening on http://127.0.0.1:20124",
+    );
+    expect(redactUpstreamSecret("authorization: Bearer abc.def")).toBe("authorization: Bearer abc.def");
+    expect(redactUpstreamSecret("warn: slow provider")).toBe("warn: slow provider");
+  });
+});
+
+describe("UpstreamProcess credential exposure (SEC-01)", () => {
+  it("redacts the password from the log file, the spawn error and status()", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-redact-"));
+    const { process, config } = harness({
+      dataDir,
+      ready: false,
+      stderr: "server password super-secret\nstartup failed\n",
+    });
+
+    const error = await resolveFailure(process);
+
+    // The readiness failure travels into the caller-visible error body.
+    expect(error.message).toContain("server password [redacted]");
+    expect(error.message).not.toContain("super-secret");
+    expect(process.status().stderrTail).toEqual(["server password [redacted]", "startup failed"]);
+
+    const logFile = path.join(dataDir, "logs", `opencode-${config.upstreamPort}.log`);
+    const written = await readFileEventually(logFile);
+    expect(written).toContain("server password [redacted]");
+    expect(written).not.toContain("super-secret");
+  });
+
+  it("masks a marker split across two chunks on read", async () => {
+    // Push-time redaction cannot see a marker split across chunks; the
+    // `status()` pass is the boundary that catches it.
+    const { process } = harness({
+      ready: false,
+      stderrChunks: ["server pass", "word super-secret\n"],
+      upstreamStartTimeoutMs: 200,
+    });
+
+    await expect(process.resolve()).rejects.toMatchObject({ code: "upstream_unavailable" });
+    expect(process.status().stderrTail).toEqual(["server password [redacted]"]);
+    expect(JSON.stringify(process.status().stderrTail)).not.toContain("super-secret");
+  });
+});
+
+// ------------------------------------------------------------------- COR-08 ---
+
+describe("UpstreamProcess log destination failures (COR-08)", () => {
+  it("survives a child log file that cannot be opened", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-logfail-"));
+    const logs = path.join(dataDir, "logs");
+    // A directory where the log file belongs: `createWriteStream` emits 'error'
+    // asynchronously, and with no listener that used to abort the process.
+    fs.mkdirSync(path.join(logs, `opencode-${testConfig().upstreamPort}.log`), { recursive: true });
+
+    const { process, children, log } = harness({ dataDir });
+    const warn = vi.spyOn(log, "warn");
+
+    const endpoint = await process.resolve();
+    await tick();
+
+    expect(endpoint.url).toContain("http://127.0.0.1:");
+    expect(process.status().ready).toBe(true);
+    const logged = warn.mock.calls.filter((call) => String(call[1]).includes("could not write the OpenCode server log"));
+    expect(logged).toHaveLength(1);
+
+    // Later writes are gated on the failure flag and must not throw either.
+    expect(() => children[0]?.stdout.emit("data", "still alive\n")).not.toThrow();
+    expect(() => children[0]?.stderr.emit("data", "warn: after failure\n")).not.toThrow();
+    expect(process.status().stderrTail).toContain("warn: after failure");
+    await process.stop();
+  });
+});
+
+// ------------------------------------------------------------------- COR-09 ---
+
+describe("UpstreamProcess.reprobe (COR-09)", () => {
+  it("re-publishes the same child when the remembered endpoint answers", async () => {
+    let probe: ProbeResult = "ok";
+    const { process, children } = harness({ probe: async () => probe });
+
+    const first = await process.resolve();
+    process.reprobe("Upstream request timed out: test");
+
+    const again = await process.resolve();
+
+    // A timeout must not kill the shared server: every in-flight turn of every
+    // caller would fail with it.
+    expect(children).toHaveLength(1);
+    expect(children[0]?.signals ?? []).not.toContain("SIGKILL");
+    expect(again.url).toBe(first.url);
+    expect(again.pid).toBe(first.pid);
+    expect(process.status().ready).toBe(true);
+  });
+
+  it("keeps the re-probe alive across a second timeout before the next resolve", async () => {
+    // Two requests can time out before anything calls `resolve()` again. The
+    // second one must not cancel the first one's re-verification, or the spawn
+    // path would SIGKILL the child the first timeout deliberately spared.
+    const { process, children } = harness({ probe: async () => "ok" });
+
+    const first = await process.resolve();
+    process.reprobe("Upstream request timed out: first");
+    process.reprobe("Upstream request timed out: second");
+
+    const again = await process.resolve();
+
+    expect(children).toHaveLength(1);
+    expect(children[0]?.signals ?? []).not.toContain("SIGKILL");
+    expect(again.pid).toBe(first.pid);
+  });
+
+  it("replaces the child when the re-probe no longer answers", async () => {
+    let probe: ProbeResult = "ok";
+    const { process, children } = harness({ probe: async () => probe });
+
+    const first = await process.resolve();
+    expect(children).toHaveLength(1);
+
+    probe = "absent";
+    process.reprobe("Upstream request timed out: throw");
+
+    const second = await process.resolve();
+
+    expect(children).toHaveLength(2);
+    expect(children[0]?.signals).toContain("SIGKILL");
+    expect(second.pid).not.toBe(first.pid);
+    expect(process.status().ready).toBe(true);
+  });
+
+  it("keeps the spawned server alive across a real client timeout", async () => {
+    const server = http.createServer(() => {
+      /* deliberately never answers: the client must time out */
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const url = `http://127.0.0.1:${port}`;
+
+    try {
+      const { process, children, config, log, metrics } = harness({
+        announceUrl: url,
+        probe: async (endpoint) => (endpoint.url === url ? "ok" : "absent"),
+      });
+      const client = new OpencodeClient(process, config, log, metrics, { catalogueTimeoutMs: 150 });
+
+      await expect(client.listModels()).rejects.toMatchObject({ code: "upstream_timeout" });
+      // The timeout only marked the endpoint for re-verification.
+      expect(children[0]?.signals ?? []).not.toContain("SIGKILL");
+      expect(process.status().ready).toBe(false);
+
+      const republished = await process.resolve();
+      expect(republished.url).toBe(url);
+      expect(children).toHaveLength(1);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("clears the re-probe request on stop()", async () => {
+    const { process, children } = harness();
+
+    await process.resolve();
+    process.reprobe("Upstream request timed out: stop");
+    await process.stop();
+    await process.resolve();
+
+    // `stop()` drops the child, so the remembered endpoint is gone and the next
+    // resolve must spawn rather than re-verify anything.
+    expect(children).toHaveLength(2);
+    expect(process.status().ready).toBe(true);
+  });
+});
+
+// ------------------------------------------------------------------- COR-10 ---
+
+describe("UpstreamProcess signal-equivalent shutdown during a cold start (COR-10)", () => {
+  it("kills the child it already spawned when the shared shutdown path runs", async () => {
+    const { process, children } = harness({ readyMs: 5_000 });
+
+    const pending = process.resolve();
+    expect(children).toHaveLength(1);
+
+    // The signal handlers registered before the warm-up call exactly this.
+    await process.shutdown();
+
+    await expect(pending).rejects.toThrow("upstream is shutting down");
+    expect(children[0]?.signals).toContain("SIGKILL");
+    expect(process.status().ready).toBe(false);
+  });
+});
+
+// ------------------------------------------------------------------- COR-11 ---
+
+describe("UpstreamProcess.stop during a pending start (COR-11)", () => {
+  it("interrupts a start that has not been adopted yet and stays non-terminal", async () => {
+    const { process, children } = harness({ readyMs: 300 });
+
+    const pending = process.resolve();
+    expect(children).toHaveLength(1);
+    await process.stop();
+
+    // The child was inside its readiness window; without the fix it was adopted
+    // afterwards as if it were the replacement server.
+    expect(children[0]?.signals).toContain("SIGKILL");
+    await expect(pending).rejects.toThrow(/readiness|OpenCode server/);
+    expect(process.status().ready).toBe(false);
+
+    // `stop()` stays non-terminal: the instance is not marked terminal, so the
+    // next resolve is an ordinary attempt (here bounded by the failed-start
+    // backoff the interrupted start armed) and never the shutdown error.
+    const followUp = await resolveFailure(process);
+    expect(followUp).toBeInstanceOf(ApiError);
+    expect(followUp.code).toBe("upstream_unavailable");
+    expect(followUp.message).not.toContain("shutting down");
+  });
+});
+
+// ------------------------------------------------------------------- COR-12 ---
+
+describe("UpstreamProcess readiness probe (COR-12)", () => {
+  /** Serve exactly one canned response for every `GET /api/model`. */
+  async function canned(status: number, body = "{}"): Promise<{ url: string; close: () => Promise<void> }> {
+    const server = http.createServer((_request, response) => {
+      response.writeHead(status, { "content-type": "application/json" });
+      response.end(body);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    return {
+      url: `http://127.0.0.1:${port}`,
+      close: async () => {
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      },
+    };
+  }
+
+  it("reports 401 as upstream_unauthorized instead of unreachable", async () => {
+    const target = await canned(401, '{"error":"unauthorized"}');
+    try {
+      const { process } = harness({ upstreamUrl: target.url });
+      const error = await resolveFailure(process);
+
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error.code).toBe("upstream_unauthorized");
+      expect(error.status).toBe(503);
+      expect(error.message).toContain("OPENCODE_SERVER_PASSWORD");
+      expect(error.message).not.toContain("not reachable");
+      expect(process.status().ready).toBe(false);
+    } finally {
+      await target.close();
+    }
+  });
+
+  it("keeps a 400 challenge reachable", async () => {
+    const target = await canned(400, '{"error":"bad request"}');
+    try {
+      const { process } = harness({ upstreamUrl: target.url });
+      const endpoint = await process.resolve();
+      expect(endpoint.url).toBe(target.url);
+      expect(process.status().ready).toBe(true);
+    } finally {
+      await target.close();
+    }
+  });
+
+  it("publishes any reachable service answering 200, unchanged", async () => {
+    const target = await canned(200, '{"unrelated":true}');
+    try {
+      const { process } = harness({ upstreamUrl: target.url });
+      const endpoint = await process.resolve();
+      expect(endpoint.url).toBe(target.url);
+    } finally {
+      await target.close();
+    }
+  });
+
+  it("maps an absent endpoint to upstream_unreachable", async () => {
+    const target = await canned(500, "boom");
+    try {
+      const { process } = harness({ upstreamUrl: target.url });
+      const error = await resolveFailure(process);
+      expect(error.code).toBe("upstream_unreachable");
+      expect(error.message).toContain("is not reachable");
+    } finally {
+      await target.close();
+    }
   });
 });

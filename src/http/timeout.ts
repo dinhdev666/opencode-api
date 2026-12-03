@@ -1,11 +1,19 @@
 /**
- * Per-request socket timeout.
+ * Per-request socket timeouts.
  *
- * Fastify has no route-level `requestTimeout`, so the server-level option stays
- * `0` and the bound is applied per request once the body is known: a buffered
- * completion may not hold a connection (and an upstream turn) forever, while an
- * SSE response must never be cut off by it.
+ * Two separate bounds exist, because they cover different phases:
+ *
+ * 1. `armBodyDeadline` — armed in `preParsing`, i.e. before Fastify reads the
+ *    request body, and cleared as soon as the body has been parsed. It bounds
+ *    *body receipt*: without it a caller can open a connection and dribble a
+ *    body forever (an idle socket timer never fires while bytes keep arriving)
+ *    while the gateway buffers up to `bodyLimitBytes` per connection.
+ * 2. `applyRequestTimeout` — applied in `preHandler`, i.e. after the body is
+ *    known, and only for buffered requests. A buffered completion may not hold
+ *    a connection (and an upstream turn) forever, while an SSE response must
+ *    never be cut off by it.
  */
+import { setTimeout as setTimer } from "node:timers";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { Config } from "../config.js";
 
@@ -25,11 +33,64 @@ export function isStreamingBody(body: unknown): boolean {
  *
  * Streamed requests are unbounded (the upstream turn has its own
  * `OPENCODE_REQUEST_TIMEOUT_MS` budget and the SSE stream must survive long
- * answers). Buffered requests share that same upstream budget, so a caller
- * cannot park a connection indefinitely.
+ * answers). Buffered requests share that same upstream budget, so once the body
+ * has been received a caller cannot park a connection indefinitely. Receiving
+ * the body itself is bounded separately by `OPENCODE_BODY_TIMEOUT_MS`; see
+ * `armBodyDeadline`.
  */
 export function requestTimeoutFor(config: Pick<Config, "upstreamRequestTimeoutMs">, body: unknown): number {
   return isStreamingBody(body) ? 0 : config.upstreamRequestTimeoutMs;
+}
+
+/** Live body-receipt deadlines, keyed by request so nothing else can be cancelled. */
+const bodyDeadlines = new WeakMap<FastifyRequest, ReturnType<typeof setTimer>>();
+
+/** Cancel the body-receipt deadline armed for `request`, if any. */
+export function clearBodyDeadline(request: FastifyRequest): void {
+  const timer = bodyDeadlines.get(request);
+  if (timer === undefined) return;
+  bodyDeadlines.delete(request);
+  clearTimeout(timer);
+}
+
+/**
+ * Bound how long one client may take to deliver its request body.
+ *
+ * The deadline is wall-clock, not idle: a caller that keeps sending bytes is
+ * still cut off once the budget is spent, which is exactly the dribble case an
+ * idle socket timer cannot catch. On expiry the raw socket is destroyed, so the
+ * buffered body is released with it.
+ *
+ * It must never outlive body receipt: `clearBodyDeadline` is called at the start
+ * of the `preHandler` hook (the body is complete by then) and again when
+ * `reply.raw` closes, so a long `stream: true` completion — whose body was
+ * received in milliseconds — is never destroyed by this deadline.
+ *
+ * The timer is `unref`'d, so a pending deadline never keeps the process alive.
+ */
+export function armBodyDeadline(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  config: Pick<Config, "bodyTimeoutMs">,
+): void {
+  if (config.bodyTimeoutMs <= 0) return;
+
+  const previous = bodyDeadlines.get(request);
+  if (previous !== undefined) clearTimeout(previous);
+
+  const timer = setTimer(() => {
+    bodyDeadlines.delete(request);
+    const socket = request.raw.socket;
+    // A stalled body is a protocol violation; the client gets a reset socket
+    // rather than a response, exactly as with `requestTimeout`.
+    socket?.destroy();
+  }, config.bodyTimeoutMs);
+  timer.unref();
+  bodyDeadlines.set(request, timer);
+
+  reply.raw.once("close", () => {
+    clearBodyDeadline(request);
+  });
 }
 
 /**

@@ -13,3 +13,15 @@ test
 .env
 .env.*
 !.env.example
+
+# Local credential and tooling files. A remote/cloud build uploads the whole
+# context before the Dockerfile is evaluated, so these must never be sent even
+# though the current Dockerfile copies explicit paths only.
+.npmrc
+*.pem
+*.key
+*.p12
+.netrc
+.git-credentials
+coverage
+.vscode

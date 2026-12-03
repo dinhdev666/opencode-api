@@ -421,6 +421,19 @@ async function prepare(
  */
 const STREAM_GAP_GRACE_MS = 5_000;
 
+/**
+ * Frames a single completion may hold for a consumer that stopped reading.
+ *
+ * The queue exists because the shared event hub pushes frames while the consumer
+ * is between `next()` calls; a consumer parked on a slow client would otherwise
+ * let the hub grow the heap at the upstream frame rate. Above this bound the turn
+ * fails through the existing `event_stream_lost` path, because a frame that is
+ * not queued leaves a gap in the same way a reconnect does. The bound is far
+ * above any legitimate burst (a step's deltas are drained between frames), so a
+ * healthy turn never reaches it.
+ */
+export const MAX_QUEUED_EVENTS = 10_000;
+
 async function* execute(
   prepared: Prepared,
   deps: CompletionDeps,
@@ -502,6 +515,14 @@ async function* execute(
     const collectedText: string[] = [];
     const collectedReasoning: string[] = [];
     const nativeTools: NativeToolActivity[] = [];
+    /**
+     * Tool id → last known name, filled by `session.tool.input.started` (the only
+     * event that carries a name). `nativeTools` used to be scanned backwards for
+     * every `called`/`success`/`failed` frame, which made a turn with k native
+     * tools cost O(k²) comparisons; the array is still kept for the `x_opencode`
+     * payload every surface copies out.
+     */
+    const toolNames = new Map<string, string>();
     let usage: Usage = { ...EMPTY_USAGE };
     let messageId = "";
     let finishReason: FinishReason = "stop";
@@ -550,6 +571,19 @@ async function* execute(
 
       const waitBudget = gapDeadline === undefined ? remaining : Math.min(remaining, gapDeadline - Date.now());
       const next = await queue.next(Math.min(Math.max(waitBudget, 0), 1_000), options.signal);
+      if (queue.overflowed) {
+        // The consumer fell more than `MAX_QUEUED_EVENTS` behind, so frames were
+        // rejected instead of buffered. That leaves the same kind of hole a
+        // reconnect does, and reporting a truncated answer as a normal stop is
+        // not acceptable: fail loudly through the `event_stream_lost` path.
+        await safeInterrupt(client, sessionId, log);
+        const error = ApiError.unavailable("OpenCode event queue overflowed; the response may be incomplete.", {
+          code: "event_stream_lost",
+        });
+        recordError(error);
+        yield { kind: "error", error };
+        return;
+      }
       if (next === "aborted") {
         await safeInterrupt(client, sessionId, log);
         const error = new ApiError(499, "timeout_error", "Client disconnected.");
@@ -639,9 +673,12 @@ async function* execute(
         }
 
         case "session.tool.input.started": {
+          const id = stringValue(data["id"]);
+          const name = stringValue(data["name"]);
+          if (name !== "") toolNames.set(id, name);
           const activity: NativeToolActivity = {
-            id: stringValue(data["id"]),
-            name: stringValue(data["name"]),
+            id,
+            name,
             status: "started",
           };
           nativeTools.push(activity);
@@ -650,9 +687,10 @@ async function* execute(
         }
 
         case "session.tool.called": {
+          const id = stringValue(data["id"]);
           const activity: NativeToolActivity = {
-            id: stringValue(data["id"]),
-            name: lastToolName(nativeTools, stringValue(data["id"])),
+            id,
+            name: toolNames.get(id) ?? "",
             status: "called",
             input: data["input"],
           };
@@ -661,9 +699,10 @@ async function* execute(
         }
 
         case "session.tool.success": {
+          const id = stringValue(data["id"]);
           const activity: NativeToolActivity = {
-            id: stringValue(data["id"]),
-            name: lastToolName(nativeTools, stringValue(data["id"])),
+            id,
+            name: toolNames.get(id) ?? "",
             status: "succeeded",
           };
           yield { kind: "native_tool", activity };
@@ -671,9 +710,10 @@ async function* execute(
         }
 
         case "session.tool.failed": {
+          const id = stringValue(data["id"]);
           const activity: NativeToolActivity = {
-            id: stringValue(data["id"]),
-            name: lastToolName(nativeTools, stringValue(data["id"])),
+            id,
+            name: toolNames.get(id) ?? "",
             status: "failed",
             error: structuredErrorMessage(data["error"]),
           };
@@ -1089,27 +1129,42 @@ function stringValue(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-function lastToolName(activities: NativeToolActivity[], id: string): string {
-  for (let index = activities.length - 1; index >= 0; index -= 1) {
-    const activity = activities[index];
-    if (activity && activity.id === id && activity.name) return activity.name;
-  }
-  return "";
-}
-
 /** Buffered bridge between the shared event hub and a single completion. */
 class EventQueue {
-  readonly #items: OpencodeEvent[] = [];
+  #items: OpencodeEvent[] = [];
+  /**
+   * Read cursor into `#items`. Dequeuing used to call `Array.prototype.shift()`,
+   * which moves every remaining element, so draining a backlog that grew during a
+   * backpressure stall cost O(n²) exactly when the process was already under
+   * pressure. The array is released once it is fully consumed, which keeps the
+   * retention bounded.
+   */
+  #head = 0;
+  #overflowed = false;
   readonly #waiters: Array<(value: OpencodeEvent) => void> = [];
+
+  /** True once a frame was rejected because the queue hit `MAX_QUEUED_EVENTS`. */
+  get overflowed(): boolean {
+    return this.#overflowed;
+  }
 
   push(event: OpencodeEvent): void {
     const waiter = this.#waiters.shift();
     if (waiter) waiter(event);
+    else if (this.#items.length - this.#head >= MAX_QUEUED_EVENTS) this.#overflowed = true;
     else this.#items.push(event);
   }
 
   async next(timeoutMs: number, signal?: AbortSignal): Promise<OpencodeEvent | "timeout" | "aborted"> {
-    if (this.#items.length > 0) return this.#items.shift() as OpencodeEvent;
+    if (this.#head < this.#items.length) {
+      const event = this.#items[this.#head] as OpencodeEvent;
+      this.#head += 1;
+      if (this.#head === this.#items.length) {
+        this.#items = [];
+        this.#head = 0;
+      }
+      return event;
+    }
     if (signal?.aborted) return "aborted";
 
     return await new Promise<OpencodeEvent | "timeout" | "aborted">((resolve) => {

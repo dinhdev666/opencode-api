@@ -9,7 +9,11 @@ import type { FastifyInstance } from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { ApiError } from "../src/errors.js";
-import { truncateAtStopSequence } from "../src/adapter/anthropic/messages.js";
+import {
+  parseAnthropicMessagesBody,
+  toInternalRequest,
+  truncateAtStopSequence,
+} from "../src/adapter/anthropic/messages.js";
 import { buildServer } from "../src/server.js";
 import { EMPTY_USAGE, type CompletionEvent, type InternalRequest, type Usage } from "../src/types/internal.js";
 import { createTestContext, defaultScript, parseSse, type TestContextOptions } from "./helpers/context.js";
@@ -1622,7 +1626,15 @@ describe("streamed usage (A13)", () => {
 
     const frames = parseSse(streamed.body).map((frame) => JSON.parse(frame.data) as StreamFrame);
     const messageStart = frames.find((frame) => frame.type === "message_start");
-    expect(messageStart?.message?.usage).toEqual({ input_tokens: 0, output_tokens: 0 });
+    // All four usage fields are present on the opening frame: the official SDK
+    // types the two cache counters as non-optional, and the closing
+    // `message_delta` already carries them.
+    expect(messageStart?.message?.usage).toEqual({
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_creation_input_tokens: 0,
+      cache_read_input_tokens: 0,
+    });
 
     const messageDelta = frames.find((frame) => frame.type === "message_delta");
     const bufferedBody = JSON.parse(buffered.body) as AnthropicResponseBody;
@@ -1661,5 +1673,125 @@ describe("rate limiting (A2)", () => {
       payload: body,
     });
     expect(other.statusCode).toBe(200);
+  });
+});
+
+describe("thinking validation (COR-04)", () => {
+  const base = { model: MODEL, max_tokens: 8, messages: [{ role: "user", content: "think" }] };
+
+  it("rejects `type: \"enabled\"` without a budget_tokens", async () => {
+    const { app } = await serverWith();
+
+    const response = await post(app, "/v1/messages", { ...base, thinking: { type: "enabled" } });
+
+    expect(response.statusCode).toBe(400);
+    const error = JSON.parse(response.body) as AnthropicErrorBody;
+    expect(error.type).toBe("error");
+    expect(error.error.type).toBe("invalid_request_error");
+    expect(error.error.message).toContain("budget_tokens");
+  });
+
+  it("rejects a negative or fractional budget_tokens", async () => {
+    const { app } = await serverWith();
+
+    for (const budget_tokens of [-1, 0.5]) {
+      const response = await post(app, "/v1/messages", {
+        ...base,
+        thinking: { type: "enabled", budget_tokens },
+      });
+      expect(response.statusCode, `budget_tokens ${budget_tokens} must be rejected`).toBe(400);
+      const error = JSON.parse(response.body) as AnthropicErrorBody;
+      expect(error.error.type).toBe("invalid_request_error");
+      expect(error.error.message).toContain("budget_tokens");
+    }
+  });
+
+  it("reports the invalid_request code and the thinking.budget_tokens param", async () => {
+    // The Anthropic wire error body carries no `code`/`param`, so the internal
+    // contract is pinned through the normaliser itself.
+    const request = { model: MODEL, max_tokens: 8, messages: [{ role: "user", content: "think" }] };
+    for (const thinking of [{ type: "enabled" }, { type: "enabled", budget_tokens: -1 }, { type: "enabled", budget_tokens: 0.5 }]) {
+      // The schema rejects the budget cases synchronously and the normaliser
+      // rejects the missing-budget case; the async wrapper covers both.
+      await expect(
+        (async () =>
+          toInternalRequest(parseAnthropicMessagesBody({ ...request, thinking }), {
+            ctx: createTestContext(),
+            model: MODEL,
+          }))(),
+      ).rejects.toMatchObject({ code: "invalid_request", param: "thinking.budget_tokens" });
+    }
+  });
+
+  it("still accepts an explicit budget, the disabled form and the effort alias", async () => {
+    const { app } = await serverWith();
+
+    for (const thinking of [
+      { type: "enabled", budget_tokens: 2_048 },
+      { type: "disabled" },
+      { type: "enabled", effort: "high" },
+    ]) {
+      const response = await post(app, "/v1/messages", { ...base, thinking });
+      expect(response.statusCode, `${JSON.stringify(thinking)} must be accepted`).toBe(200);
+    }
+  });
+});
+
+describe("empty message content (COR-05)", () => {
+  it("rejects a request whose messages all yield nothing", async () => {
+    const { app } = await serverWith();
+
+    for (const messages of [
+      [{ role: "user", content: [] }],
+      [{ role: "user", content: [{ type: "text", text: "" }] }],
+      [{ role: "assistant", content: [] }],
+      // The literal string form is the same case: an empty turn must not become
+      // an empty prompt with a 200.
+      [{ role: "user", content: "" }],
+      [{ role: "user", content: "   " }],
+    ]) {
+      const response = await post(app, "/v1/messages", { model: MODEL, max_tokens: 8, messages });
+      expect(response.statusCode, `${JSON.stringify(messages)} must be rejected`).toBe(400);
+      const error = JSON.parse(response.body) as AnthropicErrorBody;
+      expect(error.error.type).toBe("invalid_request_error");
+      expect(error.error.message).toContain("At least one message");
+    }
+  });
+
+  it("reports the invalid_request code and the messages param", async () => {
+    const body = parseAnthropicMessagesBody({
+      model: MODEL,
+      max_tokens: 8,
+      messages: [{ role: "user", content: [] }],
+    });
+    await expect(
+      toInternalRequest(body, { ctx: createTestContext(), model: MODEL }),
+    ).rejects.toMatchObject({
+      code: "invalid_request",
+      param: "messages",
+    });
+  });
+
+  it("still accepts a message carrying only an image or only a tool result", async () => {
+    const { app } = await serverWith();
+
+    const image = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 8,
+      messages: [
+        {
+          role: "user",
+          content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: PNG_1X1 } }],
+        },
+      ],
+    });
+    expect(image.statusCode).toBe(200);
+
+    const toolResult = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 8,
+      messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "done" }] }],
+    });
+    expect(toolResult.statusCode).toBe(200);
   });
 });

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createLogger } from "../src/logger.js";
 import { createMetrics } from "../src/metrics/registry.js";
 import { SessionStore, deriveKey, hashMessages, hashTools } from "../src/upstream/sessions.js";
@@ -418,6 +418,45 @@ describe("SessionStore", () => {
     expect(sessions.list().map((record) => record.sessionId)).not.toContain("ses_a");
   });
 
+  it("evicts the oldest session, not the one just committed, when timestamps differ", () => {
+    // With equal timestamps the stable sort happens to hand `pop()` the oldest
+    // record, which hid an inverted eviction order: the newest session was the
+    // one dropped. Distinct timestamps make the order explicit.
+    vi.useFakeTimers();
+    try {
+      const sessions = store({ sessionMaxEntries: 2 });
+      for (const [at, id] of [
+        [1_000, "a"],
+        [2_000, "b"],
+        [3_000, "c"],
+      ] as const) {
+        vi.setSystemTime(at);
+        sessions.commit(`key-${id}`, `ses_${id}`, { ...BASE_INPUT, messages: [{ role: "user", text: id }] });
+      }
+
+      const ids = sessions.list().map((record) => record.sessionId);
+      expect(ids).toContain("ses_c");
+      expect(ids).not.toContain("ses_a");
+      sessions.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps size() correct when a root drops its oldest candidates", () => {
+    // `MAX_CANDIDATES_PER_ROOT` trims the bucket inside `commit()`; those drops
+    // must decrement the same counter as every other removal, or `size()`,
+    // `clear()` and the eviction pre-check all work from an inflated number.
+    const sessions = store();
+    for (const id of ["1", "2", "3", "4", "5", "6"]) {
+      sessions.commit("root", `ses_${id}`, { ...BASE_INPUT, messages: [{ role: "user", text: id }] });
+    }
+
+    expect(sessions.list()).toHaveLength(4);
+    expect(sessions.size()).toBe(4);
+    expect(sessions.clear()).toBe(4);
+  });
+
   it("calls the eviction hook", () => {
     const sessions = store();
     const evicted: string[] = [];
@@ -425,6 +464,116 @@ describe("SessionStore", () => {
     sessions.commit("k", "ses_x", { ...BASE_INPUT, messages: [USER_1] });
     sessions.clear();
     expect(evicted).toEqual(["ses_x"]);
+  });
+
+  it("keeps size() correct across commit, release, invalidate, sweep and clear", () => {
+    // `size()` is now a private counter, so every mutation path that adds or
+    // drops a record has to update it: a missed path makes the cache grow
+    // without ever reaching the eviction pre-check.
+    const sessions = store();
+    const message = (text: string): InternalMessage[] => [{ role: "user", text }];
+
+    sessions.commit("k1", "ses_1", { ...BASE_INPUT, messages: message("one") });
+    sessions.commit("k1", "ses_2", { ...BASE_INPUT, messages: message("two") });
+    sessions.commit("k2", "ses_3", { ...BASE_INPUT, messages: message("three") });
+    expect(sessions.size()).toBe(3);
+
+    // release(keep = true) keeps the record.
+    sessions.release("k1", "ses_1");
+    expect(sessions.size()).toBe(3);
+
+    // release(keep = false) drops it (the failed-turn path).
+    sessions.release("k1", "ses_2", false);
+    expect(sessions.size()).toBe(2);
+
+    sessions.invalidate("k2", "test");
+    expect(sessions.size()).toBe(1);
+
+    // A sweep that expires nothing must not change the counter either.
+    expect(sessions.sweep()).toBe(0);
+    expect(sessions.size()).toBe(1);
+
+    sessions.clear();
+    expect(sessions.size()).toBe(0);
+  });
+
+  it("keeps size() correct when sweep drops a subset of the candidates", () => {
+    const sessions = store({ sessionTtlMs: 10 });
+    sessions.commit("k", "ses_old", { ...BASE_INPUT, messages: [{ role: "user", text: "old" }] });
+    sessions.commit("k", "ses_new", { ...BASE_INPUT, messages: [{ role: "user", text: "new" }] });
+    expect(sessions.size()).toBe(2);
+
+    // Only one of the two candidates of the bucket is idle past the TTL, so the
+    // bucket survives with one record: the counter must follow the bucket rather
+    // than the whole key.
+    const older = sessions.list().find((record) => record.sessionId === "ses_old");
+    if (!older) throw new Error("expected the old record to be cached");
+    older.lastUsedAt = Date.now() - 60_000;
+
+    expect(sessions.sweep()).toBe(1);
+    expect(sessions.size()).toBe(1);
+    expect(sessions.list().map((record) => record.sessionId)).toEqual(["ses_new"]);
+  });
+
+  it("counts the records restored from disk", () => {
+    const now = Date.now();
+    const sessions = persistedStore({
+      "k:ses_1": {
+        key: "k",
+        sessionId: "ses_1",
+        model: "opencode/big-pickle",
+        agent: "build",
+        permissionProfile: "default",
+        prefixHash: hashMessages([USER_1]),
+        deliveredCount: 1,
+        createdAt: now,
+        lastUsedAt: now,
+        busy: false,
+        reusedCount: 0,
+      },
+    });
+
+    try {
+      expect(sessions.size()).toBe(1);
+    } finally {
+      sessions.stop();
+    }
+  });
+
+  it("does not traverse the cache to answer size() or to pre-check eviction", () => {
+    const sessions = store({ sessionMaxEntries: 500 });
+    sessions.commit("k", "ses_1", { ...BASE_INPUT, messages: [USER_1] });
+
+    const listSpy = vi.spyOn(sessions, "list");
+    expect(sessions.size()).toBe(1);
+    expect(listSpy).not.toHaveBeenCalled();
+
+    // Under the cap, `commit()` must not flatten and sort the whole cache.
+    for (let index = 0; index < 400; index += 1) {
+      sessions.commit(`key-${index}`, `ses_${index}`, {
+        ...BASE_INPUT,
+        messages: [{ role: "user", text: `message ${index}` }],
+      });
+    }
+    expect(listSpy).not.toHaveBeenCalled();
+    listSpy.mockRestore();
+  });
+
+  it("still evicts past the cap and calls the eviction hook once per dropped session", () => {
+    const sessions = store({ sessionMaxEntries: 3 });
+    const evicted: string[] = [];
+    sessions.onEvict((sessionId) => evicted.push(sessionId));
+
+    for (const id of ["a", "b", "c", "d", "e"]) {
+      sessions.commit(`key-${id}`, `ses_${id}`, {
+        ...BASE_INPUT,
+        messages: [{ role: "user", text: id }],
+      });
+    }
+
+    expect(sessions.size()).toBe(3);
+    expect(evicted).toEqual(["ses_a", "ses_b"]);
+    expect(sessions.list().map((record) => record.sessionId)).not.toContain("ses_a");
   });
 
   it("can be disabled entirely", () => {
@@ -497,6 +646,60 @@ describe("hashing helpers", () => {
     expect(hashTools([a, b])).toBe(hashTools([b, a]));
     expect(hashTools([])).toBe("none");
     expect(hashTools([a])).not.toBe(hashTools([b]));
+  });
+});
+
+describe("session persistence debounce", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("saves once per window under a sustained burst instead of never", () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sessions-"));
+    tempDirs.push(dataDir);
+    const config = testConfig({ sessionPersist: true, dataDir });
+    const sessions = new SessionStore(config, createLogger(config), createMetrics({ enabled: false }));
+    const target = path.join(dataDir, "sessions.json");
+
+    try {
+      // Every commit used to clear and restart the 1 s timer, so a burst that
+      // keeps mutating the cache meant the write never happened while traffic
+      // lasted: the whole cache then landed as one synchronous burst.
+      for (let index = 0; index < 100; index += 1) {
+        sessions.commit(`key-${index}`, `ses_${index}`, {
+          ...BASE_INPUT,
+          messages: [{ role: "user", text: `message ${index}` }],
+        });
+      }
+      expect(fs.existsSync(target)).toBe(false);
+
+      vi.advanceTimersByTime(1_000);
+      expect(fs.existsSync(target)).toBe(true);
+
+      const written = JSON.parse(fs.readFileSync(target, "utf8")) as { records: Record<string, unknown> };
+      expect(Object.keys(written.records)).toHaveLength(100);
+    } finally {
+      sessions.stop();
+    }
+  });
+
+  it("still persists synchronously on stop()", () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sessions-"));
+    tempDirs.push(dataDir);
+    const config = testConfig({ sessionPersist: true, dataDir });
+    const sessions = new SessionStore(config, createLogger(config), createMetrics({ enabled: false }));
+
+    sessions.commit("k", "ses_stop", { ...BASE_INPUT, messages: [USER_1] });
+    sessions.stop();
+
+    const written = JSON.parse(fs.readFileSync(path.join(dataDir, "sessions.json"), "utf8")) as {
+      records: Record<string, unknown>;
+    };
+    expect(Object.keys(written.records)).toHaveLength(1);
   });
 });
 

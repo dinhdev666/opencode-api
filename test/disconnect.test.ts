@@ -6,7 +6,7 @@
  * tests pin that contract down without opening a socket.
  */
 import { EventEmitter } from "node:events";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { createDisconnectSignal } from "../src/http/disconnect.js";
 import { SseWriter } from "../src/http/sse.js";
@@ -99,6 +99,7 @@ class FakeRawResponse extends EventEmitter {
   full = false;
   headWritten = false;
   ended = false;
+  destroyed = false;
 
   write(chunk: string): boolean {
     this.written.push(chunk);
@@ -116,18 +117,28 @@ class FakeRawResponse extends EventEmitter {
   end(): void {
     this.ended = true;
   }
+
+  destroy(): void {
+    this.destroyed = true;
+  }
 }
 
-function writerWith(raw: FakeRawResponse, drainTimeoutMs = 5_000): SseWriter {
+function writerWith(raw: FakeRawResponse, drainTimeoutMs = 5_000, heartbeatMs = 0): SseWriter {
   const reply = {
     raw,
     getHeaders: () => ({}),
     hijack: () => undefined,
   } as unknown as FastifyReply;
-  return new SseWriter(reply, { heartbeatMs: 0, drainTimeoutMs });
+  return new SseWriter(reply, { heartbeatMs, drainTimeoutMs });
 }
 
 describe("SseWriter backpressure and liveness (A3)", () => {
+  afterEach(() => {
+    // The stalled-stream cases use fake timers so a 5 s deadline can be reached
+    // synchronously; never leak a fake clock into the next test.
+    vi.useRealTimers();
+  });
+
   it("resolves immediately when the socket accepted the frame", async () => {
     const raw = new FakeRawResponse();
     const writer = writerWith(raw);
@@ -201,5 +212,102 @@ describe("SseWriter backpressure and liveness (A3)", () => {
     const before = raw.written.length;
     writer.send("late frame");
     expect(raw.written.length).toBe(before);
+  });
+
+  it("marks the writer stalled once the drain deadline expires", async () => {
+    vi.useFakeTimers();
+    const raw = new FakeRawResponse();
+    raw.full = true;
+    const writer = writerWith(raw, 5_000);
+    writer.open();
+    writer.send("frame");
+
+    expect(writer.stalled).toBe(false);
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    // Pre-fix the timeout released the producer without recording the outcome,
+    // so the next frame started another 5 s deadline on a socket that was still
+    // full and the write queue grew for the rest of the turn.
+    expect(writer.stalled).toBe(true);
+  });
+
+  it("stops writing and aborts closedSignal when the drain deadline expires", async () => {
+    vi.useFakeTimers();
+    const raw = new FakeRawResponse();
+    raw.full = true;
+    const writer = writerWith(raw, 1_000);
+    writer.open();
+
+    writer.send("first");
+    // One write was attempted; every later frame must be dropped, because from
+    // the producer's point of view the reader is gone.
+    expect(raw.written).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(writer.stalled).toBe(true);
+    writer.send("second");
+    writer.send("third");
+
+    expect(raw.written).toHaveLength(1);
+    expect(writer.closed).toBe(true);
+    expect(writer.closedSignal.aborted).toBe(true);
+  });
+
+  it("destroys the socket when the drain deadline expires", async () => {
+    vi.useFakeTimers();
+    const raw = new FakeRawResponse();
+    raw.full = true;
+    const writer = writerWith(raw, 1_000);
+    writer.open();
+    writer.send("frame");
+
+    expect(raw.destroyed).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    // A socket that has not drained inside the deadline is dead: without the
+    // destroy it stays parked for the life of the process, and the client
+    // disconnect signal never fires, so the upstream turn runs on for a reader
+    // that is gone.
+    expect(raw.destroyed).toBe(true);
+  });
+
+  it("never writes a heartbeat into a socket whose drain deadline expired", async () => {
+    vi.useFakeTimers();
+    const raw = new FakeRawResponse();
+    raw.full = true;
+    // The heartbeat period is longer than the drain deadline, so the first
+    // heartbeat would land while the socket is still backed up.
+    const writer = writerWith(raw, 1_000, 2_000);
+    writer.open();
+    writer.send("frame");
+    expect(raw.written).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    // Pre-fix each heartbeat went straight to `raw.write()`, adding a frame to a
+    // queue that only grows.
+    expect(raw.written.some((chunk) => chunk.startsWith(":"))).toBe(false);
+    expect(raw.written).toHaveLength(1);
+  });
+
+  it("keeps streaming after a backpressured write that drains in time", async () => {
+    vi.useFakeTimers();
+    const raw = new FakeRawResponse();
+    raw.full = true;
+    const writer = writerWith(raw, 5_000);
+
+    writer.open();
+    writer.send("one");
+    expect(writer.stalled).toBe(false);
+
+    raw.full = false;
+    raw.emit("drain");
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    // A healthy connection must be unaffected: no stall state, and the next
+    // frames still reach the socket.
+    expect(writer.stalled).toBe(false);
+    writer.send("two");
+    expect(raw.written).toEqual(expect.arrayContaining([expect.stringContaining("one")]));
+    expect(raw.written).toHaveLength(2);
   });
 });

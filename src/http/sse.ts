@@ -8,9 +8,12 @@
  * Backpressure: `raw.write()` returns `false` once the socket's buffer is full.
  * That result used to be discarded, so a slow reader could not throttle the
  * producer and the queue behind it grew without bound. `drain()` now resolves
- * when the socket has caught up (or after a bounded wait), and `closedSignal`
- * is aborted as soon as the connection dies, so a producer can stop even if it
- * never calls `createDisconnectSignal()`.
+ * when the socket has caught up (or after a bounded wait); when that wait
+ * expires the writer is marked `stalled`, closed and its socket destroyed, so the
+ * producer stops instead of queueing into a socket that is still full.
+ * `closedSignal` is aborted as soon as the connection dies **or** a drain
+ * deadline expires, so a producer can stop even if it never calls
+ * `createDisconnectSignal()`.
  */
 import type { FastifyReply } from "fastify";
 
@@ -22,7 +25,8 @@ export interface SseWriterOptions {
   onClose?: () => void;
   /**
    * Longest a `drain()` call waits for a backed-up socket before releasing the
-   * producer. Default 5000; `0` makes `drain()` resolve immediately.
+   * producer. Default 5000; `0` makes `drain()` resolve immediately. Expiry
+   * marks the writer `stalled` and closes it (see `stalled`).
    */
   drainTimeoutMs?: number;
 }
@@ -38,6 +42,7 @@ export class SseWriter {
   #closed = false;
   #pendingDrain: Promise<void> | undefined;
   #resolveDrain: (() => void) | undefined;
+  #drainTimedOut = false;
 
   constructor(reply: FastifyReply, options: SseWriterOptions = {}) {
     this.#reply = reply;
@@ -46,6 +51,17 @@ export class SseWriter {
 
   get closed(): boolean {
     return this.#closed;
+  }
+
+  /**
+   * True once a `drain()` wait expired with the socket still backed up.
+   *
+   * A stalled writer is also closed: the consumer stopped reading, so the
+   * producer is told to stop (through `closedSignal`) instead of queueing
+   * frames the reader will never take.
+   */
+  get stalled(): boolean {
+    return this.#drainTimedOut;
   }
 
   /** Aborted when the connection closes, whether via `close()` or a dead socket. */
@@ -93,7 +109,9 @@ export class SseWriter {
 
   /** Write a comment frame (used for keep-alives). */
   comment(text: string): void {
-    if (this.#closed) return;
+    // A heartbeat is only useful while the socket is accepting frames: writing
+    // one into a backed-up socket adds a frame the reader will never take.
+    if (this.#closed || this.#pendingDrain !== undefined) return;
     this.#write(`: ${text}\n\n`);
   }
 
@@ -124,6 +142,11 @@ export class SseWriter {
   }
 
   #write(chunk: string): void {
+    // Never queue into a socket whose drain deadline already expired: the reader
+    // is gone, and `#handleClose()` below has aborted `closedSignal` so the
+    // producer stops. Dropping the frame while the producer still believes it
+    // was delivered is not an option — the abort is what ends the turn.
+    if (this.#closed || this.#drainTimedOut) return;
     try {
       if (this.#reply.raw.write(chunk) === false) this.#awaitDrain();
     } catch {
@@ -135,8 +158,10 @@ export class SseWriter {
    * Bound the wait for a full socket buffer.
    *
    * The producer blocks on `drain()` instead of the writer queueing frames: a
-   * reader that never catches up releases the producer after
-   * `drainTimeoutMs`, so a stuck connection cannot grow the process heap.
+   * reader that never catches up releases the producer after `drainTimeoutMs`,
+   * and the expiry is recorded as a stall. The writer then closes itself, which
+   * aborts `closedSignal` so the producer's abort path ends the turn, and drops
+   * every later frame instead of appending it to a socket that is still full.
    */
   #awaitDrain(): void {
     if (this.#pendingDrain !== undefined || this.#closed) return;
@@ -146,6 +171,7 @@ export class SseWriter {
 
     this.#pendingDrain = new Promise<void>((resolve) => {
       let timer: NodeJS.Timeout | undefined;
+      let timedOut = false;
       const done = (): void => {
         if (timer !== undefined) clearTimeout(timer);
         raw.off("drain", done);
@@ -153,13 +179,34 @@ export class SseWriter {
         raw.off("error", done);
         this.#pendingDrain = undefined;
         this.#resolveDrain = undefined;
+        if (timedOut) {
+          // The socket never drained inside the deadline, so the consumer is not
+          // reading. Record the stall and terminate the stream: mark the writer
+          // closed (drops further frames, stops the heartbeat) and abort
+          // `closedSignal` so the producer's abort path stops the upstream turn.
+          this.#drainTimedOut = true;
+          this.#handleClose();
+          // A socket that has not drained within the deadline is not coming back.
+          // Destroy it instead of parking the connection (and its buffers) until
+          // the process exits; the "close" event also feeds the client-disconnect
+          // signal every surface watches, so the upstream turn is interrupted
+          // rather than left to run after the reader is gone.
+          try {
+            raw.destroy();
+          } catch {
+            /* already gone */
+          }
+        }
         resolve();
       };
       this.#resolveDrain = done;
       raw.once("drain", done);
       raw.once("close", done);
       raw.once("error", done);
-      timer = setTimeout(done, timeoutMs);
+      timer = setTimeout(() => {
+        timedOut = true;
+        done();
+      }, timeoutMs);
       timer.unref?.();
     });
   }

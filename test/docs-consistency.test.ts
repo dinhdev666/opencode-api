@@ -22,6 +22,8 @@ import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { buildServer } from "../src/server.js";
+import { createTestContext } from "./helpers/context.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -117,20 +119,33 @@ describe("environment-variable documentation", () => {
 
 // ------------------------------------------------------------------- P-14 ---
 
-/** The `GET /` endpoint index in `docs/API.md`, as `METHOD /path` strings. */
-function documentedIndex(markdown: string): string[] {
+/** The JSON block of the `GET /` example in `docs/API.md`, as written. */
+function documentedIndexBlock(markdown: string): string {
   const heading = markdown.indexOf("## Gateway root");
   if (heading < 0) throw new Error("docs/API.md has no '## Gateway root' section");
   const fence = markdown.indexOf("```json", heading);
   const end = markdown.indexOf("```", fence + 7);
   if (fence < 0 || end < 0) throw new Error("docs/API.md 'Gateway root' has no JSON block");
-  const body = markdown.slice(fence + 7, end);
+  return markdown.slice(fence + 7, end);
+}
+
+/** `METHOD /path` entries of the documented `GET /` example. */
+function documentedIndex(markdown: string): string[] {
   const entries: string[] = [];
-  for (const match of body.matchAll(/"((?:GET|POST|DELETE|PUT|PATCH)\s+\/[^"]*)"/g)) {
+  for (const match of documentedIndexBlock(markdown).matchAll(/"((?:GET|POST|DELETE|PUT|PATCH)\s+\/[^"]*)"/g)) {
     const value = match[1];
     if (value !== undefined) entries.push(value.replace(/\s+/g, " ").trim());
   }
   return entries;
+}
+
+/** The `endpoints` array of the documented `GET /` example. */
+function documentedEndpoints(markdown: string): string[] {
+  const parsed = JSON.parse(documentedIndexBlock(markdown)) as { endpoints?: unknown };
+  if (!Array.isArray(parsed.endpoints)) {
+    throw new Error("docs/API.md 'Gateway root' example has no endpoints array");
+  }
+  return parsed.endpoints.map((entry) => String(entry).replace(/\s+/g, " ").trim());
 }
 
 /** Every route `src/` registers, as `METHOD /path` strings. */
@@ -165,10 +180,30 @@ describe("the GET / endpoint index (docs/API.md)", () => {
   it("parses an index out of the documentation", () => {
     // A broken extraction must not turn the comparison below into a no-op.
     expect(documentedIndex(read("docs/API.md")).length).toBeGreaterThanOrEqual(18);
+    expect(documentedEndpoints(read("docs/API.md")).length).toBeGreaterThanOrEqual(18);
   });
 
   it("lists exactly the routes src/ registers", () => {
-    expect([...documentedIndex(read("docs/API.md"))].sort()).toEqual(registeredRoutes());
+    // `GET /` is served by the route itself and is deliberately absent from the
+    // body it returns; `test/regressions.test.ts` pins that the live body equals
+    // the router table, and the case below pins the documented example against
+    // the live body, so the two cannot cancel each other out.
+    const routes = registeredRoutes().filter((route) => route !== "GET /");
+    expect([...documentedIndex(read("docs/API.md"))].sort()).toEqual(routes);
+  });
+
+  it("matches the live GET / response body exactly", async () => {
+    const ctx = createTestContext();
+    const app = await buildServer(ctx);
+    try {
+      await app.ready();
+      const live = (await app.inject({ method: "GET", url: "/" })).json() as { endpoints: string[] };
+      expect(documentedEndpoints(read("docs/API.md"))).toEqual(
+        live.endpoints.map((entry) => entry.replace(/\s+/g, " ").trim()),
+      );
+    } finally {
+      await app.close();
+    }
   });
 
   it("spells every entry as 'METHOD /path' with one space", () => {

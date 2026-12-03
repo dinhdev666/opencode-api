@@ -14,11 +14,11 @@ reach through industry-standard HTTP surfaces:
 | OpenAI chat | `POST /v1/chat/completions` |
 | OpenAI responses | `POST /v1/responses` |
 | OpenAI completions | `POST /v1/completions` (legacy prompt completions) |
-| OpenAI models | `GET /v1/models`, `GET /v1/models/{id}` |
+| OpenAI models | `GET /v1/models`, `GET /v1/models/{id}`, `GET /v1/models/*` |
 | OpenAI embeddings | `POST /v1/embeddings` (explicitly unsupported → 501) |
 | Anthropic messages | `POST /v1/messages` |
 | Anthropic tokens | `POST /v1/messages/count_tokens` |
-| Operations | `GET /health`, `GET /ready`, `GET /metrics`, `/admin/*` |
+| Operations | `GET /`, `GET /health`, `GET /ready`, `GET /healthz`, `GET /metrics`, `/admin/*` |
 
 Default listen address: `http://127.0.0.1:20123`.
 
@@ -70,7 +70,12 @@ opencode serve --hostname 127.0.0.1 --port <port>
 * A freshly spawned `opencode serve` answers `/api/model` (and `/api/agent`) with
   an empty list for a moment after reporting readiness. `ModelRegistry` retries
   both lists briefly and never caches a catalogue without models, so a cold
-  gateway cannot serve `model_not_found` for a model that exists.
+  gateway cannot serve `model_not_found` for a model that exists. A single empty
+  answer keeps the previous catalogue and rewrites its timestamp so the retry is
+  not paid on every request, but that retention is **bounded**: once
+  `OPENCODE_MODEL_CACHE_TTL_MS` has elapsed since the *first* empty answer, the
+  retained catalogue is dropped and the real (empty) answer is served, so `/ready`
+  and `/v1/models` cannot report models the upstream no longer offers forever.
 * Re-verified against **opencode 2.4.3** (2026-12-02): spawn/readiness output,
   `/api/model`, `/api/provider`, `/api/agent` and the model ids are unchanged
   from 2.3.2; only the cold-start timing above differs in practice.
@@ -246,7 +251,7 @@ must recognise a vanished session and retry on a fresh one; every other upstream
 ### 4.3 `src/upstream/*` (frozen)
 
 ```ts
-class UpstreamProcess { resolve(): Promise<UpstreamEndpoint>; status(): UpstreamStatus; invalidate(reason); stop(); shutdown(); markStale(reason) }
+class UpstreamProcess { resolve(): Promise<UpstreamEndpoint>; status(): UpstreamStatus; invalidate(reason); reprobe(reason); stop(); shutdown(); markStale(reason) }
 class OpencodeClient  { request<T>(path, options): Promise<T>; listModels(); listProviders(); listAgents();
                         createSession(payload, options?: { signal?: AbortSignal }); getSession(id); getMessages(id);
                         prompt(id, text, files?, options?: { signal?: AbortSignal });
@@ -275,6 +280,23 @@ replacement instead of retrying a dead URL. A failed start is remembered: after 
 spawn or readiness failure `resolve()` fails fast with `503 upstream_unavailable`
 for a bounded, exponentially growing window (at most 30 s) instead of respawning
 once per incoming request, and the window resets after a successful start.
+`reprobe(reason)` is the non-destructive variant: it drops the published endpoint
+but keeps the child and the URL/password it reported, so the next `resolve()`
+re-probes that remembered endpoint (bounded by `#probe`'s own 5 s timeout) and
+republishes it when it answers — only a failing re-probe escalates to
+`markStale()` and a replacement. `OpencodeClient` uses exactly that split: a
+**request timeout** calls `reprobe()`, because a server that is merely slow must
+not have the shared child SIGKILLed under every other in-flight turn, while a
+**network error** and a `401` still call `markStale()`. `stop()` and `shutdown()`
+clear a pending re-probe.
+
+Endpoint probing classifies the answer as `ok`, `unauthorized` or `absent`:
+`200` and `400` count as `ok` (an OpenCode build that rejects an unauthenticated
+`/api/model` is still reachable), `401`/`403` are `unauthorized` and produce
+`503 upstream_unauthorized` naming `OPENCODE_SERVER_PASSWORD` instead of the
+misleading "not reachable", and anything else is `absent`. Discovery accepts only
+`ok`, so an unrelated service that happens to answer `401` is never published as
+the upstream.
 Catalogue calls (`listModels`, `listProviders`, `listAgents`) use a short dedicated
 timeout (`OpencodeClientOptions.catalogueTimeoutMs`, default 10 s) rather than the
 600 s turn budget. `SessionStore.acquire({ fresh: true })` skips cached
@@ -292,17 +314,37 @@ deleted by the session-store eviction hook.
 
 `stop()` is deliberately **non-terminal**: `POST /admin/upstream/restart` and the
 retry paths call `stop()`/`invalidate()` and then `resolve()` again, and
-`test/process.test.ts` pins that. `shutdown()` is the terminal variant, used only
+`test/process.test.ts` pins that. It also terminates a child that has been spawned
+but not yet adopted (a start still inside its readiness window lives only in
+`#liveChildren`) and awaits the in-flight start, so an admin restart during a cold
+start no longer adopts the very server it was asked to replace. `shutdown()` is
+the terminal variant, used only
 by the process-exit path (`src/http/shutdown.ts`): it awaits an in-flight start,
 SIGKILLs every child that never reached `#child`, and makes any later `resolve()`
 reject with `503 upstream_unavailable`.
 
+The entry point registers its SIGINT/SIGTERM/SIGHUP handlers **before** the
+upstream warm-up, so a signal during a cold start still runs the bounded shutdown
+and kills the child the warm-up already spawned. `process.on("exit")` cannot cover
+a signal-terminated process, so it stays a last-chance hook only.
+
 `UpstreamStatus` carries the usual endpoint/binary/last-error fields plus
 `stderrTail?: string[]` (the last ≤ 50 stderr lines of the supervised child,
-cleared on every spawn), which `GET /admin/status` returns unchanged. The child's
-stdout/stderr are otherwise inspected through a bounded tail only: once readiness
-has been published the pattern scan stops entirely, so a chatty long-lived server
-cannot grow the buffer or the per-chunk cost.
+cleared on every spawn), which `GET /admin/status` returns with the credential
+redacted. The child's stdout/stderr are otherwise inspected through a bounded tail
+only: once readiness has been published the pattern scan stops entirely, so a
+chatty long-lived server cannot grow the buffer or the per-chunk cost.
+
+The spawned server's credential must never reach disk or a caller.
+`redactUpstreamSecret()` masks `server password <value>` (and a leaked
+`Authorization: Basic <base64>`) and is applied to every copy written to
+`<dataDir>/logs/opencode-<port>.log`, to the stderr excerpts embedded in a spawn
+failure message, to the ring-buffer push and, authoritatively, to
+`status().stderrTail` on read. The readiness scan keeps the raw chunk — the
+password has to be parsed out of it — and the log stream carries an `'error'`
+handler, so a full disk or an unwritable log directory degrades to one warning and
+a disabled log file instead of an uncaught exception that kills every in-flight
+turn.
 
 `<dataDir>/sessions.json` is an envelope `{ version, fingerprint, records }` where
 `fingerprint` is `Config.instanceId`. A `ses_*` id only exists inside the upstream
@@ -315,7 +357,18 @@ means a restart starts with an empty persisted cache.
 only when it is **longer** than the text accumulated from deltas, so a provider
 that reports the whole answer in the terminal event (and sends no deltas) is not
 lost, while a step-level event that repeats a shorter fragment never truncates the
-answer. The streamed surfaces apply the same rule independently.
+answer. The streamed surfaces apply the same rule independently and emit the
+unseen suffix on their own delta channel (`response.output_text.delta` /
+`response.reasoning_summary_text.delta`), so a client that accumulates deltas and
+one that reads the final payload always agree.
+
+The per-turn bridge between the shared event hub and a completion is a bounded
+queue: `EventQueue` appends in O(1) and drains through a head cursor, and it holds
+at most `MAX_QUEUED_EVENTS` (10 000) frames. Past that the frame is dropped and the
+turn fails through the existing `event_stream_lost` path — a dropped frame leaves a
+gap, so failing is the only honest outcome — and the sticky slot is released in
+`finally`. A consumer parked on a slow reader can therefore not grow the heap
+without bound.
 
 `completions_total` records an outcome for every exit, including failures:
 `finish_reason` stays within the documented `FinishReason` values and a failure
@@ -344,12 +397,22 @@ reasoningFromEffort(v), reasoningFromThinking(obj)
 // tools.ts
 TOOL_CALL_OPEN, TOOL_CALL_CLOSE,
 createToolBridge(tools, choice?, options?: { parallelToolCalls?: boolean }): ToolBridge,
-parseAssistantText(text): {text, calls}, parseToolCallBody(body): ToolCall[],
+parseAssistantText(text, allowedNames?: Iterable<string>): {text, calls},
+parseToolCallBody(body, allowedNames?: Iterable<string>): ToolCall[],
 normaliseArguments(args): string, renderTranscript(messages): string,
-renderToolResult(message): string, class ToolCallFilter
+renderToolResult(message): string, class ToolCallFilter(allowedNames?: Iterable<string>)
 
 // `class ToolCallFilter` exposes `get scannedCharacters()`, a diagnostic counter
 // that pins the linear scan of a bridged tool-call envelope.
+
+// The optional `allowedNames` set is the declared tool list. A bridged call whose
+// name is not in it is treated exactly like an unparsable body: it produces no
+// call and its text stays visible to the caller. OpenAI and Anthropic can never
+// name a function the request did not declare, and the orchestrator forces
+// `finish_reason: "tool_calls"` whenever a call was bridged, so without the
+// allow-list a hallucinated — or injected — name reached the client as a
+// legitimate call. `createToolBridge()` binds the declared names into both
+// `createFilter()` and `parse()`.
 
 // `createToolBridge` throws `ApiError.badRequest(..., { code: "invalid_request",
 // param: "tool_choice" })` when the choice requires a tool call but `tools` is
@@ -383,9 +446,20 @@ export function buildDataUri(attachment: Pick<Attachment, "data" | "mime">): str
 export function isPrivateHost(host: string): boolean;
 export function isWithinRoots(candidate: string, roots: readonly string[]): boolean;
 
+/**
+ * Diagnostics hook. Media failures are reported to the caller with a fixed
+ * message class (never the errno, never a URL with userinfo, so a download
+ * cannot be used as a port-scan oracle); the transport detail goes here.
+ * `setMediaLogger()` is wired once in `src/index.ts`.
+ */
+export interface MediaLogger { debug(obj: Record<string, unknown>, message: string): void }
+export function setMediaLogger(logger: MediaLogger | undefined): void;
+
 // mime.ts
 export function kindFromMime(mime: string): AttachmentKind;
 export function sniffMime(buffer: Buffer, fallback?: string): string;
+export function isValidMimeType(value: string): boolean;
+export function normaliseMimeType(value: string): string | undefined;
 export function isImage(mime: string): boolean;
 export function isAudio(mime: string): boolean;
 export function isVideo(mime: string): boolean;
@@ -399,15 +473,26 @@ private/loopback hosts when `config.allowPrivateMediaUrls` is false (the shipped
 default, so the guard is active out of the box); reject local paths when
 `config.allowLocalFiles` is false and when the resolved real path is outside
 `config.allowedFileRoots`; enforce `config.maxAttachmentBytes` while streaming the
-download (do not buffer unbounded) and again after reading a local file (the
-`stat` size can be stale). When private URLs are blocked the remote download is
+download and while reading a local file through the same bounded chunk loop (do
+not buffer unbounded; the `stat` size can be stale). When private URLs are blocked
+the remote download is
 dialled with `node:http`/`node:https` and a `lookup` callback pinned to the
 validated address, so the guard and the connection cannot disagree (DNS
-rebinding); redirects are followed manually with per-hop re-validation. The
+rebinding); redirects are followed manually with per-hop re-validation, and every
+hop body is destroyed before the next hop is validated, so a redirect the scheme
+allow-list rejects cannot park a keep-alive socket. Name resolution counts against
+`config.mediaFetchTimeoutMs` and the caller's disconnect signal, so a stalled
+resolver cannot hold a request past its budget. The
 download requests `accept-encoding: identity` and rejects any other
 `content-encoding` with `400 attachment_download_failed`, because the byte caps
 bound the bytes as received and a compressed body would otherwise be inlined and
 labelled as media.
+
+A declared MIME value (`media_type`, `mime_type`, or a remote `Content-Type`) is
+embedded in the upstream `data:` URI only when it matches the RFC 6838
+`type/subtype` grammar; otherwise the bytes are sniffed and, failing that, labelled
+`application/octet-stream`. A value carrying a comma would otherwise turn the
+payload into a non-base64 body the receiver never decodes.
 
 `isPrivateHost()` normalises the address itself before classifying it: any IPv6
 spelling (full, compressed, IPv4-mapped, IPv4-compatible, dotted tail) is expanded
@@ -443,7 +528,10 @@ Tool-result media: `tool_result.content` `image`/`document` blocks are resolved
 through the same `resolveMediaBlock` path and attached to the enclosing **user**
 turn, because `collectAttachments` forwards user-turn attachments only. The tool
 message keeps a `[<type>: <mime>]` marker; `is_error: true` adds a `[tool error]`
-prefix.
+prefix. `/v1/responses` applies the same rule to media inside
+`function_call_output.output`: its `input_image`/`input_file`/`input_audio`/
+`video_url` parts go through the shared pool and are attached to a synthetic
+**user** turn, while the tool turn keeps the `[<type>: <mime>]` marker.
 
 ### 4.6 Surface adapters
 
@@ -520,9 +608,15 @@ tests can substitute a scripted runner (`test/helpers/context.ts`).
   * `await writer.drain()` after the frames of a turn so a slow reader applies
     backpressure instead of growing an unbounded queue; `drain()` resolves on the
     socket `drain` event or after `SseWriterOptions.drainTimeoutMs` (default
-    5000 ms) when the socket is not backed up, and `writer.closedSignal` is
-    aborted when the connection dies, so a dead reader stops the producer even
-    without `createDisconnectSignal()`,
+    5000 ms) when the socket is not backed up. When that deadline expires the
+    reader is gone: the writer sets `stalled`, closes itself, aborts
+    `closedSignal`, drops every later frame and destroys the socket, so the
+    producer stops and the connection is released instead of parking frames the
+    reader will never take. `writer.closedSignal` is aborted when the connection
+    dies, so a dead reader stops the producer even without
+    `createDisconnectSignal()`; destroying the socket also fires the
+    client-disconnect signal every surface watches, so the upstream turn is
+    interrupted rather than left running.
   * always `close()` the writer,
   * increment `ctx.metrics.activeStreams` and decrement it in `finally`.
 * Tests live in `test/**/*.test.ts` and run with `vitest`. Unit tests must not

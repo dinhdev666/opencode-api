@@ -175,6 +175,11 @@ const chatRequestSchema = z.object({
   functions: z.array(z.unknown()).optional(),
   function_call: z.union([z.string(), z.object({ name: z.string().min(1) }).passthrough()]).optional(),
   response_format: responseFormatSchema.optional(),
+  // Declared even though they are rejected: without a schema entry zod stripped
+  // the values, so a caller asking for `best_of: 3` received a 200 carrying a
+  // single completion and had no way to detect the difference.
+  best_of: z.number().optional(),
+  suffix: z.string().optional(),
 });
 
 type ChatRequest = z.infer<typeof chatRequestSchema>;
@@ -318,6 +323,8 @@ export function unappliedParameters(body: object): string[] {
  * - `store: true` would promise a response store the gateway does not have, and
  *   the legacy `functions` / `function_call` pair is superseded by `tools` /
  *   `tool_choice`.
+ * - `best_of` and `suffix` cannot be emulated: the gateway produces exactly one
+ *   completion and cannot insert a suffix in the prompt.
  *
  * `stop` is deliberately absent: it is honoured by `truncateAtStopSequences`.
  * The generation knobs are absent too: they are recorded and listed in
@@ -333,6 +340,8 @@ export function assertHonouredParameters(body: {
   web_search_options?: unknown;
   functions?: unknown;
   function_call?: unknown;
+  best_of?: unknown;
+  suffix?: unknown;
 }): void {
   if (body.top_logprobs !== undefined) {
     rejectUnsupported("top_logprobs", "the gateway cannot return token log probabilities");
@@ -357,6 +366,15 @@ export function assertHonouredParameters(body: {
   }
   if (body.function_call !== undefined && body.function_call !== "none") {
     rejectUnsupported("function_call", "legacy `function_call` is not supported; use `tool_choice` instead");
+  }
+  // `best_of` and `suffix` change the shape of the response and cannot be
+  // emulated; the legacy completions surface already rejects both, so all three
+  // OpenAI surfaces answer the same way.
+  if (body.best_of !== undefined) {
+    rejectUnsupported("best_of", "the gateway produces exactly one completion per request");
+  }
+  if (body.suffix !== undefined) {
+    rejectUnsupported("suffix", "the OpenCode runtime cannot insert a suffix");
   }
 }
 

@@ -37,8 +37,83 @@ import net from "node:net";
 import path from "node:path";
 import type { Config } from "../config.js";
 import { ApiError } from "../errors.js";
+import { createLogger } from "../logger.js";
 import type { Attachment } from "../types/internal.js";
-import { kindFromMime, mimeFromFileName, normalise, sniffMime } from "./mime.js";
+import { kindFromMime, mimeFromFileName, normalise, normaliseMimeType, sniffMime } from "./mime.js";
+
+/**
+ * Minimal logging surface used for media diagnostics.
+ *
+ * The caller-visible error must not carry transport detail (SEC-02), so the
+ * errno, the URL and the HTTP status are written to the server-side log at
+ * `debug` instead. The shape is a structural subset of the process logger, so a
+ * host (or a test) can install any compatible sink with `setMediaLogger()`
+ * without this module depending on its type.
+ */
+export interface MediaLogger {
+  debug(obj: Record<string, unknown>, message: string): void;
+}
+
+let mediaLogger: MediaLogger | undefined;
+
+/**
+ * Install the logger used for media diagnostics.
+ *
+ * The media module is resolved before the process logger exists, so the host
+ * wires this once at startup (`setMediaLogger(ctx.log)`); with nothing injected,
+ * the first failure lazily builds an equivalent logger from the running `Config`
+ * (see `logMediaDebug`). The diagnostics are debug detail, never a contract.
+ */
+export function setMediaLogger(logger: MediaLogger | undefined): void {
+  mediaLogger = logger;
+}
+
+/** One lazily built fallback logger per configuration object. */
+const fallbackLoggers = new WeakMap<Config, MediaLogger>();
+
+/** Server-side diagnostics for a media failure; never caller-visible. */
+function logMediaDebug(config: Config, details: Record<string, unknown>, message: string): void {
+  let logger = mediaLogger;
+  if (logger === undefined) {
+    logger = fallbackLoggers.get(config);
+    if (logger === undefined) {
+      // Plain JSON on purpose: the pretty transport starts a worker thread, and
+      // this logger is only ever built on a failure path.
+      const built = createLogger({ ...config, logPretty: false });
+      logger = { debug: (obj, text) => built.debug(obj, text) };
+      fallbackLoggers.set(config, logger);
+    }
+  }
+  logger.debug(details, message);
+}
+
+/**
+ * A URL without its credentials, for a message or a log line.
+ *
+ * `URL.toString()` keeps a `user:password@` userinfo component, which the
+ * request itself never sends (`requestMedia()` sets `host` from `url.host` and
+ * no `auth`), so interpolating it would leak a secret the download never used.
+ */
+function describeUrl(url: URL): string {
+  return `${url.host}${url.pathname}`;
+}
+
+/**
+ * Short, non-reflective description of a transport failure for the server log.
+ *
+ * `error.message` is deliberately not used: it embeds the remote body of a
+ * non-HTTP port ("Parse Error: Expected HTTP/, RTSP/ or ICE/"), which is exactly
+ * the transport detail the caller-visible message must not carry.
+ */
+function transportErrorReason(error: unknown): string {
+  if (error instanceof Error && error.name === "AbortError") return "aborted";
+  if (typeof error === "object" && error !== null) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (typeof code === "string" && code !== "") return code;
+  }
+  if (error instanceof Error) return error.name;
+  return "unknown error";
+}
 
 export interface MediaSource {
   /** Full `data:<mime>;base64,<payload>` URI. */
@@ -464,10 +539,13 @@ function resolveDataUri(source: MediaSource, config: Config, field: string, limi
   const meta = match[1] ?? "";
   const payload = match[2] ?? "";
   const isBase64 = /;base64/i.test(meta);
-  const declaredMime = normalise(meta.split(";")[0] ?? "") || undefined;
+  const declaredMime = normaliseMimeType(meta.split(";")[0] ?? "");
 
   let buffer: Buffer;
   if (isBase64) {
+    // Only the part after the comma is a base64 payload; the `data:` prefix is
+    // never counted against the encoded-length bound.
+    assertEncodedWithinLimit(payload, field, limitBytes);
     buffer = decodeBase64(payload, field);
   } else {
     try {
@@ -487,7 +565,11 @@ function resolveDataUri(source: MediaSource, config: Config, field: string, limi
 }
 
 function resolveBase64(source: MediaSource, config: Config, field: string, limitBytes: number): Attachment {
-  const buffer = decodeBase64(source.base64 ?? "", field);
+  const payload = source.base64 ?? "";
+  // Refuse an obviously oversized payload on its encoded length, before the
+  // decoded copy (and the whitespace-stripped copy) is allocated.
+  assertEncodedWithinLimit(payload, field, limitBytes);
+  const buffer = decodeBase64(payload, field);
   assertWithinBudget(buffer.byteLength, config, field, source.name, limitBytes);
   const mime = sniffOrDeclare(buffer, source.mime, source.name);
   return toAttachment(buffer, mime, source.name, field, "base64");
@@ -510,7 +592,11 @@ async function resolveUrl(
   let current = parseHttpUrl(source.url, field);
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error("media fetch timeout")), config.mediaFetchTimeoutMs);
+  const deadline = Date.now() + config.mediaFetchTimeoutMs;
+  const timer = setTimeout(
+    () => controller.abort(new MediaFetchTimeoutError(config.mediaFetchTimeoutMs)),
+    config.mediaFetchTimeoutMs,
+  );
   const onAbort = (): void => controller.abort(signal?.reason);
   // `AbortSignal.abort()` is already aborted, and an already-aborted signal never
   // fires its listeners: without this branch an aborted caller still downloaded
@@ -518,19 +604,50 @@ async function resolveUrl(
   if (signal?.aborted) controller.abort(signal.reason);
   else signal?.addEventListener("abort", onAbort, { once: true });
 
+  /**
+   * The response body of the hop being handled, destroyed by `finally` unless a
+   * branch already consumed it.
+   *
+   * A redirect whose next hop fails re-validation used to `throw` between the
+   * `Location` parse and the `destroy()` call, leaving a live `IncomingMessage`
+   * and its keep-alive socket behind for the agent idle timeout. One per
+   * attachment, attacker-paced. Every other exit destroyed it; this makes the
+   * cleanup structural instead of one `destroy()` per branch.
+   */
+  let hopBody: http.IncomingMessage | undefined;
+  const releaseHopBody = (): void => {
+    if (hopBody === undefined) return;
+    if (!hopBody.destroyed) hopBody.destroy();
+    hopBody = undefined;
+  };
+
   try {
     // Redirects are followed manually so every hop is re-validated: letting the
     // HTTP client follow them would let an allowed public URL bounce the request
     // to loopback or a cloud metadata endpoint.
     for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-      const pinned = await resolvePinnedAddress(current, config, field);
+      // DNS resolution counts against the fetch budget: `dns.lookup()` is
+      // `getaddrinfo`-based, takes no timeout and cannot be cancelled, so a
+      // stalled resolver would otherwise hold the request (and a pool worker)
+      // for the OS resolver budget, per hop, with the client-disconnect signal
+      // unable to interrupt it (SEC-04).
+      const pinned = await resolvePinnedAddress(current, config, field, {
+        signal: controller.signal,
+        timeoutMs: Math.max(0, deadline - Date.now()),
+      });
+      if (controller.signal.aborted) throw controller.signal.reason ?? new Error("media fetch aborted");
       const response = await requestMedia(current, controller.signal, pinned);
+      hopBody = response.body;
 
       const location = headerValue(response.headers["location"]);
       if (!isRedirect(response.status) || !location) {
         if (response.status < 200 || response.status >= 300) {
-          response.body.destroy();
-          throw ApiError.badRequest(`Attachment download failed with HTTP ${response.status}: ${current.toString()}`, {
+          logMediaDebug(
+            config,
+            { field, url: describeUrl(current), status: response.status },
+            "attachment download failed with an HTTP error status",
+          );
+          throw ApiError.badRequest(`Attachment download failed with HTTP ${response.status}.`, {
             code: "attachment_download_failed",
             param: field,
           });
@@ -538,7 +655,6 @@ async function resolveUrl(
 
         const declaredLength = Number(headerValue(response.headers["content-length"]) ?? "0");
         if (Number.isFinite(declaredLength) && declaredLength > limitBytes) {
-          response.body.destroy();
           throw ApiError.badRequest(
             `Attachment is larger than the ${limitBytes}-byte limit (content-length: ${declaredLength}).`,
             { code: "attachment_too_large", param: field },
@@ -551,23 +667,29 @@ async function resolveUrl(
         // for `identity`, so any other encoding is a protocol mismatch.
         const encoding = normalise(headerValue(response.headers["content-encoding"]) ?? "");
         if (encoding !== "" && encoding !== "identity") {
-          response.body.destroy();
           throw ApiError.badRequest(
             `Attachment download used an unsupported content-encoding: ${encoding}.`,
             { code: "attachment_download_failed", param: field },
           );
         }
 
+        // The stream is consumed by `readBounded()`; the `finally` below finds
+        // the body already destroyed and does nothing.
         const buffer = await readBounded(response.body, limitBytes, field);
-        const headerMime = normalise(headerValue(response.headers["content-type"]) ?? "") || undefined;
+        hopBody = undefined;
+        const headerMime = normaliseMimeType(headerValue(response.headers["content-type"]) ?? "");
         const name = source.name ?? deriveName(current, headerMime);
         const mime = sniffOrDeclare(buffer, headerMime ?? source.mime, name);
         return toAttachment(buffer, mime, name, field, current.toString());
       }
 
       if (hop === MAX_REDIRECTS) {
-        response.body.destroy();
-        throw ApiError.badRequest(`Attachment URL exceeded ${MAX_REDIRECTS} redirects: ${source.url}`, {
+        logMediaDebug(
+          config,
+          { field, url: describeUrl(current), hops: MAX_REDIRECTS },
+          "attachment URL exceeded the redirect limit",
+        );
+        throw ApiError.badRequest(`Attachment URL exceeded ${MAX_REDIRECTS} redirects.`, {
           code: "attachment_download_failed",
           param: field,
         });
@@ -577,30 +699,57 @@ async function resolveUrl(
       try {
         next = new URL(location, current);
       } catch {
-        response.body.destroy();
-        throw ApiError.badRequest(`Attachment redirect returned an invalid location: ${location}`, {
+        logMediaDebug(
+          config,
+          { field, url: describeUrl(current), location },
+          "attachment redirect returned an invalid location",
+        );
+        throw ApiError.badRequest("Attachment redirect returned an invalid location.", {
           code: "attachment_download_failed",
           param: field,
         });
       }
+
+      // The body is released *before* the next-hop validation, so a redirect to
+      // a scheme outside the allow-list cannot leak the connection even if the
+      // validation grows another throw.
+      releaseHopBody();
       // Scheme allow-list before the next hop; the address guard runs per hop.
-      parseHttpUrl(next.toString(), field);
-      response.body.destroy();
+      try {
+        parseHttpUrl(next.toString(), field);
+      } catch (error) {
+        logMediaDebug(
+          config,
+          { field, url: describeUrl(current), next: describeUrl(next), protocol: next.protocol },
+          "attachment redirect rejected by the scheme allow-list",
+        );
+        throw error;
+      }
       current = next;
     }
 
-    throw ApiError.badRequest(`Attachment URL exceeded ${MAX_REDIRECTS} redirects: ${source.url}`, {
+    throw ApiError.badRequest(`Attachment URL exceeded ${MAX_REDIRECTS} redirects.`, {
       code: "attachment_download_failed",
       param: field,
     });
   } catch (error) {
     if (error instanceof ApiError) throw error;
-    const reason = error instanceof Error ? error.message : String(error);
-    throw ApiError.badRequest(`Could not download attachment from ${current.toString()}: ${reason}`, {
-      code: "attachment_download_failed",
-      param: field,
-    });
+    // Transport detail (errno, TLS error, a non-HTTP port's parse error) is a
+    // connect oracle for an authenticated caller, and `error.message` for a
+    // non-HTTP port quotes the remote protocol. Keep it server-side only.
+    logMediaDebug(
+      config,
+      {
+        field,
+        url: describeUrl(current),
+        reason: transportErrorReason(error),
+        aborted: controller.signal.aborted,
+      },
+      "attachment download failed",
+    );
+    throw ApiError.badRequest("Attachment download failed.", { code: "attachment_download_failed", param: field });
   } finally {
+    releaseHopBody();
     clearTimeout(timer);
     signal?.removeEventListener("abort", onAbort);
   }
@@ -620,6 +769,20 @@ function headerValue(value: string | string[] | undefined): string | undefined {
 }
 
 /**
+ * Raised when name resolution blows the remaining fetch budget.
+ *
+ * A sentinel rather than a bare `AbortError` so the transport-error log can say
+ * "dns timeout" instead of an opaque abort, while the caller still receives the
+ * standard 400.
+ */
+class MediaFetchTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`media fetch timed out after ${timeoutMs} ms`);
+    this.name = "MediaFetchTimeoutError";
+  }
+}
+
+/**
  * Resolve the host of a URL and return the address the connection must use.
  *
  * With `OPENCODE_ALLOW_PRIVATE_MEDIA_URLS=true` the guard is off and `undefined`
@@ -627,8 +790,18 @@ function headerValue(value: string | string[] | undefined): string | undefined {
  * the guard on, the address is pinned and handed to the request through a
  * `lookup` callback, so the socket connects to exactly the address that was
  * validated instead of resolving the hostname a second time (DNS rebinding).
+ *
+ * The lookup is bounded by the caller's `signal` and the remaining fetch budget
+ * (SEC-04): `dns.lookup()` itself can be neither timed out nor cancelled, so the
+ * race in `lookupAddressesWithin()` is what keeps a stalled resolver from holding
+ * the request for the OS resolver budget on every hop.
  */
-async function resolvePinnedAddress(url: URL, config: Config, field: string): Promise<PinnedAddress | undefined> {
+async function resolvePinnedAddress(
+  url: URL,
+  config: Config,
+  field: string,
+  budget: { signal: AbortSignal; timeoutMs: number },
+): Promise<PinnedAddress | undefined> {
   if (config.allowPrivateMediaUrls) return undefined;
 
   const hostname = url.hostname.replace(/^\[|\]$/g, "");
@@ -642,14 +815,14 @@ async function resolvePinnedAddress(url: URL, config: Config, field: string): Pr
   const literal = net.isIP(hostname);
   if (literal !== 0) return { address: hostname, family: literal };
 
-  const validated = await lookupAddresses(hostname);
+  const validated = await lookupAddressesWithin(hostname, budget);
   assertAddressesPublic(validated, hostname, field);
 
   // Resolve once more immediately before dialling: the first answer validated
   // above, the second is what the socket will use. Both must be public, so a
   // hostname that flips to a private address between the check and the connect
   // is rejected instead of reached.
-  const pinned = await lookupAddresses(hostname);
+  const pinned = await lookupAddressesWithin(hostname, budget);
   assertAddressesPublic(pinned, hostname, field);
   const first = pinned[0];
   if (first === undefined) {
@@ -659,6 +832,50 @@ async function resolvePinnedAddress(url: URL, config: Config, field: string): Pr
     });
   }
   return { address: first.address, family: first.family };
+}
+
+/**
+ * Look a hostname up under the caller's abort signal and the remaining fetch
+ * budget.
+ *
+ * `dns.lookup()` accepts neither a timeout nor an abort, so it is raced against
+ * both here. The underlying `getaddrinfo` call keeps running after the race is
+ * lost — Node exposes no way to cancel it — but the request stops waiting and the
+ * caller gets the standard 400 instead of being held for the OS resolver budget.
+ */
+async function lookupAddressesWithin(
+  hostname: string,
+  budget: { signal: AbortSignal; timeoutMs: number },
+): Promise<LookupAddress[]> {
+  const { signal, timeoutMs } = budget;
+  if (signal.aborted) throw signal.reason ?? new Error("media fetch aborted");
+  if (timeoutMs <= 0) throw new MediaFetchTimeoutError(timeoutMs);
+
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new MediaFetchTimeoutError(timeoutMs)), timeoutMs);
+  });
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = (): void => {
+      signal.removeEventListener("abort", onAbort as () => void);
+      reject(signal.reason ?? new MediaFetchTimeoutError(timeoutMs));
+    };
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+
+  try {
+    const lookup = lookupAddresses(hostname);
+    // A rejection of the losing promise must not surface as an unhandled
+    // rejection once the race has settled.
+    lookup.catch(() => undefined);
+    aborted.catch(() => undefined);
+    return await Promise.race([lookup, deadline, aborted]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+  }
 }
 
 async function lookupAddresses(hostname: string): Promise<LookupAddress[]> {
@@ -746,7 +963,12 @@ function parseHttpUrl(value: string | undefined, field: string): URL {
   try {
     parsed = new URL(value ?? "");
   } catch {
-    throw ApiError.badRequest(`Invalid attachment URL: ${value}`, { code: "invalid_attachment", param: field });
+    // The raw input is never echoed: it can carry a credential in the userinfo
+    // or a token in the query string, and the caller already knows what it sent.
+    throw ApiError.badRequest(`Invalid attachment URL (${field}).`, {
+      code: "invalid_attachment",
+      param: field,
+    });
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw ApiError.badRequest(`Unsupported attachment URL protocol: ${parsed.protocol}`, {
@@ -848,7 +1070,17 @@ async function resolveLocalFile(
         { code: "attachment_too_large", param: field },
       );
     }
-    buffer = await handle.readFile();
+    // Bounded chunked read through the same handle the `stat` came from: the
+    // pre-read `stat` can be stale (a file that grows between the two calls) or
+    // meaningless (procfs reports size 0 for a regular file), and `readFile()`
+    // used to materialise the whole file before the cap was re-applied. The
+    // shared collector enforces the same bound as the remote path.
+    buffer = await collectBounded(readHandleChunks(handle, limitBytes), limitBytes, () =>
+      ApiError.badRequest(`Attachment is larger than the ${limitBytes}-byte limit.`, {
+        code: "attachment_too_large",
+        param: field,
+      }),
+    );
   } catch (error) {
     throw localFileError(error, requested, field);
   } finally {
@@ -856,10 +1088,6 @@ async function resolveLocalFile(
   }
 
   const name = source.name ?? path.basename(realPath);
-  // The pre-read `stat` can be stale (a file that grows between the two calls)
-  // or meaningless (procfs reports size 0 for a regular file), so the bytes that
-  // were actually read are checked against the same budget as well.
-  assertWithinBudget(buffer.byteLength, config, field, name, limitBytes);
   const mime = sniffOrDeclare(buffer, source.mime, name);
   return toAttachment(buffer, mime, name, field, realPath);
 }
@@ -893,18 +1121,46 @@ function localFileError(error: unknown, requested: string, field: string): ApiEr
   throw error;
 }
 
+/**
+ * Refuse a base64 payload that cannot decode to the byte limit, on its encoded
+ * length alone.
+ *
+ * The bound is the exact 4-chars-per-3-bytes ceiling (`ceil(limit * 4 / 3)`) plus
+ * the padding slack, so a payload that decodes to exactly `limitBytes` still
+ * passes while a payload that could never fit is refused before any decoded (or
+ * whitespace-stripped) copy is allocated. `+ 4` covers up to four bytes of
+ * trailing padding/line ending.
+ */
+function assertEncodedWithinLimit(payload: string, field: string, limitBytes: number): void {
+  const maxEncoded = Math.ceil((limitBytes * 4) / 3) + 4;
+  if (payload.length > maxEncoded) {
+    throw ApiError.badRequest(`Attachment payload is larger than the ${limitBytes}-byte limit.`, {
+      code: "attachment_too_large",
+      param: field,
+    });
+  }
+}
+
+const BASE64_ALPHABET = /^[A-Za-z0-9+/=_\-\s]*$/;
+/** A base64 payload may only end in at most two `=` padding characters. */
+const BASE64_PADDING = /^[A-Za-z0-9+/_\-\s]*={0,2}\s*$/;
+
 function decodeBase64(payload: string, field: string): Buffer {
-  const cleaned = payload.replace(/\s+/g, "");
-  if (cleaned.length === 0) {
+  if (payload.trim().length === 0) {
     throw ApiError.badRequest("Attachment payload is empty.", { code: "invalid_attachment", param: field });
   }
-  if (!/^[A-Za-z0-9+/_-]*={0,2}$/.test(cleaned)) {
+  // The alphabet is validated on the payload as it arrived (whitespace is part
+  // of the grammar here, not stripped first), so no throw-away copy is built just
+  // to check it. The byte bound was applied to the raw encoded length before this
+  // function was entered.
+  if (!BASE64_ALPHABET.test(payload) || !BASE64_PADDING.test(payload)) {
     throw ApiError.badRequest("Attachment payload is not valid base64.", {
       code: "invalid_attachment",
       param: field,
     });
   }
-  const normalised = cleaned.replace(/-/g, "+").replace(/_/g, "/");
+  // `Buffer` ignores whitespace; only base64url alphabets need a swap.
+  const normalised = payload.includes("-") || payload.includes("_") ? payload.replace(/-/g, "+").replace(/_/g, "/") : payload;
   const buffer = Buffer.from(normalised, "base64");
   if (buffer.byteLength === 0) {
     throw ApiError.badRequest("Attachment payload decoded to zero bytes.", {
@@ -917,7 +1173,11 @@ function decodeBase64(payload: string, field: string): Buffer {
 
 function sniffOrDeclare(buffer: Buffer, declaredMime: string | undefined, name: string | undefined): string {
   const fromName = name ? mimeFromFileName(name) : undefined;
-  const fallback = declaredMime ? normalise(declaredMime) : fromName;
+  // A declared type (`media_type`, `mime_type`, a remote `Content-Type`) or a
+  // name-derived one reaches the upstream `data:` URI verbatim, so anything that
+  // is not a `type/subtype` token is dropped here instead of embedded. The order
+  // matches the historical precedence: declaration, then the file name.
+  const fallback = normaliseMimeType(declaredMime ?? "") ?? normaliseMimeType(fromName ?? "");
   const sniffed = sniffMime(buffer, fallback);
   // Sniffing wins for well-known binary signatures; otherwise keep the declared type.
   if (sniffed !== "application/octet-stream") return sniffed;
@@ -970,24 +1230,74 @@ function assertWithinBudget(
   }
 }
 
-async function readBounded(body: http.IncomingMessage, maxBytes: number, field: string): Promise<Buffer> {
+/** Per-read allocation ceiling for a bounded read (remote or local). */
+const MEDIA_READ_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * Concatenate a chunk source, refusing to retain more than `maxBytes`.
+ *
+ * The bound is checked before each chunk is pushed, so the worst case retention is
+ * one chunk past the limit. Shared by the remote (`readBounded`) and local
+ * (`readHandleChunks`) paths so a single check covers both — `FileHandle.readFile()`
+ * used to grow its buffer to whatever the file contained and only then have the
+ * cap re-applied.
+ */
+async function collectBounded(
+  source: AsyncIterable<Uint8Array | string>,
+  maxBytes: number,
+  tooLarge: () => ApiError,
+  onOverflow?: () => void,
+): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let total = 0;
 
-  for await (const chunk of body as AsyncIterable<Buffer | string | Uint8Array>) {
+  for await (const chunk of source) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buffer.byteLength;
     if (total > maxBytes) {
-      body.destroy();
-      throw ApiError.badRequest(`Attachment download exceeded the ${maxBytes}-byte limit.`, {
-        code: "attachment_too_large",
-        param: field,
-      });
+      onOverflow?.();
+      throw tooLarge();
     }
     chunks.push(buffer);
   }
 
   return Buffer.concat(chunks, total);
+}
+
+/**
+ * Yield a file's bytes in bounded chunks.
+ *
+ * Each iteration allocates at most `min(64 KiB, limitBytes + 1 - offset)`, so a
+ * file that grows between the `stat` and EOF cannot be fully materialised before
+ * the cap rejects it: the collector throws on the first chunk that pushes the
+ * total past `limitBytes`.
+ */
+async function* readHandleChunks(handle: FileHandle, limitBytes: number): AsyncGenerator<Uint8Array> {
+  let offset = 0;
+
+  for (;;) {
+    const remaining = limitBytes + 1 - offset;
+    if (remaining <= 0) return;
+    const size = Math.min(MEDIA_READ_CHUNK_BYTES, remaining);
+    const chunk = Buffer.allocUnsafe(size);
+    const { bytesRead } = await handle.read(chunk, 0, size, offset);
+    if (bytesRead === 0) return;
+    offset += bytesRead;
+    yield bytesRead === size ? chunk : chunk.subarray(0, bytesRead);
+  }
+}
+
+async function readBounded(body: http.IncomingMessage, maxBytes: number, field: string): Promise<Buffer> {
+  return collectBounded(
+    body as AsyncIterable<Buffer | string | Uint8Array>,
+    maxBytes,
+    () =>
+      ApiError.badRequest(`Attachment download exceeded the ${maxBytes}-byte limit.`, {
+        code: "attachment_too_large",
+        param: field,
+      }),
+    () => body.destroy(),
+  );
 }
 
 function deriveName(url: URL, mime: string | undefined): string | undefined {
@@ -1141,7 +1451,11 @@ export function isWithinRoots(candidate: string, roots: readonly string[]): bool
     const rootPath = path.resolve(root);
     if (resolved === rootPath) return true;
     const relative = path.relative(rootPath, resolved);
-    if (relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative)) return true;
+    // Separator-aware traversal test: `..foo` is a legal child directory name,
+    // while `..` and `../evil` (or `..\evil`) escape the root.
+    if (relative !== "" && !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`)) {
+      return true;
+    }
   }
   return false;
 }

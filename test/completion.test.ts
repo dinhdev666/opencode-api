@@ -28,8 +28,10 @@ interface Harness {
   promptCalls: Array<{ sessionId: string; text: string; files: unknown[] }>;
   /** Options every `prompt()` call received. */
   promptOptions: Array<{ signal?: AbortSignal }>;
-  /** Session ids passed to `client.deleteSession()`. */
+    /** Session ids passed to `client.deleteSession()`. */
   deletedSessions: string[];
+  /** Session ids passed to `client.interrupt()`. */
+  interruptCalls: string[];
   /** A promise that resolves once `prompt()` has been called at least once. */
   waitForPrompt: () => Promise<void>;
 }
@@ -77,6 +79,7 @@ function harness(
   const promptCalls: Array<{ sessionId: string; text: string; files: unknown[] }> = [];
   const promptOptions: Array<{ signal?: AbortSignal }> = [];
   const deletedSessions: string[] = [];
+  const interruptCalls: string[] = [];
   let markPrompted: () => void = () => undefined;
   const prompted = new Promise<void>((resolve) => {
     markPrompted = resolve;
@@ -140,7 +143,8 @@ function harness(
       });
       return { id: "msg_user" };
     },
-    async interrupt() {
+    async interrupt(sessionId: string) {
+      interruptCalls.push(sessionId);
       return undefined;
     },
     async deleteSession(sessionId: string) {
@@ -160,6 +164,7 @@ function harness(
     promptCalls,
     promptOptions,
     deletedSessions,
+    interruptCalls,
     waitForPrompt: async () => {
       await prompted;
     },
@@ -480,6 +485,54 @@ describe("collectCompletion", () => {
     expect(result.nativeTools.map((activity) => activity.status)).toEqual(["started", "called", "succeeded"]);
     expect(result.nativeTools[1]?.input).toEqual({ command: "ls" });
     expect(result.calls).toEqual([]);
+  });
+
+  it("attributes every native tool event to the name announced by its input.started frame", async () => {
+    const { deps } = harness(() => [
+      event("session.step.started", { assistantMessageID: "msg_a1" }),
+      event("session.tool.input.started", { assistantMessageID: "msg_a1", id: "tool_1", name: "bash" }),
+      event("session.tool.called", { assistantMessageID: "msg_a1", id: "tool_1", input: { command: "ls" } }),
+      event("session.tool.success", { assistantMessageID: "msg_a1", id: "tool_1" }),
+      event("session.tool.input.started", { assistantMessageID: "msg_a1", id: "tool_2", name: "webfetch" }),
+      event("session.tool.failed", { assistantMessageID: "msg_a1", id: "tool_2", error: { message: "blocked" } }),
+      event("session.step.ended", {
+        assistantMessageID: "msg_a1",
+        finish: "stop",
+        tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
+      }),
+      event("session.execution.succeeded", { assistantMessageID: "msg_a1" }),
+    ]);
+    const result = await collectCompletion(request(), deps);
+
+    // The name used to be recovered by scanning `nativeTools` backwards for every
+    // `called`/`success`/`failed` frame (O(k²) per turn); the id → name map must
+    // attribute each event identically.
+    expect(result.nativeTools.map((activity) => `${activity.status}:${activity.name}`)).toEqual([
+      "started:bash",
+      "called:bash",
+      "succeeded:bash",
+      "started:webfetch",
+      "failed:webfetch",
+    ]);
+  });
+
+  it("keeps an empty tool name when the lifecycle frame arrives out of order", async () => {
+    const { deps } = harness(() => [
+      event("session.step.started", { assistantMessageID: "msg_a1" }),
+      // `called` before the only event that carries the name: the old backward
+      // scan also yielded `""` in this case, and the map must not invent one.
+      event("session.tool.called", { assistantMessageID: "msg_a1", id: "tool_1", input: { command: "ls" } }),
+      event("session.tool.input.started", { assistantMessageID: "msg_a1", id: "tool_1", name: "bash" }),
+      event("session.tool.success", { assistantMessageID: "msg_a1", id: "tool_1" }),
+      event("session.execution.succeeded", { assistantMessageID: "msg_a1" }),
+    ]);
+    const result = await collectCompletion(request(), deps);
+
+    expect(result.nativeTools.map((activity) => `${activity.status}:${activity.name}`)).toEqual([
+      "called:",
+      "started:bash",
+      "succeeded:bash",
+    ]);
   });
 
   it("fails fast when the event stream is not connected", async () => {
@@ -1263,6 +1316,48 @@ describe("runCompletion streaming", () => {
       permissionProfile: "default",
     });
     expect(next.reason).not.toBe("session-busy");
+  });
+
+  it("interrupts the upstream turn once the agent step budget is exhausted", async () => {
+    // `OPENCODE_AGENT_MAX_STEPS` is documented as an enforced safety valve, so
+    // the budget must stop the turn *and* release the session slot.
+    const { deps, sessions, interruptCalls } = harness(
+      () => [
+        event("session.step.started", { assistantMessageID: "msg_a1" }),
+        event("session.step.started", { assistantMessageID: "msg_a2" }),
+        // A third step would only arrive if the orchestrator kept consuming; the
+        // budget must have ended the turn before this point.
+        event("session.step.started", { assistantMessageID: "msg_a3" }),
+        event("session.execution.succeeded", { assistantMessageID: "msg_a3" }),
+      ],
+      { agentMaxSteps: 1, upstreamRequestTimeoutMs: 5_000, upstreamFirstTokenTimeoutMs: 5_000 },
+    );
+
+    // Seed the record the turn reuses, so the released slot is observable.
+    sessions.commit("steps-conv", "ses_test", {
+      model: "opencode/seaglass-alpha-free",
+      agent: "build",
+      messages: [],
+      toolsHash: "none",
+      permissionProfile: "default",
+    });
+
+    const events: CompletionEvent[] = [];
+    for await (const item of runCompletion(
+      request({ conversationKey: "steps-conv", messages: [{ role: "user", text: "Hello" }] }),
+      deps,
+    )) {
+      events.push(item);
+    }
+
+    expect(interruptCalls).toEqual(["ses_test"]);
+    expect(events.some((item) => item.kind === "text_delta")).toBe(false);
+    expect(events.some((item) => item.kind === "error")).toBe(false);
+    expect(events.at(-1)?.kind).toBe("end");
+    // The turn ended through `finalise()`, which commits the record instead of
+    // leaving it `busy`.
+    expect(sessions.list()).toHaveLength(1);
+    expect(sessions.list()[0]?.busy).toBe(false);
   });
 });
 

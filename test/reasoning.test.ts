@@ -31,6 +31,47 @@ describe("reasoning effort helpers", () => {
     expect(normaliseEffort(undefined)).toBeUndefined();
   });
 
+  it("normalises every accepted spelling without rebuilding the alias table", () => {
+    // The 21-entry alias object used to be allocated inside `normaliseEffort()`,
+    // which runs for every model variant on GET /v1/models and several times per
+    // completion. The table is now module-level, so this pins every spelling it
+    // answers and bounds the cost of a full pass over it.
+    const table: Array<[string, string]> = [
+      ["none", "none"],
+      ["off", "none"],
+      ["disabled", "none"],
+      ["false", "none"],
+      ["minimal", "minimal"],
+      ["min", "minimal"],
+      ["lowest", "minimal"],
+      ["low", "low"],
+      ["medium", "medium"],
+      ["mid", "medium"],
+      ["default", "medium"],
+      ["normal", "medium"],
+      ["high", "high"],
+      ["xhigh", "xhigh"],
+      ["extrahigh", "xhigh"],
+      ["veryhigh", "xhigh"],
+      ["max", "max"],
+      ["maximum", "max"],
+      ["highest", "max"],
+    ];
+    for (const [spelling, effort] of table) {
+      expect(normaliseEffort(spelling)).toBe(effort);
+      // Case, inner whitespace, `_` and `-` are all stripped before the lookup.
+      expect(normaliseEffort(spelling.toUpperCase())).toBe(effort);
+    }
+    expect(normaliseEffort(" extra-high ")).toBe("xhigh");
+    expect(normaliseEffort("very_high")).toBe("xhigh");
+
+    const startedAt = performance.now();
+    for (let round = 0; round < 20_000; round += 1) {
+      for (const [spelling] of table) normaliseEffort(spelling);
+    }
+    expect(performance.now() - startedAt).toBeLessThan(500);
+  });
+
   it("buckets budgets and back again", () => {
     expect(effortFromBudget(0)).toBe("minimal");
     expect(effortFromBudget(1_500)).toBe("minimal");

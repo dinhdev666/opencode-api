@@ -50,14 +50,22 @@ if (existing !== undefined && !isDefault && !force) {
 const key = useRandom ? randomBytes(32).toString("base64url") : DEFAULT_API_KEY;
 const template = existing ?? fs.readFileSync(examplePath, "utf8");
 
+// `.env` holds the gateway's only credential, so it is written owner-only
+// (0600). `mode` is ignored on Windows, which is expected; the explicit chmod
+// covers a file that already existed with wider permissions, since `mode` only
+// applies at creation time.
+const PRIVATE_MODE = 0o600;
+
 if (!KEY_PATTERN.test(template)) {
   // The file exists but has no OPENCODE_API_KEYS line (empty file, or a .env
   // written by hand): append it rather than failing.
   const separator = template.length === 0 || template.endsWith("\n") ? "" : "\n";
-  fs.writeFileSync(envPath, `${template}${separator}OPENCODE_API_KEYS=${key}\n`, "utf8");
+  fs.writeFileSync(envPath, `${template}${separator}OPENCODE_API_KEYS=${key}\n`, { encoding: "utf8", mode: PRIVATE_MODE });
+  fs.chmodSync(envPath, PRIVATE_MODE);
   console.log(`Wrote ${envPath} (appended OPENCODE_API_KEYS).`);
 } else {
-  fs.writeFileSync(envPath, template.replace(KEY_PATTERN, `$1${key}`), "utf8");
+  fs.writeFileSync(envPath, template.replace(KEY_PATTERN, `$1${key}`), { encoding: "utf8", mode: PRIVATE_MODE });
+  fs.chmodSync(envPath, PRIVATE_MODE);
   console.log(`Wrote ${envPath}`);
 }
 console.log("");

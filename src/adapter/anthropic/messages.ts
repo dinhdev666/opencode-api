@@ -177,7 +177,9 @@ const toolChoiceSchema = z.discriminatedUnion("type", [
 
 const thinkingSchema = z.object({
   type: z.enum(["enabled", "disabled"]),
-  budget_tokens: z.number().optional(),
+  // The real API requires an integer budget; a negative or fractional value used
+  // to reach the orchestrator unchanged.
+  budget_tokens: z.number().int().min(1).optional(),
   /** Non-standard convenience alias mapped by `reasoningFromThinking()`. */
   effort: z.string().optional(),
 });
@@ -352,6 +354,23 @@ function argumentsFromInput(input: unknown): string {
   }
 }
 
+/**
+ * Reject a `thinking` block the real API would reject.
+ *
+ * `type: "enabled"` requires an integer `budget_tokens`; the non-standard
+ * `effort` alias stays exempt because it is the gateway's own convenience
+ * spelling. `docs/API.md` §4 documents this rule.
+ */
+function assertThinkingBudget(thinking: AnthropicRequestInput["thinking"]): void {
+  if (thinking === undefined || thinking.type !== "enabled") return;
+  if (thinking.budget_tokens === undefined && thinking.effort === undefined) {
+    throw ApiError.badRequest(
+      "`thinking.type: \"enabled\"` requires an integer `budget_tokens` (or the non-standard `effort` alias).",
+      { code: "invalid_request", param: "thinking.budget_tokens" },
+    );
+  }
+}
+
 /** Image and document blocks carried by a `tool_result` content array. */
 function toolResultMediaBlocks(content: ToolResultContent | undefined): ToolResultMediaBlock[] {
   if (content === undefined || typeof content === "string") return [];
@@ -466,6 +485,7 @@ export async function toInternalRequest(
   body: AnthropicRequestInput,
   options: ToInternalOptions,
 ): Promise<InternalRequest> {
+  assertThinkingBudget(body.thinking);
   const messages: InternalMessage[] = [];
   const systemText = systemToText(body.system);
   if (systemText.length > 0) messages.push({ role: "system", text: systemText });
@@ -484,6 +504,10 @@ export async function toInternalRequest(
 
   for (const message of body.messages) {
     if (typeof message.content === "string") {
+      // An empty literal carries nothing, exactly like an empty block array: it
+      // must not become an empty prompt. Dropping it here lets the check below
+      // reject a request whose messages are all empty.
+      if (message.content.trim().length === 0) continue;
       messages.push({ role: message.role, text: message.content });
       continue;
     }
@@ -594,6 +618,17 @@ export async function toInternalRequest(
     }
 
     messages.push(...toolResults);
+  }
+
+  // Every declared message may be empty (no text, no media, no tool result), and
+  // the normaliser silently deletes such a turn. That used to prompt the upstream
+  // with an empty string and answer 200; the documented contract is
+  // `400 invalid_request` (`docs/API.md` §4).
+  if (messages.length === 0) {
+    throw ApiError.badRequest("At least one message must carry text, media or a tool result.", {
+      code: "invalid_request",
+      param: "messages",
+    });
   }
 
   const tools: ToolDefinition[] = (body.tools ?? []).map((tool) => {
@@ -1101,8 +1136,15 @@ async function streamAnthropicMessage(
                   stop_sequence: null,
                   // Kept at zero on purpose: usage is only known once the turn
                   // ends, and the authoritative numbers travel in `message_delta`.
-                  // This is documented in docs/API.md §4.
-                  usage: { input_tokens: 0, output_tokens: 0 },
+                  // All four fields are present because the official SDK types
+                  // them as non-optional on `message_start` too; this is
+                  // documented in docs/API.md §4.
+                  usage: {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                  },
                 },
               },
               "message_start",

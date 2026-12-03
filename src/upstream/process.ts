@@ -22,7 +22,20 @@ export type SpawnedChild = ChildProcessByStdio<null, Readable, Readable>;
 /** Starts the OpenCode server; injectable so tests can script the lifecycle. */
 export type SpawnChildFn = (command: string, args: string[]) => SpawnedChild;
 
-/** Test seams for `UpstreamProcess`. Production code leaves both unset. */
+/**
+ * Outcome of the readiness probe.
+ *
+ * `"unauthorized"` and `"absent"` used to be collapsed into a boolean, which
+ * reported a wrong `OPENCODE_SERVER_PASSWORD` (HTTP 401) as "not reachable" and
+ * hid the real cause behind a generic message. A 400 still counts as reachable:
+ * an OpenCode build may answer that to an unauthenticated probe.
+ */
+export type ProbeResult = "ok" | "unauthorized" | "absent";
+
+/** Probes one endpoint; injectable so tests do not need a listening server. */
+export type ProbeFn = (endpoint: UpstreamEndpoint, timeoutMs?: number) => Promise<ProbeResult>;
+
+/** Test seams for `UpstreamProcess`. Production code leaves all of them unset. */
 export interface UpstreamProcessOptions {
   spawn?: SpawnChildFn;
   findBinary?: (explicit?: string) => string | undefined;
@@ -31,6 +44,12 @@ export interface UpstreamProcessOptions {
    * whatever `opencode serve` may be running on the machine.
    */
   discover?: () => Promise<UpstreamEndpoint | undefined>;
+  /**
+   * Override the readiness probe. Tests use it to script `ok` / `unauthorized` /
+   * `absent` without standing up an HTTP listener; the default implementation
+   * performs a real `GET /api/model` with its own 5 s bound.
+   */
+  probe?: ProbeFn;
 }
 
 export type EndpointSource = "env" | "spawned" | "discovered";
@@ -177,6 +196,24 @@ function clampTail(value: string, limit: number): string {
   return value.length > limit ? value.slice(-limit) : value;
 }
 
+/**
+ * Mask the upstream server credential inside free-form child output.
+ *
+ * The spawned server prints `server password <random>` on its own stdout (that
+ * line is how the gateway learns the credential), so a verbatim copy of the
+ * child stream writes the password to `<dataDir>/logs/opencode-<port>.log` and
+ * `GET /admin/status` would echo it back to any authenticated caller. The same
+ * masking is applied to the stderr excerpts embedded in spawn error messages.
+ *
+ * Deliberately narrow: only the value that follows the `server password` marker
+ * and a Basic credential are replaced, so ordinary diagnostics survive verbatim.
+ */
+export function redactUpstreamSecret(text: string): string {
+  return text
+    .replace(/(server password\s+)\S+/gi, "$1[redacted]")
+    .replace(/(authorization:\s*Basic\s+)[A-Za-z0-9+/=]+/gi, "$1[redacted]");
+}
+
 export class UpstreamProcess {
   /**
    * Instances that have spawned at least one child, and the single `process`
@@ -195,6 +232,7 @@ export class UpstreamProcess {
   readonly #spawnChild: SpawnChildFn;
   readonly #findBinary: (explicit?: string) => string | undefined;
   readonly #discoverService: () => Promise<UpstreamEndpoint | undefined>;
+  readonly #probeEndpoint: ProbeFn;
 
   #endpoint?: UpstreamEndpoint;
   #child?: SpawnedChild;
@@ -230,6 +268,15 @@ export class UpstreamProcess {
   /** A `markStale()`/`invalidate()` happened since the last resolve. */
   #stalePending = false;
   #invalidatedPending = false;
+  /** Set by `reprobe()`: the endpoint was dropped but the child may still be
+   * sound, so `#resolveInternal()` must re-verify the remembered endpoint before
+   * spawning a replacement.
+   */
+  #reprobe = false;
+  /** URL the live `#child` last published, for the `reprobe()` re-verification. */
+  #childUrl?: string;
+  /** Credential that goes with `#childUrl`. Never exposed through `status()`. */
+  #childPassword?: string;
 
   constructor(
     config: Config,
@@ -256,6 +303,7 @@ export class UpstreamProcess {
         }) as SpawnedChild);
     this.#binary = this.#findBinary(config.upstreamBin);
     this.#discoverService = options.discover ?? (() => this.#discover());
+    this.#probeEndpoint = options.probe ?? ((endpoint, timeoutMs) => this.#probe(endpoint, timeoutMs));
   }
 
   get binary(): string | undefined {
@@ -271,7 +319,9 @@ export class UpstreamProcess {
       binary: this.#binary,
       lastError: this.#lastError,
       lastStartedAt: this.#lastStartedAt,
-      stderrTail: this.#stderrTail.lines,
+      // Redacted on read as the authoritative boundary: a marker split across two
+      // chunks is only caught here, never at push time.
+      stderrTail: this.#stderrTail.lines.map(redactUpstreamSecret),
     };
   }
 
@@ -301,10 +351,24 @@ export class UpstreamProcess {
   async stop(): Promise<void> {
     this.#stopping = true;
     this.#stopped = true;
+    // A `reprobe()` request is about the endpoint that is being dropped here.
+    this.#reprobe = false;
     const child = this.#child;
     this.#child = undefined;
     this.#endpoint = undefined;
-    if (!child || child.exitCode !== null) return;
+    this.#forgetChildEndpoint();
+
+    // A start that is still inside its readiness window lives in `#liveChildren`
+    // only, so `#child` alone is not enough: without this, a stop() during a cold
+    // start was a no-op whose child was later adopted as the "replacement".
+    this.#killLiveChildren(child);
+    const starting = this.#starting;
+
+    if (!child || child.exitCode !== null) {
+      await starting?.catch(() => undefined);
+      return;
+    }
+
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
         try {
@@ -325,6 +389,26 @@ export class UpstreamProcess {
         resolve();
       }
     });
+    // Callers observe a settled state: no start is left racing the stop.
+    await starting?.catch(() => undefined);
+  }
+
+  /**
+   * Drop the cached endpoint without touching the child.
+   *
+   * Used when a request timed out: a busy but alive server must not be killed
+   * under every in-flight turn, which is what `markStale()` does. The next
+   * `resolve()` re-verifies the remembered child endpoint first (with `#probe`'s
+   * own 5 s bound) and only spawns a replacement when it no longer answers.
+   */
+  reprobe(reason: string): void {
+    this.#lastError = reason;
+    // Only an actually published endpoint is worth re-verifying. The flag is only
+    // ever raised here, never lowered: a second timeout that arrives before the
+    // next `resolve()` must not cancel the first one's re-verification, or the
+    // spawn path would SIGKILL the child the first timeout deliberately spared.
+    if (this.#endpoint !== undefined) this.#reprobe = true;
+    this.#endpoint = undefined;
   }
 
   /**
@@ -348,6 +432,7 @@ export class UpstreamProcess {
   async shutdown(): Promise<void> {
     this.#terminated = true;
     this.#stopping = true;
+    this.#reprobe = false;
 
     const starting = this.#starting;
     if (starting) {
@@ -407,10 +492,15 @@ export class UpstreamProcess {
         password: this.#config.upstreamPassword,
         source: "env",
       };
-      if (await this.#probe(endpoint)) {
+      const probe = await this.#probeEndpoint(endpoint);
+      if (probe === "ok") {
         this.#assertNotTerminated();
         this.#endpoint = endpoint;
         return endpoint;
+      }
+      if (probe === "unauthorized") {
+        this.#lastError = unauthorizedMessage(endpoint.url);
+        throw ApiError.unavailable(this.#lastError, { code: "upstream_unauthorized" });
       }
       this.#lastError = `Configured OPENCODE_SERVER_URL is not reachable: ${endpoint.url}`;
       throw ApiError.unavailable(this.#lastError, { code: "upstream_unreachable" });
@@ -418,10 +508,44 @@ export class UpstreamProcess {
 
     const failures: string[] = [];
 
+    // A timed-out request marked the endpoint for re-verification, not for
+    // replacement: probe the server the live child already published before
+    // walking the spawn path, so one slow `/api/model` does not kill the server
+    // under every in-flight turn.
+    const remembered = this.#rememberedEndpoint();
+    if (this.#reprobe && remembered) {
+      this.#reprobe = false;
+      const probe = await this.#probeEndpoint(remembered);
+      this.#assertNotTerminated();
+      if (probe === "ok") {
+        this.#endpoint = remembered;
+        this.#log.info({ url: remembered.url }, "re-verified the OpenCode server after a timed-out request");
+        return remembered;
+      }
+      // Re-verification failed, or proved an authentication problem: neither
+      // keeps a child that cannot serve requests.
+      this.#lastError =
+        probe === "unauthorized" ? unauthorizedMessage(remembered.url) : `Re-probe failed for ${remembered.url}`;
+      const child = this.#child;
+      this.#child = undefined;
+      this.#forgetChildEndpoint();
+      if (child && child.exitCode === null) {
+        this.#log.warn({ pid: child.pid }, "terminating the OpenCode server that failed its re-probe");
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          /* already gone */
+        }
+      }
+    }
+
     if (this.#config.upstreamAutostart) {
       try {
         const spawned = await this.#spawn();
         this.#endpoint = spawned.endpoint;
+        this.#reprobe = false;
+        this.#childUrl = spawned.endpoint.url;
+        this.#childPassword = spawned.endpoint.password;
         this.#lastStartedAt = Date.now();
         this.#startFailures = 0;
         this.#startBackoffUntil = 0;
@@ -454,6 +578,7 @@ export class UpstreamProcess {
     if (discovered) {
       this.#assertNotTerminated();
       this.#endpoint = discovered;
+      this.#reprobe = false;
       // Discovery succeeded, so the failure chain is broken: a later resolve
       // after this endpoint dies must not be blocked by the spawn backoff.
       this.#startFailures = 0;
@@ -471,6 +596,23 @@ export class UpstreamProcess {
     );
   }
 
+  /**
+   * The endpoint the live child last published, or `undefined` when there is no
+   * child to re-verify. Used by the `reprobe()` path after the cached endpoint
+   * was dropped.
+   */
+  #rememberedEndpoint(): UpstreamEndpoint | undefined {
+    const child = this.#child;
+    if (!child || child.exitCode !== null || this.#childUrl === undefined) return undefined;
+    const pid = child.pid;
+    return {
+      url: this.#childUrl,
+      password: this.#childPassword,
+      source: "spawned",
+      ...(pid === undefined ? {} : { pid }),
+    };
+  }
+
   async #discover(): Promise<UpstreamEndpoint | undefined> {
     const descriptor = readServiceDescriptor();
     if (!descriptor) return undefined;
@@ -482,22 +624,33 @@ export class UpstreamProcess {
       version: descriptor.version,
     };
     if (!descriptor.pid || isProcessAlive(descriptor.pid)) {
-      if (await this.#probe(endpoint)) return endpoint;
+      if ((await this.#probeEndpoint(endpoint)) === "ok") return endpoint;
     }
     return undefined;
   }
 
+  /** Forget the URL of a child that is no longer supervised. */
+  #forgetChildEndpoint(): void {
+    this.#childUrl = undefined;
+    this.#childPassword = undefined;
+  }
+
   /** Check that an endpoint answers an authenticated request. */
-  async #probe(endpoint: UpstreamEndpoint, timeoutMs = 5_000): Promise<boolean> {
+  async #probe(endpoint: UpstreamEndpoint, timeoutMs = 5_000): Promise<ProbeResult> {
     try {
       const response = await fetch(`${endpoint.url}/api/model`, {
         headers: authHeaders(endpoint.password),
         signal: AbortSignal.timeout(timeoutMs),
       });
-      // 401 still proves something is listening, but with the wrong password.
-      return response.ok || response.status === 400;
+      if (response.ok) return "ok";
+      // OpenCode 2.x answers 400 to an unauthenticated probe, so 400 has always
+      // counted as "something is listening" and must keep doing so. 401/403 mean
+      // the gateway presented the wrong or no `OPENCODE_SERVER_PASSWORD`.
+      if (response.status === 400) return "ok";
+      if (response.status === 401 || response.status === 403) return "unauthorized";
+      return "absent";
     } catch {
-      return false;
+      return "absent";
     }
   }
 
@@ -581,7 +734,31 @@ export class UpstreamProcess {
       this.#liveChildren.delete(child);
     });
 
+    // Never let a broken log destination escalate: an unhandled `'error'` event
+    // from `createWriteStream` throws inside the event loop, reaches the
+    // `uncaughtException` handler and kills every in-flight turn. The stream opens
+    // asynchronously, so EACCES/EPERM/ENOSPC or a path that is a directory arrives
+    // here after the spawn already returned. One warning, then the stream is
+    // destroyed and later writes are skipped; `#stderrTail` keeps feeding so
+    // diagnostics survive a broken log file.
+    let logActive = true;
     const logStream = fs.createWriteStream(path.join(logDir, `opencode-${port}.log`), { flags: "a" });
+    logStream.on("error", (error: Error) => {
+      if (!logActive) return;
+      logActive = false;
+      this.#log.warn({ err: error.message, port }, "could not write the OpenCode server log file");
+      logStream.destroy();
+    });
+
+    /**
+     * Outcome of each `finish()` call, oldest first.
+     *
+     * The `exit` handler must know whether *this* spawn produced the promise
+     * result: a child killed because readiness timed out or the spawn was
+     * abandoned must not run `#onChildExit`, which would report a crash for a
+     * process the gateway terminated itself.
+     */
+    const outcomes: boolean[] = [];
 
     return await new Promise<SpawnResult>((resolve, reject) => {
       let settled = false;
@@ -591,6 +768,7 @@ export class UpstreamProcess {
       const finish = (error?: Error, value?: SpawnResult): void => {
         if (settled) return;
         settled = true;
+        outcomes.push(value !== undefined);
         clearTimeout(timer);
         if (error) {
           try {
@@ -608,7 +786,7 @@ export class UpstreamProcess {
         finish(
           new Error(
             `OpenCode server did not report readiness within ${this.#config.upstreamStartTimeoutMs} ms. ` +
-              `stderr: ${stderr.text.trim().slice(-500)}`,
+              `stderr: ${redactUpstreamSecret(stderr.text.trim().slice(-500))}`,
           ),
         );
       }, this.#config.upstreamStartTimeoutMs);
@@ -637,31 +815,37 @@ export class UpstreamProcess {
       child.stdout.setEncoding("utf8");
       child.stderr.setEncoding("utf8");
       child.stdout.on("data", (chunk: string) => {
-        logStream.write(chunk);
+        // The log file is the exposure path: the readiness scan below keeps the
+        // raw chunk (it has to parse the password out of it), the copy on disk
+        // must not contain it.
+        if (logActive) logStream.write(redactUpstreamSecret(chunk));
         if (!settled) inspect(chunk, stdout);
       });
       child.stderr.on("data", (chunk: string) => {
-        logStream.write(chunk);
+        if (logActive) logStream.write(redactUpstreamSecret(chunk));
         // The stderr ring buffer is fed for the whole lifetime of the child, not
         // only while waiting for readiness: an operator needs the reason a
         // long-running server died, not just the reason a start failed.
-        this.#stderrTail.push(chunk);
+        // Redacted at push time as defence in depth; a marker split across two
+        // chunks is only caught by the `status()` pass.
+        this.#stderrTail.push(redactUpstreamSecret(chunk));
         if (!settled) inspect(chunk, stderr);
       });
 
       child.once("error", (error) => finish(error));
       child.once("exit", (code, signal) => {
         logStream.end();
+        const wasHandedOff = outcomes.shift() ?? false;
         if (!settled) {
           finish(
             new Error(
               `OpenCode server exited before becoming ready (code=${code ?? "null"}, signal=${signal ?? "null"}). ` +
-                `stderr: ${stderr.text.trim().slice(-500)}`,
+                `stderr: ${redactUpstreamSecret(stderr.text.trim().slice(-500))}`,
             ),
           );
           return;
         }
-        this.#onChildExit(child, code, signal);
+        if (wasHandedOff) this.#onChildExit(child, code, signal);
       });
     });
   }
@@ -715,6 +899,7 @@ export class UpstreamProcess {
     this.#lastError = `OpenCode server exited (code=${code ?? "null"}, signal=${signal ?? "null"})`;
     this.#endpoint = undefined;
     this.#child = undefined;
+    this.#forgetChildEndpoint();
   }
 
   /**
@@ -739,6 +924,7 @@ export class UpstreamProcess {
     // Clear the handle before killing: the exit of a server we no longer track
     // must not overwrite `lastError` (see `#onChildExit`).
     this.#child = undefined;
+    this.#forgetChildEndpoint();
     this.#log.warn({ pid: child.pid, reason }, "terminating the stale OpenCode server");
     try {
       child.kill("SIGKILL");
@@ -779,6 +965,19 @@ export class UpstreamProcess {
 /** The error every entry point throws once `shutdown()` made the instance terminal. */
 function shuttingDownError(): ApiError {
   return ApiError.unavailable("upstream is shutting down", { code: "upstream_unavailable" });
+}
+
+/**
+ * Message for a server that answers 401/403 (or a 400 challenge).
+ *
+ * The old boolean probe reported that as "not reachable", which sent operators
+ * looking for a network problem instead of the credential mismatch that caused it.
+ */
+function unauthorizedMessage(url: string): string {
+  return (
+    `The OpenCode server at ${url} rejected the gateway credentials (HTTP 401). ` +
+    "Set OPENCODE_SERVER_PASSWORD to the password printed by `opencode serve`."
+  );
 }
 
 export function authHeaders(password: string | undefined): Record<string, string> {

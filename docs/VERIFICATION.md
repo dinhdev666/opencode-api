@@ -274,9 +274,10 @@ What changed in the numbers this document quotes:
   and the Fastify cast at `src/server.ts:65` (both refreshed above).
 * `test/docs-consistency.test.ts` now enforces three lists that had already
   drifted once: the environment variables (unchanged), the `GET /` endpoint index
-  in `docs/API.md` against the routes `src/` registers (19 entries, including
-  `GET /`, `GET /healthz`, `GET /v1/models/*` and the four `/admin/*` routes the
-  index had omitted), and every metric series declared in
+  in `docs/API.md` against the routes `src/` registers (20 entries including
+  `GET /`, `GET /healthz` and `GET /v1/models/*`, of which `GET /` is served by
+  the route itself and therefore absent from the index body; the six `/admin/*`
+  routes the index had once omitted), and every metric series declared in
   `src/metrics/registry.ts` against `docs/API.md` and `README.md`.
 
 What the pass changed, beyond the pre-remediation findings above:
@@ -311,7 +312,7 @@ What was re-verified for the pass:
 | --- | --- |
 | `pnpm typecheck` | **PASS** — `$ tsc -p tsconfig.json --noEmit`, exit 0 |
 | `pnpm build` | **PASS** — `tsc -p tsconfig.build.json`, exit 0 |
-| `pnpm test` | **PASS** — 24 files, **542 passed**, 4 skipped |
+| `pnpm test` | **PASS** — 25 files, **657 passed**, 5 skipped |
 | `pnpm smoke:dist` | **PASS** — `dist/index.js answered /health with version 1.0.0` |
 | `pnpm exec vitest run test/docs-consistency.test.ts` | **PASS** — `Test Files 1 passed (1)`, `Tests 11 passed (11)` |
 | `docker build --tag opencode-api:ci .` | **PASS** — image built from the current tree |

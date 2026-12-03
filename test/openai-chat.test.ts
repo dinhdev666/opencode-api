@@ -221,6 +221,10 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
       { field: "web_search_options", payload: { web_search_options: {} }, param: "web_search_options" },
       { field: "functions", payload: { functions: [{ name: "lookup" }] }, param: "functions" },
       { field: "function_call", payload: { function_call: "auto" }, param: "function_call" },
+      // Declared-but-unsupported fields used to be stripped by the schema, so
+      // `best_of: 3` silently produced a single completion with a 200.
+      { field: "best_of", payload: { best_of: 3 }, param: "best_of" },
+      { field: "suffix", payload: { suffix: "XX" }, param: "suffix" },
     ];
 
     for (const { field, payload, param } of rejections) {
@@ -236,6 +240,26 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
       expect(body.error.param, `${field} must name itself`).toBe(param);
     }
 
+    await app.close();
+  });
+
+  it("treats an explicit null best_of/suffix as unset", async () => {
+    const app = await buildServer(createTestContext());
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Hi" }],
+        best_of: null,
+        suffix: null,
+      },
+    });
+
+    // Both fields stay in `NULLABLE_TOP_LEVEL_FIELDS`: no `best_of` was asked
+    // for, so there is nothing to reject.
+    expect(response.statusCode).toBe(200);
     await app.close();
   });
 
