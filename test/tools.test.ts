@@ -58,6 +58,32 @@ describe("tool bridge instructions", () => {
       "at most one tool call block",
     );
   });
+
+  it("rejects a tool_choice that requires a tool when none are declared", () => {
+    // Silently running without a bridge would leave the agent's own tools in
+    // place while the caller asked for a tool call: that request is invalid.
+    for (const choice of ["required", { name: "get_weather" }] as const) {
+      let caught: unknown;
+      try {
+        createToolBridge([], choice);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toMatchObject({ status: 400, code: "invalid_request", param: "tool_choice" });
+    }
+  });
+
+  it("keeps accepting an optional or disabled tool_choice without tools", () => {
+    expect(createToolBridge([], "auto").active).toBe(false);
+    expect(createToolBridge([], "none").active).toBe(false);
+    expect(createToolBridge([]).active).toBe(false);
+    expect(createToolBridge([], undefined).instructions).toBe("");
+  });
+
+  it("keeps accepting a tool-requiring choice when tools are declared", () => {
+    expect(createToolBridge([WEATHER], "required").active).toBe(true);
+    expect(createToolBridge([WEATHER], { name: "get_weather" }).active).toBe(true);
+  });
 });
 
 describe("parseToolCallBody", () => {
@@ -92,6 +118,35 @@ describe("parseToolCallBody", () => {
     const calls = parseToolCallBody('```json\n{"name":"a","arguments":{"x":1,},}\n```');
     expect(calls).toHaveLength(1);
     expect(calls[0]?.arguments).toBe('{"x":1}');
+  });
+
+  it("repairs a trailing comma without rewriting one inside a string value", () => {
+    // The payload only fails to parse because of the comma before the final `}`.
+    // Repairing it must delete that comma, not the `,}` the model put in the text.
+    const calls = parseToolCallBody('{"name":"echo","arguments":{"text":"a,}",}}');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.name).toBe("echo");
+    expect(JSON.parse(calls[0]?.arguments ?? "null")).toEqual({ text: "a,}" });
+  });
+
+  it("keeps comma-bracket sequences and their spacing inside string values", () => {
+    const bracket = parseToolCallBody('{"name":"a","arguments":{"x":"[,]"},}');
+    expect(JSON.parse(bracket[0]?.arguments ?? "null")).toEqual({ x: "[,]" });
+
+    const spaced = parseToolCallBody('{"name":"a","arguments":{"x":"a , } b"},}');
+    expect(JSON.parse(spaced[0]?.arguments ?? "null")).toEqual({ x: "a , } b" });
+  });
+
+  it("still repairs a genuine trailing comma inside an object", () => {
+    const calls = parseToolCallBody('{"name":"a","arguments":{"x":1,}}');
+    expect(calls[0]?.arguments).toBe('{"x":1}');
+  });
+
+  it("keeps a repaired string value inside a multi-value envelope", () => {
+    const calls = parseToolCallBody('{"name":"a","arguments":{"x":"[,]"},}\n{"name":"b","arguments":{}}');
+    expect(calls.map((call) => call.name)).toEqual(["a", "b"]);
+    expect(JSON.parse(calls[0]?.arguments ?? "null")).toEqual({ x: "[,]" });
+    expect(calls[1]?.arguments).toBe("{}");
   });
 
   it("returns nothing for unparsable payloads", () => {
@@ -233,6 +288,19 @@ describe("ToolCallFilter", () => {
     const tail = filter.finish();
     expect(emitted + tail.text).toContain("definitely not json");
     expect(tail.calls).toEqual([]);
+  });
+
+  it("preserves comma-bracket text in a streamed envelope", () => {
+    const filter = new ToolCallFilter();
+    const payload = `${TOOL_CALL_OPEN}{"name":"echo","arguments":{"text":"a,}",}}${TOOL_CALL_CLOSE}`;
+    let text = "";
+    // One character at a time, so the delta boundary lands inside the envelope.
+    for (const char of payload) text += filter.push(char);
+    const tail = filter.finish();
+
+    expect(text + tail.text).toBe("");
+    expect(tail.calls).toHaveLength(1);
+    expect(JSON.parse(tail.calls[0]?.arguments ?? "null")).toEqual({ text: "a,}" });
   });
 });
 

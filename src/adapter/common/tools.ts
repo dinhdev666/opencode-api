@@ -14,6 +14,7 @@
  *   - the assistant text around a call is preserved.
  */
 import { randomUUID } from "node:crypto";
+import { ApiError } from "../../errors.js";
 import type { InternalMessage, ToolCall, ToolDefinition } from "../../types/internal.js";
 
 export const TOOL_CALL_OPEN = "[[OPENCODE_TOOL_CALL]]";
@@ -70,6 +71,22 @@ function choiceInstruction(tools: ToolDefinition[], choice: ToolChoice | undefin
 }
 
 /**
+ * Reject a `tool_choice` that asks for a tool the request never declared.
+ *
+ * Silently ignoring it would run the turn with the agent's own built-in tools
+ * and no bridged call, which is the opposite of what the caller asked for.
+ */
+function assertToolChoiceHasTools(tools: ToolDefinition[], choice: ToolChoice | undefined): void {
+  if (tools.length > 0) return;
+  if (choice === "required" || (choice !== undefined && typeof choice === "object")) {
+    throw ApiError.badRequest(
+      "`tool_choice` requires a tool call, but the request declared no `tools`.",
+      { code: "invalid_request", param: "tool_choice" },
+    );
+  }
+}
+
+/**
  * Build the prompt fragment that teaches the model the tool protocol.
  * Returns an inactive bridge when there is nothing to bridge.
  */
@@ -78,6 +95,8 @@ export function createToolBridge(
   choice?: ToolChoice,
   options: ToolBridgeOptions = {},
 ): ToolBridge {
+  assertToolChoiceHasTools(tools, choice);
+
   const active = tools.length > 0 && choice !== "none";
 
   const instructions = active
@@ -85,9 +104,9 @@ export function createToolBridge(
         "# Tool calling",
         "",
         "HARD RULE: for this turn the only tools that exist are the ones listed under",
-        "`## Available tools` below. You have no shell, no web access, no file access and no",
-        "sub-agents. Never call bash, webfetch, websearch, read, write, edit, glob, grep, task or",
-        "any other built-in tool. Do not explain that a tool is missing.",
+        "`## Available tools` below. You have no shell, no web access and no sub-agents.",
+        "Never call bash, webfetch, websearch, write, edit, task or any other built-in tool.",
+        "Do not explain that a tool is missing.",
         "",
         "Tool results are not available to you: the calling application executes the tool and",
         "returns the result in a later message.",
@@ -269,13 +288,53 @@ function parseJsonValue(text: string): { value: unknown } | undefined {
   } catch {
     // The model may have emitted a trailing comma or an unquoted key; try a
     // light repair before giving up.
-    const repaired = text.replace(/,\s*([}\]])/g, "$1");
+    const repaired = repairTrailingCommas(text);
     try {
       return { value: JSON.parse(repaired) };
     } catch {
       return undefined;
     }
   }
+}
+
+/**
+ * Drop a comma that is followed only by whitespace and a closing object or array.
+ *
+ * A plain `/,\s*([}\]])/g` regex also rewrites a `,}` or `,]` that the model put
+ * *inside* a string value, silently corrupting the arguments. The walk below
+ * skips string literals the same way `scanTopLevelJsonValues` does, so only a
+ * genuine trailing comma is removed.
+ */
+function repairTrailingCommas(text: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text.charAt(index);
+    if (inString) {
+      out += char;
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      out += char;
+      continue;
+    }
+    if (char === ",") {
+      let next = index + 1;
+      while (next < text.length && /\s/.test(text.charAt(next))) next += 1;
+      const following = text.charAt(next);
+      // Only a comma directly before a closing bracket is a trailing comma.
+      if (following === "}" || following === "]") continue;
+    }
+    out += char;
+  }
+
+  return out;
 }
 
 /**
