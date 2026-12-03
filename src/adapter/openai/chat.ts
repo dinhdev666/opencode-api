@@ -21,6 +21,7 @@ import {
   resolveAttachments,
   type MediaBudget,
   type MediaSource,
+  type OmittedAttachment,
 } from "../../media/resolve.js";
 import {
   EMPTY_USAGE,
@@ -138,6 +139,10 @@ const chatRequestSchema = z.object({
   messages: z.array(messageSchema).min(1),
   stream: z.boolean().optional(),
   stream_options: z.object({ include_usage: z.boolean().optional() }).optional(),
+  // Generation knobs OpenAI clients send; the OpenCode agent loop owns the
+  // sampling parameters and the generation budget, so these are accepted and
+  // recorded but reported through `x_opencode.unapplied` (see
+  // `unappliedParameters`) instead of being applied or rejected.
   temperature: z.number().optional(),
   top_p: z.number().optional(),
   max_tokens: z.number().optional(),
@@ -152,12 +157,23 @@ const chatRequestSchema = z.object({
   metadata: z.unknown().optional(),
   service_tier: z.string().optional(),
   parallel_tool_calls: z.boolean().optional(),
-  // Accepted for compatibility and deliberately ignored.
+  // Generation knobs: accepted and recorded, reported through
+  // `x_opencode.unapplied` because the OpenCode agent loop owns them.
   seed: z.unknown().optional(),
-  logprobs: z.unknown().optional(),
   logit_bias: z.unknown().optional(),
   presence_penalty: z.unknown().optional(),
   frequency_penalty: z.unknown().optional(),
+  // Accepted for schema compatibility only; every one of them is rejected with
+  // `unsupported_parameter` because the gateway cannot honour it.
+  logprobs: z.boolean().optional(),
+  top_logprobs: z.number().optional(),
+  modalities: z.array(z.string()).optional(),
+  audio: z.unknown().optional(),
+  prediction: z.unknown().optional(),
+  store: z.boolean().optional(),
+  web_search_options: z.unknown().optional(),
+  functions: z.array(z.unknown()).optional(),
+  function_call: z.union([z.string(), z.object({ name: z.string().min(1) }).passthrough()]).optional(),
   response_format: responseFormatSchema.optional(),
 });
 
@@ -198,6 +214,16 @@ const NULLABLE_TOP_LEVEL_FIELDS: ReadonlySet<string> = new Set([
   "response_format",
   "tools",
   "tool_choice",
+  "top_logprobs",
+  "modalities",
+  "audio",
+  "prediction",
+  "store",
+  "web_search_options",
+  "functions",
+  "function_call",
+  "best_of",
+  "suffix",
 ]);
 
 /**
@@ -228,6 +254,121 @@ function parseChatRequest(body: unknown): ChatRequest {
   return parsed.data;
 }
 
+/**
+ * Reject a request field the gateway accepts for compatibility but cannot honour.
+ *
+ * A 200 that silently drops what the caller asked for cannot be detected by the
+ * client, so an unusable field is a `400 unsupported_parameter` — the same
+ * policy `echo` follows on `/v1/completions`. Shared by the OpenAI surfaces so
+ * chat, legacy completions and responses answer identically.
+ *
+ * Only fields that change the *shape* of the response are rejected here. The
+ * generation knobs (`temperature`, `top_p`, `max_tokens`, the penalties, `seed`,
+ * `logit_bias`) stay accepted and are reported through `x_opencode.unapplied`
+ * instead: most SDK clients send them unconditionally, and a gateway that
+ * answers 400 for `temperature` is not OpenAI-compatible in practice.
+ */
+export function rejectUnsupported(param: string, reason: string): never {
+  throw ApiError.badRequest(`\`${param}\` is not supported: ${reason}.`, {
+    code: "unsupported_parameter",
+    param,
+  });
+}
+
+/** True when `modalities` asks for text output only. */
+export function isTextOnlyModalities(modalities: readonly string[]): boolean {
+  return modalities.length === 1 && modalities[0] === "text";
+}
+
+/**
+ * Generation knobs the gateway records but cannot apply, in a stable order.
+ *
+ * OpenCode's agent loop owns the sampling parameters and the generation budget,
+ * so these values never reach the model; they are echoed back through
+ * `x_opencode.unapplied` instead of being silently dropped or rejected.
+ */
+const UNAPPLIED_ORDER = [
+  "temperature",
+  "top_p",
+  "presence_penalty",
+  "frequency_penalty",
+  "seed",
+  "logit_bias",
+  "max_tokens",
+  "max_completion_tokens",
+  "max_output_tokens",
+] as const;
+
+/**
+ * Request fields that were supplied but could not be applied, in
+ * `UNAPPLIED_ORDER`. Empty when the caller sent none of them.
+ */
+export function unappliedParameters(body: object): string[] {
+  const record = body as Record<string, unknown>;
+  return UNAPPLIED_ORDER.filter((param) => record[param] !== undefined);
+}
+
+/**
+ * Reject every request field that would change the shape of the response but
+ * cannot be honoured.
+ *
+ * - `logprobs` / `top_logprobs` cannot be produced at all.
+ * - `modalities`, `audio`, `prediction` and `web_search_options` require
+ *   provider features OpenCode does not expose.
+ * - `store: true` would promise a response store the gateway does not have, and
+ *   the legacy `functions` / `function_call` pair is superseded by `tools` /
+ *   `tool_choice`.
+ *
+ * `stop` is deliberately absent: it is honoured by `truncateAtStopSequences`.
+ * The generation knobs are absent too: they are recorded and listed in
+ * `x_opencode.unapplied` (see `unappliedParameters`).
+ */
+export function assertHonouredParameters(body: {
+  logprobs?: unknown;
+  top_logprobs?: unknown;
+  modalities?: unknown;
+  audio?: unknown;
+  prediction?: unknown;
+  store?: unknown;
+  web_search_options?: unknown;
+  functions?: unknown;
+  function_call?: unknown;
+}): void {
+  if (body.top_logprobs !== undefined) {
+    rejectUnsupported("top_logprobs", "the gateway cannot return token log probabilities");
+  }
+  // `logprobs: false` (and the legacy completions `logprobs: 0`) request nothing.
+  if (body.logprobs !== undefined && body.logprobs !== false && body.logprobs !== 0) {
+    rejectUnsupported("logprobs", "the gateway cannot return token log probabilities");
+  }
+  if (Array.isArray(body.modalities) && !isTextOnlyModalities(body.modalities as string[])) {
+    rejectUnsupported("modalities", "this gateway returns text only");
+  }
+  if (body.audio !== undefined) rejectUnsupported("audio", "this gateway cannot return audio output");
+  if (body.prediction !== undefined) {
+    rejectUnsupported("prediction", "predicted outputs cannot be passed to the OpenCode runtime");
+  }
+  if (body.store === true) rejectUnsupported("store", "the gateway keeps no response store");
+  if (body.web_search_options !== undefined) {
+    rejectUnsupported("web_search_options", "the gateway cannot run provider-side web search");
+  }
+  if (Array.isArray(body.functions) && body.functions.length > 0) {
+    rejectUnsupported("functions", "legacy `functions` are not supported; declare `tools` instead");
+  }
+  if (body.function_call !== undefined && body.function_call !== "none") {
+    rejectUnsupported("function_call", "legacy `function_call` is not supported; use `tool_choice` instead");
+  }
+}
+
+/** `image_url.detail` values the gateway can honour: it always sends full media. */
+function assertImageDetail(detail: string | undefined): void {
+  if (detail === undefined || detail === "auto") return;
+  throw ApiError.badRequest('`image_url.detail` must be "auto": this gateway cannot downscale media.', {
+    code: "unsupported_parameter",
+    param: "messages",
+  });
+}
+
 /** `docs/API.md` requires a non-empty `tool_call_id` on every `role: "tool"` message. */
 function assertToolCallIds(messages: ChatMessage[]): void {
   const invalid = messages.some((message) => message.role === "tool" && !hasText(message.tool_call_id));
@@ -250,6 +391,10 @@ export function registerOpenAiChatRoutes(app: FastifyInstance, ctx: AppContext):
   app.post("/v1/chat/completions", async (request, reply) => {
     const body = parseChatRequest(request.body);
     assertToolCallIds(body.messages);
+    assertHonouredParameters(body);
+    // Generation knobs stay accepted: they are recorded on the internal request
+    // and echoed back as `x_opencode.unapplied`.
+    const unapplied = unappliedParameters(body);
 
     if (body.n !== undefined && body.n !== 1) {
       throw ApiError.badRequest("Only `n: 1` is supported by this gateway.", {
@@ -271,7 +416,11 @@ export function registerOpenAiChatRoutes(app: FastifyInstance, ctx: AppContext):
           signal: abort.signal,
         });
         if (collected.finishReason === "error") throw failedTurnError();
-        return reply.send(chatCompletionBody(collected, ctx.config.reasoningField));
+        // `stop` is enforced here, exactly like the streamed path below: only the
+        // visible answer is cut, the upstream turn keeps running (same trade-off
+        // as the Anthropic surface's `stop_sequences`).
+        const text = truncateAtStopSequences(collected.text, internal.stop);
+        return reply.send(chatCompletionBody({ ...collected, text }, ctx.config.reasoningField, unapplied));
       }
 
       await streamChat(ctx, internal, reply, {
@@ -294,13 +443,15 @@ async function buildRequest(
   config: Config,
   signal: AbortSignal,
 ): Promise<InternalRequest> {
-  const messages: InternalMessage[] = [];
   // One budget for the whole request, so the attachment caps bound the work of
   // every message together rather than each message separately.
   const budget = createMediaBudget({ maxCount: config.maxAttachments, maxBytes: config.maxAttachmentBytes });
-  for (const message of body.messages) {
-    messages.push(await toInternalMessage(message, config, signal, budget));
-  }
+  // Two-phase mapping: every message is built (and validated) first, then one
+  // `resolveAttachments` call downloads all of their media through a single
+  // worker pool. Resolving message by message serialised the pools, so N
+  // messages cost the sum of their download times instead of the maximum.
+  const drafts = body.messages.map(toInternalMessageDraft);
+  const messages = await resolveMessageMedia(drafts, config, { signal, budget, field: "messages" });
 
   const internal: InternalRequest = {
     surface: "openai.chat",
@@ -321,6 +472,9 @@ async function buildRequest(
   const responseFormat = toResponseFormat(body.response_format);
   if (responseFormat !== undefined) internal.responseFormat = responseFormat;
 
+  // Accepted and recorded, but not forwarded: the OpenCode agent loop owns the
+  // sampling parameters and the generation budget. `x_opencode.unapplied` tells
+  // the caller which of them the turn could not apply.
   if (typeof body.temperature === "number") internal.temperature = body.temperature;
   if (typeof body.top_p === "number") internal.topP = body.top_p;
 
@@ -343,12 +497,19 @@ async function buildRequest(
   return internal;
 }
 
-async function toInternalMessage(
-  message: ChatMessage,
-  config: Config,
-  signal: AbortSignal,
-  budget: MediaBudget,
-): Promise<InternalMessage> {
+/** One message whose media has been separated from its text, before resolution. */
+export interface MessageMediaDraft {
+  message: InternalMessage;
+  sources: MediaSource[];
+}
+
+/**
+ * Build a message without resolving its media.
+ *
+ * Validation of the media parts happens here, so an invalid part is reported
+ * before any download starts.
+ */
+function toInternalMessageDraft(message: ChatMessage): MessageMediaDraft {
   const texts: string[] = [];
   const sources: MediaSource[] = [];
 
@@ -360,30 +521,16 @@ async function toInternalMessage(
         texts.push(part.text);
         continue;
       }
+      if (part.type === "image_url") assertImageDetail(part.image_url.detail);
       const source = mediaSourceOf(part);
       if (source !== undefined) sources.push(source);
     }
   }
 
-  // One request-level budget across every message: media parts are independent,
-  // so they are resolved concurrently in declaration order under the same caps,
-  // and a source beyond them is reported instead of being fetched.
-  const { attachments, omitted } =
-    sources.length > 0
-      ? await resolveAttachments(sources, config, { signal, budget, field: "messages" })
-      : { attachments: [], omitted: [] };
-
   const internal: InternalMessage = {
     role: message.role,
-    text: [
-      texts.filter((text) => text.length > 0).join("\n"),
-      formatOmissionNote(omitted, { maxCount: config.maxAttachments, maxBytes: config.maxAttachmentBytes }),
-    ]
-      .filter((text) => text.length > 0)
-      .join("\n"),
+    text: texts.filter((text) => text.length > 0).join("\n"),
   };
-
-  if (attachments.length > 0) internal.attachments = attachments;
 
   if (message.role === "assistant") {
     const calls = toToolCalls(message.tool_calls);
@@ -395,7 +542,72 @@ async function toInternalMessage(
     if (message.name !== undefined) internal.name = message.name;
   }
 
-  return internal;
+  return { message: internal, sources };
+}
+
+/**
+ * Resolve the media of every message in one `resolveAttachments` call.
+ *
+ * The flat result is mapped back onto the messages it came from: attachment
+ * order is the declaration order (the resolver preserves it), and an omission
+ * carries its declaration index, which is remapped to the message-local index so
+ * each message keeps the prompt note it had when it was resolved on its own.
+ */
+export async function resolveMessageMedia(
+  drafts: readonly MessageMediaDraft[],
+  config: Config,
+  options: { signal: AbortSignal; budget: MediaBudget; field: string },
+): Promise<InternalMessage[]> {
+  const limits = { maxCount: config.maxAttachments, maxBytes: config.maxAttachmentBytes };
+  const owners: number[] = [];
+  const allSources: MediaSource[] = [];
+  const starts: number[] = [];
+  for (const [index, draft] of drafts.entries()) {
+    starts.push(allSources.length);
+    owners.push(...draft.sources.map(() => index));
+    allSources.push(...draft.sources);
+  }
+
+  const resolved =
+    allSources.length > 0
+      ? await resolveAttachments(allSources, config, {
+          signal: options.signal,
+          budget: options.budget,
+          field: options.field,
+        })
+      : { attachments: [] as Attachment[], omitted: [] as OmittedAttachment[] };
+
+  const omittedIndexes = new Set(resolved.omitted.map((entry) => entry.index));
+  const attachmentsByMessage: Attachment[][] = drafts.map(() => []);
+  let attachmentIndex = 0;
+  for (let index = 0; index < allSources.length; index += 1) {
+    if (omittedIndexes.has(index)) continue;
+    const attachment = resolved.attachments[attachmentIndex];
+    attachmentIndex += 1;
+    if (attachment === undefined) break;
+    const owner = owners[index];
+    if (owner !== undefined) attachmentsByMessage[owner]?.push(attachment);
+  }
+
+  const omittedByMessage = new Map<number, OmittedAttachment[]>();
+  for (const omission of resolved.omitted) {
+    const owner = owners[omission.index];
+    if (owner === undefined) continue;
+    const local = omission.index - (starts[owner] ?? 0);
+    const list = omittedByMessage.get(owner) ?? [];
+    list.push({ ...omission, index: local });
+    omittedByMessage.set(owner, list);
+  }
+
+  return drafts.map((draft, index) => {
+    const message = draft.message;
+    const note = formatOmissionNote(omittedByMessage.get(index) ?? [], limits);
+    const text = [message.text, note].filter((part) => part.length > 0).join("\n");
+    if (text.length > 0) message.text = text;
+    const attachments = attachmentsByMessage[index] ?? [];
+    if (attachments.length > 0) message.attachments = attachments;
+    return message;
+  });
 }
 
 /** The media source a non-text content part carries, if any. */
@@ -536,7 +748,11 @@ function audioMime(format: string | undefined): string {
 
 // --------------------------------------------------------- non-streaming out ---
 
-function chatCompletionBody(collected: CollectedCompletion, field: ReasoningField): Record<string, unknown> {
+function chatCompletionBody(
+  collected: CollectedCompletion,
+  field: ReasoningField,
+  unapplied: readonly string[] = [],
+): Record<string, unknown> {
   return {
     id: `chatcmpl-${randomUUID().replace(/-/g, "")}`,
     object: "chat.completion",
@@ -550,7 +766,7 @@ function chatCompletionBody(collected: CollectedCompletion, field: ReasoningFiel
       },
     ],
     usage: openAiUsage(collected.usage),
-    x_opencode: openCodeExtension(collected),
+    x_opencode: openCodeExtension(collected, unapplied),
   };
 }
 
@@ -576,8 +792,15 @@ function messagePayload(collected: CollectedCompletion, field: ReasoningField): 
 /**
  * Native OpenCode activity, exposed as a non-standard extension object.
  * Shared with the legacy completions surface (`completions.ts`).
+ *
+ * `unapplied` lists the generation knobs the caller supplied that the gateway
+ * could not apply, in a stable order; the key is omitted when there are none, so
+ * a request that sends no such field keeps exactly its previous payload shape.
  */
-export function openCodeExtension(collected: CollectedCompletion): Record<string, unknown> {
+export function openCodeExtension(
+  collected: CollectedCompletion,
+  unapplied: readonly string[] = [],
+): Record<string, unknown> {
   return {
     session_id: collected.sessionId,
     agent: collected.agent,
@@ -585,6 +808,7 @@ export function openCodeExtension(collected: CollectedCompletion): Record<string
     reused_session: collected.reusedSession,
     reasoning: { enabled: collected.reasoningEnabled, note: collected.note ?? null },
     native_tool_calls: collected.nativeTools,
+    ...(unapplied.length > 0 ? { unapplied: [...unapplied] } : {}),
   };
 }
 
@@ -617,6 +841,84 @@ interface StreamOptions {
   signal: AbortSignal;
 }
 
+/**
+ * Streaming `stop` enforcement for the OpenAI surfaces.
+ *
+ * OpenAI's `stop` truncates the visible answer at the first delimiter. The
+ * gateway cannot pass the delimiter to the OpenCode agent, so the filter holds
+ * back the longest delimiter minus one character between deltas (a match may
+ * span a delta boundary) and stops forwarding text after a match. Only assistant
+ * text is filtered — never reasoning or tool arguments — and the upstream turn
+ * keeps running, exactly like the Anthropic surface's `stop_sequences`.
+ */
+export class StopSequenceFilter {
+  readonly #sequences: readonly string[];
+  readonly #hold: number;
+  #pending = "";
+  #matched = false;
+
+  constructor(sequences: readonly string[]) {
+    this.#sequences = [...sequences];
+    this.#hold = Math.max(0, sequences.reduce((longest, entry) => Math.max(longest, entry.length), 0) - 1);
+  }
+
+  /** True once a delimiter has been seen; later text is dropped. */
+  get matched(): boolean {
+    return this.#matched;
+  }
+
+  /** Feed a text delta; returns the part of it that may still be forwarded. */
+  push(delta: string): string {
+    if (this.#matched) return "";
+    this.#pending += delta;
+    const at = this.#firstMatch();
+    if (at !== -1) {
+      const emitted = this.#pending.slice(0, at);
+      this.#pending = "";
+      this.#matched = true;
+      return emitted;
+    }
+    if (this.#pending.length <= this.#hold) return "";
+    const emitted = this.#pending.slice(0, this.#pending.length - this.#hold);
+    this.#pending = this.#pending.slice(this.#pending.length - this.#hold);
+    return emitted;
+  }
+
+  /** Flush the held-back tail once the turn ends without a match. */
+  finish(): string {
+    if (this.#matched) return "";
+    const text = this.#pending;
+    this.#pending = "";
+    return text;
+  }
+
+  #firstMatch(): number {
+    let first = -1;
+    for (const sequence of this.#sequences) {
+      const at = this.#pending.indexOf(sequence);
+      if (at !== -1 && (first === -1 || at < first)) first = at;
+    }
+    return first;
+  }
+}
+
+/**
+ * Truncate a complete answer at the first `stop` delimiter.
+ *
+ * The buffered twin of `StopSequenceFilter`, so both paths return the same
+ * visible text.
+ */
+export function truncateAtStopSequences(text: string, sequences: readonly string[] | undefined): string {
+  if (sequences === undefined || sequences.length === 0) return text;
+  let first = -1;
+  for (const sequence of sequences) {
+    if (sequence.length === 0) continue;
+    const at = text.indexOf(sequence);
+    if (at !== -1 && (first === -1 || at < first)) first = at;
+  }
+  return first === -1 ? text : text.slice(0, first);
+}
+
 async function streamChat(
   ctx: AppContext,
   request: InternalRequest,
@@ -626,6 +928,7 @@ async function streamChat(
   const id = `chatcmpl-${randomUUID().replace(/-/g, "")}`;
   const created = unixSeconds();
   const base = { id, object: "chat.completion.chunk", created, model: request.model };
+  const stopFilter = new StopSequenceFilter(request.stop ?? []);
 
   let writer: SseWriter | undefined;
   let started = false;
@@ -657,12 +960,15 @@ async function streamChat(
           ensure();
           break;
 
-        case "text_delta":
+        case "text_delta": {
+          const text = stopFilter.push(event.text);
+          if (text.length === 0) break;
           ensure().send({
             ...base,
-            choices: [{ index: 0, delta: { content: event.text }, finish_reason: null }],
+            choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
           });
           break;
+        }
 
         case "reasoning_delta": {
           const delta: Record<string, string> = { reasoning_content: event.text };
@@ -710,6 +1016,10 @@ async function streamChat(
         default:
           break;
       }
+      // Throttle the producer when the client is not reading: `send()` never
+      // blocks, so without this wait a slow reader would grow the write queue
+      // without bound (bounded by the writer's drain timeout).
+      if (writer !== undefined) await writer.drain();
     }
 
     // A turn the upstream ended with `error` is a failure, not a completion:
@@ -717,6 +1027,15 @@ async function streamChat(
     // real HTTP status when nothing was sent yet, an in-band error frame once
     // the head is committed, and never a finish chunk or `[DONE]`.
     if (failure !== undefined) throw failure;
+
+    // Release the text the stop-delimiter lookahead held back, then finish.
+    const tail = stopFilter.finish();
+    if (tail.length > 0) {
+      ensure().send({
+        ...base,
+        choices: [{ index: 0, delta: { content: tail }, finish_reason: null }],
+      });
+    }
 
     const active = ensure();
     active.send({

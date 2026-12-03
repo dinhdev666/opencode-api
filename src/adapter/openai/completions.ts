@@ -28,11 +28,16 @@ import {
 import type { CollectedCompletion } from "../../upstream/completion.js";
 import type { ResolvedModel } from "../../upstream/models.js";
 import {
+  assertHonouredParameters,
   headerValue,
   mapFinishReason,
   normaliseNullFields,
   openAiUsage,
   openCodeExtension,
+  rejectUnsupported,
+  StopSequenceFilter,
+  truncateAtStopSequences,
+  unappliedParameters,
 } from "./chat.js";
 
 /** Metric label for this surface. */
@@ -47,12 +52,33 @@ const completionRequestSchema = z.object({
   n: z.number().optional(),
   stream: z.boolean().optional(),
   stream_options: z.object({ include_usage: z.boolean().optional() }).optional(),
+  // Generation knobs the OpenCode agent loop owns: accepted and recorded, then
+  // reported through `x_opencode.unapplied` (see `chat.ts`).
   max_tokens: z.number().optional(),
   temperature: z.number().optional(),
   stop: z.union([z.string(), z.array(z.string())]).optional(),
   user: z.string().optional(),
-  // Accepted for API compatibility and deliberately unsupported.
+  // Generation knobs: accepted and recorded, reported through
+  // `x_opencode.unapplied` because the OpenCode agent loop owns them.
+  presence_penalty: z.unknown().optional(),
+  frequency_penalty: z.unknown().optional(),
+  seed: z.unknown().optional(),
+  logit_bias: z.unknown().optional(),
+  // Accepted for schema compatibility only; rejected with `unsupported_parameter`.
   echo: z.boolean().optional(),
+  logprobs: z.union([z.boolean(), z.number()]).optional(),
+  top_logprobs: z.number().optional(),
+  best_of: z.number().optional(),
+  suffix: z.string().optional(),
+  // The same fields the other OpenAI surfaces reject, so all three answer the
+  // same way for a field none of them can honour.
+  modalities: z.array(z.string()).optional(),
+  audio: z.unknown().optional(),
+  prediction: z.unknown().optional(),
+  store: z.boolean().optional(),
+  web_search_options: z.unknown().optional(),
+  functions: z.array(z.unknown()).optional(),
+  function_call: z.union([z.string(), z.object({ name: z.string().min(1) }).passthrough()]).optional(),
 });
 
 type CompletionRequest = z.infer<typeof completionRequestSchema>;
@@ -69,12 +95,23 @@ function parseCompletionRequest(body: unknown): CompletionRequest {
 export function registerOpenAiCompletionRoutes(app: FastifyInstance, ctx: AppContext): void {
   app.post("/v1/completions", async (request, reply) => {
     const body = parseCompletionRequest(request.body);
+    assertHonouredParameters(body);
+    // Generation knobs stay accepted: they are recorded on the internal request
+    // and echoed back as `x_opencode.unapplied`.
+    const unapplied = unappliedParameters(body);
 
     if (body.echo === true) {
       throw ApiError.badRequest("`echo` is not supported by this gateway.", {
         code: "unsupported_parameter",
         param: "echo",
       });
+    }
+
+    if (body.best_of !== undefined) {
+      rejectUnsupported("best_of", "the gateway produces exactly one completion per request");
+    }
+    if (body.suffix !== undefined) {
+      rejectUnsupported("suffix", "the OpenCode runtime cannot insert a suffix");
     }
 
     if (body.n !== undefined && body.n !== 1) {
@@ -109,7 +146,11 @@ export function registerOpenAiCompletionRoutes(app: FastifyInstance, ctx: AppCon
           signal: abort.signal,
         });
         if (collected.finishReason === "error") throw failedTurnError();
-        return reply.send(completionBody(collected));
+        // `stop` is enforced on the visible text only, exactly like the streamed
+        // path; the upstream turn is not interrupted (same trade-off as the
+        // Anthropic surface's `stop_sequences`).
+        const text = truncateAtStopSequences(collected.text, internal.stop);
+        return reply.send(completionBody({ ...collected, text }, unapplied));
       }
 
       await streamCompletion(ctx, internal, reply, {
@@ -138,6 +179,9 @@ function buildRequest(body: CompletionRequest, resolved: ResolvedModel): Interna
   };
 
   if (resolved.variant !== undefined) internal.variant = resolved.variant;
+  // Accepted and recorded, but not forwarded: the OpenCode agent loop owns the
+  // sampling parameters and the generation budget; `x_opencode.unapplied` names
+  // every such field the caller supplied.
   if (typeof body.temperature === "number") internal.temperature = body.temperature;
   if (typeof body.max_tokens === "number") internal.maxTokens = body.max_tokens;
 
@@ -155,7 +199,7 @@ function normaliseStop(stop: string | string[] | undefined): string[] | undefine
 
 // --------------------------------------------------------- non-streaming out ---
 
-function completionBody(collected: CollectedCompletion): Record<string, unknown> {
+function completionBody(collected: CollectedCompletion, unapplied: readonly string[] = []): Record<string, unknown> {
   return {
     id: `cmpl-${randomUUID().replace(/-/g, "")}`,
     object: "text_completion",
@@ -170,7 +214,7 @@ function completionBody(collected: CollectedCompletion): Record<string, unknown>
       },
     ],
     usage: openAiUsage(collected.usage),
-    x_opencode: openCodeExtension(collected),
+    x_opencode: openCodeExtension(collected, unapplied),
   };
 }
 
@@ -190,6 +234,7 @@ async function streamCompletion(
   const id = `cmpl-${randomUUID().replace(/-/g, "")}`;
   const created = unixSeconds();
   const base = { id, object: "text_completion", created, model: request.model };
+  const stopFilter = new StopSequenceFilter(request.stop ?? []);
 
   let writer: SseWriter | undefined;
   let startEmitted = false;
@@ -221,9 +266,11 @@ async function streamCompletion(
           ensure();
           break;
 
-        case "text_delta":
-          ensure().send(chunk(event.text, null));
+        case "text_delta": {
+          const text = stopFilter.push(event.text);
+          if (text.length > 0) ensure().send(chunk(text, null));
           break;
+        }
 
         case "usage":
           usage = event.usage;
@@ -245,6 +292,10 @@ async function streamCompletion(
           // representation in the legacy completions wire format.
           break;
       }
+      // Throttle the producer when the client is not reading: `send()` never
+      // blocks, so without this wait a slow reader would grow the write queue
+      // without bound (bounded by the writer's drain timeout).
+      if (writer !== undefined) await writer.drain();
     }
 
     // A turn the upstream ended with `error` is a failure, not a completion:
@@ -252,6 +303,10 @@ async function streamCompletion(
     // real HTTP status when nothing was sent yet, an in-band error frame once
     // the head is committed, and never a finish chunk or `[DONE]`.
     if (failure !== undefined) throw failure;
+
+    // Release the text the stop-delimiter lookahead held back, then finish.
+    const tail = stopFilter.finish();
+    if (tail.length > 0) ensure().send(chunk(tail, null));
 
     const active = ensure();
     active.send(chunk("", mapFinishReason(finishReason)));

@@ -4,6 +4,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { createToolBridge } from "../src/adapter/common/tools.js";
+import type { AppContext } from "../src/context.js";
 import { ApiError } from "../src/errors.js";
 import { buildServer } from "../src/server.js";
 import { EMPTY_USAGE, type CompletionEvent, type InternalRequest, type Usage } from "../src/types/internal.js";
@@ -144,7 +146,7 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
     await app.close();
   });
 
-  it("accepts and ignores unsupported OpenAI fields", async () => {
+  it("still accepts the compatibility fields it can honour", async () => {
     const app = await buildServer(createTestContext());
     const response = await app.inject({
       method: "POST",
@@ -153,12 +155,11 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
       payload: {
         model: MODEL,
         messages: [{ role: "user", content: "Hi" }],
-        seed: 7,
-        logprobs: true,
-        top_logprobs: 3,
-        logit_bias: { "123": 1 },
-        presence_penalty: 0.5,
-        frequency_penalty: 0.25,
+        logprobs: false,
+        store: false,
+        modalities: ["text"],
+        function_call: "none",
+        functions: [],
         response_format: { type: "json_object" },
         service_tier: "auto",
         parallel_tool_calls: false,
@@ -167,7 +168,136 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
     });
 
     expect(response.statusCode).toBe(200);
-    expect((response.json() as ChatBody).choices[0]?.message.content).toBe("Hello world");
+    const body = response.json() as ChatBody;
+    expect(body.choices[0]?.message.content).toBe("Hello world");
+    // Nothing unapplied was supplied, so the key stays absent.
+    expect(body.x_opencode["unapplied"]).toBeUndefined();
+    await app.close();
+  });
+
+  it("records the generation knobs and names them in x_opencode.unapplied", async () => {
+    const captured: InternalRequest[] = [];
+    const app = await buildServer(createTestContext({ onRun: (request) => captured.push(request) }));
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Hi" }],
+        temperature: 0.5,
+        top_p: 0.9,
+        presence_penalty: 0.5,
+        seed: 7,
+        max_completion_tokens: 16,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as ChatBody;
+    expect(captured[0]?.temperature).toBe(0.5);
+    expect(captured[0]?.topP).toBe(0.9);
+    expect(captured[0]?.maxTokens).toBe(16);
+    // Stable order, and exactly the fields that were supplied.
+    expect(body.x_opencode["unapplied"]).toEqual([
+      "temperature",
+      "top_p",
+      "presence_penalty",
+      "seed",
+      "max_completion_tokens",
+    ]);
+    await app.close();
+  });
+
+  it("rejects every field that changes the response shape with 400 unsupported_parameter", async () => {
+    const app = await buildServer(createTestContext());
+    const rejections: Array<{ field: string; payload: Record<string, unknown>; param: string }> = [
+      { field: "logprobs", payload: { logprobs: true }, param: "logprobs" },
+      { field: "top_logprobs", payload: { top_logprobs: 3 }, param: "top_logprobs" },
+      { field: "modalities", payload: { modalities: ["text", "audio"] }, param: "modalities" },
+      { field: "audio", payload: { audio: { voice: "alloy" } }, param: "audio" },
+      { field: "prediction", payload: { prediction: { type: "content", content: "x" } }, param: "prediction" },
+      { field: "store", payload: { store: true }, param: "store" },
+      { field: "web_search_options", payload: { web_search_options: {} }, param: "web_search_options" },
+      { field: "functions", payload: { functions: [{ name: "lookup" }] }, param: "functions" },
+      { field: "function_call", payload: { function_call: "auto" }, param: "function_call" },
+    ];
+
+    for (const { field, payload, param } of rejections) {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: AUTH,
+        payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], ...payload },
+      });
+      expect(response.statusCode, `${field} must be rejected`).toBe(400);
+      const body = response.json() as { error: { code: string; param: string | null } };
+      expect(body.error.code, `${field} must be unsupported_parameter`).toBe("unsupported_parameter");
+      expect(body.error.param, `${field} must name itself`).toBe(param);
+    }
+
+    await app.close();
+  });
+
+  it("rejects a non-auto image_url.detail instead of silently sending full media", async () => {
+    const app = await buildServer(createTestContext());
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "what is this?" },
+              { type: "image_url", image_url: { url: "data:image/png;base64,AAAA", detail: "low" } },
+            ],
+          },
+        ],
+      },
+    });
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as { error: { code: string; param: string | null; message: string } };
+    expect(body.error.code).toBe("unsupported_parameter");
+    expect(body.error.param).toBe("messages");
+    expect(body.error.message).toContain("detail");
+    await app.close();
+  });
+
+  it("rejects a tool_choice naming an undeclared tool", async () => {
+    // The real `runCompletion` builds the shared tool bridge; the scripted test
+    // runner replaces it, so invoke the same assertion the orchestrator runs.
+    const base = createTestContext();
+    const ctx: AppContext = {
+      ...base,
+      completion: {
+        ...base.completion,
+        collect: async (request, deps, options) => {
+          createToolBridge(request.tools, request.toolChoice);
+          return base.completion.collect(request, deps, options);
+        },
+      },
+    };
+    const app = await buildServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Hi" }],
+        tools: [{ type: "function", function: { name: "declared" } }],
+        tool_choice: { type: "function", function: { name: "undeclared" } },
+      },
+    });
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as { error: { code: string; param: string | null } };
+    expect(body.error.code).toBe("invalid_request");
+    expect(body.error.param).toBe("tool_choice");
     await app.close();
   });
 
@@ -558,7 +688,8 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
     const fixture = await startPngFixture(DELAY_MS);
     try {
       const captured: InternalRequest[] = [];
-      const ctx = createTestContext({ onRun: (request) => captured.push(request) });
+      // The fixture listens on loopback, which is blocked by default (SSRF guard).
+      const ctx = createTestContext({ config: { allowPrivateMediaUrls: true }, onRun: (request) => captured.push(request) });
       const app = await buildServer(ctx);
 
       const startedAt = Date.now();
@@ -598,6 +729,45 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
     }
   });
 
+  it("downloads the attachments of different messages concurrently (one pool per request)", async () => {
+    const DELAY_MS = 80;
+    const fixture = await startPngFixture(DELAY_MS);
+    try {
+      const captured: InternalRequest[] = [];
+      const ctx = createTestContext({ config: { allowPrivateMediaUrls: true }, onRun: (request) => captured.push(request) });
+      const app = await buildServer(ctx);
+
+      const startedAt = Date.now();
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: AUTH,
+        payload: {
+          model: MODEL,
+          messages: [
+            { role: "user", content: [{ type: "image_url", image_url: { url: `${fixture.origin}/first.png` } }] },
+            { role: "assistant", content: "ok" },
+            { role: "user", content: [{ type: "image_url", image_url: { url: `${fixture.origin}/second.png` } }] },
+          ],
+        },
+      });
+      const elapsed = Date.now() - startedAt;
+
+      expect(response.statusCode).toBe(200);
+      const attachments = captured[0]?.messages.flatMap((message) => message.attachments ?? []) ?? [];
+      expect(attachments.map((attachment) => attachment.origin)).toEqual([
+        `${fixture.origin}/first.png`,
+        `${fixture.origin}/second.png`,
+      ]);
+      // Resolving message by message serialises the pools: two fixture delays.
+      expect(elapsed).toBeLessThan(DELAY_MS * 2 - 40);
+
+      await app.close();
+    } finally {
+      await fixture.close();
+    }
+  });
+
   it("fetches no more media than the request budget allows", async () => {
     const cap = testConfig().maxAttachments;
     const body = Buffer.from(PNG_BASE64, "base64");
@@ -612,7 +782,10 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
 
     try {
       const captured: InternalRequest[] = [];
-      const ctx = createTestContext({ onRun: (request) => captured.push(request) });
+      const ctx = createTestContext({
+        config: { allowPrivateMediaUrls: true },
+        onRun: (request) => captured.push(request),
+      });
       const app = await buildServer(ctx);
 
       const image = { type: "image_url", image_url: { url: `http://127.0.0.1:${port}/image.png` } };
@@ -638,6 +811,10 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
       expect(attachments).toHaveLength(cap);
       const promptText = (captured[0]?.messages ?? []).map((message) => message.text).join("\n");
       expect(promptText).toContain("attachments omitted");
+      // The omission is reported on the message that declared the extra parts,
+      // with a message-local index (the first one), not the flat request index.
+      expect(captured[0]?.messages[1]?.text).toContain("attachment #1");
+      expect(captured[0]?.messages[0]?.text).not.toContain("attachments omitted");
 
       await app.close();
     } finally {
@@ -662,7 +839,7 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
     await app.close();
   });
 
-  it("normalises messages, headers and sampling fields into the internal request", async () => {
+  it("normalises messages, headers and the stop field into the internal request", async () => {
     const captured: InternalRequest[] = [];
     const ctx = createTestContext({ onRun: (request) => captured.push(request) });
     const app = await buildServer(ctx);
@@ -690,10 +867,10 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
           { role: "tool", tool_call_id: "call_9", name: "lookup", content: "42" },
           { role: "user", content: "go" },
         ],
+        stop: "END",
         temperature: 0.3,
         top_p: 0.9,
         max_completion_tokens: 128,
-        stop: "END",
         tool_choice: { type: "function", function: { name: "lookup" } },
         metadata: { trace: "t1" },
       },
@@ -706,6 +883,8 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
     expect(request?.stream).toBe(false);
     expect(request?.conversationKey).toBe("conv-1");
     expect(request?.agent).toBe("plan");
+    // The generation knobs are accepted and recorded; they are reported to the
+    // caller through `x_opencode.unapplied` (covered by their own test).
     expect(request?.temperature).toBe(0.3);
     expect(request?.topP).toBe(0.9);
     expect(request?.maxTokens).toBe(128);
@@ -720,6 +899,49 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
     ]);
     expect(request?.messages[3]).toMatchObject({ role: "tool", text: "42", toolCallId: "call_9", name: "lookup" });
 
+    await app.close();
+  });
+
+  it("truncates the visible answer at the first stop delimiter (buffered)", async () => {
+    const app = await buildServer(createTestContext());
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Hi" }],
+        stop: [" world"],
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as ChatBody;
+    expect(body.choices[0]?.message.content).toBe("Hello");
+    expect(body.choices[0]?.finish_reason).toBe("stop");
+    await app.close();
+  });
+
+  it("truncates the visible answer at the first stop delimiter (streamed)", async () => {
+    const app = await buildServer(createTestContext());
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Hi" }],
+        stop: ["lo w"],
+        stream: true,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const chunks = parseSseJson<Chunk>(response.body).map((frame) => frame.json);
+    const text = chunks.map((chunk) => chunk.choices[0]?.delta?.["content"] ?? "").join("");
+    // The delimiter spans the "Hello" / " world" delta boundary.
+    expect(text).toBe("Hel");
+    expect(chunks.at(-1)?.choices[0]?.finish_reason).toBe("stop");
     await app.close();
   });
 
