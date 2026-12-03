@@ -608,3 +608,120 @@ describe.each(SURFACE_CASES)("streamed/buffered parity — $name", (surface) => 
     }
   });
 });
+
+// ------------------------------------------------------- consolidated text ---
+
+/**
+ * The turn a provider delivers without any `text_delta`: the whole answer
+ * arrives in the step-scoped `text_end` event.
+ *
+ * `docs/ARCHITECTURE.md` §4.3 requires every surface — streamed and buffered —
+ * to adopt a consolidated end event only when it is longer than what the deltas
+ * produced. A surface that ignores it answers an empty 200, while the buffered
+ * body of the very same request carries the answer (P-21).
+ */
+const TEXT_END_ONLY = "The whole answer arrived at once.";
+
+function textEndScript(request: InternalRequest): CompletionEvent[] {
+  return [
+    {
+      kind: "start",
+      sessionId: UPSTREAM_SESSION_ID,
+      messageId: UPSTREAM_MESSAGE_ID,
+      model: request.model,
+      agent: "build",
+      reusedSession: false,
+      reasoningEnabled: false,
+    },
+    { kind: "text_end", text: TEXT_END_ONLY, ordinal: 0, messageId: UPSTREAM_MESSAGE_ID },
+    { kind: "usage", usage: USAGE },
+    { kind: "end", finishReason: "stop", usage: USAGE, messageId: UPSTREAM_MESSAGE_ID },
+  ];
+}
+
+describe.each(SURFACE_CASES)("consolidated text_end parity — $name", (surface) => {
+  it("returns the buffered answer on the streamed path too", async () => {
+    const ctx = createTestContext({ script: textEndScript });
+    const app = await buildServer(ctx);
+    try {
+      const buffered = await app.inject({
+        method: "POST",
+        url: surface.url,
+        headers: AUTH,
+        payload: surface.payload(false),
+      });
+      expect(buffered.statusCode, buffered.body).toBe(200);
+
+      const streamed = await app.inject({
+        method: "POST",
+        url: surface.url,
+        headers: AUTH,
+        payload: surface.payload(true),
+      });
+      expect(streamed.statusCode, streamed.body).toBe(200);
+      expect(streamed.headers["content-type"]).toContain("text/event-stream");
+
+      const bufferedTurn = surface.buffered(buffered.json() as Record<string, unknown>);
+      const streamedTurn = surface.streamed(streamed.body);
+
+      // The buffered path is the reference: the scripted turn has exactly one
+      // place the answer can come from.
+      expect(bufferedTurn.text).toBe(TEXT_END_ONLY);
+      expect(streamedTurn.text).toBe(TEXT_END_ONLY);
+      expect(streamedTurn).toEqual(bufferedTurn);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("does not duplicate or reorder text the deltas already delivered", async () => {
+    // A step that streamed its deltas and then reports the same text in
+    // `text_end` must not emit it twice, and a *shorter* consolidated snapshot
+    // (an intermediate step of a multi-step turn) must not truncate the answer.
+    const script = (request: InternalRequest): CompletionEvent[] => [
+      {
+        kind: "start",
+        sessionId: UPSTREAM_SESSION_ID,
+        messageId: UPSTREAM_MESSAGE_ID,
+        model: request.model,
+        agent: "build",
+        reusedSession: false,
+        reasoningEnabled: false,
+      },
+      { kind: "text_delta", text: "Hello ", ordinal: 0 },
+      { kind: "text_delta", text: "world", ordinal: 0 },
+      { kind: "text_end", text: "Hello world", ordinal: 0, messageId: UPSTREAM_MESSAGE_ID },
+      { kind: "text_delta", text: " again", ordinal: 0 },
+      { kind: "text_end", text: "Hello world", ordinal: 0, messageId: UPSTREAM_MESSAGE_ID },
+      { kind: "usage", usage: USAGE },
+      { kind: "end", finishReason: "stop", usage: USAGE, messageId: UPSTREAM_MESSAGE_ID },
+    ];
+    const ctx = createTestContext({ script });
+    const app = await buildServer(ctx);
+    try {
+      const buffered = await app.inject({
+        method: "POST",
+        url: surface.url,
+        headers: AUTH,
+        payload: surface.payload(false),
+      });
+      expect(buffered.statusCode, buffered.body).toBe(200);
+      const streamed = await app.inject({
+        method: "POST",
+        url: surface.url,
+        headers: AUTH,
+        payload: surface.payload(true),
+      });
+      expect(streamed.statusCode, streamed.body).toBe(200);
+
+      const bufferedTurn = surface.buffered(buffered.json() as Record<string, unknown>);
+      const streamedTurn = surface.streamed(streamed.body);
+
+      expect(bufferedTurn.text).toBe("Hello world again");
+      expect(streamedTurn.text).toBe("Hello world again");
+      expect(streamedTurn).toEqual(bufferedTurn);
+    } finally {
+      await app.close();
+    }
+  });
+});

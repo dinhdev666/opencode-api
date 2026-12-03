@@ -936,6 +936,10 @@ async function streamChat(
   let failure: ApiError | undefined;
   let usage: Usage = { ...EMPTY_USAGE };
   let toolIndex = 0;
+  // Length of the visible text that was produced so far, deltas and consolidated
+  // end events together. It is the streamed twin of `CollectedCompletion.text`
+  // and gates the documented "adopt only when longer" rule below.
+  let textLength = 0;
 
   // Headers are sent lazily so that a failure before the first event is still
   // reported with a proper HTTP status instead of a 200 SSE body.
@@ -962,6 +966,27 @@ async function streamChat(
 
         case "text_delta": {
           const text = stopFilter.push(event.text);
+          textLength += event.text.length;
+          if (text.length === 0) break;
+          ensure().send({
+            ...base,
+            choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
+          });
+          break;
+        }
+
+        case "text_end": {
+          // A provider may deliver the consolidated text instead of (or in
+          // addition to) deltas; the buffered route and `/v1/responses` adopt it
+          // only when it is longer than what the deltas produced, and the
+          // streamed surfaces apply the same rule independently
+          // (`docs/ARCHITECTURE.md` §4.3). Only the suffix that the stream has
+          // not seen yet is emitted, so a step-level snapshot can neither
+          // truncate the answer nor duplicate it.
+          if (event.text.length <= textLength) break;
+          const delta = event.text.slice(textLength);
+          textLength = event.text.length;
+          const text = stopFilter.push(delta);
           if (text.length === 0) break;
           ensure().send({
             ...base,

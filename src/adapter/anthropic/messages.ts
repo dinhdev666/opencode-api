@@ -770,19 +770,28 @@ function stopReasonFor(
  *
  * Text deltas arrive in arbitrary chunks, so a sequence can straddle a delta
  * boundary ("hello E" + "ND world"). The filter emits everything that cannot be
- * part of a sequence and withholds the longest suffix that is still a proper
- * prefix of one; when a sequence completes it records the match and suppresses
- * every later delta. `flush()` releases a withheld suffix that never completed,
- * so text is never lost. Only assistant text is filtered: reasoning and tool
- * arguments are never truncated.
+ * part of a sequence and holds back the longest sequence minus one character —
+ * the only suffix that can still become a match. When a sequence completes it
+ * records the match and suppresses every later delta. `flush()` releases a
+ * withheld suffix that never completed, so text is never lost. Only assistant
+ * text is filtered: reasoning and tool arguments are never truncated.
+ *
+ * The hold rule is the O(1) one `StopSequenceFilter` in
+ * `src/adapter/openai/chat.ts` already uses. The previous version walked every
+ * suffix length of `#pending` and sliced at each step, so a 64 KiB tail that
+ * shares a long prefix with a sequence cost ~5 s of blocked event loop (P-24).
  */
 class StopSequenceFilter {
   readonly #sequences: readonly string[];
+  readonly #hold: number;
   #pending = "";
   #matched: string | undefined;
 
   constructor(sequences: readonly string[]) {
     this.#sequences = sequences.filter((sequence) => sequence.length > 0);
+    // A sequence can only be completed by a suffix that starts within the last
+    // `longest - 1` characters, so everything before that is safe to emit.
+    this.#hold = Math.max(0, this.#sequences.reduce((longest, entry) => Math.max(longest, entry.length), 0) - 1);
   }
 
   /** The sequence that ended the turn, once one has matched. */
@@ -803,14 +812,9 @@ class StopSequenceFilter {
       return safe;
     }
 
-    const held = this.#heldSuffixLength();
-    if (held === 0) {
-      const safe = this.#pending;
-      this.#pending = "";
-      return safe;
-    }
-    const safe = this.#pending.slice(0, this.#pending.length - held);
-    this.#pending = this.#pending.slice(this.#pending.length - held);
+    if (this.#pending.length <= this.#hold) return "";
+    const safe = this.#pending.slice(0, this.#pending.length - this.#hold);
+    this.#pending = this.#pending.slice(this.#pending.length - this.#hold);
     return safe;
   }
 
@@ -836,21 +840,6 @@ class StopSequenceFilter {
       }
     }
     return best;
-  }
-
-  /** Length of the longest suffix that is a proper prefix of some sequence. */
-  #heldSuffixLength(): number {
-    if (this.#sequences.length === 0) return 0;
-    let longest = 0;
-    for (const sequence of this.#sequences) longest = Math.max(longest, sequence.length);
-    const limit = Math.min(this.#pending.length, longest - 1);
-    for (let length = limit; length > 0; length -= 1) {
-      const suffix = this.#pending.slice(this.#pending.length - length);
-      if (this.#sequences.some((sequence) => sequence.length > length && sequence.startsWith(suffix))) {
-        return length;
-      }
-    }
-    return 0;
   }
 }
 
@@ -984,6 +973,7 @@ async function streamAnthropicMessage(
     const id = newMessageId();
     let model = request.model;
     let assistantMessageId = "";
+    /** Next content-block index; blocks are announced in arrival order. */
     let index = 0;
     let openIndex = -1;
     let openKind: "thinking" | "text" | null = null;
@@ -992,6 +982,13 @@ async function streamAnthropicMessage(
     let usage: Usage = { ...EMPTY_USAGE };
     const calls: ToolCall[] = [];
     const stopFilter = new StopSequenceFilter(request.stop ?? []);
+    // The streamed twins of `CollectedCompletion.text` / `.reasoning`: the
+    // amount of each that has been adopted so far. A consolidated
+    // `text_end` / `reasoning_end` is adopted only when it is longer than what
+    // the deltas already produced (`docs/ARCHITECTURE.md` §4.3), and only the
+    // suffix the stream has not seen yet is emitted.
+    let textLength = 0;
+    let reasoningLength = 0;
 
     const send = (payload: string | object, event: string): void => {
       if (!opened) {
@@ -999,20 +996,6 @@ async function streamAnthropicMessage(
         opened = true;
       }
       writer.send(payload, event);
-    };
-
-    const openThinking = (): void => {
-      openIndex = index;
-      index += 1;
-      openKind = "thinking";
-      send({ type: "content_block_start", index: openIndex, content_block: { type: "thinking", thinking: "", signature: "" } }, "content_block_start");
-    };
-
-    const openText = (): void => {
-      openIndex = index;
-      index += 1;
-      openKind = "text";
-      send({ type: "content_block_start", index: openIndex, content_block: { type: "text", text: "" } }, "content_block_start");
     };
 
     const closeOpen = (): void => {
@@ -1036,9 +1019,13 @@ async function streamAnthropicMessage(
     };
 
     /**
-     * Emit assistant text, opening the text block lazily. Text withheld by the
-     * stop-sequence filter never opens a block, so a truncated turn cannot emit
-     * an empty one.
+     * Emit assistant text, opening the text block lazily.
+     *
+     * The block takes the next free index at the moment it is announced, which is
+     * what the buffered route renders (`thinking`, then `text`, then `tool_use`):
+     * upstream emits its thinking before the answer, so the announced order and
+     * the buffered order agree. Text is never withheld to force that order — a
+     * text-only turn would stop streaming and answer in one burst.
      */
     const sendText = (text: string): void => {
       if (text.length === 0) return;
@@ -1048,6 +1035,46 @@ async function streamAnthropicMessage(
       }
       send(
         { type: "content_block_delta", index: openIndex, delta: { type: "text_delta", text } },
+        "content_block_delta",
+      );
+    };
+
+    const openThinking = (): void => {
+      openIndex = index;
+      index += 1;
+      openKind = "thinking";
+      send(
+        { type: "content_block_start", index: openIndex, content_block: { type: "thinking", thinking: "", signature: "" } },
+        "content_block_start",
+      );
+    };
+
+    const openText = (): void => {
+      openIndex = index;
+      index += 1;
+      openKind = "text";
+      send({ type: "content_block_start", index: openIndex, content_block: { type: "text", text: "" } }, "content_block_start");
+    };
+
+    /**
+     * Announce the thinking block. It takes the next free index — index 0 when it
+     * is the first block of the turn.
+     */
+    const openReasoning = (): void => {
+      if (openKind === "thinking") return;
+      closeOpen();
+      openThinking();
+    };
+
+    const sendReasoning = (text: string): void => {
+      if (text.length === 0) return;
+      reasoningLength += text.length;
+      if (!reasoningEnabled) return;
+      if (openKind !== "thinking") {
+        openReasoning();
+      }
+      send(
+        { type: "content_block_delta", index: openIndex, delta: { type: "thinking_delta", thinking: text } },
         "content_block_delta",
       );
     };
@@ -1083,15 +1110,7 @@ async function streamAnthropicMessage(
             break;
           }
           case "reasoning_delta": {
-            if (!reasoningEnabled) break;
-            if (openKind !== "thinking") {
-              closeOpen();
-              openThinking();
-            }
-            send(
-              { type: "content_block_delta", index: openIndex, delta: { type: "thinking_delta", thinking: event.text } },
-              "content_block_delta",
-            );
+            sendReasoning(event.text);
             break;
           }
           case "reasoning_end": {
@@ -1102,11 +1121,18 @@ async function streamAnthropicMessage(
             if (event.messageId !== undefined && event.messageId.length > 0) {
               assistantMessageId = event.messageId;
             }
+            // The provider may deliver the consolidated summary instead of (or
+            // in addition to) deltas; adopt it only when it is longer, exactly
+            // like `collectCompletion()` and the buffered route.
+            if (event.text.length <= reasoningLength) break;
+            const delta = event.text.slice(reasoningLength);
+            sendReasoning(delta);
             break;
           }
           case "text_delta": {
             // Only assistant text is subject to `stop_sequences`; the filter
             // withholds a suffix that may still grow into a sequence.
+            textLength += event.text.length;
             sendText(stopFilter.push(event.text));
             break;
           }
@@ -1118,12 +1144,19 @@ async function streamAnthropicMessage(
             if (event.messageId !== undefined && event.messageId.length > 0) {
               assistantMessageId = event.messageId;
             }
+            // A consolidated `text_end` is adopted only when it is longer than
+            // what the deltas produced; only its unseen suffix is streamed.
+            if (event.text.length <= textLength) break;
+            const delta = event.text.slice(textLength);
+            textLength = event.text.length;
+            sendText(stopFilter.push(delta));
             break;
           }
           case "tool_calls": {
-            // A stop sequence ended the visible answer, so no further tool block
-            // is emitted; calls collected before the match still are.
-            if (stopFilter.matched === undefined) calls.push(...event.calls);
+            // Every collected call is reported, exactly like the buffered route:
+            // the stop sequence truncates the visible text only, so it must not
+            // swallow a tool request the buffered body still carries (P-23).
+            calls.push(...event.calls);
             break;
           }
           case "usage": {
