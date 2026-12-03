@@ -20,6 +20,16 @@ import { ApiError } from "./errors.js";
 
 const PUBLIC_PATHS = new Set(["/", "/health", "/ready", "/healthz"]);
 
+/** Path of a request URL, ignoring the query string. */
+export function requestPath(request: FastifyRequest): string {
+  return request.url.split("?")[0] ?? "";
+}
+
+/** True for the routes that never require a credential. */
+export function isPublicPath(path: string): boolean {
+  return PUBLIC_PATHS.has(path);
+}
+
 /**
  * API key extraction.
  *
@@ -75,16 +85,48 @@ export function isAuthorized(config: Config, presented: string | undefined): boo
   return config.apiKeys.some((key) => safeEqual(key, presented));
 }
 
+/**
+ * True when the presented credential is the dedicated metrics scrape token.
+ *
+ * The comparison is timing-safe and happens **before** the `metricsPublic`
+ * bypass, so configuring the token makes `/metrics` authenticated again even if
+ * the endpoint was made public earlier.
+ */
+export function isMetricsToken(config: Config, presented: string | undefined): boolean {
+  if (config.metricsToken === undefined || presented === undefined) return false;
+  return safeEqual(config.metricsToken, presented);
+}
+
+function unauthorized(): ApiError {
+  return ApiError.unauthorized(
+    "Missing or invalid API key. Send it as `Authorization: Bearer <key>`, `x-api-key: <key>`, " +
+      "or `Authorization: Basic <base64(key:)>`.",
+  );
+}
+
 /** Fastify preHandler enforcing authentication. */
 export function requireApiKey(config: Config) {
   return async function authenticate(request: FastifyRequest, _reply: FastifyReply): Promise<void> {
-    if (PUBLIC_PATHS.has(request.url.split("?")[0] ?? "")) return;
-    if (config.metricsPublic && request.url.split("?")[0] === "/metrics") return;
-    if (!isAuthorized(config, extractApiKey(request))) {
-      throw ApiError.unauthorized(
-        "Missing or invalid API key. Send it as `Authorization: Bearer <key>`, `x-api-key: <key>`, " +
-          "or `Authorization: Basic <base64(key:)>`.",
-      );
+    const path = requestPath(request);
+    if (isPublicPath(path)) return;
+
+    const presented = extractApiKey(request);
+
+    if (path === "/metrics") {
+      // A configured scrape token is checked first, so it works even when the
+      // endpoint is public and never requires handing a scraper a general key.
+      if (isMetricsToken(config, presented)) return;
+      if (config.metricsToken !== undefined) {
+        // With a token configured the endpoint is never anonymous; a general
+        // API key is still accepted.
+        if (!isAuthorized(config, presented)) throw unauthorized();
+        return;
+      }
+      if (config.metricsPublic) return;
+      if (!isAuthorized(config, presented)) throw unauthorized();
+      return;
     }
+
+    if (!isAuthorized(config, presented)) throw unauthorized();
   };
 }

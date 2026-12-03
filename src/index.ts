@@ -21,7 +21,7 @@ import { ModelRegistry } from "./upstream/models.js";
 import { UpstreamProcess } from "./upstream/process.js";
 import { SessionStore } from "./upstream/sessions.js";
 import { SERVICE_NAME, VERSION } from "./version.js";
-import { defaultApiKeyNote } from "./startup.js";
+import { defaultApiKeyNote, privateMediaUrlWarning } from "./startup.js";
 
 /** Directory holding this file: `<root>/dist` when built, `<root>/src` under tsx. */
 const moduleDir = path.dirname(fileURLToPath(import.meta.url));
@@ -57,6 +57,15 @@ async function main(): Promise<void> {
     if (key.length < 16) {
       log.warn({ length: key.length }, "an API key is shorter than 16 characters; use a longer random secret");
     }
+  }
+
+  const privateMediaWarning = privateMediaUrlWarning(config);
+  if (privateMediaWarning !== undefined) {
+    // Security-relevant misconfiguration: logged at `error` so it stands out in
+    // production logs as well as on the terminal. Startup is not refused: the
+    // documented Docker flow binds HOST=0.0.0.0 deliberately.
+    log.error({ host: config.host, allowPrivateMediaUrls: true }, "remote media may target private addresses");
+    process.stderr.write(`\n${privateMediaWarning}\n\n`);
   }
 
   const metrics = createMetrics({ enabled: config.metricsEnabled });

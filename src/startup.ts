@@ -27,3 +27,34 @@ export function defaultApiKeyNote(projectRoot: string): string {
     "Set OPENCODE_ALLOW_NO_AUTH=true to disable authentication entirely on a trusted host."
   );
 }
+
+/** Hosts that only accept connections from the same machine. */
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"]);
+
+/** True when `host` binds the loopback interface only. */
+export function isLoopbackHost(host: string): boolean {
+  const normalised = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (LOOPBACK_HOSTS.has(normalised)) return true;
+  // The whole 127.0.0.0/8 block is loopback, not just 127.0.0.1.
+  return /^127(?:\.\d{1,3}){3}$/.test(normalised);
+}
+
+/**
+ * Warning printed when remote media may target private addresses on a host that
+ * is reachable from the network.
+ *
+ * `OPENCODE_ALLOW_PRIVATE_MEDIA_URLS` defaults to `false`; an operator who
+ * turned it back on for the loopback-only quickstart must be told that the
+ * gateway now performs SSRF-capable fetches for every caller. The gateway does
+ * not refuse to start: the documented Docker flow binds `0.0.0.0` and the
+ * operator owns that decision.
+ */
+export function privateMediaUrlWarning(config: { host: string; allowPrivateMediaUrls: boolean }): string | undefined {
+  if (!config.allowPrivateMediaUrls || isLoopbackHost(config.host)) return undefined;
+  return (
+    `OPENCODE_ALLOW_PRIVATE_MEDIA_URLS is enabled while HOST=${config.host}, which is reachable from the network.\n` +
+    "Any authenticated caller can make the gateway fetch loopback, private-range and cloud-metadata URLs " +
+    "(SSRF against the host network).\n" +
+    "Set OPENCODE_ALLOW_PRIVATE_MEDIA_URLS=false unless every media URL source is trusted."
+  );
+}

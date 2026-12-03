@@ -1,11 +1,13 @@
 import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import pino, { type DestinationStream } from "pino";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isAuthorized } from "../src/auth.js";
 import { DEFAULT_API_KEY, loadConfig, resetConfigCache, type Config } from "../src/config.js";
+import { loggerOptions } from "../src/logger.js";
 import { buildServer } from "../src/server.js";
-import { defaultApiKeyNote } from "../src/startup.js";
+import { defaultApiKeyNote, isLoopbackHost, privateMediaUrlWarning } from "../src/startup.js";
 import { createTestContext } from "./helpers/context.js";
 
 const KEY_VARS = ["OPENCODE_API_KEYS", "OPENCODE_API_KEY"] as const;
@@ -336,5 +338,123 @@ describe("HTTP server shutdown and CORS", () => {
     expect(response.headers["vary"]).toBe("origin");
 
     await app.close();
+  });
+});
+
+describe("OPENCODE_ALLOW_PRIVATE_MEDIA_URLS (A1)", () => {
+  it("is disabled by default so the SSRF guard is on out of the box", () => {
+    setEnv("OPENCODE_ALLOW_PRIVATE_MEDIA_URLS", undefined);
+    expect(config().allowPrivateMediaUrls).toBe(false);
+  });
+
+  it("can be re-enabled explicitly for a trusted deployment", () => {
+    setEnv("OPENCODE_ALLOW_PRIVATE_MEDIA_URLS", "true");
+    expect(config().allowPrivateMediaUrls).toBe(true);
+  });
+
+  it("warns only when the guard is off and HOST is reachable from the network", () => {
+    expect(privateMediaUrlWarning({ host: "127.0.0.1", allowPrivateMediaUrls: true })).toBeUndefined();
+    expect(privateMediaUrlWarning({ host: "::1", allowPrivateMediaUrls: true })).toBeUndefined();
+    expect(privateMediaUrlWarning({ host: "localhost", allowPrivateMediaUrls: true })).toBeUndefined();
+    expect(privateMediaUrlWarning({ host: "0.0.0.0", allowPrivateMediaUrls: true })).toContain(
+      "OPENCODE_ALLOW_PRIVATE_MEDIA_URLS",
+    );
+    expect(privateMediaUrlWarning({ host: "10.0.0.5", allowPrivateMediaUrls: true })).toContain("SSRF");
+    // The guard being on is the default and is never noisy.
+    expect(privateMediaUrlWarning({ host: "0.0.0.0", allowPrivateMediaUrls: false })).toBeUndefined();
+  });
+
+  it("recognises the loopback spellings, including the whole 127/8 block", () => {
+    expect(isLoopbackHost("127.0.0.1")).toBe(true);
+    expect(isLoopbackHost("127.1.2.3")).toBe(true);
+    expect(isLoopbackHost("[::1]")).toBe(true);
+    expect(isLoopbackHost("LOCALHOST")).toBe(true);
+    expect(isLoopbackHost("0.0.0.0")).toBe(false);
+    expect(isLoopbackHost("192.168.1.10")).toBe(false);
+  });
+});
+
+describe("OPENCODE_METRICS_TOKEN and the rate-limit variables (A2, A10)", () => {
+  it("reads the scrape token and leaves it unset by default", () => {
+    setEnv("OPENCODE_METRICS_TOKEN", undefined);
+    expect(config().metricsToken).toBeUndefined();
+    setEnv("OPENCODE_METRICS_TOKEN", "scrape-secret");
+    expect(config().metricsToken).toBe("scrape-secret");
+  });
+
+  it("disables the limiter by default so existing deployments are unchanged", () => {
+    setEnv("OPENCODE_RATE_LIMIT_RPM", undefined);
+    setEnv("OPENCODE_RATE_LIMIT_BURST", undefined);
+    const resolved = config();
+    expect(resolved.rateLimitRpm).toBe(0);
+    expect(resolved.rateLimitBurst).toBe(0);
+  });
+
+  it("parses the rate-limit variables and clamps a negative value to 0", () => {
+    setEnv("OPENCODE_RATE_LIMIT_RPM", "60");
+    setEnv("OPENCODE_RATE_LIMIT_BURST", "5");
+    expect(config().rateLimitRpm).toBe(60);
+    expect(config().rateLimitBurst).toBe(5);
+
+    setEnv("OPENCODE_RATE_LIMIT_RPM", "-10");
+    expect(config().rateLimitRpm).toBe(0);
+  });
+});
+
+describe("logger redaction (A4)", () => {
+  it("redacts every spelling of a secret field, at every nesting level", () => {
+    const lines: string[] = [];
+    const destination = {
+      write: (line: string) => {
+        lines.push(line);
+      },
+    } as unknown as DestinationStream;
+    const log = pino(loggerOptions(config({ logLevel: "info" })), destination);
+
+    log.info(
+      {
+        upstreamPassword: "secret-upstream-password",
+        password: "secret-top-level-password",
+        apiKey: "secret-top-level-api-key",
+        headers: { authorization: "Bearer secret-header-token", "x-api-key": "secret-header-api-key" },
+        nested: {
+          authorization: "Bearer secret-nested-token",
+          password: "secret-nested-password",
+          apiKey: "secret-nested-api-key-field",
+          upstreamPassword: "secret-nested-upstream-password",
+        },
+        envelope: {
+          inner: {
+            authorization: "Bearer secret-deep-token",
+            "x-api-key": "secret-deep-api-key",
+            password: "secret-deep-password",
+            apiKey: "secret-deep-api-key-field",
+            upstreamPassword: "secret-deep-upstream-password",
+          },
+        },
+      },
+      "redaction check",
+    );
+
+    const output = lines.join("");
+    expect(output).toContain("[redacted]");
+    for (const secret of [
+      "secret-upstream-password",
+      "secret-top-level-password",
+      "secret-top-level-api-key",
+      "secret-header-token",
+      "secret-header-api-key",
+      "secret-nested-token",
+      "secret-nested-password",
+      "secret-nested-api-key-field",
+      "secret-nested-upstream-password",
+      "secret-deep-token",
+      "secret-deep-api-key",
+      "secret-deep-password",
+      "secret-deep-api-key-field",
+      "secret-deep-upstream-password",
+    ]) {
+      expect(output).not.toContain(secret);
+    }
   });
 });

@@ -9,6 +9,7 @@ import { EventEmitter } from "node:events";
 import { describe, expect, it } from "vitest";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { createDisconnectSignal } from "../src/http/disconnect.js";
+import { SseWriter } from "../src/http/sse.js";
 
 interface Fixture {
   request: FastifyRequest;
@@ -89,5 +90,116 @@ describe("createDisconnectSignal", () => {
     f.replyEvents.emit("close");
     f.socketEvents.emit("close");
     expect(signal.aborted).toBe(false);
+  });
+});
+
+/** Minimal `ServerResponse` double: backpressure is controlled by `full`. */
+class FakeRawResponse extends EventEmitter {
+  readonly written: string[] = [];
+  full = false;
+  headWritten = false;
+  ended = false;
+
+  write(chunk: string): boolean {
+    this.written.push(chunk);
+    return !this.full;
+  }
+
+  writeHead(..._args: unknown[]): void {
+    this.headWritten = true;
+  }
+
+  flushHeaders(): void {
+    /* no-op */
+  }
+
+  end(): void {
+    this.ended = true;
+  }
+}
+
+function writerWith(raw: FakeRawResponse, drainTimeoutMs = 5_000): SseWriter {
+  const reply = {
+    raw,
+    getHeaders: () => ({}),
+    hijack: () => undefined,
+  } as unknown as FastifyReply;
+  return new SseWriter(reply, { heartbeatMs: 0, drainTimeoutMs });
+}
+
+describe("SseWriter backpressure and liveness (A3)", () => {
+  it("resolves immediately when the socket accepted the frame", async () => {
+    const raw = new FakeRawResponse();
+    const writer = writerWith(raw);
+    writer.open();
+    writer.send({ ok: true }, "message");
+
+    let resolved = false;
+    void writer.drain().then(() => {
+      resolved = true;
+    });
+    await Promise.resolve();
+    expect(resolved).toBe(true);
+    expect(raw.written.join("")).toContain("event: message");
+  });
+
+  it("waits for the socket to drain once write() reports backpressure", async () => {
+    const raw = new FakeRawResponse();
+    raw.full = true;
+    const writer = writerWith(raw);
+    writer.open();
+    writer.send("frame");
+
+    let resolved = false;
+    const drained = writer.drain().then(() => {
+      resolved = true;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(resolved).toBe(false);
+
+    raw.full = false;
+    raw.emit("drain");
+    await drained;
+    expect(resolved).toBe(true);
+  });
+
+  it("releases the producer after the drain timeout instead of buffering forever", async () => {
+    const raw = new FakeRawResponse();
+    raw.full = true;
+    const writer = writerWith(raw, 20);
+    writer.open();
+    writer.send("frame");
+
+    const startedAt = Date.now();
+    await writer.drain();
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+  });
+
+  it("aborts closedSignal when the socket dies or the writer closes", () => {
+    const raw = new FakeRawResponse();
+    const writer = writerWith(raw);
+    writer.open();
+    expect(writer.closedSignal.aborted).toBe(false);
+
+    raw.emit("close");
+    expect(writer.closed).toBe(true);
+    expect(writer.closedSignal.aborted).toBe(true);
+
+    const second = new FakeRawResponse();
+    const other = writerWith(second);
+    other.open();
+    other.close();
+    expect(other.closedSignal.aborted).toBe(true);
+  });
+
+  it("drops frames written after the connection died", () => {
+    const raw = new FakeRawResponse();
+    const writer = writerWith(raw);
+    writer.open();
+    raw.emit("close");
+    const before = raw.written.length;
+    writer.send("late frame");
+    expect(raw.written.length).toBe(before);
   });
 });
