@@ -896,6 +896,7 @@ Unknown ids return `404`:
   "service": "opencode-api",
   "version": "1.0.0",
   "endpoints": [
+    "GET  /",
     "POST /v1/chat/completions",
     "POST /v1/responses",
     "POST /v1/completions",
@@ -903,12 +904,18 @@ Unknown ids return `404`:
     "POST /v1/messages/count_tokens",
     "GET  /v1/models",
     "GET  /v1/models/{id}",
+    "GET  /v1/models/*",
     "POST /v1/embeddings",
     "GET  /health",
     "GET  /ready",
+    "GET  /healthz",
     "GET  /metrics",
     "GET  /admin/status",
-    "GET  /admin/config"
+    "GET  /admin/config",
+    "POST /admin/models/refresh",
+    "GET  /admin/sessions",
+    "DELETE /admin/sessions",
+    "POST /admin/upstream/restart"
   ]
 }
 ```
@@ -933,8 +940,8 @@ These are not model surfaces; they report or control gateway state.
 When `OPENCODE_RATE_LIMIT_RPM` is non-zero every authenticated request is charged
 against a per-key token bucket (with a separate bucket for `/admin/*`). A
 rejected request answers `429` with `error.code: "rate_limit_exceeded"` and a
-`retry-after` header in seconds. `/health`, `/ready`, `/healthz` and `/` are never
-rate limited.
+`retry-after` header in seconds. `/health`, `/ready`, `/healthz`, `/metrics` and `/`
+are never rate limited.
 
 ### Metrics
 
@@ -944,7 +951,8 @@ rate limited.
 | Series | Type | Labels |
 | --- | --- | --- |
 | `http_requests_total`, `http_request_duration_seconds` | counter, histogram | `method`, `route`, `status` |
-| `upstream_requests_total`, `upstream_request_duration_seconds` | counter, histogram | `operation`, `outcome` |
+| `upstream_requests_total` | counter | `operation`, `outcome` |
+| `upstream_request_duration_seconds` | histogram | `operation` |
 | `tokens_total` | counter | `model`, `direction` |
 | `completions_total` | counter | `surface`, `model`, `stream`, `finish_reason`, `error_code` |
 | `active_streams` | gauge | `surface` |

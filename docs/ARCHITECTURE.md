@@ -147,12 +147,22 @@ interrupts the session and fails the turn with `503 event_stream_lost` instead o
 returning a silently truncated answer. A half-open socket
 never rejects `read()`, so every read is bounded by an idle watchdog (three
 documented heartbeats, overridable through `EventHubOptions.idleTimeoutMs` in
-tests); the connection attempt itself is bounded by the same watchdog, so an
-upstream that accepts the socket and never writes a response head cannot park the
-hub indefinitely. Expiry fails the connection so the loop reconnects. `stop()` and
+tests); the connect phase alone is bounded by the same watchdog, so an upstream
+that accepts the socket and never writes a response head cannot park the hub
+indefinitely. That connect timer is cleared as soon as the response head arrives:
+the deadline must never fire against a stream that is actively sending
+heartbeats. Expiry fails the connection so the loop reconnects. Half-received
+frame text is assembled in a buffer capped at 1 MiB; a chunk that crosses the cap
+without a blank line drops the partial frame (unusable either way), increments
+`event_frames_dropped_total{reason="malformed"}` and starts the next frame from a
+clean buffer, so a re-framing proxy or a dialect mismatch cannot grow the buffer
+without bound or turn every chunk into an O(buffer) scan. `stop()` and
 every other exit cancel the response body reader and zero the
 `event_stream_connected` gauge, and `#controller` is cleared when a connection
-attempt returns. The reconnect delay is reset only after a connection has actually
+attempt returns. Each loop is stamped with a generation that `stop()` retires, so
+a `start()` racing an old loop that is still parked in `read()` cannot leave two
+loops consuming the same upstream stream. The reconnect delay is reset only after
+a connection has actually
 delivered `server.connected`, so an accept-then-close upstream backs off instead of
 being polled four times a second.
 
@@ -271,6 +281,15 @@ timeout (`OpencodeClientOptions.catalogueTimeoutMs`, default 10 s) rather than t
 candidates while keeping the conversation key, so a stale-session replay caches
 its replacement where the next turn of that conversation will find it.
 
+`execute()`'s `finally` settles the sticky record on every exit. When the turn did
+not complete it releases the record; a session that was **created for that turn**
+(`!prepared.reused`) has no record yet, so the release finds nothing and the
+eviction hook never fires — the upstream session would then outlive the failed
+turn for the life of `opencode serve`. In that case the same `finally` also issues
+a best-effort `deleteSession()`, so a first turn that fails (429, timeout,
+disconnect, `event_stream_lost`) leaves no orphan. Reused sessions keep being
+deleted by the session-store eviction hook.
+
 `stop()` is deliberately **non-terminal**: `POST /admin/upstream/restart` and the
 retry paths call `stop()`/`invalidate()` and then `resolve()` again, and
 `test/process.test.ts` pins that. `shutdown()` is the terminal variant, used only
@@ -302,7 +321,15 @@ answer. The streamed surfaces apply the same rule independently.
 `finish_reason` stays within the documented `FinishReason` values and a failure
 adds a bounded `error_code` label (the gateway's own `ApiError.code`), so a lost
 event stream is counted as `finish_reason="error", error_code="event_stream_lost"`
-rather than as its own finish reason. `upstream_restarts_total{reason}` is
+rather than as its own finish reason. The label is filtered through a closed
+allow-list built from the gateway's own codes, the provider codes documented in
+§2 and `http_<status>`, with `"other"` as the fallback — several paths copy the
+code verbatim from an upstream `record.type` / `_tag`, and prom-client never
+evicts a label set, so an unfiltered value would become a permanent time series.
+Pre-flight exits count too: model resolution, modality validation and session
+creation fail before `execute()` can report its own outcome, so they are recorded
+in the same counter with the model label that is actually known (`"unknown"` when
+resolution itself failed). `upstream_restarts_total{reason}` is
 classified once per published server (`initial`, `stale`, `invalidated`,
 `restart`).
 
