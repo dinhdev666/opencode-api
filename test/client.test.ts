@@ -144,4 +144,27 @@ describe("OpencodeClient", () => {
     );
     expect(count?.value).toBe(1);
   });
+
+  it("cancels createSession and prompt when the caller aborts", async () => {
+    const upstream = await hangingUpstream(60_000);
+
+    const createAbort = new AbortController();
+    const creating = upstream.client.createSession(
+      { model: { providerID: "opencode", id: "m" }, agent: "build" },
+      { signal: createAbort.signal },
+    );
+    setTimeout(() => createAbort.abort(), 30);
+    // The caller's signal must reach the fetch, not just the queue wait: without
+    // it a client disconnect stayed invisible for the whole request budget.
+    await expect(creating).rejects.toMatchObject({ status: 499 });
+
+    const promptAbort = new AbortController();
+    const prompting = upstream.client.prompt("ses_1", "hello", [], { signal: promptAbort.signal });
+    setTimeout(() => promptAbort.abort(), 30);
+    await expect(prompting).rejects.toMatchObject({ status: 499 });
+
+    const requests = await metricValues(upstream, "opencode_api_upstream_requests_total");
+    expect(requests.map((value) => value.labels?.["outcome"])).toEqual(["aborted", "aborted"]);
+    expect(requests.map((value) => value.labels?.["operation"])).toEqual(["session.create", "session.prompt"]);
+  });
 });

@@ -165,6 +165,7 @@ export class OpencodeClient {
       const aborted = options.signal?.aborted === true;
       outcome = aborted ? "aborted" : timedOut ? "timeout" : "network_error";
       this.#metrics.upstreamRequests.inc({ operation: options.operation, outcome });
+      this.#log.debug({ err: reason, operation: options.operation, outcome }, "upstream request failed");
       if (aborted) {
         throw new ApiError(499, "timeout_error", "Client closed the request.", { cause: error });
       }
@@ -218,11 +219,15 @@ export class OpencodeClient {
     return response.data ?? [];
   }
 
-  async createSession(payload: OpencodeSessionCreateRequest): Promise<OpencodeSessionInfo> {
+  async createSession(
+    payload: OpencodeSessionCreateRequest,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<OpencodeSessionInfo> {
     const response = await this.request<OpencodeEnvelope<OpencodeSessionInfo>>("/api/session", {
       method: "POST",
       body: payload,
       operation: "session.create",
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
     });
     return response.data;
   }
@@ -247,12 +252,18 @@ export class OpencodeClient {
     sessionId: string,
     text: string,
     files: OpencodePromptFileAttachment[] = [],
+    options: { signal?: AbortSignal } = {},
   ): Promise<{ id: string }> {
     const payload: OpencodePromptRequest = { text };
     if (files.length > 0) payload.files = files;
     const response = await this.request<OpencodeEnvelope<{ id: string }>>(
       `/api/session/${encodeURIComponent(sessionId)}/prompt`,
-      { method: "POST", body: payload, operation: "session.prompt" },
+      {
+        method: "POST",
+        body: payload,
+        operation: "session.prompt",
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      },
     );
     return response.data;
   }

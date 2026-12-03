@@ -20,6 +20,22 @@ export type ReconnectListener = () => void;
 const HEARTBEAT_INTERVAL_MS = 15_000;
 const IDLE_READ_TIMEOUT_MS = HEARTBEAT_INTERVAL_MS * 3;
 
+/** Initial reconnect delay; doubles up to `MAX_RECONNECT_DELAY_MS`. */
+const INITIAL_RECONNECT_DELAY_MS = 250;
+const MAX_RECONNECT_DELAY_MS = 5_000;
+
+/**
+ * A connection must stay up this long before the backoff is reset.
+ *
+ * An upstream that accepts `/api/event` and immediately ends the body (the
+ * documented slow-consumer overflow) used to reset the delay as soon as the
+ * response head arrived, pinning it at 250 ms and reconnecting four times per
+ * second for the life of the process.
+ */
+const HEALTHY_CONNECTION_MS = 5_000;
+
+type ReconnectReason = "idle" | "ended" | "rejected";
+
 export interface EventHubOptions {
   /** Override the idle-read watchdog; tests use a small value instead of waiting 45 s. */
   idleTimeoutMs?: number;
@@ -27,7 +43,6 @@ export interface EventHubOptions {
 
 export class EventHub {
   readonly #upstream: UpstreamProcess;
-  readonly #config: Config;
   readonly #log: Logger;
   readonly #metrics: Metrics;
   readonly #idleTimeoutMs: number;
@@ -35,7 +50,11 @@ export class EventHub {
   #controller?: AbortController;
   #running = false;
   #connected = false;
-  #reconnectDelayMs = 250;
+  #reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
+  /** When `server.connected` was parsed on the current connection. */
+  #connectedAt?: number;
+  /** Why the current attempt is about to be abandoned; classified in `#loop`. */
+  #dropReason?: ReconnectReason;
 
   /** Callers waiting for the next connection, released together. */
   readonly #waiters = new Set<() => void>();
@@ -45,13 +64,14 @@ export class EventHub {
 
   constructor(
     upstream: UpstreamProcess,
-    config: Config,
+    // Retained for constructor stability (`new EventHub(upstream, config, log,
+    // metrics)`); the hub takes every timing knob from `EventHubOptions` today.
+    _config: Config,
     log: Logger,
     metrics: Metrics,
     options: EventHubOptions = {},
   ) {
     this.#upstream = upstream;
-    this.#config = config;
     this.#log = log;
     this.#metrics = metrics;
     this.#idleTimeoutMs = options.idleTimeoutMs ?? IDLE_READ_TIMEOUT_MS;
@@ -59,6 +79,11 @@ export class EventHub {
 
   get connected(): boolean {
     return this.#connected;
+  }
+
+  /** Current reconnect backoff; exposed so tests can pin the churn floor. */
+  get reconnectDelayMs(): number {
+    return this.#reconnectDelayMs;
   }
 
   /** Start the background subscription. Idempotent. */
@@ -73,6 +98,10 @@ export class EventHub {
     this.#controller?.abort();
     this.#controller = undefined;
     this.#connected = false;
+    // The gauge is zeroed here as well: `#loop`'s `finally` only observes the
+    // transition while `#connected` is still true, and `stop()` clears it first,
+    // so after a shutdown the exposition used to keep reporting 1.
+    this.#metrics.eventStream.set(0);
     // Nobody is going to be connected any more: release every waiter instead of
     // leaving them to time out.
     this.#notifyWaiters();
@@ -122,6 +151,7 @@ export class EventHub {
 
   async #loop(): Promise<void> {
     while (this.#running) {
+      this.#dropReason = undefined;
       try {
         await this.#connectOnce();
       } catch (error) {
@@ -129,9 +159,13 @@ export class EventHub {
         this.#log.debug({ err: error instanceof Error ? error.message : String(error) }, "event stream ended");
       } finally {
         const wasConnected = this.#connected;
+        const connectedAt = this.#connectedAt;
+        const reason = this.#dropReason ?? "ended";
         this.#connected = false;
+        this.#connectedAt = undefined;
         if (wasConnected) {
           this.#metrics.eventStream.set(0);
+          this.#metrics.eventStreamReconnects.inc({ reason });
           for (const listener of this.#reconnectListeners) {
             try {
               listener();
@@ -139,31 +173,42 @@ export class EventHub {
               /* listener errors must not kill the hub */
             }
           }
+          // A connection that survived long enough to prove it works resets the
+          // backoff; a flapping one keeps doubling it.
+          const lifetime = connectedAt === undefined ? 0 : Date.now() - connectedAt;
+          if (lifetime >= HEALTHY_CONNECTION_MS) this.#reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
         }
       }
       if (!this.#running) return;
       await delay(this.#reconnectDelayMs);
-      this.#reconnectDelayMs = Math.min(this.#reconnectDelayMs * 2, 5_000);
+      if (this.#reconnectDelayMs < MAX_RECONNECT_DELAY_MS) this.#reconnectDelayMs *= 2;
     }
   }
 
   async #connectOnce(): Promise<void> {
     const endpoint = await this.#upstream.resolve();
+    if (!this.#running) return;
     const controller = new AbortController();
     this.#controller = controller;
+    // The idle watchdog only wraps `reader.read()`, i.e. it is reached after the
+    // response head. A server that accepts the connection and never writes the
+    // head would park this `await` for undici's ~300 s header timeout, during
+    // which the hub is not connected and every turn fails with
+    // `503 event_stream_unavailable`. Bound the connect phase only.
+    const connect = AbortSignal.timeout(this.#idleTimeoutMs);
 
     try {
       const response = await fetch(`${endpoint.url}/api/event`, {
         headers: { ...authHeaders(endpoint.password), accept: "text/event-stream", "cache-control": "no-cache" },
-        signal: controller.signal,
+        signal: AbortSignal.any([controller.signal, connect]),
       });
 
       if (!response.ok || !response.body) {
+        this.#dropReason = "rejected";
         throw new Error(`event stream rejected with status ${response.status}`);
       }
 
       this.#log.debug({ url: endpoint.url }, "event stream connected");
-      this.#reconnectDelayMs = 250;
 
       const reader = response.body.getReader();
       // `decoder` and `buffer` are locals of this method ON PURPOSE: they hold
@@ -179,7 +224,10 @@ export class EventHub {
           // `read()`, so each read is bounded by the idle watchdog: on expiry the
           // stream fails and `#loop` reconnects instead of hanging forever.
           const chunk = await withIdleDeadline(reader.read(), this.#idleTimeoutMs);
-          if (chunk.done) break;
+          if (chunk.done) {
+            this.#dropReason = "ended";
+            break;
+          }
           buffer += decoder.decode(chunk.value, { stream: true });
 
           let boundary = findBoundary(buffer);
@@ -190,6 +238,11 @@ export class EventHub {
             boundary = findBoundary(buffer);
           }
         }
+      } catch (error) {
+        // Only the idle watchdog rejects here; a `stop()`-aborted read settles
+        // through `reader.cancel()` below.
+        this.#dropReason = "idle";
+        throw error;
       } finally {
         // Release the response body on every exit path; without this a stop() or a
         // reconnect leaks one upstream SSE consumer.
@@ -228,6 +281,7 @@ export class EventHub {
     try {
       parsed = JSON.parse(dataLines.join("\n")) as OpencodeEvent;
     } catch {
+      this.#metrics.eventFramesDropped.inc({ reason: "malformed" });
       this.#log.debug({ frame: frame.slice(0, 200) }, "ignoring malformed event frame");
       return;
     }
@@ -237,15 +291,22 @@ export class EventHub {
 
     if (parsed.type === "server.connected") {
       this.#connected = true;
+      this.#connectedAt = Date.now();
       this.#metrics.eventStream.set(1);
       this.#notifyWaiters();
       return;
     }
 
     const sessionId = sessionIdOf(parsed);
-    if (!sessionId) return;
+    if (!sessionId) {
+      this.#metrics.eventFramesDropped.inc({ reason: "no_session" });
+      return;
+    }
     const listeners = this.#listeners.get(sessionId);
-    if (!listeners || listeners.size === 0) return;
+    if (!listeners || listeners.size === 0) {
+      this.#metrics.eventFramesDropped.inc({ reason: "no_subscriber" });
+      return;
+    }
     for (const listener of listeners) {
       try {
         listener(parsed);

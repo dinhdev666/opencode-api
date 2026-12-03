@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createLogger } from "../src/logger.js";
 import { createMetrics } from "../src/metrics/registry.js";
 import { SessionStore, deriveKey, hashMessages, hashTools } from "../src/upstream/sessions.js";
@@ -410,6 +410,36 @@ describe("SessionStore", () => {
     const second = sessions.acquire({ ...BASE_INPUT, messages: [USER_1, ASSISTANT_1, USER_2] });
     expect(second.reused).toBe(false);
     expect(second.reason).toBe("cache-disabled");
+  });
+
+  it("publishes the gauges without flattening and sorting the whole cache", async () => {
+    const metrics = createMetrics({ enabled: false });
+    const config = testConfig({ sessionPersist: false, sessionMaxEntries: 500 });
+    const sessions = new SessionStore(config, createLogger(config), metrics);
+
+    for (let index = 0; index < 500; index += 1) {
+      sessions.commit(`key-${index}`, `ses_${index}`, {
+        ...BASE_INPUT,
+        messages: [{ role: "user", text: `message ${index}` }],
+      });
+    }
+
+    // `list()` flattens every bucket and sorts by `lastUsedAt`; `#publishGauges()`
+    // ran it on every mutation to count one integer.
+    const listSpy = vi.spyOn(sessions, "list");
+    sessions.release("key-0", "ses_0");
+    expect(listSpy).not.toHaveBeenCalled();
+    listSpy.mockRestore();
+
+    const json = (await metrics.registry.getMetricsAsJSON()) as unknown as Array<{
+      name: string;
+      values?: Array<{ labels?: Record<string, string>; value: number }>;
+    }>;
+    const cache = json.find((entry) => entry.name === "opencode_api_session_cache_entries");
+    const valueOf = (state: string): number | undefined =>
+      cache?.values?.find((value) => value.labels?.["state"] === state)?.value;
+    expect(valueOf("entries")).toBe(500);
+    expect(valueOf("busy")).toBe(0);
   });
 });
 

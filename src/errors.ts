@@ -199,6 +199,13 @@ export function fromUpstreamError(input: {
   if (upstreamStatus === 503 || upstreamStatus === 502 || upstreamStatus === 504) {
     return new ApiError(503, "overloaded_error", message, options);
   }
+  // A vanished session is a not-found condition, not a bad request: the
+  // orchestrator classifies on it to replay the conversation on a fresh session.
+  // Collapsing it into the generic caller-fault branch would make that recovery
+  // unreachable.
+  if (upstreamStatus === 404) {
+    return ApiError.notFound(message, options);
+  }
   if (isCallerFault(upstreamStatus)) {
     return new ApiError(400, "invalid_request_error", message, options);
   }

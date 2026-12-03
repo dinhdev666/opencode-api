@@ -11,8 +11,14 @@ import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
 import { ApiError } from "../src/errors.js";
 import { createLogger } from "../src/logger.js";
-import { createMetrics } from "../src/metrics/registry.js";
-import { UpstreamProcess, type SpawnedChild } from "../src/upstream/process.js";
+import { createMetrics, type Metrics } from "../src/metrics/registry.js";
+import {
+  OutputTail,
+  StderrTail,
+  UpstreamProcess,
+  readinessScans,
+  type SpawnedChild,
+} from "../src/upstream/process.js";
 import { testConfig } from "./helpers/context.js";
 
 /** Stand-in for a spawned `opencode serve` child. */
@@ -48,6 +54,7 @@ class FakeChild extends EventEmitter {
 interface Harness {
   process: UpstreamProcess;
   children: FakeChild[];
+  metrics: Metrics;
 }
 
 interface HarnessOptions {
@@ -56,6 +63,30 @@ interface HarnessOptions {
    * `"never"` simulates a start that hangs until the readiness timeout.
    */
   readyMs?: number | "never";
+  /** Write the readiness lines at all (false simulates a failed start). */
+  ready?: boolean;
+  /** Write this text to stderr right before (or instead of) readiness. */
+  stderr?: string;
+  upstreamStartTimeoutMs?: number;
+  /** Keep discovery away from whatever `opencode serve` runs on this machine. */
+  discover?: () => Promise<{ url: string; password?: string; source: "env" | "spawned" | "discovered" } | undefined>;
+}
+
+/** Counter value for one label set out of `registry.getMetricsAsJSON()`. */
+async function counterValue(
+  metrics: Metrics,
+  name: string,
+  labels: Record<string, string>,
+): Promise<number> {
+  const json = (await metrics.registry.getMetricsAsJSON()) as unknown as Array<{
+    name: string;
+    values?: Array<{ labels?: Record<string, string>; value: number }>;
+  }>;
+  const entry = json.find((item) => item.name === name);
+  const match = entry?.values?.find((value) =>
+    Object.entries(labels).every(([key, expected]) => value.labels?.[key] === expected),
+  );
+  return match?.value ?? 0;
 }
 
 function harness(options: HarnessOptions = {}): Harness {
@@ -65,30 +96,37 @@ function harness(options: HarnessOptions = {}): Harness {
     dataDir: os.tmpdir(),
     workdir: os.tmpdir(),
     upstreamAutostart: true,
-    upstreamStartTimeoutMs: 2_000,
+    upstreamStartTimeoutMs: options.upstreamStartTimeoutMs ?? 2_000,
   });
   const log = createLogger(config);
   const metrics = createMetrics({ enabled: false });
 
   const process = new UpstreamProcess(config, log, metrics, {
     findBinary: () => "/fake/opencode",
+    discover: options.discover ?? (async () => undefined),
     spawn: (_command, args) => {
       const child = new FakeChild(4_000 + children.length);
       children.push(child);
       const port = args[args.indexOf("--port") + 1] ?? "0";
-      if (readyMs !== "never") {
+      if (options.stderr !== undefined) child.stderr.write(options.stderr);
+      if (options.ready !== false) {
         const announce = (): void => {
-          child.stdout.write(`server listening on http://127.0.0.1:${port}\n`);
-          child.stdout.write("server password fake-password\n");
+          if (readyMs !== "never") {
+            child.stdout.write(`server listening on http://127.0.0.1:${port}\n`);
+            child.stdout.write("server password fake-password\n");
+          }
         };
         if (readyMs === 0) setImmediate(announce);
-        else setTimeout(announce, readyMs);
+        else if (readyMs !== "never") setTimeout(announce, readyMs);
+      } else {
+        // Fail the start: the child exits before reporting readiness.
+        setImmediate(() => child.crash());
       }
       return child as unknown as SpawnedChild;
     },
   });
 
-  return { process, children };
+  return { process, children, metrics };
 }
 
 const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 10));
@@ -229,5 +267,81 @@ describe("UpstreamProcess", () => {
     expect(children).toHaveLength(2);
     expect(replacement.pid).not.toBe(children[0]?.pid);
     expect(process.status().ready).toBe(true);
+  });
+
+  it("backs off after a failed start instead of spawning on every request", async () => {
+    const { process, children } = harness({ ready: false, upstreamStartTimeoutMs: 150 });
+
+    await expect(process.resolve()).rejects.toMatchObject({ code: "upstream_unavailable" });
+    expect(children).toHaveLength(1);
+
+    // Inside the failure window the next request must fail fast without
+    // spawning: a crash-looping binary used to fork one child per request.
+    await expect(process.resolve()).rejects.toMatchObject({ code: "upstream_unavailable" });
+    await expect(process.resolve()).rejects.toThrow(/failed to start/);
+    expect(children).toHaveLength(1);
+
+    // Once the window expires a new attempt is allowed.
+    await new Promise((resolve) => setTimeout(resolve, 2_100));
+    await expect(process.resolve()).rejects.toMatchObject({ code: "upstream_unavailable" });
+    expect(children).toHaveLength(2);
+  });
+
+  it("counts an initial start and a stale restart under different reasons", async () => {
+    const { process, metrics } = harness();
+
+    await process.resolve();
+    expect(await counterValue(metrics, "opencode_api_upstream_restarts_total", { reason: "initial" })).toBe(1);
+    expect(await counterValue(metrics, "opencode_api_upstream_restarts_total", { reason: "stale" })).toBe(0);
+
+    process.markStale("hung upstream");
+    await process.resolve();
+    expect(await counterValue(metrics, "opencode_api_upstream_restarts_total", { reason: "stale" })).toBe(1);
+    expect(await counterValue(metrics, "opencode_api_upstream_restarts_total", { reason: "initial" })).toBe(1);
+
+    await process.stop();
+    await process.resolve();
+    expect(await counterValue(metrics, "opencode_api_upstream_restarts_total", { reason: "restart" })).toBe(1);
+  });
+
+  it("stops scanning the child output once readiness is published", async () => {
+    const { process, children } = harness();
+    await process.resolve();
+    const scans = readinessScans.total;
+    expect(scans).toBeGreaterThan(0);
+
+    const child = children[0] as FakeChild;
+    for (let index = 0; index < 10_000; index += 1) {
+      child.stdout.emit("data", `still logging line ${index}\n`);
+    }
+
+    // The readiness pattern scan used to run over the whole accumulated output
+    // for every chunk, forever; after `settled` no scan may happen at all.
+    expect(readinessScans.total).toBe(scans);
+  });
+
+  it("keeps the retained stdout/stderr tail bounded", () => {
+    const tail = new OutputTail(64);
+    for (let index = 0; index < 10_000; index += 1) tail.push(`chunk ${index} `);
+    // Only the last 64 characters are retained, so the readiness scan stays O(1)
+    // instead of joining an ever-growing array.
+    expect(tail.length).toBe(64);
+    expect(tail.text.endsWith(" ")).toBe(true);
+
+    const stderr = new StderrTail(4);
+    for (let index = 0; index < 10; index += 1) stderr.push(`line ${index}\n`);
+    expect(stderr.lines).toEqual(["line 6", "line 7", "line 8", "line 9"]);
+  });
+
+  it("exposes the child's recent stderr through status()", async () => {
+    const { process } = harness({ ready: false, stderr: "provider config invalid\ntoken missing\n" });
+
+    await expect(process.resolve()).rejects.toMatchObject({ code: "upstream_unavailable" });
+    expect(process.status().stderrTail).toEqual(["provider config invalid", "token missing"]);
+
+    // The tail is bounded: only the newest lines survive a chatty child.
+    const stderr = new StderrTail(3);
+    for (let index = 0; index < 10; index += 1) stderr.push(`line ${index}\n`);
+    expect(stderr.lines).toEqual(["line 7", "line 8", "line 9"]);
   });
 });

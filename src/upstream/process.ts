@@ -26,6 +26,11 @@ export type SpawnChildFn = (command: string, args: string[]) => SpawnedChild;
 export interface UpstreamProcessOptions {
   spawn?: SpawnChildFn;
   findBinary?: (explicit?: string) => string | undefined;
+  /**
+   * Override background-service discovery. Tests use it to stay independent of
+   * whatever `opencode serve` may be running on the machine.
+   */
+  discover?: () => Promise<UpstreamEndpoint | undefined>;
 }
 
 export type EndpointSource = "env" | "spawned" | "discovered";
@@ -54,6 +59,8 @@ export interface UpstreamStatus {
   binary?: string;
   lastError?: string;
   lastStartedAt?: number;
+  /** Last lines the child wrote to stderr, oldest first (bounded ring buffer). */
+  stderrTail?: string[];
 }
 
 interface SpawnResult {
@@ -65,12 +72,113 @@ const LISTEN_PATTERN = /server listening on\s+(https?:\/\/\S+)/i;
 const PASSWORD_PATTERN = /server password\s+(\S+)/i;
 const VERSION_PATTERN = /opencode\s+v?(\d+\.\d+\.\d+\S*)/i;
 
+/** How much of the child's output is retained for readiness diagnostics. */
+const OUTPUT_TAIL_CHARS = 4_096;
+/** How many recent stderr lines `status()` exposes. */
+const STDERR_TAIL_LINES = 50;
+/** First failure window; doubles per consecutive failure up to the cap. */
+const START_BACKOFF_BASE_MS = 1_000;
+const START_BACKOFF_MAX_MS = 30_000;
+
+/**
+ * Number of readiness scans performed, exposed for tests.
+ *
+ * After readiness is published the listener must not keep re-scanning the whole
+ * output; the counter proves no scan happens after the spawn settled.
+ */
+export const readinessScans = {
+  total: 0,
+};
+
+/**
+ * Bounded tail of a child stream.
+ *
+ * The previous implementation kept every chunk in an array and re-joined it on
+ * each arrival: unbounded memory plus quadratic CPU for the lifetime of the
+ * gateway. Only the tail matters, both for the `server listening on` /
+ * `server password` lines and for the readiness-error message.
+ */
+export class OutputTail {
+  #text = "";
+
+  constructor(private readonly limit: number) {}
+
+  push(chunk: string): string {
+    this.#text += chunk;
+    if (this.#text.length > this.limit) this.#text = this.#text.slice(-this.limit);
+    return this.#text;
+  }
+
+  get text(): string {
+    return this.#text;
+  }
+
+  get length(): number {
+    return this.#text.length;
+  }
+}
+
+/**
+ * Ring buffer of the child's most recent stderr lines.
+ *
+ * A readiness timeout or an exit right after spawn is the most common failure of
+ * this module; the last lines explain why, and the log file is not reachable
+ * from an operator without shell access.
+ */
+export class StderrTail {
+  readonly #lines: string[] = [];
+  readonly #limit: number;
+  #partial = "";
+
+  constructor(limit = STDERR_TAIL_LINES) {
+    this.#limit = limit;
+  }
+
+  push(chunk: string): void {
+    this.#partial += chunk;
+    const parts = this.#partial.split("\n");
+    this.#partial = parts.pop() ?? "";
+    for (const part of parts) this.#append(part.replace(/\r$/, ""));
+  }
+
+  get lines(): string[] {
+    return [...this.#lines];
+  }
+
+  get length(): number {
+    return this.#lines.length;
+  }
+
+  clear(): void {
+    this.#lines.length = 0;
+    this.#partial = "";
+  }
+
+  #append(line: string): void {
+    if (line.length === 0) return;
+    this.#lines.push(line);
+    if (this.#lines.length > this.#limit) this.#lines.shift();
+  }
+}
+
 export class UpstreamProcess {
+  /**
+   * Instances that have spawned at least one child, and the single `process`
+   * `exit` hook that kills their children.
+   *
+   * The registry exists so a process that builds many `UpstreamProcess`
+   * instances (the test suite does) installs exactly one exit listener instead
+   * of one per instance, which would trip Node's listener-leak warning.
+   */
+  static readonly #liveInstances = new Set<UpstreamProcess>();
+  static #exitHookInstalled = false;
+
   readonly #config: Config;
   readonly #log: Logger;
   readonly #metrics: Metrics;
   readonly #spawnChild: SpawnChildFn;
   readonly #findBinary: (explicit?: string) => string | undefined;
+  readonly #discoverService: () => Promise<UpstreamEndpoint | undefined>;
 
   #endpoint?: UpstreamEndpoint;
   #child?: SpawnedChild;
@@ -93,7 +201,19 @@ export class UpstreamProcess {
   #lastError?: string;
   #lastStartedAt?: number;
   #binary?: string;
-  #exitHookInstalled = false;
+  /** Recent stderr of the currently supervised (or last spawned) server. */
+  readonly #stderrTail = new StderrTail();
+  /** Consecutive spawn failures; drives the backoff window. */
+  #startFailures = 0;
+  /** No spawn may be attempted before this instant after a failed start. */
+  #startBackoffUntil = 0;
+  /** Set by the first successful resolve; later spawns are "restart", not "initial". */
+  #startedOnce = false;
+  /** `stop()` was called, so the next successful spawn is a restart. */
+  #stopped = false;
+  /** A `markStale()`/`invalidate()` happened since the last resolve. */
+  #stalePending = false;
+  #invalidatedPending = false;
 
   constructor(
     config: Config,
@@ -119,6 +239,7 @@ export class UpstreamProcess {
           windowsHide: true,
         }) as SpawnedChild);
     this.#binary = this.#findBinary(config.upstreamBin);
+    this.#discoverService = options.discover ?? (() => this.#discover());
   }
 
   get binary(): string | undefined {
@@ -134,6 +255,7 @@ export class UpstreamProcess {
       binary: this.#binary,
       lastError: this.#lastError,
       lastStartedAt: this.#lastStartedAt,
+      stderrTail: this.#stderrTail.lines,
     };
   }
 
@@ -153,11 +275,16 @@ export class UpstreamProcess {
   /** Drop the cached endpoint so the next call re-resolves it. */
   async invalidate(reason: string): Promise<void> {
     this.#log.warn({ reason, url: this.#endpoint?.url }, "invalidating upstream endpoint");
+    // Recorded only when an endpoint was actually published: the orchestrator
+    // also invalidates a *session* (reason `stale-session`), which is not an
+    // upstream restart and must not be counted as one.
+    if (this.#endpoint) this.#invalidatedPending = true;
     this.#endpoint = undefined;
   }
 
   async stop(): Promise<void> {
     this.#stopping = true;
+    this.#stopped = true;
     const child = this.#child;
     this.#child = undefined;
     this.#endpoint = undefined;
@@ -245,6 +372,19 @@ export class UpstreamProcess {
     this.#lastError = undefined;
     this.#assertNotTerminated();
 
+    // After a failed start, refuse to spawn again inside the backoff window: a
+    // crash-looping `opencode serve` would otherwise turn ordinary traffic into a
+    // fork storm (one child, two `mkdirSync` calls and a log file handle per
+    // request). `#starting` only dedupes attempts that overlap in time.
+    const backoffLeft = this.#startBackoffUntil - Date.now();
+    if (backoffLeft > 0) {
+      throw ApiError.unavailable(
+        `The OpenCode server failed to start ${this.#startFailures} time(s) in a row; ` +
+          `retrying in ${backoffLeft} ms.`,
+        { code: "upstream_unavailable" },
+      );
+    }
+
     if (this.#config.upstreamUrl) {
       const endpoint: UpstreamEndpoint = {
         url: this.#config.upstreamUrl.replace(/\/+$/, ""),
@@ -267,16 +407,26 @@ export class UpstreamProcess {
         const spawned = await this.#spawn();
         this.#endpoint = spawned.endpoint;
         this.#lastStartedAt = Date.now();
-        this.#metrics.upstreamRestarts.inc({ reason: "spawn" });
+        this.#startFailures = 0;
+        this.#startBackoffUntil = 0;
+        const reason = this.#nextStartReason();
+        this.#startedOnce = true;
+        this.#metrics.upstreamRestarts.inc({ reason });
         this.#log.info(
-          { url: spawned.endpoint.url, pid: spawned.endpoint.pid, binary: this.#binary },
+          { url: spawned.endpoint.url, pid: spawned.endpoint.pid, binary: this.#binary, reason },
           "started private OpenCode server",
         );
         return spawned.endpoint;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         failures.push(`spawn failed: ${message}`);
-        this.#log.warn({ err: message }, "could not start private OpenCode server; trying discovery");
+        this.#startFailures += 1;
+        const delayMs = Math.min(2 ** this.#startFailures * START_BACKOFF_BASE_MS, START_BACKOFF_MAX_MS);
+        this.#startBackoffUntil = Date.now() + delayMs;
+        this.#log.warn(
+          { err: message, failures: this.#startFailures, retryInMs: delayMs },
+          "could not start private OpenCode server; trying discovery",
+        );
       }
     }
 
@@ -284,10 +434,14 @@ export class UpstreamProcess {
     // probe budget on discovery, and must not publish an endpoint afterwards.
     this.#assertNotTerminated();
 
-    const discovered = await this.#discover();
+    const discovered = await this.#discoverService();
     if (discovered) {
       this.#assertNotTerminated();
       this.#endpoint = discovered;
+      // Discovery succeeded, so the failure chain is broken: a later resolve
+      // after this endpoint dies must not be blocked by the spawn backoff.
+      this.#startFailures = 0;
+      this.#startBackoffUntil = 0;
       this.#log.info({ url: discovered.url, pid: discovered.pid }, "using discovered OpenCode service");
       return discovered;
     }
@@ -400,6 +554,8 @@ export class UpstreamProcess {
 
     this.#log.debug({ binary: this.#binary, args }, "spawning OpenCode server");
 
+    // A new server's output must not be mixed with the previous one's.
+    this.#stderrTail.clear();
     const child = this.#spawnChild(this.#binary as string, args);
 
     // Registered synchronously: from here on the child is a process that exists,
@@ -413,8 +569,8 @@ export class UpstreamProcess {
 
     return await new Promise<SpawnResult>((resolve, reject) => {
       let settled = false;
-      const stdout: string[] = [];
-      const stderr: string[] = [];
+      const stdout = new OutputTail(OUTPUT_TAIL_CHARS);
+      const stderr = new OutputTail(OUTPUT_TAIL_CHARS);
 
       const finish = (error?: Error, value?: SpawnResult): void => {
         if (settled) return;
@@ -436,14 +592,15 @@ export class UpstreamProcess {
         finish(
           new Error(
             `OpenCode server did not report readiness within ${this.#config.upstreamStartTimeoutMs} ms. ` +
-              `stderr: ${stderr.join("").trim().slice(-500)}`,
+              `stderr: ${stderr.text.trim().slice(-500)}`,
           ),
         );
       }, this.#config.upstreamStartTimeoutMs);
 
-      const inspect = (chunk: string, sink: string[]): void => {
-        sink.push(chunk);
-        const combined = sink.join("");
+      /** Scan the accumulated output for the readiness lines. */
+      const inspect = (chunk: string, sink: OutputTail): void => {
+        const combined = sink.push(chunk);
+        readinessScans.total += 1;
         const listen = LISTEN_PATTERN.exec(combined);
         const password = PASSWORD_PATTERN.exec(combined);
         if (listen?.[1] && password?.[1]) {
@@ -465,11 +622,15 @@ export class UpstreamProcess {
       child.stderr.setEncoding("utf8");
       child.stdout.on("data", (chunk: string) => {
         logStream.write(chunk);
-        inspect(chunk, stdout);
+        if (!settled) inspect(chunk, stdout);
       });
       child.stderr.on("data", (chunk: string) => {
         logStream.write(chunk);
-        inspect(chunk, stderr);
+        // The stderr ring buffer is fed for the whole lifetime of the child, not
+        // only while waiting for readiness: an operator needs the reason a
+        // long-running server died, not just the reason a start failed.
+        this.#stderrTail.push(chunk);
+        if (!settled) inspect(chunk, stderr);
       });
 
       child.once("error", (error) => finish(error));
@@ -479,7 +640,7 @@ export class UpstreamProcess {
           finish(
             new Error(
               `OpenCode server exited before becoming ready (code=${code ?? "null"}, signal=${signal ?? "null"}). ` +
-                `stderr: ${stderr.join("").trim().slice(-500)}`,
+                `stderr: ${stderr.text.trim().slice(-500)}`,
             ),
           );
           return;
@@ -499,10 +660,11 @@ export class UpstreamProcess {
    * yet, and killing it at exit time is the last chance to release its port.
    */
   #installExitHook(): void {
-    if (this.#exitHookInstalled) return;
-    this.#exitHookInstalled = true;
+    UpstreamProcess.#liveInstances.add(this);
+    if (UpstreamProcess.#exitHookInstalled) return;
+    UpstreamProcess.#exitHookInstalled = true;
     process.once("exit", () => {
-      this.#killLiveChildren();
+      for (const instance of UpstreamProcess.#liveInstances) instance.#killLiveChildren();
     });
   }
 
@@ -552,6 +714,7 @@ export class UpstreamProcess {
     const stale = this.#endpoint;
     this.#endpoint = undefined;
     this.#lastError = reason;
+    if (stale) this.#stalePending = true;
 
     if (stale?.source !== "spawned") return;
     const child = this.#child;
@@ -566,6 +729,34 @@ export class UpstreamProcess {
     } catch {
       /* already gone */
     }
+  }
+
+  /**
+   * Classify the next published server for `upstream_restarts_total{reason}`.
+   *
+   * The first start of the instance is `initial`; a server started after a
+   * `stop()` is a `restart`; one started while an endpoint had been declared
+   * stale (a timeout, a network error or a rejected credential) is `stale`; and
+   * an explicit `invalidate()` is `invalidated`. Every value is consumed once, so
+   * a failed resolve does not leak its reason onto the next one.
+   */
+  #nextStartReason(): "initial" | "stale" | "invalidated" | "restart" {
+    if (this.#stopped) {
+      this.#stopped = false;
+      this.#stalePending = false;
+      this.#invalidatedPending = false;
+      return "restart";
+    }
+    if (this.#stalePending) {
+      this.#stalePending = false;
+      this.#invalidatedPending = false;
+      return "stale";
+    }
+    if (this.#invalidatedPending) {
+      this.#invalidatedPending = false;
+      return "invalidated";
+    }
+    return this.#startedOnce ? "restart" : "initial";
   }
 }
 
