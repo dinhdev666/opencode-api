@@ -118,4 +118,36 @@ describe("POST /v1/messages/count_tokens estimate", () => {
     // `count_tokens` never fetches or decodes media, so nothing is attached.
     expect(internal.messages.every((message) => (message.attachments ?? []).length === 0)).toBe(true);
   });
+
+  it("charges inline media by decoded size and reports mixed+media (A8)", async () => {
+    const app = await server();
+    // 150_000 decoded bytes: 200 tokens at the documented 750 bytes/token.
+    const largeImage = Buffer.alloc(150_000, 7).toString("base64");
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/messages/count_tokens",
+      headers: { ...AUTH, "content-type": "application/json" },
+      payload: {
+        model: MODEL,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Describe this" },
+              { type: "image", source: { type: "base64", media_type: "image/png", data: largeImage } },
+            ],
+          },
+        ],
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = JSON.parse(response.body) as { input_tokens: number; x_opencode: { method: string } };
+    expect(body.x_opencode.method).toBe("mixed+media");
+    expect(body.input_tokens).toBeGreaterThanOrEqual(200);
+
+    // A text-only request stays exactly what it was before the media charge.
+    expect(await estimateInputTokens(app, { model: MODEL, messages: [{ role: "user", content: "hi" }] })).toBe(5);
+  });
 });

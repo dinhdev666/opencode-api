@@ -237,3 +237,23 @@ Not fixed, deliberately:
   is delivered in the error frame instead (`retry_after_ms`);
 * `OPENCODE_AGENT_MAX_STEPS` counts agent steps, not model tokens; it is a safety valve, not a
   token budget.
+
+### Addendum — hardening pass of 2026-12-03
+
+Recorded here so this report is not read as the current state. The full change set
+is in the git history; the entries that touch the findings above are:
+
+* **F-14 is closed.** `SseWriter` now exposes `drain()` and `closedSignal`; every
+  streaming surface awaits `drain()` after each event and a dead reader aborts the
+  producer, so the completion queue behind the writer is bounded
+  (`docs/ARCHITECTURE.md` §5).
+* **F-02 is enforced by default.** `OPENCODE_ALLOW_PRIVATE_MEDIA_URLS` now
+  defaults to `false`, and a remote download that answers a non-`identity`
+  `content-encoding` is rejected instead of being inlined as media.
+* **F-03's replay path is reachable.** `fromUpstreamError()` preserves an upstream
+  `404` as `not_found_error` instead of collapsing it into a caller-fault `400`, so
+  a sticky session that vanished with its upstream server is replayed on a fresh
+  one rather than failing the turn.
+* `stop` is now honoured on `/v1/chat/completions` and `/v1/completions`, and the
+  generation knobs the gateway cannot apply are named in `x_opencode.unapplied`
+  instead of being silently dropped (`docs/API.md`).

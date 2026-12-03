@@ -54,7 +54,7 @@ function schemaToText(tool: ToolDefinition): string {
   ].join("\n");
 }
 
-function choiceInstruction(tools: ToolDefinition[], choice: ToolChoice | undefined): string {
+function choiceInstruction(choice: ToolChoice | undefined): string {
   if (choice === "none") {
     return "The caller disabled tool use for this turn: answer in plain text and never emit a tool call block.";
   }
@@ -62,27 +62,35 @@ function choiceInstruction(tools: ToolDefinition[], choice: ToolChoice | undefin
     return "The caller requires a tool call for this turn: emit at least one tool call block.";
   }
   if (choice && typeof choice === "object") {
-    const known = tools.some((tool) => tool.name === choice.name);
-    return known
-      ? `The caller requires the tool \`${choice.name}\` for this turn: emit exactly one tool call block for it.`
-      : `The caller requested the unknown tool \`${choice.name}\`. Explain that the tool is unavailable instead of inventing it.`;
+    return `The caller requires the tool \`${choice.name}\` for this turn: emit exactly one tool call block for it.`;
   }
   return "Call a tool only when it is genuinely required to answer; otherwise answer directly in plain text.";
 }
 
 /**
- * Reject a `tool_choice` that asks for a tool the request never declared.
+ * Reject a `tool_choice` the request cannot satisfy.
  *
  * Silently ignoring it would run the turn with the agent's own built-in tools
- * and no bridged call, which is the opposite of what the caller asked for.
+ * and no bridged call, which is the opposite of what the caller asked for: a
+ * choice that requires a tool call with no declared tools, or one that names a
+ * function the request never declared, is a 400 like the OpenAI API returns.
  */
 function assertToolChoiceHasTools(tools: ToolDefinition[], choice: ToolChoice | undefined): void {
-  if (tools.length > 0) return;
-  if (choice === "required" || (choice !== undefined && typeof choice === "object")) {
-    throw ApiError.badRequest(
-      "`tool_choice` requires a tool call, but the request declared no `tools`.",
-      { code: "invalid_request", param: "tool_choice" },
-    );
+  if (choice === undefined) return;
+  if (tools.length === 0) {
+    if (choice === "required" || typeof choice === "object") {
+      throw ApiError.badRequest(
+        "`tool_choice` requires a tool call, but the request declared no `tools`.",
+        { code: "invalid_request", param: "tool_choice" },
+      );
+    }
+    return;
+  }
+  if (typeof choice === "object" && !tools.some((tool) => tool.name === choice.name)) {
+    throw ApiError.badRequest(`\`tool_choice\` names unknown tool '${choice.name}'.`, {
+      code: "invalid_request",
+      param: "tool_choice",
+    });
   }
 }
 
@@ -133,7 +141,7 @@ export function createToolBridge(
         "",
         "## Tool choice",
         "",
-        choiceInstruction(tools, choice),
+        choiceInstruction(choice),
       ].join("\n")
     : "";
 
@@ -147,48 +155,84 @@ export function createToolBridge(
 
 /** Streaming filter that separates assistant text from tool-call envelopes. */
 export class ToolCallFilter {
+  /** Text held back between calls: the partial-marker lookahead. */
   #pending = "";
+  /** Committed envelope-body fragments; joined once when the close marker arrives. */
+  #bodyParts: string[] = [];
+  /** Body tail short enough to still contain a split closing marker. */
+  #bodyTail = "";
   #inCall = false;
+  #scanned = 0;
   readonly #calls: ToolCall[] = [];
+
+  /**
+   * Characters examined while looking for an envelope marker.
+   *
+   * Every delta is searched once, plus the bounded carry from the previous one,
+   * so the value stays linear in the size of the payload. It is exposed so a
+   * test can pin that property (the previous implementation re-scanned the whole
+   * accumulated envelope on every delta, which was quadratic).
+   */
+  get scannedCharacters(): number {
+    return this.#scanned;
+  }
 
   /** Feed a text delta; returns the text that may be forwarded to the caller. */
   push(delta: string): string {
-    this.#pending += delta;
     let output = "";
+    let input = delta;
 
     for (;;) {
       if (this.#inCall) {
-        const end = this.#pending.indexOf(TOOL_CALL_CLOSE);
-        if (end === -1) break;
-        const body = this.#pending.slice(0, end);
-        this.#pending = this.#pending.slice(end + TOOL_CALL_CLOSE.length);
+        // Only the carry plus the new delta is searched: the body already
+        // committed to `#bodyParts` can no longer contain the close marker.
+        const combined = this.#bodyTail + input;
+        this.#scanned += combined.length;
+        const end = combined.indexOf(TOOL_CALL_CLOSE);
+        if (end === -1) {
+          const commit = Math.max(0, combined.length - (TOOL_CALL_CLOSE.length - 1));
+          if (commit > 0) this.#bodyParts.push(combined.slice(0, commit));
+          this.#bodyTail = combined.slice(commit);
+          break;
+        }
+        const body = this.#bodyParts.join("") + combined.slice(0, end);
+        this.#bodyParts = [];
+        this.#bodyTail = "";
         this.#inCall = false;
+        input = combined.slice(end + TOOL_CALL_CLOSE.length);
         const calls = parseToolCallBody(body);
         if (calls.length > 0) {
           this.#calls.push(...calls);
           // Drop a trailing code fence the model may have added around the block.
-          this.#pending = this.#pending.replace(/^\s*```[a-zA-Z0-9]*[ \t]*\r?\n?/, "");
+          input = input.replace(/^\s*```[a-zA-Z0-9]*[ \t]*\r?\n?/, "");
         } else {
           output += body;
         }
         continue;
       }
 
-      const start = this.#pending.indexOf(TOOL_CALL_OPEN);
+      const combined = this.#pending + input;
+      const start = combined.indexOf(TOOL_CALL_OPEN);
+      this.#scanned += combined.length;
       if (start !== -1) {
-        let before = this.#pending.slice(0, start);
+        let before = combined.slice(0, start);
         // Drop a code fence that immediately precedes the envelope.
         before = before.replace(/```[a-zA-Z0-9]*[ \t]*\r?\n?$/, "");
         output += before;
-        this.#pending = this.#pending.slice(start + TOOL_CALL_OPEN.length);
+        input = combined.slice(start + TOOL_CALL_OPEN.length);
+        this.#pending = "";
         this.#inCall = true;
+        this.#bodyParts = [];
+        this.#bodyTail = "";
         continue;
       }
 
       const lookahead = Math.max(0, TOOL_CALL_OPEN.length - 1);
-      if (this.#pending.length > lookahead) {
-        output += this.#pending.slice(0, this.#pending.length - lookahead);
-        this.#pending = this.#pending.slice(this.#pending.length - lookahead);
+      if (combined.length > lookahead) {
+        output += combined.slice(0, combined.length - lookahead);
+        this.#pending = combined.slice(combined.length - lookahead);
+      } else {
+        this.#pending = combined;
       }
       break;
     }
@@ -201,11 +245,13 @@ export class ToolCallFilter {
     let text = "";
     if (this.#inCall) {
       // Unterminated envelope: surface it verbatim rather than dropping content.
-      text += TOOL_CALL_OPEN + this.#pending;
+      text += TOOL_CALL_OPEN + this.#bodyParts.join("") + this.#bodyTail;
     } else {
       text += this.#pending;
     }
     this.#pending = "";
+    this.#bodyParts = [];
+    this.#bodyTail = "";
     this.#inCall = false;
     return { text, calls: [...this.#calls] };
   }

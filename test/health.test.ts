@@ -7,6 +7,7 @@
  */
 import { describe, expect, it, vi } from "vitest";
 import { createMetrics } from "../src/metrics/registry.js";
+import { isStreamingBody, requestTimeoutFor } from "../src/http/timeout.js";
 import type { UpstreamStatus } from "../src/upstream/process.js";
 import { buildServer } from "../src/server.js";
 import { createTestContext, defaultModels } from "./helpers/context.js";
@@ -78,6 +79,21 @@ describe("health routes", () => {
     } finally {
       await app.close();
     }
+  });
+});
+
+describe("per-request timeout (A2)", () => {
+  it("keeps streamed responses unbounded and bounds buffered ones", () => {
+    const config = { upstreamRequestTimeoutMs: 600_000 };
+    expect(isStreamingBody({ stream: true })).toBe(true);
+    expect(isStreamingBody({ stream: false })).toBe(false);
+    expect(isStreamingBody(undefined)).toBe(false);
+    expect(isStreamingBody("text")).toBe(false);
+
+    // SSE must never be cut off; a buffered completion gets the upstream budget.
+    expect(requestTimeoutFor(config, { stream: true })).toBe(0);
+    expect(requestTimeoutFor(config, { stream: false })).toBe(600_000);
+    expect(requestTimeoutFor(config, undefined)).toBe(600_000);
   });
 });
 

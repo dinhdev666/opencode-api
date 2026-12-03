@@ -11,7 +11,11 @@ existing OpenAI or Anthropic SDK at it by changing only the base URL.
 
 ## Requirements
 
-* **Node.js >= 20.11** (verified on Node 26)
+* **Node.js >= 20.11** — the supported range is the CI matrix: Linux with Node
+  20.x and 22.x, plus Windows with Node 22.x, which exercises the
+  Windows-specific paths (`O_NOFOLLOW` is unavailable there, CLI discovery walks
+  `%APPDATA%`/`%LOCALAPPDATA%`). The container image ships Node 22
+  (`node:22-bookworm-slim`).
 * **pnpm** (the repository ships a `pnpm-lock.yaml`)
 * An installed **`opencode` CLI 2.x** on `PATH`, or an explicit path through
   `OPENCODE_BIN` (verified against **2.3.2** and **2.4.3**)
@@ -468,19 +472,32 @@ model_disabled`. Query `GET /v1/models` instead of guessing.
 | `HOST` / `PORT` | `127.0.0.1` / `20123` | Listen address. |
 | `OPENCODE_API_KEYS` | `sk-dummy-123` | Accepted caller keys (comma separated). Replace the built-in default before exposing the port. |
 | `OPENCODE_ALLOW_NO_AUTH` | `false` | Start without keys (dangerous). |
+| `OPENCODE_METRICS_TOKEN` | *(unset)* | Dedicated scrape token for `GET /metrics`; configuring it keeps that endpoint authenticated even with `OPENCODE_METRICS_PUBLIC=true`. |
+| `OPENCODE_RATE_LIMIT_RPM` | `0` (disabled) | Per-minute request budget per API key; `0` turns rate limiting off. |
+| `OPENCODE_RATE_LIMIT_BURST` | `0` (disabled) | Burst capacity allowed on top of the per-minute budget. |
+| `OPENCODE_CORS_ORIGINS` | *(empty)* | Browser origins allowed to call the gateway; `*` allows every origin. |
 | `OPENCODE_SERVER_URL` / `OPENCODE_SERVER_PASSWORD` | *(unset)* | Explicit upstream server. |
 | `OPENCODE_AUTOSTART` | `true` | Spawn a private `opencode serve`. |
 | `OPENCODE_BIN` | *(unset)* | Path to the OpenCode CLI executable. |
+| `OPENCODE_START_TIMEOUT_MS` | `30000` | Time allowed for the private upstream server to report readiness. |
+| `OPENCODE_REQUEST_TIMEOUT_MS` | `600000` | Wall-clock budget for one upstream turn. |
 | `OPENCODE_WORKDIR` | `<data dir>/workspace` | Directory the agent may work in. |
 | `OPENCODE_AGENT` | `build` | Default agent for API turns. |
+| `OPENCODE_AGENT_MAX_STEPS` | *(unset)* | Maximum agent steps per turn. |
 | `OPENCODE_ALLOW_LOCAL_FILES` | `false` | Accept local-path attachments. |
-| `OPENCODE_ALLOW_PRIVATE_MEDIA_URLS` | `true` | Allow remote media on private hosts (set `false` to close SSRF). |
+| `OPENCODE_ALLOW_PRIVATE_MEDIA_URLS` | `false` | Allow remote media on private hosts (enabling it re-opens SSRF). |
 | `OPENCODE_MAX_ATTACHMENT_BYTES` | `20971520` | Per-request media budget. |
 | `OPENCODE_REASONING_DEFAULT` | `on-request` | Global reasoning policy. |
 | `OPENCODE_SESSION_CACHE` | `true` | Reuse upstream sessions. |
+| `OPENCODE_SESSION_PERSIST` | `false` | Persist the session cache to `<data dir>/sessions.json`. |
+| `OPENCODE_MODEL_CACHE_TTL_MS` | `300000` | Model catalog cache lifetime. |
 | `OPENCODE_TOOL_BRIDGE_DENY_NATIVE_TOOLS` | `true` | Deny built-in agent tools when client tools are bridged. |
 | `OPENCODE_EXPOSE_NATIVE_TOOLS` | `false` | Stream `opencode.tool_call` events. |
+| `OPENCODE_NATIVE_TOOL_EVENT` | `opencode.tool_call` | SSE event name for native tool activity. |
 | `OPENCODE_LOG_LEVEL` | `info` | Pino log level. |
+| `OPENCODE_LOG_PRETTY` | `true` on a TTY | Pretty-print logs instead of JSON lines. |
+| `OPENCODE_METRICS_ENABLED` | `true` | Prometheus collection; `false` makes `GET /metrics` answer `404`. |
+| `OPENCODE_INSTANCE_ID` | `opencode-api-<pid>` | Instance identifier, and the fingerprint of the persisted session cache. |
 
 Every variable, with types, defaults and security notes:
 [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
@@ -547,13 +564,22 @@ Every variable, with types, defaults and security notes:
   `OPENCODE_TOOL_BRIDGE_DENY_NATIVE_TOOLS=true` (the default). Requests without
   `tools` are not restricted by this mechanism at all — bound them with
   `OPENCODE_AGENT_PERMISSIONS` and a read-only agent instead.
-* **SSRF through remote media.** `OPENCODE_ALLOW_PRIVATE_MEDIA_URLS=true`
-  (the default) lets a caller make the gateway fetch `http://127.0.0.1:...`,
-  RFC1918 addresses, `169.254.169.254` metadata endpoints and similar. Set it to
-  `false` on any deployment reachable by untrusted clients.
+* **SSRF through remote media.** `OPENCODE_ALLOW_PRIVATE_MEDIA_URLS` is `false`
+  by default. Setting it to `true` lets a caller make the gateway fetch
+  `http://127.0.0.1:...`, RFC1918 addresses, `169.254.169.254` metadata endpoints
+  and similar; the gateway then logs a startup error while `HOST` is not a
+  loopback address. Leave it `false` on any deployment reachable by untrusted
+  clients.
 * **Local file disclosure.** `OPENCODE_ALLOW_LOCAL_FILES=false` by default. If
   you enable it, keep `OPENCODE_ALLOWED_FILE_ROOTS` narrow and remember that
-  symlinks are resolved before the check.
+  symlinks are resolved before the check (on Windows a final symlink or junction
+  is refused and the opened handle is re-checked against the pre-open `lstat`).
+* **Unbounded per-key traffic.** `OPENCODE_RATE_LIMIT_RPM=0` disables the
+  built-in limiter. Set it (with `OPENCODE_RATE_LIMIT_BURST`) on a shared
+  deployment so one key cannot drive unlimited paid upstream turns.
+* **Anonymous metrics.** `OPENCODE_METRICS_PUBLIC=true` exposes model names and
+  traffic without authentication; prefer `OPENCODE_METRICS_TOKEN` and keep the
+  endpoint closed.
 * Put the gateway behind TLS, keep CORS origins explicit, and do not enable
   `OPENCODE_TRUST_PROXY` unless a proxy you control sets the forwarded headers.
 
@@ -587,8 +613,14 @@ The compose file maps `20123:20123`, reads `.env`, mounts
 `${OPENCODE_DATA_DIR:-./.opencode-api}:/data` and
 `${OPENCODE_WORKDIR:-./workspace}:/workspace`, and sets
 `OPENCODE_DATA_DIR=/data`, `OPENCODE_WORKDIR=/workspace` and
-`OPENCODE_BIN=/usr/local/bin/opencode`. The container runs as the non-root
-`node` user, so the mounted directories must be writable by UID 1000.
+`OPENCODE_BIN=/usr/local/bin/opencode`.
+
+The image itself is built from `node:22-bookworm-slim`, declares `/data` and
+`/workspace` as volumes, defaults `HOST=0.0.0.0` and `PORT=20123`, ships a
+`HEALTHCHECK` that probes `/health` with the bundled Node runtime, and runs as
+the non-root `node` user (uid/gid 1000) — so the mounted directories must be
+writable by UID 1000. CI builds the image on every pull request
+(`.github/workflows/ci.yml`, job "Docker image") and validates this compose file.
 
 ## Development
 
@@ -596,13 +628,18 @@ The compose file maps `20123:20123`, reads `.env`, mounts
 | --- | --- |
 | `pnpm setup` | Write `.env` (keeps `sk-dummy-123`; `-- --random` generates a strong key instead). |
 | `pnpm dev` | Start with `tsx watch` and reload on change. |
-| `pnpm build` | Type-check and emit `src/` into `dist/` with `tsc -p tsconfig.build.json`. |
+| `pnpm clean` | Remove `dist/`. |
+| `pnpm build` | Remove `dist/` first, then type-check and emit `src/` into it with `tsc -p tsconfig.build.json`, so a removed or renamed source cannot leave stale output behind. |
 | `pnpm typecheck` | `tsc -p tsconfig.json --noEmit`. |
 | `pnpm test` | Unit tests (excludes `test/integration/**`). |
 | `pnpm test:integration` | Integration tests against a live gateway/upstream. |
-| `pnpm test:all` | Everything. |
+| `pnpm test:all` | Unit **and** integration tests. Refuses to start (exit 1) unless `OPENCODE_API_URL` and `OPENCODE_API_KEY` are set, because the integration suite skips itself without them. |
 | `pnpm lint:commits` | Lint the latest commit message against `commitlint.config.mjs`. |
 | `pnpm smoke` | Run `scripts/smoke.mjs` against a running gateway. |
+
+`pnpm test:all` means what it says: instead of silently running the unit suite
+only, it prints the missing variables and exits 1. Use `pnpm test` for the unit
+suite alone and `pnpm test:integration` for the live suite alone.
 
 `pnpm smoke` reads `OPENCODE_API_URL` (default `http://127.0.0.1:20123`) and
 `OPENCODE_API_KEY` (defaults to `sk-dummy-123`) and checks health, models, non-streaming chat,

@@ -4,6 +4,13 @@
  * Routed through `reply.hijack()` so the response is written directly to the
  * socket: every surface needs full control over framing, flushing and
  * keep-alives, which Fastify's serialisers would otherwise interfere with.
+ *
+ * Backpressure: `raw.write()` returns `false` once the socket's buffer is full.
+ * That result used to be discarded, so a slow reader could not throttle the
+ * producer and the queue behind it grew without bound. `drain()` now resolves
+ * when the socket has caught up (or after a bounded wait), and `closedSignal`
+ * is aborted as soon as the connection dies, so a producer can stop even if it
+ * never calls `createDisconnectSignal()`.
  */
 import type { FastifyReply } from "fastify";
 
@@ -13,13 +20,24 @@ export interface SseWriterOptions {
   /** Extra response headers. */
   headers?: Record<string, string>;
   onClose?: () => void;
+  /**
+   * Longest a `drain()` call waits for a backed-up socket before releasing the
+   * producer. Default 5000; `0` makes `drain()` resolve immediately.
+   */
+  drainTimeoutMs?: number;
 }
+
+/** Default bound for one backpressure wait. */
+export const DEFAULT_DRAIN_TIMEOUT_MS = 5_000;
 
 export class SseWriter {
   readonly #reply: FastifyReply;
   readonly #options: SseWriterOptions;
+  readonly #closedController = new AbortController();
   #heartbeat?: NodeJS.Timeout;
   #closed = false;
+  #pendingDrain: Promise<void> | undefined;
+  #resolveDrain: (() => void) | undefined;
 
   constructor(reply: FastifyReply, options: SseWriterOptions = {}) {
     this.#reply = reply;
@@ -28,6 +46,11 @@ export class SseWriter {
 
   get closed(): boolean {
     return this.#closed;
+  }
+
+  /** Aborted when the connection closes, whether via `close()` or a dead socket. */
+  get closedSignal(): AbortSignal {
+    return this.#closedController.signal;
   }
 
   /** Send the SSE response headers and start the stream. */
@@ -74,12 +97,24 @@ export class SseWriter {
     this.#write(`: ${text}\n\n`);
   }
 
+  /**
+   * Resolves once the socket has caught up after the last backed-up write.
+   *
+   * Calling it when nothing is backed up returns immediately, so a producer can
+   * await it after every frame without adding latency on a healthy connection.
+   */
+  drain(): Promise<void> {
+    return this.#pendingDrain ?? Promise.resolve();
+  }
+
   /** Terminate the stream. */
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
     if (this.#heartbeat) clearInterval(this.#heartbeat);
     this.#heartbeat = undefined;
+    this.#releaseDrain();
+    if (!this.#closedController.signal.aborted) this.#closedController.abort();
     try {
       this.#reply.raw.end();
     } catch {
@@ -90,10 +125,47 @@ export class SseWriter {
 
   #write(chunk: string): void {
     try {
-      this.#reply.raw.write(chunk);
+      if (this.#reply.raw.write(chunk) === false) this.#awaitDrain();
     } catch {
       this.#handleClose();
     }
+  }
+
+  /**
+   * Bound the wait for a full socket buffer.
+   *
+   * The producer blocks on `drain()` instead of the writer queueing frames: a
+   * reader that never catches up releases the producer after
+   * `drainTimeoutMs`, so a stuck connection cannot grow the process heap.
+   */
+  #awaitDrain(): void {
+    if (this.#pendingDrain !== undefined || this.#closed) return;
+    const raw = this.#reply.raw;
+    const timeoutMs = Math.max(0, this.#options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS);
+    if (timeoutMs === 0) return;
+
+    this.#pendingDrain = new Promise<void>((resolve) => {
+      let timer: NodeJS.Timeout | undefined;
+      const done = (): void => {
+        if (timer !== undefined) clearTimeout(timer);
+        raw.off("drain", done);
+        raw.off("close", done);
+        raw.off("error", done);
+        this.#pendingDrain = undefined;
+        this.#resolveDrain = undefined;
+        resolve();
+      };
+      this.#resolveDrain = done;
+      raw.once("drain", done);
+      raw.once("close", done);
+      raw.once("error", done);
+      timer = setTimeout(done, timeoutMs);
+      timer.unref?.();
+    });
+  }
+
+  #releaseDrain(): void {
+    this.#resolveDrain?.();
   }
 
   #handleClose(): void {
@@ -101,6 +173,8 @@ export class SseWriter {
     this.#closed = true;
     if (this.#heartbeat) clearInterval(this.#heartbeat);
     this.#heartbeat = undefined;
+    this.#releaseDrain();
+    if (!this.#closedController.signal.aborted) this.#closedController.abort();
     this.#options.onClose?.();
   }
 }

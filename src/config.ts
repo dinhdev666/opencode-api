@@ -24,6 +24,17 @@ export interface Config {
   readonly usingDefaultApiKey: boolean;
   readonly allowNoAuth: boolean;
   readonly metricsPublic: boolean;
+  /**
+   * Dedicated scrape credential for `GET /metrics`.
+   *
+   * When set, the endpoint requires it (timing-safe compare) even with
+   * `metricsPublic` enabled, so a scraper never needs a general-purpose API key.
+   */
+  readonly metricsToken?: string;
+  /** Requests per minute allowed per API key; `0` disables the limiter. */
+  readonly rateLimitRpm: number;
+  /** Burst capacity per API key; `0` derives `max(1, ceil(rpm / 6))`. */
+  readonly rateLimitBurst: number;
   readonly corsOrigins: readonly string[];
 
   /** Explicit upstream server. When unset the gateway spawns or discovers one. */
@@ -295,6 +306,9 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     usingDefaultApiKey,
     allowNoAuth: envBool("OPENCODE_ALLOW_NO_AUTH", false),
     metricsPublic: envBool("OPENCODE_METRICS_PUBLIC", false),
+    metricsToken: envOptStr("OPENCODE_METRICS_TOKEN"),
+    rateLimitRpm: envInt("OPENCODE_RATE_LIMIT_RPM", 0, 0),
+    rateLimitBurst: envInt("OPENCODE_RATE_LIMIT_BURST", 0, 0),
     corsOrigins: Object.freeze(envList("OPENCODE_CORS_ORIGINS")),
 
     upstreamUrl: envOptStr("OPENCODE_SERVER_URL"),
@@ -334,7 +348,10 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     allowLocalFiles: envBool("OPENCODE_ALLOW_LOCAL_FILES", false),
     allowedFileRoots: Object.freeze(allowedRoots),
     allowRemoteMediaUrls: envBool("OPENCODE_ALLOW_REMOTE_MEDIA_URLS", true),
-    allowPrivateMediaUrls: envBool("OPENCODE_ALLOW_PRIVATE_MEDIA_URLS", true),
+    // Off by default: enabling it lets any authenticated caller make the gateway
+    // fetch loopback, private-range and cloud-metadata addresses (SSRF). Set
+    // OPENCODE_ALLOW_PRIVATE_MEDIA_URLS=true only when every URL source is trusted.
+    allowPrivateMediaUrls: envBool("OPENCODE_ALLOW_PRIVATE_MEDIA_URLS", false),
     maxAttachmentBytes: envInt("OPENCODE_MAX_ATTACHMENT_BYTES", 20 * 1024 * 1024, 1),
     maxAttachments: envInt("OPENCODE_MAX_ATTACHMENTS", 16, 1),
     mediaFetchTimeoutMs: envInt("OPENCODE_MEDIA_FETCH_TIMEOUT_MS", 15_000, 100),

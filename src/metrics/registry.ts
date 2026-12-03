@@ -11,12 +11,18 @@ export interface Metrics {
   readonly upstreamRequests: Counter<"operation" | "outcome">;
   readonly upstreamDuration: Histogram<"operation">;
   readonly tokens: Counter<"model" | "direction">;
-  readonly completions: Counter<"surface" | "model" | "stream" | "finish_reason">;
+  readonly completions: Counter<"surface" | "model" | "stream" | "finish_reason" | "error_code">;
   readonly activeStreams: Gauge<"surface">;
   readonly upstreamRestarts: Counter<"reason">;
   readonly sessionCache: Gauge<"state">;
   /** 1 while the global upstream event stream is connected, 0 otherwise. */
   readonly eventStream: Gauge;
+  /** Reconnect attempts of the upstream event stream, by trigger. */
+  readonly eventStreamReconnects: Counter<"reason">;
+  /** Upstream event frames the hub could not deliver, by reason. */
+  readonly eventFramesDropped: Counter<"reason">;
+  /** Requests rejected by the in-process rate limiter, by bucket scope. */
+  readonly rateLimitRejections: Counter<"scope">;
 }
 
 export function createMetrics(options: { enabled: boolean; prefix?: string } = { enabled: true }): Metrics {
@@ -67,7 +73,7 @@ export function createMetrics(options: { enabled: boolean; prefix?: string } = {
   const completions = new Counter({
     name: `${prefix}completions_total`,
     help: "Completed chat/completion requests per public surface.",
-    labelNames: ["surface", "model", "stream", "finish_reason"] as const,
+    labelNames: ["surface", "model", "stream", "finish_reason", "error_code"] as const,
     registers: [registry],
   });
 
@@ -80,7 +86,7 @@ export function createMetrics(options: { enabled: boolean; prefix?: string } = {
 
   const upstreamRestarts = new Counter({
     name: `${prefix}upstream_restarts_total`,
-    help: "Number of times the managed OpenCode server was (re)started.",
+    help: "Upstream server (re)starts by reason: initial, stale, invalidated or restart.",
     labelNames: ["reason"] as const,
     registers: [registry],
   });
@@ -98,6 +104,27 @@ export function createMetrics(options: { enabled: boolean; prefix?: string } = {
     registers: [registry],
   });
 
+  const eventStreamReconnects = new Counter({
+    name: `${prefix}event_stream_reconnects_total`,
+    help: "Upstream event-stream reconnects by trigger: idle, ended or rejected.",
+    labelNames: ["reason"] as const,
+    registers: [registry],
+  });
+
+  const eventFramesDropped = new Counter({
+    name: `${prefix}event_frames_dropped_total`,
+    help: "Upstream event frames the hub could not deliver, by reason: no_session, no_subscriber or malformed.",
+    labelNames: ["reason"] as const,
+    registers: [registry],
+  });
+
+  const rateLimitRejections = new Counter({
+    name: `${prefix}rate_limit_rejections_total`,
+    help: "Requests rejected by the in-process rate limiter, by bucket scope.",
+    labelNames: ["scope"] as const,
+    registers: [registry],
+  });
+
   return {
     registry,
     httpRequests,
@@ -110,5 +137,8 @@ export function createMetrics(options: { enabled: boolean; prefix?: string } = {
     upstreamRestarts,
     sessionCache,
     eventStream,
+    eventStreamReconnects,
+    eventFramesDropped,
+    rateLimitRejections,
   };
 }

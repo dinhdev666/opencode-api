@@ -7,6 +7,7 @@ import type { FileHandle } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { loadConfig, resetConfigCache, type Config } from "../src/config.js";
 import { ApiError } from "../src/errors.js";
@@ -231,6 +232,18 @@ describe("resolveAttachment", () => {
           response.end(Buffer.alloc(4096, 1));
           return;
         }
+        if (route === "/gzip") {
+          // 234 bytes on the wire for a PNG that decodes to more: the transfer
+          // cap alone would accept it (A7).
+          const compressed = zlib.gzipSync(PNG_BUFFER);
+          response.writeHead(200, {
+            "content-type": "image/png",
+            "content-encoding": "gzip",
+            "content-length": String(compressed.byteLength),
+          });
+          response.end(compressed);
+          return;
+        }
         if (route === "/small") {
           response.writeHead(200, {
             "content-type": "application/octet-stream",
@@ -309,6 +322,20 @@ describe("resolveAttachment", () => {
       await expect(
         resolveAttachment({ url: `${baseUrl}/image.png` }, config({ allowPrivateMediaUrls: false })),
       ).rejects.toMatchObject({ code: "private_media_blocked" });
+    });
+
+    it("refuses private addresses by default, with no configuration at all (A1)", async () => {
+      // The loopback fixture is exactly the address the SSRF guard exists for;
+      // flipping the default must reject it without any explicit override.
+      await expect(resolveAttachment({ url: `${baseUrl}/image.png` }, config())).rejects.toMatchObject({
+        code: "private_media_blocked",
+      });
+    });
+
+    it("refuses a compressed download instead of capping its transfer size (A7)", async () => {
+      await expect(
+        resolveAttachment({ url: `${baseUrl}/gzip` }, config({ allowPrivateMediaUrls: true })),
+      ).rejects.toMatchObject({ code: "attachment_download_failed" });
     });
 
     it("refuses remote media when disabled", async () => {
@@ -586,28 +613,71 @@ describe("resolveAttachment", () => {
       expect(attachment.name).toBe("image.png");
     });
 
+    // A root that is itself a link (a junction on Windows, a directory symlink
+    // elsewhere, and an 8.3 short name on a CI runner) resolves to a different
+    // string than a file below it, so the roots have to be canonicalised before
+    // the containment check or every file under a legitimate root is rejected.
+    it("accepts a file below a root that is itself a directory link", async (ctx) => {
+      const target = await fsp.mkdtemp(path.join(os.tmpdir(), "opencode-api-link-target-"));
+      const link = `${target}-link`;
+      try {
+        await fsp.symlink(target, link, process.platform === "win32" ? "junction" : "dir");
+      } catch (error) {
+        await fsp.rm(target, { recursive: true, force: true });
+        const code = (error as NodeJS.ErrnoException).code;
+        // Creating a link needs a privilege this environment may not grant; the
+        // containment check itself is still covered by the other local-file tests.
+        if (code === "EPERM" || code === "EACCES" || code === "ENOTSUP") {
+          ctx.skip();
+          return;
+        }
+        throw error;
+      }
+      try {
+        await fsp.writeFile(path.join(target, "image.png"), PNG_BUFFER);
+        const attachment = await resolveAttachment(
+          { path: path.join(link, "image.png") },
+          config({ allowLocalFiles: true, allowedFileRoots: [link] }),
+        );
+        expect(attachment.mime).toBe("image/png");
+      } finally {
+        await fsp.rm(link, { recursive: true, force: true });
+        await fsp.rm(target, { recursive: true, force: true });
+      }
+    });
+
     it("re-checks the size after reading, through the open handle", async () => {
       // The post-read check must be asserted against the handle the code really
       // reads from: spying on `fsp.readFile` no longer intercepts anything once
       // the read goes through `fsp.open()`.
       const cap = PNG_BUFFER.byteLength + 16;
       const handle = {
-        stat: vi.fn().mockResolvedValue({ isFile: () => true, size: PNG_BUFFER.byteLength }),
+        stat: vi.fn().mockResolvedValue({ isFile: () => true, size: PNG_BUFFER.byteLength, dev: 7, ino: 8 }),
         readFile: vi.fn().mockResolvedValue(Buffer.alloc(cap * 2, 7)),
         close: vi.fn().mockResolvedValue(undefined),
       };
       const openSpy = vi.spyOn(fsp, "open").mockResolvedValue(handle as unknown as FileHandle);
+      // On Windows the pre-open `lstat()` identity must agree with the handle's.
+      const lstatSpy = vi.spyOn(fsp, "lstat").mockResolvedValue({
+        isSymbolicLink: () => false,
+        dev: 7,
+        ino: 8,
+      } as unknown as Awaited<ReturnType<typeof fsp.lstat>>);
 
-      await expect(
-        resolveAttachment(
-          { path: path.join(workspace, "image.png") },
-          config({ allowLocalFiles: true, allowedFileRoots: [workspace], maxAttachmentBytes: cap }),
-        ),
-      ).rejects.toMatchObject({ code: "attachment_too_large" });
+      try {
+        await expect(
+          resolveAttachment(
+            { path: path.join(workspace, "image.png") },
+            config({ allowLocalFiles: true, allowedFileRoots: [workspace], maxAttachmentBytes: cap }),
+          ),
+        ).rejects.toMatchObject({ code: "attachment_too_large" });
 
-      expect(handle.readFile).toHaveBeenCalledTimes(1);
-      expect(handle.close).toHaveBeenCalledTimes(1);
-      openSpy.mockRestore();
+        expect(handle.readFile).toHaveBeenCalledTimes(1);
+        expect(handle.close).toHaveBeenCalledTimes(1);
+      } finally {
+        openSpy.mockRestore();
+        lstatSpy.mockRestore();
+      }
     });
 
     it("refuses files outside the allowed roots", async () => {
@@ -722,6 +792,54 @@ describe("resolveAttachment", () => {
       },
     );
 
+    it.skipIf(process.platform !== "win32")(
+      "refuses a symlink or junction final component on Windows (A11)",
+      async () => {
+        // Windows has no `O_NOFOLLOW`; the adapter rejects a reparse point from
+        // `lstat()` immediately before opening the file.
+        const lstatSpy = vi.spyOn(fsp, "lstat").mockResolvedValue({
+          isSymbolicLink: () => true,
+          dev: 1,
+          ino: 2,
+        } as unknown as Awaited<ReturnType<typeof fsp.lstat>>);
+
+        try {
+          await expect(
+            resolveAttachment(
+              { path: path.join(workspace, "image.png") },
+              config({ allowLocalFiles: true, allowedFileRoots: [workspace] }),
+            ),
+          ).rejects.toMatchObject({ code: "invalid_attachment", status: 400 });
+        } finally {
+          lstatSpy.mockRestore();
+        }
+      },
+    );
+
+    it.skipIf(process.platform !== "win32")(
+      "refuses a file whose identity changed between the check and the open (A11)",
+      async () => {
+        // A different `dev`/`ino` than the handle reports means the path was
+        // re-pointed after the pre-open check; the read must be refused.
+        const lstatSpy = vi.spyOn(fsp, "lstat").mockResolvedValue({
+          isSymbolicLink: () => false,
+          dev: -1,
+          ino: -1,
+        } as unknown as Awaited<ReturnType<typeof fsp.lstat>>);
+
+        try {
+          await expect(
+            resolveAttachment(
+              { path: path.join(workspace, "image.png") },
+              config({ allowLocalFiles: true, allowedFileRoots: [workspace] }),
+            ),
+          ).rejects.toMatchObject({ code: "invalid_attachment", status: 400 });
+        } finally {
+          lstatSpy.mockRestore();
+        }
+      },
+    );
+
     it.skipIf(process.platform === "win32")(
       "pins the residual hard-link risk: a link inside the root exposes outside content",
       async () => {
@@ -756,6 +874,19 @@ describe("host and path guards", () => {
     expect(isPrivateHost("::1")).toBe(true);
     expect(isPrivateHost("api.openai.com")).toBe(false);
     expect(isPrivateHost("8.8.8.8")).toBe(false);
+  });
+
+  it("normalises non-canonical IPv6 spellings before classifying (A14)", () => {
+    // `new URL()` happens to canonicalise these today, but the exported helper
+    // must not depend on its caller.
+    expect(isPrivateHost("0:0:0:0:0:ffff:7f00:1")).toBe(true);
+    expect(isPrivateHost("::FFFF:127.0.0.1")).toBe(true);
+    expect(isPrivateHost("0:0:0:0:0:ffff:7f00:1".toUpperCase())).toBe(true);
+    expect(isPrivateHost("0:0:0:0:0:0:0:1")).toBe(true);
+    expect(isPrivateHost("fe80:0:0:0:0:0:0:1")).toBe(true);
+    // Public addresses must stay public in any spelling.
+    expect(isPrivateHost("0:0:0:0:0:ffff:808:808")).toBe(false);
+    expect(isPrivateHost("2001:0db8:0:0:0:0:0:1")).toBe(false);
   });
 
   it("checks path containment", () => {

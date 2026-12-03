@@ -115,18 +115,31 @@ export async function* runCompletion(
       // it as an `error` event and make sure the fresh slot is not left busy.
       let fresh: Prepared | undefined;
       try {
-        fresh = await prepare(request, deps, agent, { forceFresh: true });
+        fresh = await prepare(request, deps, agent, { forceFresh: true, ...(options.signal ? { signal: options.signal } : {}) });
         yield* execute(fresh, deps, options);
       } catch (replayError) {
         const replayApiError = toApiError(replayError, "OpenCode completion replay failed.");
         if (fresh) deps.sessions.release(fresh.key, fresh.sessionId, false);
+        recordCompletionFailure(deps, prepared, replayApiError);
         yield { kind: "error", error: replayApiError };
       }
       return;
     }
     deps.sessions.release(prepared.key, prepared.sessionId, false);
+    recordCompletionFailure(deps, prepared, apiError);
     yield { kind: "error", error: apiError };
   }
+}
+
+/** Count a turn that failed before `execute()` could report its own outcome. */
+function recordCompletionFailure(deps: CompletionDeps, prepared: Prepared, error: ApiError): void {
+  deps.metrics.completions.inc({
+    surface: prepared.request.surface,
+    model: prepared.resolved.canonical,
+    stream: String(prepared.request.stream),
+    finish_reason: "error",
+    error_code: error.code,
+  });
 }
 
 /** Run a completion and aggregate the events into a single response. */
@@ -165,8 +178,19 @@ export async function collectCompletion(
       case "text_delta":
         result.text += event.text;
         break;
+      case "text_end":
+        // A provider may deliver the consolidated text instead of (or in
+        // addition to) deltas. Adopt it only when it is longer than what the
+        // deltas accumulated — the same rule the Responses stream applies — so a
+        // step-level snapshot never truncates the buffered answer and the
+        // `finalise()` echo of the deltas is a no-op.
+        if (event.text.length > result.text.length) result.text = event.text;
+        break;
       case "reasoning_delta":
         result.reasoning += event.text;
+        break;
+      case "reasoning_end":
+        if (event.text.length > result.reasoning.length) result.reasoning = event.text;
         break;
       case "tool_calls":
         result.calls.push(...event.calls);
@@ -196,7 +220,7 @@ async function prepare(
   request: InternalRequest,
   deps: CompletionDeps,
   agent: string,
-  options: { forceFresh: boolean },
+  options: { forceFresh: boolean; signal?: AbortSignal },
 ): Promise<Prepared> {
   const { client, config, models, sessions } = deps;
 
@@ -240,18 +264,21 @@ async function prepare(
   let reused = acquire.reused && !options.forceFresh;
   try {
     if (!reused || !sessionId) {
-      const created = await client.createSession({
-        model: {
-          providerID: resolved.providerID,
-          id: resolved.modelID,
-          ...(decision.variant ? { variant: decision.variant } : {}),
+      const created = await client.createSession(
+        {
+          model: {
+            providerID: resolved.providerID,
+            id: resolved.modelID,
+            ...(decision.variant ? { variant: decision.variant } : {}),
+          },
+          agent,
+          title: deriveTitle(request.messages),
+          location: { directory: config.workdir },
+          metadata: { gateway: "opencode-api", surface: request.surface },
+          ...(permissions ? { permissions: permissions as never } : {}),
         },
-        agent,
-        title: deriveTitle(request.messages),
-        location: { directory: config.workdir },
-        metadata: { gateway: "opencode-api", surface: request.surface },
-        ...(permissions ? { permissions: permissions as never } : {}),
-      });
+        { ...(options.signal ? { signal: options.signal } : {}) },
+      );
       sessionId = created.id;
       reused = false;
     }
@@ -309,6 +336,26 @@ async function* execute(
   });
   let sessionSettled = false;
 
+  /**
+   * Count one terminal outcome.
+   *
+   * `finish_reason` alone cannot describe a failure (the `FinishReason` set has a
+   * single `"error"` member), so the bounded error code travels in its own
+   * dimension; error messages never become a label value.
+   */
+  const recordOutcome = (finishReason: FinishReason, errorCode = ""): void => {
+    metrics.completions.inc({
+      surface: prepared.request.surface,
+      model: prepared.resolved.canonical,
+      stream: String(prepared.request.stream),
+      finish_reason: finishReason,
+      error_code: errorCode,
+    });
+  };
+  const recordError = (error: ApiError): void => {
+    recordOutcome("error", error.code);
+  };
+
   try {
     if (!(await events.ensureConnected(5_000))) {
       // Without the event stream there is nowhere for the turn's events to
@@ -317,6 +364,14 @@ async function* execute(
       throw ApiError.unavailable("OpenCode event stream is not connected.", {
         code: "event_stream_unavailable",
       });
+    }
+
+    // The caller may have gone away while the hub was connecting. Aborting here
+    // keeps an already-cancelled request from starting (and billing) a turn; the
+    // prompt below carries the same signal, so a disconnect during the request
+    // is not waited out for the full upstream timeout either.
+    if (options.signal?.aborted === true) {
+      throw new ApiError(499, "timeout_error", "Client disconnected.");
     }
 
     yield {
@@ -331,7 +386,9 @@ async function* execute(
       ...(prepared.decision.note ? { note: prepared.decision.note } : {}),
     };
 
-    await client.prompt(sessionId, prepared.promptText, prepared.promptFiles);
+    await client.prompt(sessionId, prepared.promptText, prepared.promptFiles, {
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
 
     const filter = bridge.active ? bridge.createFilter() : undefined;
     const singleStep = bridge.active;
@@ -361,29 +418,26 @@ async function* execute(
         gapDeadline = graceExpiry;
         if (Date.now() >= graceExpiry) {
           await safeInterrupt(client, sessionId, log);
-          metrics.completions.inc({
-            surface: prepared.request.surface,
-            model: prepared.resolved.canonical,
-            stream: String(prepared.request.stream),
-            finish_reason: "event_stream_lost",
+          const error = ApiError.unavailable("OpenCode event stream reconnected mid-turn; the response may be incomplete.", {
+            code: "event_stream_lost",
           });
-          yield {
-            kind: "error",
-            error: ApiError.unavailable("OpenCode event stream reconnected mid-turn; the response may be incomplete.", {
-              code: "event_stream_lost",
-            }),
-          };
+          recordError(error);
+          yield { kind: "error", error };
           return;
         }
       }
       if (remaining <= 0) {
         await safeInterrupt(client, sessionId, log);
-        yield { kind: "error", error: ApiError.timeout("OpenCode did not finish the request in time.") };
+        const error = ApiError.timeout("OpenCode did not finish the request in time.");
+        recordError(error);
+        yield { kind: "error", error };
         return;
       }
       if (!sawText && Date.now() > firstTokenDeadline) {
         await safeInterrupt(client, sessionId, log);
-        yield { kind: "error", error: ApiError.timeout("OpenCode produced no output before the first-token timeout.") };
+        const error = ApiError.timeout("OpenCode produced no output before the first-token timeout.");
+        recordError(error);
+        yield { kind: "error", error };
         return;
       }
 
@@ -391,7 +445,9 @@ async function* execute(
       const next = await queue.next(Math.min(Math.max(waitBudget, 0), 1_000), options.signal);
       if (next === "aborted") {
         await safeInterrupt(client, sessionId, log);
-        yield { kind: "error", error: new ApiError(499, "timeout_error", "Client disconnected.") };
+        const error = new ApiError(499, "timeout_error", "Client disconnected.");
+        recordError(error);
+        yield { kind: "error", error };
         return;
       }
       if (next === "timeout") continue;
@@ -538,12 +594,14 @@ async function* execute(
 
         case "session.step.failed": {
           const error = structuredError(data["error"]);
+          recordError(error);
           yield { kind: "error", error };
           return;
         }
 
         case "session.execution.failed": {
           const error = structuredError(data["error"]);
+          recordError(error);
           yield { kind: "error", error };
           return;
         }
@@ -558,6 +616,7 @@ async function* execute(
         case "session.idle": {
           if (event.type === "session.idle" && typeof data["outcome"] === "string" && data["outcome"] === "failed") {
             const error = structuredError(data["error"]);
+            recordError(error);
             yield { kind: "error", error };
             return;
           }
@@ -571,7 +630,6 @@ async function* execute(
 
       async function* finalise(): AsyncGenerator<CompletionEvent> {
         if (sessionSettled) return;
-        sessionSettled = true;
 
         if (filter) {
           const tail = filter.finish();
@@ -602,12 +660,7 @@ async function* execute(
           yield { kind: "reasoning_end", text: reasoning, ordinal: 0 };
         }
 
-        metrics.completions.inc({
-          surface: prepared.request.surface,
-          model: prepared.resolved.canonical,
-          stream: String(prepared.request.stream),
-          finish_reason: finishReason,
-        });
+        recordOutcome(finishReason);
         metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "input" }, usage.inputTokens);
         metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "output" }, usage.outputTokens);
         if (usage.reasoningTokens > 0) {
@@ -622,6 +675,13 @@ async function* execute(
           toolsHash: hashTools(prepared.request.tools),
           permissionProfile: prepared.permissionProfile,
         });
+
+        // Set only after the record is committed: the flag is what tells the
+        // `finally` below that the session slot is already settled. Setting it
+        // before the commit meant that abandoning the generator inside one of the
+        // yields above skipped the commit *and* the release, leaving the record
+        // `busy` until the sweeper reclaimed it.
+        sessionSettled = true;
 
         yield {
           kind: "end",
@@ -859,7 +919,10 @@ function structuredError(value: unknown): ApiError {
   const record = (typeof value === "object" && value !== null ? value : {}) as OpencodeStructuredError;
   const message = typeof record.message === "string" ? record.message : "OpenCode reported a failure.";
   const status = typeof record.status === "number" ? record.status : undefined;
-  if (status === 429 || record.type === "provider.free-limit") {
+  // Mirrors `fromUpstreamError()`: `provider.rate-limit` is the same quota class
+  // as `provider.free-limit`, and a 404 must stay a not-found condition so the
+  // stale-session replay can see it instead of a generic 400.
+  if (status === 429 || record.type === "provider.free-limit" || record.type === "provider.rate-limit") {
     return new ApiError(429, "rate_limit_error", message, {
       code: record.type ?? "rate_limit_error",
       upstreamStatus: status,
@@ -868,6 +931,9 @@ function structuredError(value: unknown): ApiError {
   }
   if (status !== undefined && status >= 500) {
     return new ApiError(503, "overloaded_error", message, { code: record.type ?? "upstream_error", upstreamStatus: status });
+  }
+  if (status === 404) {
+    return ApiError.notFound(message, { code: record.type ?? "not_found_error", upstreamStatus: status });
   }
   if (status !== undefined && status >= 400 && status < 500) {
     return new ApiError(400, "invalid_request_error", message, { code: record.type ?? "invalid_request_error", upstreamStatus: status });
@@ -880,8 +946,10 @@ function structuredErrorMessage(value: unknown): string {
 }
 
 function isStaleSession(error: ApiError): boolean {
-  if (error.status !== 404) return false;
-  return /session/i.test(error.message) || error.upstreamStatus === 404;
+  // `fromUpstreamError()` preserves `upstreamStatus` next to the caller-facing
+  // status, so either field can carry the 404 of a session that no longer
+  // exists; classifying on only one of them made this guard unreachable.
+  return error.status === 404 || error.upstreamStatus === 404;
 }
 
 async function safeInterrupt(client: OpencodeClient, sessionId: string, log: Logger): Promise<void> {

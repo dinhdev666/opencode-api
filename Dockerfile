@@ -25,6 +25,9 @@ RUN pnpm install --frozen-lockfile
 
 COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
+# `pnpm build` runs `scripts/clean-dist.mjs` before `tsc`, so the build stage
+# needs the scripts directory too.
+COPY scripts ./scripts
 RUN pnpm build
 
 # Produce a pruned, production-only dependency tree (dist is already built).

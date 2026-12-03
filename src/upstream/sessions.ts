@@ -398,9 +398,16 @@ export class SessionStore {
   }
 
   #publishGauges(): void {
+    // Iterated in place: going through `list()` flattened and sorted up to
+    // `sessionMaxEntries` records to compute two integers that the order does not
+    // affect, on every commit, release, invalidate, clear and sweep.
+    let entries = 0;
     let busy = 0;
-    for (const record of this.list()) if (record.busy) busy += 1;
-    this.#metrics.sessionCache.set({ state: "entries" }, this.size());
+    for (const candidates of this.#records.values()) {
+      entries += candidates.length;
+      for (const record of candidates) if (record.busy) busy += 1;
+    }
+    this.#metrics.sessionCache.set({ state: "entries" }, entries);
     this.#metrics.sessionCache.set({ state: "busy" }, busy);
   }
 

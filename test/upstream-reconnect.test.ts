@@ -9,7 +9,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { createLogger } from "../src/logger.js";
-import { createMetrics } from "../src/metrics/registry.js";
+import { createMetrics, type Metrics } from "../src/metrics/registry.js";
 import type { CompletionEvent, InternalRequest } from "../src/types/internal.js";
 import type { OpencodeEvent } from "../src/types/opencode.js";
 import type { OpencodeClient } from "../src/upstream/client.js";
@@ -115,6 +115,21 @@ function harness(
       for (const listener of [...reconnectListeners]) listener();
     },
   };
+}
+
+/** Series of one counter out of `registry.getMetricsAsJSON()`. */
+async function metricSeries(
+  metrics: Metrics,
+  name: string,
+): Promise<Array<{ labels: Record<string, string>; value: number }>> {
+  const json = (await metrics.registry.getMetricsAsJSON()) as unknown as Array<{
+    name: string;
+    values?: Array<{ labels?: Record<string, string>; value: number }>;
+  }>;
+  return (json.find((entry) => entry.name === name)?.values ?? []).map((value) => ({
+    labels: value.labels ?? {},
+    value: value.value,
+  }));
 }
 
 function event(type: string, data: Record<string, unknown>): OpencodeEvent {
@@ -267,10 +282,33 @@ describe("runCompletion after an event-stream reconnect", () => {
     const failure = events.at(-1);
     if (failure?.kind !== "error") throw new Error("expected an error event");
     expect(failure.error.code).toBe("event_stream_lost");
-    // The `finally` in `execute()` must release the reserved record, otherwise a
-    // later turn for this conversation would be forced onto a fresh session (or
-    // blocked) forever.
-    expect(harnessed.sessions.list().every((record) => !record.busy)).toBe(true);
+    // The record must not survive the loss: the upstream session's state is
+    // unknown after the gap, so the next turn starts a fresh one instead of
+    // reusing a session that may already hold a different turn.
+    expect(harnessed.sessions.list()).toHaveLength(0);
+  });
+
+  it("counts a lost event stream as an error with a bounded code", async () => {
+    const harnessed = harness(
+      () => [
+        event("session.text.started", { assistantMessageID: "msg_a1", ordinal: 0 }),
+        event("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "partial" }),
+      ],
+      { upstreamRequestTimeoutMs: 300 },
+    );
+
+    const { events, done } = consume(harnessed);
+    await waitFor(() => events.some((entry) => entry.kind === "text_delta"));
+    harnessed.fireReconnect();
+    await done;
+
+    const series = await metricSeries(harnessed.deps.metrics, "opencode_api_completions_total");
+    const failure = series.find((entry) => entry.labels["finish_reason"] === "error");
+    expect(failure?.value).toBe(1);
+    // `event_stream_lost` is not a `FinishReason`; it belongs in the bounded
+    // `error_code` dimension, where it used to be reported as a finish reason.
+    expect(failure?.labels["error_code"]).toBe("event_stream_lost");
+    expect(series.every((entry) => entry.labels["finish_reason"] !== "event_stream_lost")).toBe(true);
   });
 });
 

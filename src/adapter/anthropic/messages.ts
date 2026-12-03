@@ -162,23 +162,33 @@ const toolSchema = z.object({
   cache_control: cacheControlSchema,
 });
 
+/**
+ * Requested tool choice.
+ *
+ * `disable_parallel_tool_use` is part of the Anthropic contract on the `auto`,
+ * `any` and `tool` variants; it maps onto `InternalRequest.parallelToolCalls`.
+ */
 const toolChoiceSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("auto") }),
-  z.object({ type: z.literal("any") }),
+  z.object({ type: z.literal("auto"), disable_parallel_tool_use: z.boolean().optional() }),
+  z.object({ type: z.literal("any"), disable_parallel_tool_use: z.boolean().optional() }),
   z.object({ type: z.literal("none") }),
-  z.object({ type: z.literal("tool"), name: z.string() }),
+  z.object({ type: z.literal("tool"), name: z.string(), disable_parallel_tool_use: z.boolean().optional() }),
 ]);
 
 const thinkingSchema = z.object({
   type: z.enum(["enabled", "disabled"]),
   budget_tokens: z.number().optional(),
+  /** Non-standard convenience alias mapped by `reasoningFromThinking()`. */
+  effort: z.string().optional(),
 });
 
 /** Request schema of `POST /v1/messages`. */
 const anthropicMessageBaseSchema = z.object({
   model: z.string().min(1),
   messages: z.array(messageSchema).min(1),
-  max_tokens: z.number(),
+  // Anthropic requires a positive integer; `0` and negative values used to be
+  // accepted and reached the orchestrator unchanged.
+  max_tokens: z.number().int().min(1),
   system: systemSchema.optional(),
   stream: z.boolean().optional(),
   temperature: z.number().optional(),
@@ -208,7 +218,7 @@ export const anthropicMessagesSchema = anthropicMessageBaseSchema;
 
 /** Request schema of `POST /v1/messages/count_tokens` (`max_tokens` optional). */
 export const anthropicCountTokensSchema = anthropicMessageBaseSchema.extend({
-  max_tokens: z.number().optional(),
+  max_tokens: z.number().int().min(1).optional(),
 });
 
 export type AnthropicMessagesBody = z.infer<typeof anthropicMessagesSchema>;
@@ -260,6 +270,8 @@ export interface AnthropicOpenCodeExtension {
   variant: string | null;
   reused_session: boolean;
   native_tool_calls: number;
+  /** True when the turn was cancelled (the upstream reported `cancelled`). */
+  interrupted: boolean;
 }
 
 export interface AnthropicMessageResponse {
@@ -613,9 +625,62 @@ export async function toInternalRequest(
   if (stopSequences.length > 0) request.stop = stopSequences;
   const toolChoice = mapToolChoice(body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
+  // Anthropic's `disable_parallel_tool_use` maps onto the bridge's existing
+  // parallel-call control. `none` has no such field (and no tool call at all).
+  if (body.tool_choice !== undefined && body.tool_choice.type !== "none") {
+    request.parallelToolCalls = body.tool_choice.disable_parallel_tool_use !== true;
+  }
   if (body.metadata !== undefined) request.metadata = { ...body.metadata };
 
   return request;
+}
+
+/** Bytes per token charged for inline media by the `count_tokens` estimate. */
+export const MEDIA_BYTES_PER_TOKEN = 750;
+
+/**
+ * Decoded length of a base64 payload without decoding it.
+ *
+ * `count_tokens` must stay cheap: a 20 MiB attachment is ~27 MiB of base64 in
+ * the request body, and decoding it only to count its size would double the
+ * memory cost of the endpoint.
+ */
+export function base64DecodedBytes(payload: string): number {
+  const cleaned = payload.replace(/\s+/g, "");
+  const withoutPadding = cleaned.replace(/={1,2}$/, "");
+  return Math.floor((withoutPadding.length * 3) / 4);
+}
+
+/**
+ * Prompt-token cost of the media blocks a request declares.
+ *
+ * The gateway cannot read image dimensions without downloading the media, which
+ * `count_tokens` deliberately does not do. Instead every inline `base64` source
+ * is charged `ceil(decodedBytes / 750)` — a documented per-byte constant — so a
+ * large image no longer collapses to a ~5-token placeholder and the estimate
+ * stays usable for pre-flight context checks. `url` sources remain placeholders
+ * because their size is unknown.
+ */
+export function estimateMediaTokens(body: AnthropicRequestInput): number {
+  let bytes = 0;
+  const addSource = (source: MediaBlock["source"]): void => {
+    if (source.type === "base64") bytes += base64DecodedBytes(source.data);
+  };
+
+  for (const message of body.messages) {
+    if (typeof message.content === "string") continue;
+    for (const block of message.content) {
+      if (block.type === "image" || block.type === "document" || block.type === "audio" || block.type === "video") {
+        addSource(block.source);
+      }
+      if (block.type !== "tool_result" || typeof block.content === "string" || block.content === undefined) continue;
+      for (const nested of block.content) {
+        if (nested.type === "image" || nested.type === "document") addSource(nested.source);
+      }
+    }
+  }
+
+  return bytes === 0 ? 0 : Math.ceil(bytes / MEDIA_BYTES_PER_TOKEN);
 }
 
 // ------------------------------------------------------ response shaping ---
@@ -673,9 +738,12 @@ function mapStopReason(finishReason: FinishReason, calls: ToolCall[], toolsOffer
       return "tool_use";
     case "content_filter":
       return "refusal";
-    case "stop":
     case "error":
+      // A failed turn is never reported as a normally finished one; the route
+      // answers 502 (buffered) or an `error` event (streamed) before this runs.
+      return null;
     case "cancelled":
+    case "stop":
     default:
       return "end_turn";
   }
@@ -831,6 +899,14 @@ export function renderAnthropicMessage(
   request: InternalRequest,
   stopSequence: string | null = null,
 ): AnthropicMessageResponse {
+  // A turn the upstream reported as failed is not a normal `end_turn`: the
+  // caller must see a real error instead of a 200 carrying partial text.
+  if (collected.finishReason === "error") {
+    throw new ApiError(502, "upstream_error", "The OpenCode turn failed before it could complete.", {
+      code: "upstream_error",
+    });
+  }
+
   const id = newMessageId();
   const content: AnthropicContentBlock[] = [];
 
@@ -868,6 +944,9 @@ export function renderAnthropicMessage(
       variant: collected.variant ?? null,
       reused_session: collected.reusedSession,
       native_tool_calls: collected.nativeTools.length,
+      // `cancelled` is not a normal finish: the answer is incomplete, and the
+      // caller needs to be able to tell that from a complete `end_turn`.
+      interrupted: collected.finishReason === "cancelled",
     },
   };
 }
@@ -896,6 +975,9 @@ async function streamAnthropicMessage(
 ): Promise<FastifyReply> {
   const writer = new SseWriter(reply);
   ctx.metrics.activeStreams.inc({ surface: ANTHROPIC_MESSAGES_SURFACE });
+  // The writer observes its own socket: a dead reader aborts the upstream turn
+  // even though the disconnect signal is the primary cancellation source.
+  const runSignal = AbortSignal.any([signal, writer.closedSignal]);
 
   let opened = false;
   try {
@@ -970,7 +1052,7 @@ async function streamAnthropicMessage(
       );
     };
 
-    const stream = ctx.completion.run(request, completionDeps(ctx), { signal });
+    const stream = ctx.completion.run(request, completionDeps(ctx), { signal: runSignal });
 
     try {
       for await (const event of stream) {
@@ -990,6 +1072,9 @@ async function streamAnthropicMessage(
                   content: [],
                   stop_reason: null,
                   stop_sequence: null,
+                  // Kept at zero on purpose: usage is only known once the turn
+                  // ends, and the authoritative numbers travel in `message_delta`.
+                  // This is documented in docs/API.md §4.
                   usage: { input_tokens: 0, output_tokens: 0 },
                 },
               },
@@ -1061,10 +1146,29 @@ async function streamAnthropicMessage(
           default:
             break;
         }
+        // Throttle the producer when the client is not reading: `send()` never
+        // blocks, so without this wait a slow reader would grow the write queue
+        // without bound (bounded by the writer's drain timeout).
+        await writer.drain();
       }
     } catch (error) {
       if (!opened) throw error;
       send(anthropicErrorFrame(toApiError(error, "OpenCode completion failed.")), "error");
+      return reply;
+    }
+
+    // The upstream reported a failed turn (`finishReason: "error"`). The HTTP
+    // status is already committed, so the failure travels as an `error` event
+    // instead of a synthetic `end_turn` the caller would read as success.
+    if (finishReason === "error") {
+      send(
+        anthropicErrorFrame(
+          new ApiError(502, "upstream_error", "The OpenCode turn failed before it could complete.", {
+            code: "upstream_error",
+          }),
+        ),
+        "error",
+      );
       return reply;
     }
 
@@ -1111,6 +1215,9 @@ async function streamAnthropicMessage(
           cache_read_input_tokens: usage.cacheReadTokens,
           cache_creation_input_tokens: usage.cacheWriteTokens,
         },
+        // `cancelled` keeps `end_turn` but is flagged, so a client can tell an
+        // interrupted answer from a complete one.
+        ...(finishReason === "cancelled" ? { x_opencode: { interrupted: true } } : {}),
       },
       "message_delta",
     );

@@ -14,6 +14,8 @@ import { registerAnthropicMessageRoutes } from "./adapter/anthropic/messages.js"
 import { requireApiKey } from "./auth.js";
 import type { AppContext } from "./context.js";
 import { ApiError, toAnthropicError, toApiError, toOpenAiError } from "./errors.js";
+import { createRateLimiters, requireRateLimit } from "./http/rateLimit.js";
+import { applyRequestTimeout } from "./http/timeout.js";
 import { registerAdminRoutes } from "./routes/admin.js";
 import { registerHealthRoutes } from "./routes/health.js";
 import { registerMetricsRoutes } from "./routes/metrics.js";
@@ -50,6 +52,8 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     // Correlate gateway logs with the caller's own trace id when it sends one.
     genReqId: (raw) => resolveRequestId(raw.headers),
     // Upstream calls are long; never let Fastify cut a streaming response short.
+    // Fastify has no route-level timeout, so buffered routes get their bound per
+    // request in the `preHandler` below (`http/timeout.ts`), while SSE keeps 0.
     requestTimeout: 0,
     connectionTimeout: 0,
     // Shutdown must not wait for an in-flight SSE stream to finish, and an
@@ -122,6 +126,24 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
 
   // ---------------------------------------------------------------- auth ---
   app.addHook("preHandler", requireApiKey(ctx.config));
+
+  // --------------------------------------------------------- rate limit ---
+  // Beside `requireApiKey`, so a rejected caller is counted against its own
+  // bucket only after authentication; `/admin/*` has a separate bucket.
+  const limiters = createRateLimiters(ctx.config);
+  app.addHook(
+    "preHandler",
+    requireRateLimit(ctx.config, limiters, (scope) => {
+      ctx.metrics.rateLimitRejections.inc({ scope });
+    }),
+  );
+
+  // ------------------------------------------------------------- timeout ---
+  // Buffered routes get a bounded socket timeout; streaming routes stay
+  // unbounded so a long SSE answer is never cut off.
+  app.addHook("preHandler", async (request, reply) => {
+    applyRequestTimeout(request, reply, ctx.config);
+  });
 
   // ------------------------------------------------------------- metrics ---
   app.addHook("onResponse", async (request, reply) => {

@@ -163,8 +163,17 @@ export function aggregate(request: InternalRequest, events: CompletionEvent[]) {
       case "text_delta":
         result.text += event.text;
         break;
+      case "text_end":
+        // Mirrors `collectCompletion`: a consolidated `text_end` is adopted only
+        // when it is longer than what the deltas produced, so a text_end-only
+        // turn is scriptable without changing any delta-based expectation.
+        if (event.text.length > result.text.length) result.text = event.text;
+        break;
       case "reasoning_delta":
         result.reasoning += event.text;
+        break;
+      case "reasoning_end":
+        if (event.text.length > result.reasoning.length) result.reasoning = event.text;
         break;
       case "tool_calls":
         result.calls.push(...event.calls);

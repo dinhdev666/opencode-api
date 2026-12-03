@@ -59,7 +59,8 @@ interface StreamFrame {
     text?: string;
   };
   usage?: Record<string, number>;
-  message?: { id?: string; model?: string; role?: string };
+  message?: { id?: string; model?: string; role?: string; usage?: Record<string, number> };
+  x_opencode?: { interrupted?: boolean };
 }
 
 function usage(inputTokens: number, outputTokens: number, reasoningTokens = 0): Usage {
@@ -132,6 +133,7 @@ describe("POST /v1/messages", () => {
       variant: null,
       reused_session: false,
       native_tool_calls: 0,
+      interrupted: false,
     });
     // The Anthropic spec has no `object` field.
     expect((body as unknown as Record<string, unknown>)["object"]).toBeUndefined();
@@ -326,6 +328,9 @@ describe("POST /v1/messages", () => {
 
     const capture: { request?: InternalRequest } = {};
     const { app } = await serverWith({
+      // The fixture only exists on loopback, which the default configuration
+      // now refuses (A1); this test is about concurrent media resolution.
+      config: { allowPrivateMediaUrls: true },
       onRun: (request) => {
         capture.request = request;
       },
@@ -1186,5 +1191,234 @@ describe("POST /v1/messages/count_tokens", () => {
     expect(response.statusCode).toBe(404);
     const error = JSON.parse(response.body) as AnthropicErrorBody;
     expect(error.error.type).toBe("not_found_error");
+  });
+});
+
+// ------------------------------------------------------------------ A2-A13 ---
+
+const START: CompletionEvent = {
+  kind: "start",
+  sessionId: "ses_hardening",
+  messageId: "msg_hardening",
+  model: CANONICAL_MODEL,
+  agent: "build",
+  reusedSession: false,
+  reasoningEnabled: false,
+};
+
+describe("max_tokens validation (A5)", () => {
+  it("rejects 0 and negative values on both endpoints", async () => {
+    const { app } = await serverWith();
+    for (const maxTokens of [0, -5]) {
+      const messages = await post(app, "/v1/messages", {
+        model: MODEL,
+        max_tokens: maxTokens,
+        messages: [{ role: "user", content: "hi" }],
+      });
+      expect(messages.statusCode).toBe(400);
+      const error = JSON.parse(messages.body) as AnthropicErrorBody;
+      expect(error.type).toBe("error");
+      expect(error.error.type).toBe("invalid_request_error");
+      expect(error.error.message).toContain("max_tokens");
+
+      const count = await post(app, "/v1/messages/count_tokens", {
+        model: MODEL,
+        max_tokens: maxTokens,
+        messages: [{ role: "user", content: "hi" }],
+      });
+      expect(count.statusCode).toBe(400);
+      expect((JSON.parse(count.body) as AnthropicErrorBody).error.message).toContain("max_tokens");
+    }
+  });
+});
+
+describe("failed and cancelled turns (A6)", () => {
+  const events: CompletionEvent[] = [
+    START,
+    { kind: "text_delta", text: "partial answer", ordinal: 0 },
+    { kind: "end", finishReason: "error", usage: usage(3, 1), messageId: "msg_hardening" },
+  ];
+
+  it("reports a failed buffered turn as 502 api_error instead of end_turn", async () => {
+    const { app } = await serverWith({ script: () => events });
+
+    const response = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 8,
+      messages: [{ role: "user", content: "hi" }],
+    });
+
+    expect(response.statusCode).toBe(502);
+    const error = JSON.parse(response.body) as AnthropicErrorBody;
+    expect(error.type).toBe("error");
+    expect(error.error.type).toBe("api_error");
+    expect(error.error.message).toContain("failed");
+  });
+
+  it("reports a failed streamed turn as a terminal error event", async () => {
+    const { app } = await serverWith({ script: () => events });
+
+    const response = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 8,
+      stream: true,
+      messages: [{ role: "user", content: "hi" }],
+    });
+
+    expect(response.statusCode).toBe(200);
+    const frames = parseSse(response.body);
+    expect(frames.at(-1)?.event).toBe("error");
+    const payload = JSON.parse(frames.at(-1)?.data ?? "{}") as AnthropicErrorBody;
+    expect(payload.type).toBe("error");
+    expect(payload.error.type).toBe("api_error");
+  });
+
+  it("keeps `cancelled` as end_turn but flags it as interrupted on both paths", async () => {
+    const cancelled: CompletionEvent[] = [
+      START,
+      { kind: "text_delta", text: "stopped early", ordinal: 0 },
+      { kind: "end", finishReason: "cancelled", usage: usage(4, 2), messageId: "msg_hardening" },
+    ];
+    const { app } = await serverWith({ script: () => cancelled });
+
+    const buffered = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 8,
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(buffered.statusCode).toBe(200);
+    const body = JSON.parse(buffered.body) as AnthropicResponseBody;
+    expect(body.stop_reason).toBe("end_turn");
+    expect(body.x_opencode["interrupted"]).toBe(true);
+
+    const streamed = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 8,
+      stream: true,
+      messages: [{ role: "user", content: "hi" }],
+    });
+    const payloads = parseSse(streamed.body).map((frame) => JSON.parse(frame.data) as StreamFrame);
+    const messageDelta = payloads.find((frame) => frame.type === "message_delta");
+    expect(messageDelta?.delta?.stop_reason).toBe("end_turn");
+    expect(messageDelta?.x_opencode?.interrupted).toBe(true);
+  });
+});
+
+describe("disable_parallel_tool_use (A9)", () => {
+  const tools = [{ name: "lookup", input_schema: { type: "object" } }];
+
+  it("reaches the bridge as parallelToolCalls: false", async () => {
+    const capture: { request?: InternalRequest } = {};
+    const { app } = await serverWith({ onRun: (request) => (capture.request = request) });
+
+    const response = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 8,
+      messages: [{ role: "user", content: "look it up" }],
+      tools,
+      tool_choice: { type: "auto", disable_parallel_tool_use: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(capture.request?.parallelToolCalls).toBe(false);
+  });
+
+  it("leaves parallel tool calls enabled when the flag is absent", async () => {
+    const capture: { request?: InternalRequest } = {};
+    const { app } = await serverWith({ onRun: (request) => (capture.request = request) });
+
+    await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 8,
+      messages: [{ role: "user", content: "look it up" }],
+      tools,
+      tool_choice: { type: "auto" },
+    });
+
+    expect(capture.request?.parallelToolCalls).not.toBe(false);
+  });
+});
+
+describe("thinking.effort (A12)", () => {
+  it("is no longer stripped from the thinking block", async () => {
+    const capture: { request?: InternalRequest } = {};
+    const { app } = await serverWith({ onRun: (request) => (capture.request = request) });
+
+    const response = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 8,
+      messages: [{ role: "user", content: "think hard" }],
+      thinking: { type: "enabled", effort: "high" },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(capture.request?.reasoning?.enabled).toBe(true);
+    expect(capture.request?.reasoning?.effort).toBe("high");
+  });
+});
+
+describe("streamed usage (A13)", () => {
+  it("keeps message_start at zero and reports the totals in message_delta", async () => {
+    const turnUsage = usage(10, 3, 5);
+    const events: CompletionEvent[] = [
+      { ...START, reasoningEnabled: true },
+      { kind: "text_delta", text: "Answer.", ordinal: 0 },
+      { kind: "usage", usage: turnUsage },
+      { kind: "end", finishReason: "stop", usage: turnUsage, messageId: "msg_hardening" },
+    ];
+    const { app } = await serverWith({ script: () => events });
+    const payload = (stream: boolean) => ({
+      model: MODEL,
+      max_tokens: 64,
+      stream,
+      messages: [{ role: "user", content: "count" }],
+    });
+
+    const streamed = await post(app, "/v1/messages", payload(true));
+    const buffered = await post(app, "/v1/messages", payload(false));
+    expect(streamed.statusCode).toBe(200);
+    expect(buffered.statusCode).toBe(200);
+
+    const frames = parseSse(streamed.body).map((frame) => JSON.parse(frame.data) as StreamFrame);
+    const messageStart = frames.find((frame) => frame.type === "message_start");
+    expect(messageStart?.message?.usage).toEqual({ input_tokens: 0, output_tokens: 0 });
+
+    const messageDelta = frames.find((frame) => frame.type === "message_delta");
+    const bufferedBody = JSON.parse(buffered.body) as AnthropicResponseBody;
+    expect(messageDelta?.usage).toEqual({
+      input_tokens: bufferedBody.usage["input_tokens"],
+      output_tokens: bufferedBody.usage["output_tokens"],
+      cache_creation_input_tokens: bufferedBody.usage["cache_creation_input_tokens"],
+      cache_read_input_tokens: bufferedBody.usage["cache_read_input_tokens"],
+    });
+  });
+});
+
+describe("rate limiting (A2)", () => {
+  it("answers 429 with retry-after for the limited key and leaves another key unaffected", async () => {
+    const { app } = await serverWith({
+      config: { apiKeys: ["test-key", "second-key"], rateLimitRpm: 2, rateLimitBurst: 2 },
+    });
+    const body = { model: MODEL, max_tokens: 8, messages: [{ role: "user", content: "hi" }] };
+    const headers = { ...AUTH, "content-type": "application/json" };
+
+    const first = await app.inject({ method: "POST", url: "/v1/messages", headers, payload: body });
+    const second = await app.inject({ method: "POST", url: "/v1/messages", headers, payload: body });
+    expect(first.statusCode).toBe(200);
+    expect(second.statusCode).toBe(200);
+
+    const limited = await app.inject({ method: "POST", url: "/v1/messages", headers, payload: body });
+    expect(limited.statusCode).toBe(429);
+    expect(Number(limited.headers["retry-after"])).toBeGreaterThanOrEqual(1);
+    const error = JSON.parse(limited.body) as AnthropicErrorBody;
+    expect(error.error.type).toBe("rate_limit_error");
+
+    const other = await app.inject({
+      method: "POST",
+      url: "/v1/messages",
+      headers: { authorization: "Bearer second-key", "content-type": "application/json" },
+      payload: body,
+    });
+    expect(other.statusCode).toBe(200);
   });
 });

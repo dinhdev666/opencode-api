@@ -2,7 +2,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { createLogger } from "../src/logger.js";
-import { createMetrics } from "../src/metrics/registry.js";
+import { createMetrics, type Metrics } from "../src/metrics/registry.js";
 import { EventHub } from "../src/upstream/events.js";
 import type { UpstreamProcess } from "../src/upstream/process.js";
 import type { OpencodeEvent } from "../src/types/opencode.js";
@@ -10,6 +10,7 @@ import { testConfig } from "./helpers/context.js";
 
 interface Fixture {
   hub: EventHub;
+  metrics: Metrics;
   url: string;
   close: () => Promise<void>;
   connectionCount: () => number;
@@ -17,10 +18,16 @@ interface Fixture {
   closedCount: () => number;
 }
 
+interface FixtureOptions {
+  idleTimeoutMs?: number;
+  /** Delay the response head by this long, simulating a hung connect phase. */
+  beforeHeadMs?: number;
+}
+
 /** Start a fake `/api/event` server and point an EventHub at it. */
 async function fixture(
   writeFrames: (response: http.ServerResponse, connection: number) => () => void,
-  options: { idleTimeoutMs?: number } = {},
+  options: FixtureOptions = {},
 ): Promise<Fixture> {
   let connections = 0;
   let closed = 0;
@@ -33,11 +40,16 @@ async function fixture(
       return;
     }
     connections += 1;
+    const connection = connections;
     response.on("close", () => {
       closed += 1;
     });
-    response.writeHead(200, { "content-type": "text/event-stream" });
-    cleanups.push(writeFrames(response, connections));
+    const start = (): void => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      cleanups.push(writeFrames(response, connection));
+    };
+    if (options.beforeHeadMs === undefined) start();
+    else setTimeout(start, options.beforeHeadMs);
   });
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -51,10 +63,13 @@ async function fixture(
     resolve: async () => ({ url, password: undefined, source: "env" as const }),
   } as unknown as UpstreamProcess;
 
-  const hub = new EventHub(upstream, config, log, metrics, options);
+  const hub = new EventHub(upstream, config, log, metrics, {
+    ...(options.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: options.idleTimeoutMs }),
+  });
 
   return {
     hub,
+    metrics,
     url,
     connectionCount: () => connections,
     closedCount: () => closed,
@@ -66,6 +81,28 @@ async function fixture(
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
   };
+}
+
+/** Counter value for one label set out of `registry.getMetricsAsJSON()`. */
+async function counterValue(metrics: Metrics, name: string, labels: Record<string, string>): Promise<number> {
+  const json = (await metrics.registry.getMetricsAsJSON()) as unknown as Array<{
+    name: string;
+    values?: Array<{ labels?: Record<string, string>; value: number }>;
+  }>;
+  const entry = json.find((item) => item.name === name);
+  const match = entry?.values?.find((value) =>
+    Object.entries(labels).every(([key, expected]) => value.labels?.[key] === expected),
+  );
+  return match?.value ?? 0;
+}
+
+/** Gauge value out of `registry.getMetricsAsJSON()`. */
+async function gaugeValue(metrics: Metrics, name: string): Promise<number | undefined> {
+  const json = (await metrics.registry.getMetricsAsJSON()) as unknown as Array<{
+    name: string;
+    values?: Array<{ value: number }>;
+  }>;
+  return json.find((item) => item.name === name)?.values?.[0]?.value;
 }
 
 function frame(event: OpencodeEvent): string {
@@ -312,12 +349,116 @@ describe("EventHub", () => {
     await waitFor(() => deltas.length === 1);
     expect(deltas).toEqual(["héllo ✓"]);
   });
+
+  it("bounds the connect phase instead of waiting for the header timeout", async () => {
+    // The fixture accepts the connection and only then delays the response head,
+    // which is the half-open case the idle watchdog cannot see: the watchdog only
+    // wraps `reader.read()`.
+    const item = await fixture(
+      (response) => {
+        response.write(frame({ id: "e0", type: "server.connected", data: {} }));
+        return () => undefined;
+      },
+      { idleTimeoutMs: 100, beforeHeadMs: 150 },
+    );
+    active.push(item);
+
+    // The old code parked `#loop` in `await fetch()` for undici's header timeout,
+    // so the hub never re-attempted and every turn failed with
+    // `503 event_stream_unavailable`.
+    expect(await item.hub.ensureConnected(250)).toBe(false);
+    await waitFor(() => item.connectionCount() >= 2, 3_000);
+  });
+
+  it("grows the reconnect interval when the stream keeps flapping", async () => {
+    const item = await fixture((response) => {
+      response.write(frame({ id: "e0", type: "server.connected", data: {} }));
+      response.write(frame({ id: "e1", type: "session.text.delta", data: { sessionID: "ses_1", delta: "x" } }));
+      // End the body immediately: a slow-consumer overflow looks exactly like
+      // this. The response head must no longer reset the backoff.
+      setImmediate(() => response.end());
+      return () => undefined;
+    });
+    active.push(item);
+
+    let reconnects = 0;
+    item.hub.onReconnect(() => {
+      reconnects += 1;
+    });
+    item.hub.start();
+
+    expect(await item.hub.ensureConnected(2_000)).toBe(true);
+    await waitFor(() => reconnects >= 2, 5_000);
+    // Pre-fix the delay was reset to 250 ms by the response head on every
+    // attempt, i.e. four reconnects per second forever.
+    expect(item.hub.reconnectDelayMs).toBeGreaterThan(250);
+  });
+
+  it("zeroes event_stream_connected when the hub stops", async () => {
+    const item = await fixture((response) => {
+      response.write(frame({ id: "e0", type: "server.connected", data: {} }));
+      return () => undefined;
+    });
+    active.push(item);
+
+    expect(await item.hub.ensureConnected(2_000)).toBe(true);
+    expect(await gaugeValue(item.metrics, "opencode_api_event_stream_connected")).toBe(1);
+
+    await item.hub.stop();
+    // `stop()` cleared `#connected` before the loop unwound, so the `finally`
+    // never saw the transition and the exposition kept reporting 1 after shutdown.
+    expect(await gaugeValue(item.metrics, "opencode_api_event_stream_connected")).toBe(0);
+  });
+
+  it("counts reconnects and dropped frames by reason", async () => {
+    const item = await fixture((response) => {
+      response.write(frame({ id: "e0", type: "server.connected", data: {} }));
+      // Delivered to nobody: no subscriber for this session.
+      response.write(frame({ id: "e1", type: "session.text.delta", data: { sessionID: "ses_absent", delta: "a" } }));
+      // No `sessionID` at all: not routable to any turn.
+      response.write(frame({ id: "e2", type: "session.text.delta", data: { delta: "b" } }));
+      response.write("data: {not json}\n\n");
+      response.write(frame({ id: "e3", type: "session.text.delta", data: { sessionID: "ses_1", delta: "c" } }));
+      // Then let the idle watchdog fire so the reconnect is counted too.
+      return () => undefined;
+    }, { idleTimeoutMs: 120 });
+    active.push(item);
+
+    const received: OpencodeEvent[] = [];
+    item.hub.subscribe("ses_1", (event) => received.push(event));
+    item.hub.start();
+
+    await waitFor(() => received.length === 1, 3_000);
+
+    const dropped = async (reason: string): Promise<number> =>
+      await counterValue(item.metrics, "opencode_api_event_frames_dropped_total", { reason });
+    expect(await dropped("no_subscriber")).toBe(1);
+    expect(await dropped("no_session")).toBe(1);
+    expect(await dropped("malformed")).toBe(1);
+
+    // The fixture then goes silent, so the idle watchdog fails the connection and
+    // the reconnect is counted with its trigger.
+    await waitForAsync(
+      async () =>
+        (await counterValue(item.metrics, "opencode_api_event_stream_reconnects_total", { reason: "idle" })) >= 1,
+      3_000,
+    );
+  });
 });
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
+    await delay(10);
+  }
+  throw new Error("timed out waiting for condition");
+}
+
+async function waitForAsync(predicate: () => Promise<boolean>, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
     await delay(10);
   }
   throw new Error("timed out waiting for condition");

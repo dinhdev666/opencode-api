@@ -11,21 +11,31 @@
  * by `ctx.completion`, exactly like every other surface; this module only
  * translates wire formats.
  *
- * Not implemented, by design:
- *   - `previous_response_id` is accepted and ignored; the gateway has no
- *     server-side response store, so callers must resend the full `input`.
- *   - `store` is accepted and ignored; responses are never persisted. The value
- *     is echoed back as the caller sent it, so the field does not claim the
- *     response was stored.
+ * Not implemented, by design — these are rejected with `400
+ * unsupported_parameter` instead of being silently dropped, because a 200 that
+ * ignores what the caller asked for cannot be detected:
+ *   - `previous_response_id` (no server-side response store; resend the `input`),
+ *   - `include` (no encrypted reasoning state can be returned),
+ *   - `store: true` (responses are never persisted; `store: false` is accepted
+ *     and echoed, so the stateless pattern still works),
+ *   - `logprobs` / `top_logprobs`, `modalities`, `audio`, `prediction`,
+ *     `web_search_options` and the legacy `functions` / `function_call` pair,
+ *     because the provider exposes none of those features.
+ *
+ * The generation knobs (`temperature`, `top_p`, `max_output_tokens`, the
+ * penalties, `seed`, `logit_bias`) are accepted and recorded instead: answering
+ * 400 for them would break most SDK clients, so they are reported through
+ * `x_opencode.unapplied` on every response object.
+ *
+ * Other accepted-but-not-applied fields:
  *   - `truncation` is accepted and echoed as given (default `"disabled"`) but
  *     never applied: the gateway does not trim history.
  *   - `reasoning` items in `input` are validated and ignored: a caller may
  *     resend a previous response's `output` verbatim, but provider-side thinking
  *     state cannot be replayed.
- *   - `include`, `service_tier`, `top_logprobs` and `user` are accepted for API
- *     compatibility and have no effect on the completion. `text.format` is not
- *     in this list: it is rendered into the prompt like the chat
- *     `response_format` (see "JSON output mode").
+ *   - `service_tier` and `user` are accepted for API compatibility and have no
+ *     effect on the completion. `text.format` is not in this list: it is rendered
+ *     into the prompt like the chat `response_format` (see "JSON output mode").
  */
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -33,14 +43,19 @@ import { z } from "zod";
 import { reasoningFromEffort } from "../common/reasoning.js";
 import { normaliseArguments } from "../common/tools.js";
 import { EMPTY_USAGE } from "../common/usage.js";
+import {
+  assertHonouredParameters,
+  rejectUnsupported,
+  resolveMessageMedia,
+  unappliedParameters,
+  type MessageMediaDraft,
+} from "./chat.js";
 import { completionDeps, type AppContext } from "../../context.js";
 import { ApiError, toApiError } from "../../errors.js";
 import { createDisconnectSignal } from "../../http/disconnect.js";
 import { SseWriter } from "../../http/sse.js";
 import {
   createMediaBudget,
-  formatOmissionNote,
-  resolveAttachments,
   type MediaBudget,
   type MediaSource,
 } from "../../media/resolve.js";
@@ -227,6 +242,21 @@ const responsesRequest = z
     include: z.array(z.string()).optional(),
     service_tier: z.string().optional(),
     top_logprobs: z.number().optional(),
+    // Accepted for schema compatibility only; every one of them is rejected with
+    // `unsupported_parameter` because the gateway cannot honour it.
+    logprobs: z.boolean().optional(),
+    modalities: z.array(z.string()).optional(),
+    audio: z.unknown().optional(),
+    prediction: z.unknown().optional(),
+    web_search_options: z.unknown().optional(),
+    functions: z.array(z.unknown()).optional(),
+    function_call: z.union([z.string(), z.object({ name: z.string().min(1) }).passthrough()]).optional(),
+    // Generation knobs: accepted and recorded, then reported through
+    // `x_opencode.unapplied` because the OpenCode agent loop owns them.
+    presence_penalty: z.number().optional(),
+    frequency_penalty: z.number().optional(),
+    seed: z.number().optional(),
+    logit_bias: z.record(z.string(), z.number()).optional(),
   })
   .strip();
 
@@ -261,6 +291,17 @@ const NULL_MEANS_UNSET_FIELDS: ReadonlySet<string> = new Set([
   "include",
   "service_tier",
   "top_logprobs",
+  "logprobs",
+  "presence_penalty",
+  "frequency_penalty",
+  "seed",
+  "logit_bias",
+  "modalities",
+  "audio",
+  "prediction",
+  "web_search_options",
+  "functions",
+  "function_call",
 ]);
 
 /** Drop top-level `null` values for the optional request fields above. */
@@ -290,6 +331,7 @@ interface ReasoningTextPart {
 interface ReasoningItem {
   id: string;
   type: "reasoning";
+  status: "in_progress" | "completed";
   summary: SummaryTextPart[];
   content: ReasoningTextPart[];
 }
@@ -303,7 +345,7 @@ interface OutputTextPart {
 interface MessageItem {
   id: string;
   type: "message";
-  status: "in_progress" | "completed";
+  status: "in_progress" | "completed" | "incomplete";
   role: "assistant";
   content: OutputTextPart[];
 }
@@ -345,7 +387,7 @@ interface ResponseBody {
   metadata: Record<string, unknown>;
   incomplete_details: { reason: string } | null;
   error: { code: string; message: string } | null;
-  instructions: null;
+  instructions: string | null;
   max_output_tokens: number | null;
   previous_response_id: null;
   store: boolean;
@@ -373,6 +415,13 @@ interface ResponseEcho {
   store: boolean;
   reasoningEffort: string | null;
   reasoningSummary: string | null;
+  /** `instructions` the caller sent, echoed back like the real API does. */
+  instructions: string | null;
+  /**
+   * Generation knobs the caller supplied that the gateway recorded but could
+   * not apply, in a stable order; empty when there were none.
+   */
+  unapplied: string[];
 }
 
 interface Prepared {
@@ -393,6 +442,37 @@ const FAILED_TURN: { code: string; message: string } = {
   message: "The upstream completion ended with an error.",
 };
 
+/**
+ * Reject every request field this surface cannot honour without changing the
+ * shape of the response.
+ *
+ * The generation knobs (`temperature`, `top_p`, `max_output_tokens`, the
+ * penalties, `seed`, `logit_bias`) stay accepted: they are recorded and echoed
+ * back through `x_opencode.unapplied`, matching the chat and legacy-completions
+ * surfaces. The rest gets a `400 unsupported_parameter` instead of a 200 that
+ * silently drops it.
+ */
+function assertSupportedRequest(body: ResponsesRequest): void {
+  assertHonouredParameters(body);
+  if (body.previous_response_id != null) {
+    throw ApiError.badRequest(
+      "`previous_response_id` is not supported: the gateway keeps no response store; resend the full `input`.",
+      { code: "unsupported_parameter", param: "previous_response_id" },
+    );
+  }
+  if (body.include !== undefined && body.include.length > 0) {
+    rejectUnsupported(
+      "include",
+      "the gateway keeps no response state and cannot return encrypted reasoning content",
+    );
+  }
+}
+
+/** Unix time in seconds, the unit OpenAI uses for `created_at` / `created`. */
+function unixSeconds(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
 // ------------------------------------------------------------------ routing ---
 
 export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppContext): void {
@@ -408,6 +488,10 @@ export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppCont
     }
 
     const body = parsed.data;
+    assertSupportedRequest(body);
+    // The response is created here: `created_at` is a property of the response,
+    // not of the frame or of the moment the turn happens to finish.
+    const createdAt = unixSeconds();
     // The signal exists before normalisation so media downloads started while
     // mapping the input can be cancelled when the caller disconnects.
     const abort = createDisconnectSignal(request, reply);
@@ -428,10 +512,11 @@ export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppCont
       const collected = await ctx.completion.collect(prepared.request, completionDeps(ctx), {
         signal: abort.signal,
       });
-      const output = buildOutput(collected.reasoning, collected.text, collected.calls);
+      const output = buildOutput(collected.reasoning, collected.text, collected.calls, collected.finishReason);
       return reply.status(200).send(
         baseResponse(prepared, {
           id: newId("resp"),
+          createdAt,
           status: responseStatus(collected.finishReason),
           output,
           outputText: collected.text,
@@ -504,6 +589,9 @@ async function prepare(
     ...(choice !== undefined ? { toolChoice: choice } : {}),
     ...(reasoning !== undefined ? { reasoning } : {}),
     ...(responseFormat !== undefined ? { responseFormat } : {}),
+    // Accepted and recorded, but not forwarded: OpenCode's agent loop owns the
+    // sampling parameters and the generation budget. `x_opencode.unapplied`
+    // tells the caller which of them the turn could not apply.
     ...(body.temperature !== undefined ? { temperature: body.temperature } : {}),
     ...(body.top_p !== undefined ? { topP: body.top_p } : {}),
     ...(body.max_output_tokens !== undefined ? { maxTokens: body.max_output_tokens } : {}),
@@ -531,6 +619,8 @@ async function prepare(
     store: body.store === true,
     reasoningEffort: reasoning?.effort ?? null,
     reasoningSummary: body.reasoning?.summary ?? null,
+    instructions: body.instructions ?? null,
+    unapplied: unappliedParameters(body),
   };
 
   return { request: internal, echo, reasoningRequested: reasoning?.enabled === true };
@@ -544,6 +634,7 @@ async function mapInputItems(
   budget: MediaBudget,
 ): Promise<InternalMessage[]> {
   const messages: InternalMessage[] = [];
+  const drafts: MessageMediaDraft[] = [];
 
   for (const item of items) {
     if (item.type === "function_call") {
@@ -573,21 +664,31 @@ async function mapInputItems(
     }
     // `type` is optional on message items, so discriminate structurally here.
     if (typeof item.role !== "string" || item.content === undefined) continue;
-    messages.push(await mapMessageItem(item.role, item.content, ctx, signal, budget));
+    const draft = messageDraft(item.role, item.content);
+    drafts.push(draft);
+    // `resolveMessageMedia` fills the very same message object in place, so the
+    // interleaving with the non-message turns above is preserved.
+    messages.push(draft.message);
   }
 
+  // One `resolveAttachments` call for the whole request: the per-item pools used
+  // to run one after another, so N media messages cost the sum of their
+  // download times instead of the maximum.
+  await resolveMessageMedia(drafts, ctx.config, { signal, budget, field: "input" });
   return messages;
 }
 
-/** Map one message-typed input item, resolving any media parts to attachments. */
-async function mapMessageItem(
+/**
+ * Map one message-typed input item to a draft, without downloading its media.
+ *
+ * Validation stays here (a `file_id` reference is rejected before any fetch
+ * starts); the actual resolution happens once for the whole request.
+ */
+function messageDraft(
   role: "user" | "assistant" | "system" | "developer",
   content: string | ContentPart[],
-  ctx: AppContext,
-  signal: AbortSignal,
-  budget: MediaBudget,
-): Promise<InternalMessage> {
-  if (typeof content === "string") return { role, text: content };
+): MessageMediaDraft {
+  if (typeof content === "string") return { message: { role, text: content }, sources: [] };
 
   const text: string[] = [];
   const media: MediaSource[] = [];
@@ -602,6 +703,7 @@ async function mapMessageItem(
         text.push(part.refusal);
         break;
       case "input_image":
+        assertImageDetail(part.detail);
         media.push(urlSource(urlOf(part.image_url)));
         break;
       case "input_file": {
@@ -637,23 +739,16 @@ async function mapMessageItem(
     }
   }
 
-  const message: InternalMessage = { role, text: text.join("\n") };
-  if (media.length > 0) {
-    // One request-level budget, so the attachment caps bound the work of every
-    // item together: sources beyond it are reported in the text instead of fetched.
-    const { attachments, omitted } = await resolveAttachments(media, ctx.config, {
-      signal,
-      budget,
-      field: "input",
-    });
-    if (attachments.length > 0) message.attachments = attachments;
-    const note = formatOmissionNote(omitted, {
-      maxCount: ctx.config.maxAttachments,
-      maxBytes: ctx.config.maxAttachmentBytes,
-    });
-    if (note.length > 0) message.text = [message.text, note].filter((part) => part.length > 0).join("\n");
-  }
-  return message;
+  return { message: { role, text: text.join("\n") }, sources: media };
+}
+
+/** `input_image.detail` values the gateway can honour: it always sends full media. */
+function assertImageDetail(detail: string | undefined): void {
+  if (detail === undefined || detail === "auto") return;
+  throw ApiError.badRequest('`input_image.detail` must be "auto": this gateway cannot downscale media.', {
+    code: "unsupported_parameter",
+    param: "input",
+  });
 }
 
 function urlOf(value: string | { url: string }): string {
@@ -754,10 +849,10 @@ function toResponseUsage(usage: Usage): ResponseUsage {
   };
 }
 
-function reasoningItem(id: string, text: string): ReasoningItem {
+function reasoningItem(id: string, text: string, status: ReasoningItem["status"]): ReasoningItem {
   const summary: SummaryTextPart[] = text.length > 0 ? [{ type: "summary_text", text }] : [];
   const content: ReasoningTextPart[] = text.length > 0 ? [{ type: "reasoning_text", text }] : [];
-  return { id, type: "reasoning", summary, content };
+  return { id, type: "reasoning", status, summary, content };
 }
 
 function messageItem(id: string, text: string, status: MessageItem["status"]): MessageItem {
@@ -766,7 +861,7 @@ function messageItem(id: string, text: string, status: MessageItem["status"]): M
     type: "message",
     status,
     role: "assistant",
-    content: status === "completed" ? [{ type: "output_text", text, annotations: [] }] : [],
+    content: status === "in_progress" ? [] : [{ type: "output_text", text, annotations: [] }],
   };
 }
 
@@ -782,16 +877,23 @@ function functionCallItem(call: ToolCall, status: FunctionCallItem["status"]): F
 }
 
 /** Assemble the final `output` array: reasoning, message, then function calls. */
-function buildOutput(reasoning: string, text: string, calls: ToolCall[]): ResponseOutputItem[] {
+function buildOutput(reasoning: string, text: string, calls: ToolCall[], finishReason: FinishReason): ResponseOutputItem[] {
   const output: ResponseOutputItem[] = [];
-  if (reasoning.length > 0) output.push(reasoningItem(newId("rs"), reasoning));
-  if (text.length > 0) output.push(messageItem(newId("msg"), text, "completed"));
+  if (reasoning.length > 0) output.push(reasoningItem(newId("rs"), reasoning, "completed"));
+  if (text.length > 0) {
+    // An incomplete response carries an incomplete message item, exactly like the
+    // streamed path, so the two forms agree.
+    const status: MessageItem["status"] = incompleteReason(finishReason) === null ? "completed" : "incomplete";
+    output.push(messageItem(newId("msg"), text, status));
+  }
   for (const call of calls) output.push(functionCallItem(call, "completed"));
   return output;
 }
 
 interface ResponseState {
   id: string;
+  /** Unix seconds; constant for the whole response, whichever frame reports it. */
+  createdAt: number;
   status: ResponseBody["status"];
   output: ResponseOutputItem[];
   outputText: string;
@@ -806,29 +908,42 @@ interface ResponseState {
   error?: { code: string; message: string } | null;
 }
 
-/** Wire status for a finished turn; only `length`/`error` override `completed`. */
+/** Why a finished turn is `incomplete`, or `null` when it completed. */
+function incompleteReason(finishReason: FinishReason | undefined): string | null {
+  if (finishReason === "length") return "max_output_tokens";
+  if (finishReason === "content_filter") return "content_filter";
+  return null;
+}
+
+/**
+ * Wire status for a finished turn.
+ *
+ * `length` and `content_filter` are both `incomplete` (the real API reports a
+ * filtered turn with `incomplete_details.reason: "content_filter"`); only
+ * `error` fails.
+ */
 function responseStatus(finishReason: FinishReason): ResponseBody["status"] {
   if (finishReason === "error") return "failed";
-  if (finishReason === "length") return "incomplete";
+  if (incompleteReason(finishReason) !== null) return "incomplete";
   return "completed";
 }
 
 function baseResponse(prepared: Prepared, state: ResponseState): ResponseBody {
   const inProgress = state.status === "in_progress";
   const failed = state.status === "failed";
-  const incomplete = !inProgress && !failed && state.finishReason === "length";
+  const incompleteReasonForTurn = inProgress || failed ? null : incompleteReason(state.finishReason);
   const status: ResponseBody["status"] = inProgress
     ? "in_progress"
     : failed
       ? "failed"
-      : incomplete
+      : incompleteReasonForTurn !== null
         ? "incomplete"
         : "completed";
 
   return {
     id: state.id,
     object: "response",
-    created_at: Math.floor(Date.now() / 1000),
+    created_at: state.createdAt,
     status,
     model: prepared.echo.model,
     output: state.output,
@@ -841,9 +956,9 @@ function baseResponse(prepared: Prepared, state: ResponseState): ResponseBody {
     top_p: prepared.echo.topP,
     reasoning: { effort: prepared.echo.reasoningEffort, summary: prepared.echo.reasoningSummary },
     metadata: prepared.echo.metadata,
-    incomplete_details: incomplete ? { reason: "max_output_tokens" } : null,
+    incomplete_details: incompleteReasonForTurn !== null ? { reason: incompleteReasonForTurn } : null,
     error: state.error ?? null,
-    instructions: null,
+    instructions: prepared.echo.instructions,
     max_output_tokens: prepared.echo.maxOutputTokens,
     previous_response_id: null,
     store: prepared.echo.store,
@@ -854,6 +969,9 @@ function baseResponse(prepared: Prepared, state: ResponseState): ResponseBody {
       variant: state.variant,
       reused_session: state.reusedSession,
       native_tool_calls: state.nativeTools,
+      // Omitted when the caller sent no unapplied generation knob, so payloads
+      // that do not use them keep exactly their previous shape.
+      ...(prepared.echo.unapplied.length > 0 ? { unapplied: [...prepared.echo.unapplied] } : {}),
     },
   };
 }
@@ -862,6 +980,8 @@ function baseResponse(prepared: Prepared, state: ResponseState): ResponseBody {
 
 interface StreamState {
   id: string;
+  /** Unix seconds captured when the response started; never recomputed. */
+  createdAt: number;
   sessionId: string;
   agent: string;
   variant: string | null;
@@ -872,10 +992,17 @@ interface StreamState {
   reasoningId: string;
   reasoningStarted: boolean;
   reasoningVisible: boolean;
-  reasoningText: string;
+  /**
+   * Reasoning text accumulated as fragments and joined once when it is reported.
+   * Appending to one string on every delta made a long turn quadratic.
+   */
+  reasoningParts: string[];
+  reasoningLength: number;
   messageId: string;
   messageStarted: boolean;
-  text: string;
+  /** Visible text fragments; joined once in `finaliseStream` / failure paths. */
+  textParts: string[];
+  textLength: number;
   calls: ToolCall[];
   usage: Usage | null;
   finishReason: FinishReason;
@@ -910,6 +1037,7 @@ async function streamResponse(
   };
   const state: StreamState = {
     id: newId("resp"),
+    createdAt: unixSeconds(),
     sessionId: "",
     agent: prepared.request.agent ?? "",
     variant: null,
@@ -920,10 +1048,12 @@ async function streamResponse(
     reasoningId: newId("rs"),
     reasoningStarted: false,
     reasoningVisible: false,
-    reasoningText: "",
+    reasoningParts: [],
+    reasoningLength: 0,
     messageId: newId("msg"),
     messageStarted: false,
-    text: "",
+    textParts: [],
+    textLength: 0,
     calls: [],
     usage: null,
     finishReason: "stop",
@@ -979,6 +1109,16 @@ function emitFrame(
   state.sequence = sequence + 1;
 }
 
+/** Join the visible text fragments accumulated by the stream. */
+function streamText(state: StreamState): string {
+  return state.textParts.join("");
+}
+
+/** Join the reasoning fragments accumulated by the stream. */
+function streamReasoning(state: StreamState): string {
+  return state.reasoningParts.join("");
+}
+
 /** Terminal response object for a stream that failed after its first frames. */
 function failedStreamResponse(
   prepared: Prepared,
@@ -986,20 +1126,24 @@ function failedStreamResponse(
   error: { code: string; message: string },
 ): ResponseBody {
   const output: ResponseOutputItem[] = [];
-  if (state.reasoningVisible && state.reasoningText.length > 0) {
-    output.push(reasoningItem(state.reasoningId, state.reasoningText));
+  if (state.reasoningVisible && state.reasoningLength > 0) {
+    output.push(reasoningItem(state.reasoningId, streamReasoning(state), "completed"));
   }
-  if (state.messageStarted || state.text.length > 0) {
-    output.push(messageItem(state.messageId, state.text, "completed"));
+  if (state.messageStarted || state.textLength > 0) {
+    output.push(messageItem(state.messageId, streamText(state), "completed"));
   }
   for (const call of state.calls) output.push(functionCallItem(call, "completed"));
 
   return baseResponse(prepared, {
     id: state.id,
+    createdAt: state.createdAt,
     status: "failed",
     output,
-    outputText: state.text,
-    usage: toResponseUsage(state.usage ?? EMPTY_USAGE),
+    outputText: streamText(state),
+    // A turn that failed before the first usage event consumed upstream tokens
+    // the gateway cannot see; reporting zeros asserted a cost that never
+    // happened, so the honest value is `null` (the field is nullable).
+    usage: state.usage === null ? null : toResponseUsage(state.usage),
     finishReason: state.finishReason,
     sessionId: state.sessionId,
     agent: state.agent,
@@ -1032,6 +1176,7 @@ async function pipeEvents(
   const inProgress = (): ResponseBody =>
     baseResponse(prepared, {
       id: state.id,
+      createdAt: state.createdAt,
       status: "in_progress",
       output: [],
       outputText: "",
@@ -1081,6 +1226,15 @@ async function pipeEvents(
           state.reasoningVisible = true;
           if (!state.reasoningStarted) {
             state.reasoningStarted = true;
+            // Every output item is announced before its content, index 0 is the
+            // reasoning item: without this frame a client building `output[]`
+            // from the stream sees a `.done` for an index it never saw opened.
+            emitFrame(writer, state, "response.output_item.added", (sequence) => ({
+              type: "response.output_item.added",
+              sequence_number: sequence,
+              output_index: reasoningOutputIndex(),
+              item: reasoningItem(state.reasoningId, "", "in_progress"),
+            }));
             emitFrame(writer, state, "response.reasoning_summary_part.added", (sequence) => ({
               type: "response.reasoning_summary_part.added",
               sequence_number: sequence,
@@ -1090,7 +1244,8 @@ async function pipeEvents(
               part: { type: "summary_text", text: "" },
             }));
           }
-          state.reasoningText += event.text;
+          state.reasoningParts.push(event.text);
+          state.reasoningLength += event.text.length;
           emitFrame(writer, state, "response.reasoning_summary_text.delta", (sequence) => ({
             type: "response.reasoning_summary_text.delta",
             sequence_number: sequence,
@@ -1103,13 +1258,22 @@ async function pipeEvents(
         }
 
         case "reasoning_end": {
-          if (event.text.length > 0) state.reasoningText = event.text;
+          if (event.text.length > 0) {
+            state.reasoningParts = [event.text];
+            state.reasoningLength = event.text.length;
+          }
           if (!state.reasoningStarted) {
             // The provider sent the consolidated summary without deltas.
             if (!state.reasoningEnabled && !state.reasoningRequested) break;
-            if (state.reasoningText.length === 0) break;
+            if (state.reasoningLength === 0) break;
             state.reasoningStarted = true;
             state.reasoningVisible = true;
+            emitFrame(writer, state, "response.output_item.added", (sequence) => ({
+              type: "response.output_item.added",
+              sequence_number: sequence,
+              output_index: reasoningOutputIndex(),
+              item: reasoningItem(state.reasoningId, "", "in_progress"),
+            }));
             emitFrame(writer, state, "response.reasoning_summary_part.added", (sequence) => ({
               type: "response.reasoning_summary_part.added",
               sequence_number: sequence,
@@ -1120,13 +1284,14 @@ async function pipeEvents(
             }));
           }
           if (!state.reasoningVisible) break;
+          const reasoningText = streamReasoning(state);
           emitFrame(writer, state, "response.reasoning_summary_text.done", (sequence) => ({
             type: "response.reasoning_summary_text.done",
             sequence_number: sequence,
             item_id: state.reasoningId,
             output_index: reasoningOutputIndex(),
             summary_index: 0,
-            text: state.reasoningText,
+            text: reasoningText,
           }));
           emitFrame(writer, state, "response.reasoning_summary_part.done", (sequence) => ({
             type: "response.reasoning_summary_part.done",
@@ -1134,7 +1299,7 @@ async function pipeEvents(
             item_id: state.reasoningId,
             output_index: reasoningOutputIndex(),
             summary_index: 0,
-            part: { type: "summary_text", text: state.reasoningText },
+            part: { type: "summary_text", text: reasoningText },
           }));
           break;
         }
@@ -1157,7 +1322,8 @@ async function pipeEvents(
               part: { type: "output_text", text: "", annotations: [] },
             }));
           }
-          state.text += event.text;
+          state.textParts.push(event.text);
+          state.textLength += event.text.length;
           emitFrame(writer, state, "response.output_text.delta", (sequence) => ({
             type: "response.output_text.delta",
             sequence_number: sequence,
@@ -1169,9 +1335,32 @@ async function pipeEvents(
           break;
         }
 
-        case "text_end":
-          if (event.text.length > state.text.length) state.text = event.text;
+        case "text_end": {
+          if (event.text.length <= state.textLength) break;
+          // The provider delivered the consolidated text instead of deltas: the
+          // message item and its content part still have to be announced, or the
+          // final payload would carry `output_text` with an empty `output`.
+          if (!state.messageStarted) {
+            state.messageStarted = true;
+            emitFrame(writer, state, "response.output_item.added", (sequence) => ({
+              type: "response.output_item.added",
+              sequence_number: sequence,
+              output_index: messageOutputIndex(state),
+              item: messageItem(state.messageId, "", "in_progress"),
+            }));
+            emitFrame(writer, state, "response.content_part.added", (sequence) => ({
+              type: "response.content_part.added",
+              sequence_number: sequence,
+              item_id: state.messageId,
+              output_index: messageOutputIndex(state),
+              content_index: 0,
+              part: { type: "output_text", text: "", annotations: [] },
+            }));
+          }
+          state.textParts = [event.text];
+          state.textLength = event.text.length;
           break;
+        }
 
         case "tool_calls":
           state.calls.push(...event.calls);
@@ -1197,6 +1386,10 @@ async function pipeEvents(
         default:
           break;
       }
+      // Throttle the producer when the client is not reading: `send()` never
+      // blocks, so without this wait a slow reader would grow the write queue
+      // without bound (bounded by the writer's drain timeout).
+      await writer.drain();
     }
   } catch (error) {
     sendFailure(writer, prepared, state, toApiError(error, "OpenCode completion failed."));
@@ -1214,8 +1407,14 @@ function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamStat
   // regenerate them, or clients cannot correlate the stream with the result.
   const doneItems: ResponseOutputItem[] = [];
 
+  const incompleteReasonForTurn = incompleteReason(state.finishReason);
+  const failed = state.finishReason === "error";
+  const incomplete = !failed && incompleteReasonForTurn !== null;
+  // An incomplete response has an incomplete message item, matching the real API.
+  const messageStatus: MessageItem["status"] = incomplete ? "incomplete" : "completed";
+
   if (state.reasoningVisible) {
-    const item = reasoningItem(state.reasoningId, state.reasoningText);
+    const item = reasoningItem(state.reasoningId, streamReasoning(state), "completed");
     emitFrame(writer, state, "response.output_item.done", (sequence) => ({
       type: "response.output_item.done",
       sequence_number: sequence,
@@ -1227,13 +1426,14 @@ function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamStat
   }
 
   if (state.messageStarted) {
+    const text = streamText(state);
     emitFrame(writer, state, "response.output_text.done", (sequence) => ({
       type: "response.output_text.done",
       sequence_number: sequence,
       item_id: state.messageId,
       output_index: outputIndex,
       content_index: 0,
-      text: state.text,
+      text,
     }));
     emitFrame(writer, state, "response.content_part.done", (sequence) => ({
       type: "response.content_part.done",
@@ -1241,9 +1441,9 @@ function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamStat
       item_id: state.messageId,
       output_index: outputIndex,
       content_index: 0,
-      part: { type: "output_text", text: state.text, annotations: [] },
+      part: { type: "output_text", text, annotations: [] },
     }));
-    const item = messageItem(state.messageId, state.text, "completed");
+    const item = messageItem(state.messageId, text, messageStatus);
     emitFrame(writer, state, "response.output_item.done", (sequence) => ({
       type: "response.output_item.done",
       sequence_number: sequence,
@@ -1287,15 +1487,13 @@ function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamStat
     outputIndex += 1;
   }
 
-  const incomplete = state.finishReason === "length";
-  const failed = state.finishReason === "error";
   const output: ResponseOutputItem[] = doneItems;
-
   const final = baseResponse(prepared, {
     id: state.id,
+    createdAt: state.createdAt,
     status: failed ? "failed" : incomplete ? "incomplete" : "completed",
     output,
-    outputText: state.text,
+    outputText: streamText(state),
     usage: toResponseUsage(state.usage ?? EMPTY_USAGE),
     finishReason: state.finishReason,
     sessionId: state.sessionId,

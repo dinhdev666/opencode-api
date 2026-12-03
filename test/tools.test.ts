@@ -46,7 +46,19 @@ describe("tool bridge instructions", () => {
   it("reflects the requested tool choice", () => {
     expect(createToolBridge([WEATHER], "required").instructions).toContain("requires a tool call");
     expect(createToolBridge([WEATHER], { name: "get_weather" }).instructions).toContain("exactly one tool call");
-    expect(createToolBridge([WEATHER], { name: "unknown" }).instructions).toContain("unknown tool");
+  });
+
+  it("rejects a tool_choice naming a tool the request did not declare", () => {
+    // Real OpenAI answers 400; rendering "explain that the tool is unavailable"
+    // instead ran the turn and returned prose with finish_reason "stop".
+    let caught: unknown;
+    try {
+      createToolBridge([WEATHER], { name: "unknown" });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toMatchObject({ status: 400, code: "invalid_request", param: "tool_choice" });
+    expect((caught as Error).message).toContain("unknown tool 'unknown'");
   });
 
   it("asks for at most one call when parallel tool calls are disabled", () => {
@@ -301,6 +313,28 @@ describe("ToolCallFilter", () => {
     expect(text + tail.text).toBe("");
     expect(tail.calls).toHaveLength(1);
     expect(JSON.parse(tail.calls[0]?.arguments ?? "null")).toEqual({ text: "a,}" });
+  });
+
+  it("scans each delta once instead of rescanning the whole envelope", () => {
+    // The old implementation re-concatenated the accumulated envelope and
+    // searched it from the start on every delta: a 64 KB payload delivered in
+    // 1 KB chunks scanned roughly 2 GB cumulatively. The counter is the only
+    // way to observe that on a primitive `string`; linear means the examined
+    // character count stays close to the payload size, not its square.
+    const blob = "x".repeat(64 * 1024);
+    const payload = envelope({ name: "big", arguments: { blob } });
+    const chunkSize = 1024;
+    const filter = new ToolCallFilter();
+    let text = "";
+    for (let offset = 0; offset < payload.length; offset += chunkSize) {
+      text += filter.push(payload.slice(offset, offset + chunkSize));
+    }
+    const tail = filter.finish();
+
+    expect(text + tail.text).toBe("");
+    expect(tail.calls).toHaveLength(1);
+    expect(JSON.parse(tail.calls[0]?.arguments ?? "null")).toEqual({ blob });
+    expect(filter.scannedCharacters).toBeLessThan(payload.length * 3);
   });
 });
 

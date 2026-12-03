@@ -16,12 +16,15 @@
  * Local-file containment (opt-in through `OPENCODE_ALLOW_LOCAL_FILES`) resolves
  * the requested path with `realpath`, checks it against `allowedFileRoots`, and
  * then reads through a single handle opened with `O_NOFOLLOW`, so a final
- * component swapped for a symlink after the check cannot redirect the read.
+ * component swapped for a symlink after the check cannot redirect the read. On
+ * Windows, where the flag is `0`, the final component is additionally rejected
+ * when `lstat()` reports a symlink/junction and the opened handle's `dev`/`ino`
+ * are compared with the pre-open `lstat()` so a swap between the two is caught.
  * Residual risks that remain, by design: a hard link created inside an allowed
- * root still reaches the outside inode, a parent directory can be swapped
- * between `realpath` and `open`, and Windows has no `O_NOFOLLOW` equivalent
- * (the flag is `0` there). Node exposes no `openat2`/`RESOLVE_BENEATH`, so the
- * allowed roots must not contain untrusted writers.
+ * root still reaches the outside inode, and a parent directory can be swapped
+ * between `realpath` and `open`. Node exposes no
+ * `openat2`/`RESOLVE_BENEATH`, so the allowed roots must not contain untrusted
+ * writers.
  */
 import { constants as fsConstants } from "node:fs";
 import type { LookupAddress } from "node:dns";
@@ -542,6 +545,19 @@ async function resolveUrl(
           );
         }
 
+        // `readBounded()` caps the bytes **as received**, so a compressed body
+        // would bypass the decoded-size budget and be inlined as media of the
+        // declared type. `node:http` does not decompress, and the request asks
+        // for `identity`, so any other encoding is a protocol mismatch.
+        const encoding = normalise(headerValue(response.headers["content-encoding"]) ?? "");
+        if (encoding !== "" && encoding !== "identity") {
+          response.body.destroy();
+          throw ApiError.badRequest(
+            `Attachment download used an unsupported content-encoding: ${encoding}.`,
+            { code: "attachment_download_failed", param: field },
+          );
+        }
+
         const buffer = await readBounded(response.body, limitBytes, field);
         const headerMime = normalise(headerValue(response.headers["content-type"]) ?? "") || undefined;
         const name = source.name ?? deriveName(current, headerMime);
@@ -662,7 +678,7 @@ function assertAddressesPublic(addresses: readonly LookupAddress[], hostname: st
 
 /** A `net` lookup callback that always returns the pinned address. */
 function pinnedLookup(pinned: PinnedAddress): net.LookupFunction {
-  return (hostname, options, callback) => {
+  return (_hostname, options, callback) => {
     if (options.all === true) {
       callback(null, [{ address: pinned.address, family: pinned.family }]);
       return;
@@ -767,7 +783,22 @@ async function resolveLocalFile(
     });
   }
 
-  if (!isWithinRoots(realPath, config.allowedFileRoots)) {
+  // The candidate is canonicalised, so the roots must be too: on Windows a root
+  // reached through an 8.3 short name or a junction (`RUNNER~1`, a mapped temp
+  // directory) resolves to a different string than `realpath` returns for a file
+  // inside it, which would reject every file under a legitimate root. A root that
+  // cannot be resolved (it does not exist yet) keeps its lexical form.
+  const roots = await Promise.all(
+    config.allowedFileRoots.map(async (root) => {
+      try {
+        return await fsp.realpath(path.resolve(root));
+      } catch {
+        return path.resolve(root);
+      }
+    }),
+  );
+
+  if (!isWithinRoots(realPath, roots)) {
     throw ApiError.badRequest(
       `Attachment path is outside the allowed roots (${config.allowedFileRoots.join(", ")}).`,
       { code: "attachment_path_forbidden", param: field },
@@ -781,8 +812,30 @@ async function resolveLocalFile(
   let handle: FileHandle | undefined;
   let buffer: Buffer;
   try {
+    // Windows has no `O_NOFOLLOW`, so the final component is checked by hand:
+    // reject a symlink/junction immediately before the open, then prove the
+    // handle still refers to the same file (dev/ino) after the open. The POSIX
+    // path keeps its single `O_NOFOLLOW` handle and is not changed.
+    let openedIdentity: { dev: number; ino: number } | undefined;
+    if (process.platform === "win32") {
+      const linkStats = await fsp.lstat(realPath);
+      if (linkStats.isSymbolicLink()) {
+        throw ApiError.badRequest(`Attachment path is a symbolic link: ${requested}`, {
+          code: "invalid_attachment",
+          param: field,
+        });
+      }
+      openedIdentity = { dev: linkStats.dev, ino: linkStats.ino };
+    }
+
     handle = await fsp.open(realPath, fsConstants.O_RDONLY | OPEN_NOFOLLOW);
     const stats = await handle.stat();
+    if (openedIdentity !== undefined && (stats.dev !== openedIdentity.dev || stats.ino !== openedIdentity.ino)) {
+      throw ApiError.badRequest(`Attachment path changed while it was being opened: ${requested}`, {
+        code: "invalid_attachment",
+        param: field,
+      });
+    }
     if (!stats.isFile()) {
       throw ApiError.badRequest(`Attachment path is not a regular file: ${requested}`, {
         code: "invalid_attachment",
@@ -972,17 +1025,68 @@ export function isPrivateHost(hostname: string): boolean {
   return isPrivateIpv6(host);
 }
 
-/** Convert `::ffff:a.b.c.d` / `::ffff:xxxx:yyyy` / `::xxxx:yyyy` to dotted IPv4. */
+/** Convert an IPv4-mapped or IPv4-compatible IPv6 literal to dotted IPv4. */
 function embeddedIpv4(host: string): string | undefined {
-  const mapped = /^::ffff:(.+)$/.exec(host);
-  const tail = mapped?.[1] ?? /^::([0-9a-f]{1,4}:[0-9a-f]{1,4})$/.exec(host)?.[1];
-  if (tail === undefined) return undefined;
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(tail)) return tail;
-  const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
-  if (!hex) return undefined;
-  const high = Number.parseInt(hex[1] as string, 16);
-  const low = Number.parseInt(hex[2] as string, 16);
-  return `${(high >> 8) & 0xff}.${high & 0xff}.${(low >> 8) & 0xff}.${low & 0xff}`;
+  if (!host.includes(":")) return undefined;
+  const groups = expandIpv6(host);
+  if (groups === undefined) return undefined;
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  const mapped = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff;
+  const compatible = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
+  if (!mapped && !compatible) return undefined;
+  return `${(g6 >> 8) & 0xff}.${g6 & 0xff}.${(g7 >> 8) & 0xff}.${g7 & 0xff}`;
+}
+
+/**
+ * Expand an IPv6 literal into its eight 16-bit groups.
+ *
+ * The caller may hand over any spelling `net.isIP()` accepts, including the
+ * fully written `0:0:0:0:0:ffff:7f00:1`, a compressed `::ffff:7f00:1` and a
+ * dotted tail (`::ffff:127.0.0.1`). Normalising here is what makes
+ * `isPrivateHost()` correct for input that has not been through `new URL()`.
+ */
+function expandIpv6(host: string): number[] | undefined {
+  let value = host;
+  const lastColon = value.lastIndexOf(":");
+  const tail = lastColon === -1 ? value : value.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    const octets = parseIpv4(tail);
+    if (octets === undefined) return undefined;
+    const high = (octets[0] << 8) | octets[1];
+    const low = (octets[2] << 8) | octets[3];
+    value = `${value.slice(0, lastColon + 1)}${high.toString(16)}:${low.toString(16)}`;
+  }
+
+  const halves = value.split("::");
+  if (halves.length > 2) return undefined;
+
+  const parseGroups = (part: string): number[] | undefined => {
+    if (part === "") return [];
+    const parts = part.split(":");
+    if (parts.some((group) => !/^[0-9a-f]{1,4}$/.test(group))) return undefined;
+    return parts.map((group) => Number.parseInt(group, 16));
+  };
+
+  if (halves.length === 1) {
+    const groups = parseGroups(halves[0] ?? "");
+    return groups !== undefined && groups.length === 8 ? groups : undefined;
+  }
+
+  const head = parseGroups(halves[0] ?? "");
+  const tailGroups = parseGroups(halves[1] ?? "");
+  if (head === undefined || tailGroups === undefined) return undefined;
+  const zeros = 8 - head.length - tailGroups.length;
+  if (zeros < 1) return undefined;
+  return [...head, ...new Array<number>(zeros).fill(0), ...tailGroups];
 }
 
 function isPrivateHostname(host: string): boolean {

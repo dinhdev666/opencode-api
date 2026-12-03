@@ -1,22 +1,50 @@
 import { describe, expect, it } from "vitest";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { createLogger } from "../src/logger.js";
-import { createMetrics } from "../src/metrics/registry.js";
+import { createMetrics, type Metrics } from "../src/metrics/registry.js";
 import { ApiError } from "../src/errors.js";
 import { BRIDGE_DENIED_ACTIONS, collectCompletion, runCompletion, type CompletionDeps } from "../src/upstream/completion.js";
 import { EventHub, type EventListener } from "../src/upstream/events.js";
 import { ModelRegistry } from "../src/upstream/models.js";
-import { SessionStore } from "../src/upstream/sessions.js";
+import { SessionStore, deriveKey } from "../src/upstream/sessions.js";
 import { TOOL_CALL_CLOSE, TOOL_CALL_OPEN, createToolBridge } from "../src/adapter/common/tools.js";
 import type { CompletionEvent, InternalRequest, ToolDefinition } from "../src/types/internal.js";
 import type { OpencodeEvent } from "../src/types/opencode.js";
-import type { OpencodeClient } from "../src/upstream/client.js";
+import { OpencodeClient } from "../src/upstream/client.js";
+import type { UpstreamProcess } from "../src/upstream/process.js";
 import { defaultModels, testConfig } from "./helpers/context.js";
 
 interface Harness {
   deps: CompletionDeps;
   sessions: SessionStore;
+  metrics: Metrics;
   createSessionCalls: Array<Record<string, unknown>>;
   promptCalls: Array<{ sessionId: string; text: string; files: unknown[] }>;
+  /** Options every `prompt()` call received. */
+  promptOptions: Array<{ signal?: AbortSignal }>;
+  /** A promise that resolves once `prompt()` has been called at least once. */
+  waitForPrompt: () => Promise<void>;
+}
+
+/** One metric series out of `registry.getMetricsAsJSON()`. */
+interface MetricSeries {
+  labels: Record<string, string>;
+  value: number;
+}
+
+/** Read every series of one counter/gauge. */
+async function metricSeries(metrics: Metrics, name: string): Promise<MetricSeries[]> {
+  const json = (await metrics.registry.getMetricsAsJSON()) as unknown as Array<{
+    name: string;
+    values?: Array<{ labels?: Record<string, string>; value: number }>;
+  }>;
+  const entry = json.find((item) => item.name === name);
+  return (entry?.values ?? []).map((value) => ({ labels: value.labels ?? {}, value: value.value }));
+}
+
+function matches(labels: Record<string, string>, expected: Record<string, string>): boolean {
+  return Object.entries(expected).every(([key, value]) => labels[key] === value);
 }
 
 /**
@@ -26,7 +54,7 @@ interface Harness {
 function harness(
   script: (sessionId: string, call: number) => OpencodeEvent[],
   configOverrides: Parameters<typeof testConfig>[0] = {},
-  options: { ensureConnected?: () => Promise<boolean> } = {},
+  options: { ensureConnected?: () => Promise<boolean>; promptAbortsWithSignal?: boolean } = {},
 ): Harness {
   const config = testConfig({ modelCacheTtlMs: 60_000, ...configOverrides });
   const log = createLogger(config);
@@ -35,6 +63,11 @@ function harness(
   const listeners = new Map<string, Set<EventListener>>();
   const createSessionCalls: Array<Record<string, unknown>> = [];
   const promptCalls: Array<{ sessionId: string; text: string; files: unknown[] }> = [];
+  const promptOptions: Array<{ signal?: AbortSignal }> = [];
+  let markPrompted: () => void = () => undefined;
+  const prompted = new Promise<void>((resolve) => {
+    markPrompted = resolve;
+  });
   let callCount = 0;
 
   const events = {
@@ -66,8 +99,21 @@ function harness(
       createSessionCalls.push(payload);
       return { id: "ses_test", projectID: "p", cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: 0, updated: 0 }, location: { directory: "/tmp" } };
     },
-    async prompt(sessionId: string, text: string, files: unknown[] = []) {
+    async prompt(sessionId: string, text: string, files: unknown[] = [], requestOptions: { signal?: AbortSignal } = {}) {
       promptCalls.push({ sessionId, text, files });
+      promptOptions.push(requestOptions);
+      markPrompted();
+      if (options.promptAbortsWithSignal === true) {
+        // Never resolves on its own: only the caller's signal can settle it,
+        // exactly like a real request against a hung upstream.
+        return await new Promise<{ id: string }>((_resolve, reject) => {
+          requestOptions.signal?.addEventListener(
+            "abort",
+            () => reject(new ApiError(499, "timeout_error", "Client closed the request.")),
+            { once: true },
+          );
+        });
+      }
       const scripted = script(sessionId, callCount++);
       queueMicrotask(() => {
         for (const event of scripted) {
@@ -87,7 +133,17 @@ function harness(
   const models = new ModelRegistry(client, config, log);
   const sessions = new SessionStore(config, log, metrics);
 
-  return { deps: { client, events, models, sessions, config, log, metrics }, sessions, createSessionCalls, promptCalls };
+  return {
+    deps: { client, events, models, sessions, config, log, metrics },
+    sessions,
+    metrics,
+    createSessionCalls,
+    promptCalls,
+    promptOptions,
+    waitForPrompt: async () => {
+      await prompted;
+    },
+  };
 }
 
 function event(type: string, data: Record<string, unknown>): OpencodeEvent {
@@ -182,6 +238,34 @@ describe("collectCompletion", () => {
     const result = await collectCompletion(request({ reasoning: { enabled: true, effort: "medium" } }), deps);
     expect(result.reasoningEnabled).toBe(true);
     expect(result.reasoning).toBe("step by step");
+  });
+
+  it("uses a consolidated text_end when the provider sent no deltas", async () => {
+    const { deps } = harness(() => [
+      event("session.step.started", { assistantMessageID: "msg_a1" }),
+      event("session.text.ended", { assistantMessageID: "msg_a1", ordinal: 0, text: "all at once" }),
+      event("session.step.ended", { assistantMessageID: "msg_a1", finish: "stop", tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } }),
+      event("session.execution.succeeded", { assistantMessageID: "msg_a1" }),
+    ]);
+
+    const result = await collectCompletion(request(), deps);
+    // The buffered answer used to be empty when the provider skipped the deltas.
+    expect(result.text).toBe("all at once");
+  });
+
+  it("keeps the deltas when a step-level text_end is shorter than them", async () => {
+    const { deps } = harness(() => [
+      event("session.step.started", { assistantMessageID: "msg_a1" }),
+      event("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "First" }),
+      event("session.text.ended", { assistantMessageID: "msg_a1", ordinal: 0, text: "First" }),
+      event("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: " second" }),
+      event("session.text.ended", { assistantMessageID: "msg_a1", ordinal: 0, text: " second" }),
+      event("session.step.ended", { assistantMessageID: "msg_a1", finish: "stop", tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } }),
+      event("session.execution.succeeded", { assistantMessageID: "msg_a1" }),
+    ]);
+
+    const result = await collectCompletion(request(), deps);
+    expect(result.text).toBe("First second");
   });
 
   it("turns a prompt-level tool envelope into tool calls", async () => {
@@ -381,6 +465,26 @@ describe("collectCompletion", () => {
   it("fails fast when the event stream is not connected", async () => {
     const { deps, promptCalls, sessions } = harness(() => simpleTurn("ok"), {}, { ensureConnected: async () => false });
 
+    // Seed a record under the key and session id the request will use, so the
+    // assertion below cannot pass on an empty list. `acquire()` cannot reuse it
+    // (the pending slice would be empty), so `prepare()` creates the same id and
+    // the failure path targets exactly this record.
+    const key = deriveKey({
+      model: "opencode/seaglass-alpha-free",
+      agent: "build",
+      messages: [{ role: "user", text: "Hello" }],
+      toolsHash: "none",
+      permissionProfile: "default",
+    });
+    sessions.commit(key, "ses_test", {
+      model: "opencode/seaglass-alpha-free",
+      agent: "build",
+      messages: [{ role: "user", text: "Hello" }],
+      toolsHash: "none",
+      permissionProfile: "default",
+    });
+    expect(sessions.list()).toHaveLength(1);
+
     await expect(collectCompletion(request(), deps)).rejects.toMatchObject({
       status: 503,
       code: "event_stream_unavailable",
@@ -388,7 +492,19 @@ describe("collectCompletion", () => {
 
     // No upstream turn may be started without a stream to receive its events.
     expect(promptCalls).toHaveLength(0);
-    expect(sessions.list().every((record) => !record.busy)).toBe(true);
+    // The failed turn must drop the record, not merely unlock it: a session that
+    // produced no answer is not reusable.
+    expect(sessions.list()).toHaveLength(0);
+    expect(
+      sessions.acquire({
+        key,
+        model: "opencode/seaglass-alpha-free",
+        agent: "build",
+        messages: [{ role: "user", text: "Hello" }],
+        toolsHash: "none",
+        permissionProfile: "default",
+      }).reason,
+    ).toBe("no-record");
   });
 
   it("yields an error event instead of throwing when the stale-session replay fails", async () => {
@@ -402,6 +518,7 @@ describe("collectCompletion", () => {
       request({ conversationKey: "stale-replay", messages: [{ role: "user", text: "Hello" }] }),
       deps,
     );
+    expect(sessions.list()).toHaveLength(1);
 
     const events: CompletionEvent[] = [];
     let thrown: unknown;
@@ -425,7 +542,9 @@ describe("collectCompletion", () => {
 
     expect(thrown).toBeUndefined();
     expect(events.at(-1)?.kind).toBe("error");
-    expect(sessions.list().every((record) => !record.busy)).toBe(true);
+    // Both the vanished session and the failed replacement must be dropped, not
+    // merely unlocked: the next turn has to start a fresh upstream session.
+    expect(sessions.list()).toHaveLength(0);
   });
 
   it("caches the replayed session under the conversation key so the next turn reuses it", async () => {
@@ -463,6 +582,123 @@ describe("collectCompletion", () => {
     expect(createSessionCalls).toHaveLength(2);
   });
 
+  it("replays a sticky session that vanished upstream instead of returning 400", async () => {
+    // A real `OpencodeClient` against a stub HTTP upstream: `fromUpstreamError()`
+    // is what rewrites the upstream 404, so the stale-session recovery only runs
+    // if the classifier preserves it.
+    const created: string[] = [];
+    const prompts: Array<{ sessionId: string; body: { text?: string } }> = [];
+    /** Sessions the stub answers with 404, i.e. that vanished upstream. */
+    const vanished = new Set<string>();
+    let sessionSeq = 0;
+
+    const server = http.createServer((incoming, response) => {
+      const chunks: Buffer[] = [];
+      incoming.on("data", (chunk: Buffer) => chunks.push(chunk));
+      incoming.on("end", () => {
+        const path = incoming.url ?? "";
+        const raw = Buffer.concat(chunks).toString("utf8");
+        const send = (status: number, payload: unknown): void => {
+          response.writeHead(status, { "content-type": "application/json" });
+          response.end(JSON.stringify(payload));
+        };
+        if (path === "/api/model") {
+          send(200, { data: defaultModels() });
+          return;
+        }
+        if (path === "/api/agent") {
+          send(200, { data: [{ id: "build", name: "Build", mode: "primary", hidden: false, request: {} }] });
+          return;
+        }
+        if (path === "/api/provider") {
+          send(200, { data: [] });
+          return;
+        }
+        if (incoming.method === "POST" && path === "/api/session") {
+          sessionSeq += 1;
+          const id = `ses_${sessionSeq}`;
+          created.push(id);
+          send(200, { data: { id } });
+          return;
+        }
+        const prompt = /^\/api\/session\/([^/]+)\/prompt$/.exec(path);
+        if (incoming.method === "POST" && prompt) {
+          const sessionId = prompt[1] ?? "";
+          prompts.push({ sessionId, body: JSON.parse(raw) as { text?: string } });
+          if (vanished.has(sessionId)) {
+            send(404, { message: "session not found", _tag: "NotFound" });
+            return;
+          }
+          send(200, { data: { id: "msg_1" } });
+          // Complete the turn on the event stream, exactly like the real server.
+          queueMicrotask(() => {
+            for (const listener of listeners.get(sessionId) ?? []) {
+              listener(event("session.execution.succeeded", { assistantMessageID: "msg_2" }));
+            }
+          });
+          return;
+        }
+        send(404, { message: `no route for ${path}` });
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const config = testConfig({ modelCacheTtlMs: 60_000, upstreamUrl: base, upstreamAutostart: false });
+    const log = createLogger(config);
+    const metrics = createMetrics({ enabled: false });
+    const listeners = new Map<string, Set<EventListener>>();
+    const events = {
+      subscribe(sessionId: string, listener: EventListener) {
+        const set = listeners.get(sessionId) ?? new Set<EventListener>();
+        set.add(listener);
+        listeners.set(sessionId, set);
+        return () => {
+          set.delete(listener);
+        };
+      },
+      ensureConnected: async () => true,
+      start: () => undefined,
+      stop: async () => undefined,
+      onReconnect: () => () => undefined,
+    } as unknown as EventHub;
+    const upstream = {
+      resolve: async () => ({ url: base, password: undefined, source: "env" as const }),
+      markStale: () => undefined,
+    } as unknown as UpstreamProcess;
+    const client = new OpencodeClient(upstream, config, log, metrics);
+    const models = new ModelRegistry(client, config, log);
+    const sessions = new SessionStore(config, log, metrics);
+    const deps: CompletionDeps = { client, events, models, sessions, config, log, metrics };
+
+    try {
+      const first = request({ conversationKey: "stale-http", messages: [{ role: "user", text: "Hello" }] });
+      const firstResult = await collectCompletion(first, deps);
+      expect(created).toEqual(["ses_1"]);
+      expect(firstResult.finishReason).toBe("stop");
+
+      // The upstream server restarted (`markStale()`), which invalidates every
+      // cached `ses_*` id at once.
+      vanished.add("ses_1");
+
+      const second = request({
+        conversationKey: "stale-http",
+        messages: [{ role: "user", text: "Hello" }, { role: "assistant", text: "Hi" }, { role: "user", text: "again" }],
+      });
+      const result = await collectCompletion(second, deps);
+
+      // Pre-fix the upstream 404 became a 400, `isStaleSession()` returned early
+      // and the caller saw an error instead of a replayed turn.
+      expect(created).toEqual(["ses_1", "ses_2"]);
+      expect(result.finishReason).toBe("stop");
+      expect(prompts.map((entry) => entry.sessionId)).toEqual(["ses_1", "ses_1", "ses_2"]);
+      expect(sessions.list()[0]?.sessionId).toBe("ses_2");
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it("keeps consuming after a non-tool step end when no bridged call was parsed", async () => {
     const { deps } = harness(() => [
       event("session.step.started", { assistantMessageID: "msg_a1" }),
@@ -492,6 +728,178 @@ describe("collectCompletion", () => {
     const ends = events.filter((item): item is Extract<CompletionEvent, { kind: "end" }> => item.kind === "end");
     expect(ends).toHaveLength(1);
     expect(ends[0]?.finishReason).toBe("stop");
+  });
+});
+
+describe("completion outcome metrics", () => {
+  it("counts a request timeout as an error with its code", async () => {
+    const { deps, metrics } = harness(
+      () => [event("session.step.started", { assistantMessageID: "msg_a1" })],
+      { upstreamRequestTimeoutMs: 300, upstreamFirstTokenTimeoutMs: 300 },
+    );
+
+    await expect(collectCompletion(request(), deps)).rejects.toMatchObject({ status: 504 });
+
+    const series = await metricSeries(metrics, "opencode_api_completions_total");
+    const failure = series.find((entry) => matches(entry.labels, { finish_reason: "error" }));
+    // Before the fix nothing at all was recorded for a timed-out turn, so an
+    // operator could not build a failure-rate panel.
+    expect(failure?.value).toBe(1);
+    expect(failure?.labels["error_code"]).toBe("timeout_error");
+    expect(series.every((entry) => entry.labels["error_code"] !== undefined)).toBe(true);
+  });
+
+  it("counts a first-token timeout as an error with its code", async () => {
+    const { deps, metrics } = harness(
+      () => [event("session.step.started", { assistantMessageID: "msg_a1" })],
+      { upstreamRequestTimeoutMs: 5_000, upstreamFirstTokenTimeoutMs: 250 },
+    );
+
+    await expect(collectCompletion(request(), deps)).rejects.toMatchObject({ status: 504 });
+
+    const failure = (await metricSeries(metrics, "opencode_api_completions_total")).find((entry) =>
+      matches(entry.labels, { finish_reason: "error" }),
+    );
+    expect(failure?.value).toBe(1);
+    expect(failure?.labels["error_code"]).toBe("timeout_error");
+  });
+
+  it("counts a scripted step failure once, with the upstream error code", async () => {
+    const { deps, metrics } = harness(() => [
+      event("session.step.started", { assistantMessageID: "msg_a1" }),
+      event("session.step.failed", {
+        assistantMessageID: "msg_a1",
+        error: { type: "provider.free-limit", message: "Free usage limit reached.", status: 429, retryAfterMs: 1_000 },
+      }),
+    ]);
+
+    await expect(collectCompletion(request(), deps)).rejects.toMatchObject({ status: 429 });
+
+    const failure = (await metricSeries(metrics, "opencode_api_completions_total")).find((entry) =>
+      matches(entry.labels, { finish_reason: "error" }),
+    );
+    expect(failure?.value).toBe(1);
+    expect(failure?.labels["error_code"]).toBe("provider.free-limit");
+  });
+
+  it("labels a successful turn with an empty error code", async () => {
+    const { deps, metrics } = harness(() => simpleTurn("ok"));
+    await collectCompletion(request(), deps);
+
+    const series = await metricSeries(metrics, "opencode_api_completions_total");
+    expect(series).toHaveLength(1);
+    expect(series[0]?.labels["finish_reason"]).toBe("stop");
+    expect(series[0]?.labels["error_code"]).toBe("");
+  });
+});
+
+describe("caller abort propagation", () => {
+  it("threads the caller signal into createSession and prompt and releases the slot", async () => {
+    const harnessed = harness(
+      () => [event("session.step.started", { assistantMessageID: "msg_a1" })],
+      {},
+      { promptAbortsWithSignal: true },
+    );
+    const controller = new AbortController();
+
+    // Seed the sticky record the turn reuses, so the slot being held busy is
+    // observable. `deliveredCount: 0` makes the whole request pending, which is
+    // what `acquire()` needs to hand the record to this turn.
+    harnessed.sessions.commit("abort-conv", "ses_test", {
+      model: "opencode/seaglass-alpha-free",
+      agent: "build",
+      messages: [],
+      toolsHash: "none",
+      permissionProfile: "default",
+    });
+
+    let thrown: unknown;
+    const seen: CompletionEvent[] = [];
+    const consume = (async () => {
+      try {
+        for await (const item of runCompletion(
+          request({ conversationKey: "abort-conv", messages: [{ role: "user", text: "Hello" }] }),
+          harnessed.deps,
+          { signal: controller.signal },
+        )) {
+          seen.push(item);
+        }
+      } catch (error) {
+        thrown = error;
+      }
+    })();
+
+    await harnessed.waitForPrompt();
+    // The caller's signal must reach the request that spends the upstream turn,
+    // not just the queue wait: without it a disconnect stayed invisible for the
+    // whole request budget and the sticky record stayed busy meanwhile.
+    expect(harnessed.promptOptions[0]?.signal).toBe(controller.signal);
+    expect(harnessed.sessions.list()[0]?.busy).toBe(true);
+
+    controller.abort();
+    await consume;
+
+    // The failure surfaces as an `error` event so streaming callers can report it
+    // mid-stream; it must be the 499 that marks a caller disconnect.
+    expect(thrown).toBeUndefined();
+    const failure = seen.at(-1);
+    expect(failure?.kind).toBe("error");
+    if (failure?.kind !== "error") throw new Error("expected an error event");
+    expect(failure.error.status).toBe(499);
+    // The failed turn drops the reservation, so the next request is not blocked.
+    expect(harnessed.sessions.list()).toHaveLength(0);
+  });
+
+  it("does not prompt at all when the request is already aborted", async () => {
+    const harnessed = harness(() => simpleTurn("ok"));
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(
+      collectCompletion(request({ conversationKey: "pre-abort" }), harnessed.deps, { signal: controller.signal }),
+    ).rejects.toMatchObject({ status: 499 });
+    expect(harnessed.promptCalls).toHaveLength(0);
+  });
+});
+
+describe("abandoned turn", () => {
+  it("does not leave the session record busy when the consumer abandons the generator", async () => {
+    const harnessed = harness(() => simpleTurn("Hi there"), {
+      upstreamRequestTimeoutMs: 5_000,
+      upstreamFirstTokenTimeoutMs: 5_000,
+    });
+
+    // Seed the record the turn reuses, otherwise there is no slot to leak.
+    harnessed.sessions.commit("abandon-conv", "ses_test", {
+      model: "opencode/seaglass-alpha-free",
+      agent: "build",
+      messages: [],
+      toolsHash: "none",
+      permissionProfile: "default",
+    });
+
+    const iterator = runCompletion(
+      request({ conversationKey: "abandon-conv", messages: [{ role: "user", text: "Hello" }] }),
+      harnessed.deps,
+    );
+
+    // Consume until `finalise()` has yielded its first event (the aggregated
+    // `text_end`). That yield happens after `sessionSettled` used to be set but
+    // before `sessions.commit()` ran.
+    let reachedFinaliseYield = false;
+    while (!reachedFinaliseYield) {
+      const step = await iterator.next();
+      if (step.done === true) throw new Error("the turn ended before finalise yielded");
+      reachedFinaliseYield = step.value.kind === "text_end";
+    }
+    expect(harnessed.sessions.list()[0]?.busy).toBe(true);
+
+    // Abandon the generator mid-`finalise()`. The `finally` in `execute()` must
+    // release the record: with `sessionSettled` set too early the release was
+    // skipped and the record stayed busy until the sweeper reclaimed it.
+    await iterator.return(undefined);
+
+    expect(harnessed.sessions.list()).toHaveLength(0);
   });
 });
 
@@ -597,31 +1005,50 @@ describe("runCompletion streaming", () => {
 
   it("releases the session slot when a request times out", async () => {
     const { deps, sessions } = harness(
-      () => [event("session.step.started", { assistantMessageID: "msg_a1" })],
+      (_sessionId, call) =>
+        call === 0
+          ? simpleTurn("Hi there")
+          : [event("session.step.started", { assistantMessageID: "msg_a1" })],
       { upstreamRequestTimeoutMs: 400, upstreamFirstTokenTimeoutMs: 400 },
     );
+
+    // Turn 1 commits a sticky record; turn 2 reuses it and then hangs.
+    const first = await collectCompletion(
+      request({ conversationKey: "timeout-conv", messages: [{ role: "user", text: "Hello" }] }),
+      deps,
+    );
+    expect(sessions.list()).toHaveLength(1);
 
     const started = Date.now();
     await expect(
       collectCompletion(
-        request({ conversationKey: "timeout-conv", messages: [{ role: "user", text: "hang" }] }),
+        request({
+          conversationKey: "timeout-conv",
+          messages: [
+            { role: "user", text: "Hello" },
+            { role: "assistant", text: "Hi there" },
+            { role: "user", text: "hang" },
+          ],
+        }),
         deps,
       ),
     ).rejects.toMatchObject({ status: 504 });
     expect(Date.now() - started).toBeLessThan(10_000);
+    expect(first.finishReason).toBe("stop");
 
-    // After the failed turn the conversation key must not be stuck as busy; a
-    // fresh request has to be able to start a new upstream session.
+    // After the failed turn the record must be gone, not merely unlocked: the
+    // session answered nothing, so it must not be reused. (`[].every(...)` was
+    // true whether the record was unlocked or thrown away.)
+    expect(sessions.list()).toHaveLength(0);
     const next = sessions.acquire({
       key: "timeout-conv",
       model: "opencode/seaglass-alpha-free",
       agent: "build",
-      messages: [{ role: "user", text: "hang" }],
+      messages: [{ role: "user", text: "Hello" }],
       toolsHash: "none",
       permissionProfile: "default",
     });
     expect(next.reason).not.toBe("session-busy");
-    expect(sessions.list().every((record) => !record.busy)).toBe(true);
   });
 });
 

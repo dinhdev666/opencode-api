@@ -60,7 +60,7 @@ describe("POST /v1/completions (non-streaming)", () => {
       method: "POST",
       url: "/v1/completions",
       headers: AUTH,
-      payload: { model: MODEL, prompt: "Say hello", max_tokens: 32, temperature: 0.2, stop: "END", user: "u-1" },
+      payload: { model: MODEL, prompt: "Say hello", stop: "END", temperature: 0.2, max_tokens: 32, user: "u-1" },
     });
 
     expect(response.statusCode).toBe(200);
@@ -86,14 +86,94 @@ describe("POST /v1/completions (non-streaming)", () => {
       reused_session: false,
       reasoning: { enabled: false, note: null },
       native_tool_calls: [],
+      unapplied: ["temperature", "max_tokens"],
     });
 
     expect(captured[0]?.surface).toBe("openai.completions");
     expect(captured[0]?.messages).toEqual([{ role: "user", text: "Say hello" }]);
+    // Accepted and recorded; `x_opencode.unapplied` says they were not applied.
     expect(captured[0]?.maxTokens).toBe(32);
     expect(captured[0]?.temperature).toBe(0.2);
     expect(captured[0]?.stop).toEqual(["END"]);
     expect(captured[0]?.stream).toBe(false);
+
+    await app.close();
+  });
+
+  it("omits x_opencode.unapplied when no generation knob was supplied", async () => {
+    const ctx = createTestContext({ script: textScript });
+    const app = await buildCompletionServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "Say hello" },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect((response.json() as CompletionBody).x_opencode["unapplied"]).toBeUndefined();
+    await app.close();
+  });
+
+  it("rejects every field that changes the response shape with 400 unsupported_parameter", async () => {
+    const ctx = createTestContext({ script: textScript });
+    const app = await buildCompletionServer(ctx);
+    const rejections: Array<{ field: string; payload: Record<string, unknown>; param: string }> = [
+      { field: "logprobs", payload: { logprobs: 2 }, param: "logprobs" },
+      { field: "top_logprobs", payload: { top_logprobs: 2 }, param: "top_logprobs" },
+      { field: "best_of", payload: { best_of: 2 }, param: "best_of" },
+      { field: "suffix", payload: { suffix: "end" }, param: "suffix" },
+      { field: "modalities", payload: { modalities: ["text", "audio"] }, param: "modalities" },
+      { field: "store", payload: { store: true }, param: "store" },
+      { field: "functions", payload: { functions: [{ name: "lookup" }] }, param: "functions" },
+    ];
+
+    for (const { field, payload, param } of rejections) {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/completions",
+        headers: AUTH,
+        payload: { model: MODEL, prompt: "hi", ...payload },
+      });
+      expect(response.statusCode, `${field} must be rejected`).toBe(400);
+      const body = response.json() as { error: { code: string; param: string | null } };
+      expect(body.error.code, `${field} must be unsupported_parameter`).toBe("unsupported_parameter");
+      expect(body.error.param, `${field} must name itself`).toBe(param);
+    }
+
+    // `logprobs: false` and `logprobs: 0` request nothing and are accepted.
+    for (const logprobs of [false, 0]) {
+      const accepted = await app.inject({
+        method: "POST",
+        url: "/v1/completions",
+        headers: AUTH,
+        payload: { model: MODEL, prompt: "hi", logprobs },
+      });
+      expect(accepted.statusCode).toBe(200);
+    }
+
+    await app.close();
+  });
+
+  it("truncates the visible completion at the first stop delimiter on both paths", async () => {
+    const ctx = createTestContext({ script: textScript });
+    const app = await buildCompletionServer(ctx);
+    const payload = { model: MODEL, prompt: "Say hello", stop: [" world"] };
+
+    const buffered = await app.inject({ method: "POST", url: "/v1/completions", headers: AUTH, payload });
+    expect(buffered.statusCode).toBe(200);
+    expect((buffered.json() as CompletionBody).choices[0]?.text).toBe("Hello");
+
+    const streamed = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { ...payload, stream: true },
+    });
+    expect(streamed.statusCode).toBe(200);
+    const chunks = parseSseJson<{ choices: CompletionChoice[] }>(streamed.body).map((frame) => frame.json);
+    const text = chunks.map((chunk) => chunk.choices[0]?.text ?? "").join("");
+    expect(text).toBe("Hello");
 
     await app.close();
   });

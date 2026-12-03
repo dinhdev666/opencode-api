@@ -21,7 +21,7 @@ operational; it is summarised at the end of this document and in the README.
 
 | Name | Kind | Meaning |
 | --- | --- | --- |
-| `x_opencode` | response field | Non-standard object carried by every buffered completion payload and by the `response` object of the `/v1/responses` SSE events (`response.created`, `response.completed`, `response.failed`): `session_id`, `agent`, `variant`, `reused_session`, and `native_tool_calls` (an array on the OpenAI surfaces, a count on the Anthropic surface) plus `reasoning: {enabled, note}` on `/v1/chat/completions`. The `/v1/chat/completions`, `/v1/completions` and Anthropic **streamed** sequences do not carry it (their event schemas have no place for extra message fields); use `stream: false`, or the Responses stream, when you need it. |
+| `x_opencode` | response field | Non-standard object carried by every buffered completion payload and by the `response` object of the `/v1/responses` SSE events (`response.created`, `response.in_progress`, `response.completed`, `response.failed`): `session_id`, `agent`, `variant`, `reused_session`, and `native_tool_calls` (an array on the OpenAI surfaces, a count on the Anthropic surface) plus `reasoning: {enabled, note}` on `/v1/chat/completions`. `unapplied` (array) names the generation knobs the request supplied that the gateway recorded but could not apply, in the fixed order `temperature, top_p, presence_penalty, frequency_penalty, seed, logit_bias, max_tokens, max_completion_tokens, max_output_tokens`; the key is omitted when none were supplied. The `/v1/chat/completions`, `/v1/completions` and Anthropic **streamed** sequences do not carry `x_opencode` (their event schemas have no place for extra message fields); use `stream: false`, or the Responses stream, when you need it. |
 | `x-conversation-id` | request header | Explicit sticky-session key. Requests carrying the same value reuse the same upstream OpenCode session only while the model, agent, variant, tool set, permission profile and message prefix all still match. |
 | `x-opencode-agent` | request header | Run this request with a specific OpenCode agent instead of `OPENCODE_AGENT`. |
 | `x-request-id` | request/response header | Caller-supplied correlation id, echoed on every response (JSON and SSE). Accepted when it matches `[A-Za-z0-9._:-]{1,128}`; anything else is replaced by a generated id. The same value is used as the request id in the gateway logs. |
@@ -34,16 +34,32 @@ Authentication is required on every endpoint in the table above. Send one of
 `OPENCODE_API_KEYS` is not configured; set your own before exposing the gateway.
 Query-string keys (`?api_key=`) are deliberately **not** supported because request
 URLs are logged. `/`, `/health`, `/ready` and `/healthz` are exempt (and `/metrics`
-when `OPENCODE_METRICS_PUBLIC=true`).
+when `OPENCODE_METRICS_PUBLIC=true` and no `OPENCODE_METRICS_TOKEN` is set, which
+re-authenticates the endpoint in constant time).
 
 > **Reading this reference.** Request fields are validated with `zod`; unknown
 > JSON fields are ignored, matching the permissive behaviour of the OpenAI and
 > Anthropic servers. Every field listed below is one the adapters accept and
-> validate. Fields the adapters cannot forward to OpenCode — sampling knobs
-> (`temperature`, `top_p`, `max_tokens`, `stop`), attribution fields and
-> stored-response references — say so explicitly in their row, because OpenCode's
-> agent loop owns the generation budget. A malformed body is rejected with
-> `400 invalid_request_error` naming the offending field in `param`.
+> validate, and the rows say exactly how each one behaves:
+>
+> * `stop` is honoured on `/v1/chat/completions` and `/v1/completions` (the
+>   visible text is truncated at the first delimiter, on both the buffered and the
+>   streamed path).
+> * The generation knobs OpenCode's agent loop owns — `temperature`, `top_p`,
+>   `presence_penalty`, `frequency_penalty`, `seed`, `logit_bias`, `max_tokens`,
+>   `max_completion_tokens`, `max_output_tokens` — are accepted and recorded for
+>   client compatibility but cannot be applied. Every response names them in
+>   `x_opencode.unapplied`, so a caller can detect it instead of guessing.
+> * A field that would change the *shape* of the response and cannot be emulated
+>   at all is rejected with `400 unsupported_parameter`, naming the field in
+>   `param` (see the individual rows: `logprobs`/`top_logprobs`, non-text
+>   `modalities`, `audio`, `prediction`, `store: true`, `web_search_options`, the
+>   legacy `functions`/`function_call`, `previous_response_id`, non-empty
+>   `include`, `best_of`, `suffix`, and any media `detail` other than `"auto"`).
+>   A 400 with an empty `param` is a malformed body.
+>
+> A malformed body is rejected with `400 invalid_request_error` naming the
+> offending field in `param`.
 
 ## 1. `POST /v1/chat/completions`
 
@@ -65,17 +81,19 @@ when `OPENCODE_METRICS_PUBLIC=true`).
 | `stream` | boolean | `false` | Emit SSE frames instead of one JSON body. |
 | `stream_options.include_usage` | boolean | `false` | Append a usage-only chunk (with `choices: []`) before `[DONE]`. |
 | `tools` | array | *(none)* | OpenAI declarations `{type:"function",function:{name,description,parameters}}`. Bridged through the prompt. |
-| `tool_choice` | `auto` \| `none` \| `required` \| `{type:"function",function:{name}}` | `auto` | Rendered into the bridge instructions. `400 invalid_request` (`param: "tool_choice"`) when it requires a tool but `tools` is absent or empty. |
+| `tool_choice` | `auto` \| `none` \| `required` \| `{type:"function",function:{name}}` | `auto` | Rendered into the bridge instructions. `400 invalid_request` (`param: "tool_choice"`) when it requires a tool but `tools` is absent or empty, or when it names a function the request never declared. |
 | `reasoning_effort` | string | *(unset)* | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` plus aliases (`off`, `min`, `maximum`, ...). |
 | `reasoning.effort` | string | *(unset)* | Used when `reasoning_effort` is absent. |
-| `max_tokens` / `max_completion_tokens` | number | *(unset)* | `max_completion_tokens` wins. Recorded, not enforced upstream: OpenCode's agent owns the generation budget. |
-| `temperature`, `top_p` | number | *(unset)* | Accepted and recorded, but not forwarded: OpenCode's agent loop owns the sampling parameters (same as `max_tokens`). |
-| `stop` | string \| string[] | *(unset)* | Accepted and recorded; empty strings are dropped. **Not enforced upstream**: generation is not truncated, so the delimiter can appear in the answer and `finish_reason` stays `stop`. |
+| `max_tokens` / `max_completion_tokens` | number | *(unset)* | `max_completion_tokens` wins. Accepted and recorded, not enforced upstream: OpenCode's agent owns the generation budget. Listed in `x_opencode.unapplied` when supplied. |
+| `temperature`, `top_p` | number | *(unset)* | Accepted and recorded, but not forwarded: OpenCode's agent loop owns the sampling parameters. Listed in `x_opencode.unapplied` when supplied. |
+| `stop` | string \| string[] | *(unset)* | **Honoured on both paths**: the visible text is truncated at the first delimiter, empty strings are dropped. Generation upstream is not interrupted, so `usage` counts the full turn and `finish_reason` stays `stop`. |
 | `n` | number | `1` | **Only `1` is supported**; anything else returns `400 invalid_request`. |
 | `user`, `metadata`, `service_tier` | — | — | Accepted; not forwarded and **not logged**. `metadata` is carried on the internal request so a future surface can use it, but nothing reads it today. |
 | `parallel_tool_calls` | boolean | `true` | `false` makes the tool bridge ask the model for at most one bridged tool call per turn; `true`/absent allows several. |
 | `response_format` | object | *(unset)* | `{"type":"text"}`, `{"type":"json_object"}` or `{"type":"json_schema","json_schema":{name,schema}}`. OpenCode cannot receive an output schema, so the requirement is rendered into the prompt (see "JSON output mode" below); it is a model contract, not a server-enforced one. |
-| `seed`, `logprobs`, `logit_bias`, `presence_penalty`, `frequency_penalty` | — | — | Accepted and deliberately ignored. |
+| `seed`, `logprobs`, `logit_bias`, `presence_penalty`, `frequency_penalty` | — | — | `seed`, `logit_bias`, `presence_penalty` and `frequency_penalty` are accepted and recorded, and named in `x_opencode.unapplied` when supplied. `logprobs`/`top_logprobs` are **rejected** with `400 unsupported_parameter` unless they are disabled (`logprobs: false`), because the gateway cannot produce token-level scores. |
+| `messages[].content[].image_url.detail` | string | `auto` | Only `"auto"` is accepted; the gateway cannot downscale media, so any other value is `400 unsupported_parameter` with `param: "messages"`. |
+| `top_logprobs`, `modalities`, `audio`, `prediction`, `store`, `web_search_options`, `functions`, `function_call` | — | — | Rejected with `400 unsupported_parameter` naming the field, because the gateway cannot produce the response shape they ask for. `store: false` and `function_call: "none"` are accepted as no-ops, and `modalities: ["text"]` is accepted. |
 
 ### Response (`stream: false`)
 
@@ -208,13 +226,17 @@ data: {"error":{"message":"The upstream completion ended with an error.","type":
 | `401` | `invalid_request_error` | `authentication_error` |
 | `403` | `invalid_request_error` | `permission_error` |
 | `404` | `invalid_request_error` | `model_not_found` |
-| `429` | `rate_limit_error` | `provider.free-limit`, `rate_limit_error` (with `retry-after` header, in seconds; mid-stream the hint travels as `retry_after_ms` in the error frame instead) |
+| `429` | `rate_limit_error` | `provider.free-limit`, `rate_limit_error`, `rate_limit_exceeded` (the gateway's own limiter; with `retry-after` header, in seconds; mid-stream the hint travels as `retry_after_ms` in the error frame instead) |
 | `499` | — | client disconnected before the response started |
 | `501` | `invalid_request_error` | `not_implemented_error` |
 | `502` | `api_error` | `upstream_error`, `upstream_unauthorized`, `upstream_invalid_json` |
 | `503` | `api_error` | `overloaded_error`, `upstream_unavailable`, `upstream_unreachable`, `event_stream_unavailable`, `event_stream_lost` (a mid-turn event-stream reconnect; the answer would have been incomplete) |
 | `504` | `api_error` | `timeout_error`, `upstream_timeout` |
 | `500` | `api_error` | `internal_error` — an unexpected gateway failure; the message never contains credentials |
+
+`unsupported_parameter` is also a valid `400` code: it names, in `param`, a
+request field the gateway cannot honour. See the policy in "Reading this
+reference".
 
 ### curl
 
@@ -247,17 +269,18 @@ reasoning mapping and tool bridging with the chat endpoint.
 | `model` | string | — | Required. Same naming rules as chat. |
 | `input` | string \| array | — | Required. A plain string, or items: `message` (`{role, content}`, `type` optional), `function_call`, `function_call_output`, `reasoning`, `item_reference`. Roles: `user`, `assistant`, `system`, `developer`. |
 | `input[].content` parts | — | — | `input_text`, `output_text`, `summary_text` (text is used), `refusal` (the refusal text is used), `input_image`, `input_file`, `input_audio`, `video_url`. |
-| `instructions` | string | *(unset)* | Prepended as a `system` turn. |
+| `instructions` | string | *(unset)* | Prepended as a `system` turn **and echoed** on the response object. |
 | `stream` | boolean | `false` | Emit the typed SSE sequence. |
 | `tools` | array | *(none)* | Flat function tools `{type:"function",name,description,parameters}`. |
-| `tool_choice` | `auto` \| `none` \| `required` \| `{type:"function",name}` | `auto` | Bridged into the prompt; echoed back as `auto`, `none`, `required` or `function:<name>`. `400 invalid_request` (`param: "tool_choice"`) when it requires a tool but `tools` is absent or empty. |
+| `tool_choice` | `auto` \| `none` \| `required` \| `{type:"function",name}` | `auto` | Bridged into the prompt; echoed back as `auto`, `none`, `required` or `function:<name>`. `400 invalid_request` (`param: "tool_choice"`) when it requires a tool but `tools` is absent or empty, or when it names a function the request never declared. |
 | `reasoning.effort` | string | *(unset)* | Same ladder as `reasoning_effort`. `reasoning.summary` is echoed only. |
-| `max_output_tokens`, `temperature`, `top_p`, `metadata`, `truncation` | — | — | Accepted and echoed back; `truncation` defaults to `"disabled"` and is **not applied** (the gateway never trims history), and the other four are echoed but not forwarded to the provider. `metadata` is not logged. |
+| `max_output_tokens`, `temperature`, `top_p`, `metadata`, `truncation` | — | — | Accepted and echoed back; `truncation` defaults to `"disabled"` and is **not applied** (the gateway never trims history), and the other four are echoed but not forwarded to the provider. `metadata` is not logged. `max_output_tokens`, `temperature` and `top_p` are named in `x_opencode.unapplied` when supplied. |
 | `parallel_tool_calls` | boolean | `true` | Echoed; `false` makes the tool bridge ask for at most one bridged tool call per turn. |
-| `previous_response_id` | string | *(unset)* | Accepted and ignored — the gateway keeps no response store, so callers must resend the full `input`. Echoed as `null`. |
-| `store` | boolean | `false` | Accepted and ignored; nothing is persisted. Echoed as given. |
+| `previous_response_id` | string | *(unset)* | **Rejected** with `400 unsupported_parameter`: the gateway keeps no response store, so resend the full `input`. The successful response echoes it as `null`. |
+| `store` | boolean | `false` | `store: false` is accepted and echoed (nothing is persisted); `store: true` is rejected with `400 unsupported_parameter`. |
 | `text.format` | object | *(unset)* | `{"type":"text"}`, `{"type":"json_object"}` or `{"type":"json_schema",name,schema}`. Rendered into the prompt like the chat `response_format`; see "JSON output mode". |
-| `include`, `service_tier`, `top_logprobs`, `user` | — | — | Accepted for compatibility; no effect. |
+| `include`, `top_logprobs`, `modalities`, `audio`, `prediction`, `web_search_options`, `functions`, `function_call`, `seed`, `presence_penalty`, `frequency_penalty`, `logit_bias` | — | — | The generation knobs (`seed`, penalties, `logit_bias`) are accepted and recorded, and named in `x_opencode.unapplied` when supplied. Everything else in this row is rejected with `400 unsupported_parameter` naming the field: `include` must be empty, `logprobs`/`top_logprobs` cannot be produced, an audio modality cannot be answered, and the legacy `functions`/`function_call` shape is not emulated. `function_call: "none"`, `store: false`, `logprobs: false` and `include: []` are accepted as no-ops. |
+| `input[].content[].detail` | string | `auto` | Only `"auto"` is accepted; the gateway cannot downscale media, so any other value is `400 unsupported_parameter` with `param: "input"`. |
 
 `item_reference` items are skipped (they point at stored responses the gateway
 does not keep). `reasoning` items are accepted and ignored: a caller may resend a
@@ -385,19 +408,30 @@ data: {"type":"response.completed","sequence_number":8,"response":{"id":"resp_..
   JSON error body, so no frame is written.
 * Reasoning deltas use `response.reasoning_summary_part.added`,
   `response.reasoning_summary_text.delta`, `response.reasoning_summary_text.done`
-  and `response.reasoning_summary_part.done`; the closing item then appears as
-  `response.output_item.done` with `output_index: 0`.
+  and `response.reasoning_summary_part.done`. The reasoning item is announced
+  first, with `response.output_item.added` at `output_index: 0` and status
+  `in_progress`, so every `output_index` a client sees is opened before its first
+  delta; the closing item then appears as `response.output_item.done` with
+  `output_index: 0` and status `completed`.
 * The message item occupies `output_index: 1` when a reasoning item precedes it.
+  Text that arrives only in the consolidated `text_end` event still gets its
+  `output_item.added`/`content_part.added` pair, so `output[0]` always matches
+  `output_text`.
 * Tool calls are emitted at the end of the stream as
   `response.output_item.added` (status `in_progress`), one
   `response.function_call_arguments.delta` carrying the whole argument string,
   `response.function_call_arguments.done`, then `response.output_item.done` with
   status `completed`.
 * A length-limited turn ends with `event: response.incomplete` instead of
-  `response.completed`.
+  `response.completed`. So does a turn the provider filtered: the response object
+  then reports `status: "incomplete"` with
+  `incomplete_details: {"reason": "content_filter"}` (a length limit reports
+  `{"reason": "max_output_tokens"}`), and the message item is closed with
+  `status: "incomplete"`.
 * A failed turn ends with a terminal `event: response.failed` carrying the final
-  response object with `status: "failed"` and its `error` object. The flat
-  `event: error` frame is also emitted for backwards compatibility:
+  response object with `status: "failed"` and its `error` object. Its `usage` is
+  `null` — not zeros — when the turn failed before any usage event arrived. The
+  flat `event: error` frame is also emitted for backwards compatibility:
 
   ```
   event: response.failed
@@ -437,10 +471,14 @@ the wire format. Use `/v1/chat/completions` for anything new.
 | `n` | number | `1` | Only `1` is supported; any other value is `400 invalid_request`. |
 | `stream` | boolean | `false` | Emit `text_completion` SSE chunks terminated by `data: [DONE]`. |
 | `stream_options.include_usage` | boolean | `false` | Adds a final usage-only chunk (`choices: []`). |
-| `max_tokens`, `temperature`, `stop` | — | *(unset)* | Accepted and recorded; the OpenCode agent owns the generation budget, so they are not enforced upstream. |
+| `max_tokens`, `temperature` | — | *(unset)* | Accepted and recorded; the OpenCode agent owns the generation budget and the sampling parameters, so they are not applied. Both are named in `x_opencode.unapplied` when supplied. |
+| `stop` | string \| string[] | *(unset)* | **Honoured on both paths**: the visible text is truncated at the first delimiter and `finish_reason` stays `stop`. Generation upstream is not interrupted. |
+| `presence_penalty`, `frequency_penalty`, `seed`, `logit_bias` | — | *(unset)* | Accepted and recorded, not applied; named in `x_opencode.unapplied` when supplied. |
 | `user` | string | — | Accepted and ignored (correlation is done with `x-request-id`). |
 | `echo` | boolean | `false` | `true` is rejected with `400 unsupported_parameter` (the prompt is rewritten before it reaches the model). |
-| `suffix`, `best_of`, `logprobs` | — | — | Not supported; unknown fields are ignored. |
+| `suffix`, `best_of` | — | — | Rejected with `400 unsupported_parameter` naming the field. |
+| `logprobs`, `top_logprobs` | — | — | Rejected with `400 unsupported_parameter` unless disabled (`logprobs: false` or `0`), because the gateway cannot produce token-level scores. |
+| `modalities`, `audio`, `prediction`, `store: true`, `web_search_options`, `functions`, `function_call` | — | — | Rejected with `400 unsupported_parameter` naming the field; the legacy completion API cannot answer those shapes. `store: false` and `function_call: "none"` are accepted as no-ops. |
 
 `x-conversation-id` works exactly as on `/v1/chat/completions`.
 
@@ -519,14 +557,14 @@ Anthropic Messages API.
 | `tool_use` block | `{id,name,input}` | — | Assistant messages only; `input` is serialised to the argument string. |
 | `tool_result` block | `{tool_use_id, content?, is_error?}` | — | User messages only. `content` is a string or `text`/`image`/`document` blocks. Inline-text documents are folded into the tool text; `image`/`document` bytes are resolved like any other media and attached to the enclosing user turn, leaving a `[image: <mime>]` / `[document: <mime>]` marker in the tool text. `is_error: true` prefixes the tool text with `[tool error]`. |
 | `thinking` / `redacted_thinking` blocks | — | — | Accepted for multi-turn replay compatibility and ignored: the gateway cannot store provider-side thinking state. |
-| `max_tokens` | number ≥ 1 | — | Required by the Anthropic schema and validated; recorded but not enforced upstream (the OpenCode agent owns the generation budget), so a reply can exceed it. |
+| `max_tokens` | integer ≥ 1 | — | Required by the Anthropic schema and validated (zero and negative values are `400 invalid_request` with `param: "max_tokens"`); the upper bound is recorded but not enforced upstream (the OpenCode agent owns the generation budget), so a reply can exceed it. |
 | `stop_sequences` | array of string | *(none)* | Honoured on this surface, on both paths: the visible text is truncated at the first match, `stop_reason` becomes `stop_sequence` and `stop_sequence` names the matched entry. Empty strings are dropped. Only assistant text is matched — never `thinking` output or tool arguments. Generation upstream is **not** interrupted, so `usage.output_tokens` still counts the whole turn and the sticky session is not disturbed. |
 | `system` | string \| array | *(unset)* | Array form accepts `{type:"text",text}` blocks. Joined with blank lines. |
 | `stream` | boolean | `false` | Emit the Anthropic SSE sequence. |
-| `thinking` | object | *(unset)* | `{type:"enabled",budget_tokens}` or `{type:"disabled"}`. (The adapter validates `budget_tokens`; use the top-level `reasoning_effort` for a named effort.) |
+| `thinking` | object | *(unset)* | `{type:"enabled",budget_tokens}` or `{type:"disabled"}`. (The adapter validates `budget_tokens`; the non-standard `effort` key is accepted and mapped exactly like the top-level `reasoning_effort`.) |
 | `reasoning_effort` | string | *(unset)* | Extension: OpenAI-style alias for `thinking`. Ignored when `thinking` is present. |
 | `tools` | array | *(none)* | `{name,description,input_schema}`. Bridged through the prompt. |
-| `tool_choice` | `{type:"auto"}` \| `{type:"any"}` \| `{type:"none"}` \| `{type:"tool",name}` | auto | `any` maps to a required call, `tool` to a named call. `400 invalid_request` (`param: "tool_choice"`) when it requires a tool but `tools` is absent or empty. |
+| `tool_choice` | `{type:"auto"}` \| `{type:"any"}` \| `{type:"none"}` \| `{type:"tool",name}` | auto | `any` maps to a required call, `tool` to a named call. Any of `auto`, `any` and `tool` additionally accepts `disable_parallel_tool_use: true`, which caps the turn at one tool call. `400 invalid_request` (`param: "tool_choice"`) when it requires a tool but `tools` is absent or empty, or when a named tool was never declared. |
 | `temperature`, `top_p`, `metadata.user_id` | — | *(unset)* | Accepted and recorded; not forwarded to the provider (the OpenCode agent owns sampling), and `metadata` is **not** logged. |
 | `top_k`, `service_tier`, `container`, `mcp_servers` | — | — | Accepted and ignored. |
 | `cache_control` | object | — | Accepted on text/image/document/tool blocks and ignored. |
@@ -573,6 +611,14 @@ Anthropic Messages API.
   Its `signature` is `base64("opencode-api:<message id>")` — a deterministic
   placeholder, not a cryptographic attestation.
 * `x_opencode.native_tool_calls` is a **count** on this surface.
+* A turn the upstream reports as failed is **not** a normal response: a buffered
+  request answers `502 api_error` with the Anthropic error body, and a streamed
+  turn ends with an `error` event (`api_error`) instead of
+  `message_delta`/`message_stop`, so a partial answer is never presented as a
+  completed one.
+* A turn the upstream reports as cancelled keeps `stop_reason: "end_turn"` but
+  sets `x_opencode.interrupted: true`; the streamed form carries
+  `x_opencode: {"interrupted": true}` on the final `message_delta`.
 * Bridged tool calls become `tool_use` blocks `{type:"tool_use",id,name,input}`
   where `input` is the parsed arguments object (an empty object when the
   arguments are not a JSON object).
@@ -628,6 +674,14 @@ data: {"type":"content_block_stop","index":2}
 A tool-only turn has no text block on either path: the `tool_use` block opens at
 index 0, or index 1 when a `thinking` block precedes it. No empty text block is
 emitted, and a turn that produced nothing streams no content block at all.
+
+`message_start.message.usage` is always
+`{"input_tokens": 0, "output_tokens": 0}`: the gateway learns usage only when the
+turn ends. The authoritative totals — `input_tokens`, `output_tokens` (thinking
+tokens included), `cache_creation_input_tokens` and `cache_read_input_tokens` —
+arrive in the final `message_delta.usage`, so SDK cost accounting must read usage
+from `message_delta`, not from `message_start`.
+
 Errors after the stream starts are delivered as an `error` event, and a failure
 raised before the first frame is reported with a real HTTP status:
 
@@ -690,13 +744,18 @@ is still resolved, so an unknown model returns `404`.
 }
 ```
 
+`method` is `"mixed"`, or `"mixed+media"` when inline media was charged.
+
 The number is an **approximation**: OpenCode exposes no tokenizer endpoint, so
 the gateway estimates one token per CJK character and `characters / 4` for the
 rest over every message, the system prompt, the
 tool-bridge instructions that will be prepended to the real prompt, and the tool
 JSON schemas, plus a small per-message overhead, and never reports less than
-`1`. Media blocks are not downloaded for this endpoint; they contribute a short
-placeholder instead. The `x_opencode` object marks the value as an estimate so
+`1`. Media blocks are not downloaded for this endpoint: an inline `base64` block
+is charged `ceil(decodedBytes / 750)` bytes-per-token, while a `url` block
+contributes only a short placeholder because its size is unknown.
+`x_opencode.method` is `"mixed+media"` when inline media was present and
+`"mixed"` otherwise. The `x_opencode` object marks the value as an estimate so
 callers can decide whether it is accurate enough.
 
 ### Errors
@@ -863,13 +922,45 @@ These are not model surfaces; they report or control gateway state.
 | `GET` | `/health` | public | `{status:"ok", service, version, uptimeSeconds, upstream:{ready, source}}` — liveness only, never calls upstream. |
 | `GET` | `/ready` | public | `200 {status:"ready", ..., upstream:{ready,source,url,models}}` only when an upstream endpoint is resolved **and** a model catalogue is already cached; otherwise `503 {status:"unavailable", ..., upstream:{ready:false,...,error}}`. Reads cached state only, so an anonymous probe cannot trigger upstream work. Force a refresh with `POST /admin/models/refresh`. |
 | `GET` | `/healthz` | public | Minimal liveness alias `{status:"ok", service, version}`. |
-| `GET` | `/metrics` | key, unless `OPENCODE_METRICS_PUBLIC=true` | Prometheus text exposition (`opencode_api_*`). `404 metrics_disabled` when `OPENCODE_METRICS_ENABLED=false`. |
-| `GET` | `/admin/status` | key | Service version, uptime, a config subset, upstream status (URL/pid/last error), catalogue counts and session-cache counts. |
+| `GET` | `/metrics` | key or `OPENCODE_METRICS_TOKEN`, unless `OPENCODE_METRICS_PUBLIC=true` **and** no token is configured | Prometheus text exposition (`opencode_api_*`). `404 metrics_disabled` when `OPENCODE_METRICS_ENABLED=false`. |
+| `GET` | `/admin/status` | key | Service version, uptime, a config subset, upstream status (URL/pid/last error/`stderrTail` — the last 50 stderr lines of the supervised server), catalogue counts and session-cache counts. |
 | `GET` | `/admin/config` | key | The effective configuration, with `auth.apiKeyCount`, `auth.usingDefaultApiKey` and `upstream.passwordConfigured` instead of the secrets themselves. `upstream.url`, timeouts, media limits, session settings and reasoning defaults are included. |
 | `POST` | `/admin/models/refresh` | key | Forces a catalogue reload and returns `{refreshedAt, models, providers, agents}`. |
 | `GET` | `/admin/sessions` | key | Every cached sticky session: key, session id, model, agent, variant, delivered/reused counts, `busy`, timestamps. |
 | `DELETE` | `/admin/sessions` | key | Drops every cached session; returns `{cleared}`. |
 | `POST` | `/admin/upstream/restart` | key | Invalidates the endpoint, stops the spawned server if there is one, and resolves a new one; returns `{url, source, pid}`. |
+
+When `OPENCODE_RATE_LIMIT_RPM` is non-zero every authenticated request is charged
+against a per-key token bucket (with a separate bucket for `/admin/*`). A
+rejected request answers `429` with `error.code: "rate_limit_exceeded"` and a
+`retry-after` header in seconds. `/health`, `/ready`, `/healthz` and `/` are never
+rate limited.
+
+### Metrics
+
+`GET /metrics` exposes the `opencode_api_` series below (Prometheus text format;
+`OPENCODE_METRICS_ENABLED=false` answers `404 metrics_disabled`).
+
+| Series | Type | Labels |
+| --- | --- | --- |
+| `http_requests_total`, `http_request_duration_seconds` | counter, histogram | `method`, `route`, `status` |
+| `upstream_requests_total`, `upstream_request_duration_seconds` | counter, histogram | `operation`, `outcome` |
+| `tokens_total` | counter | `model`, `direction` |
+| `completions_total` | counter | `surface`, `model`, `stream`, `finish_reason`, `error_code` |
+| `active_streams` | gauge | `surface` |
+| `upstream_restarts_total` | counter | `reason` ∈ `initial` \| `stale` \| `invalidated` \| `restart` |
+| `session_cache_entries` | gauge | `state` ∈ `entries` \| `busy` |
+| `event_stream_connected` | gauge | — |
+| `event_stream_reconnects_total` | counter | `reason` ∈ `idle` \| `ended` \| `rejected` |
+| `event_frames_dropped_total` | counter | `reason` ∈ `no_session` \| `no_subscriber` \| `malformed` |
+| `rate_limit_rejections_total` | counter | `scope` ∈ `api` \| `admin` |
+
+`completions_total` counts **every** exit, including failures:
+`finish_reason` stays within the documented finish reasons (`stop`, `length`,
+`tool_calls`, `content_filter`, `error`, `cancelled`) and a failure adds the
+gateway's own error code in `error_code` (empty on success) — so a lost event
+stream is `finish_reason="error", error_code="event_stream_lost"`, never a
+finish reason of its own.
 
 ## JSON output mode
 
