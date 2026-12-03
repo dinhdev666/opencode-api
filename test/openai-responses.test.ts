@@ -6,7 +6,7 @@
  */
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { registerOpenAiResponsesRoutes } from "../src/adapter/openai/responses.js";
 import { requireApiKey } from "../src/auth.js";
@@ -42,11 +42,13 @@ afterEach(async () => {
  * the real server uses, keeping the unit test independent of the other files.
  *
  * `run` optionally replaces the scripted runner, which lets a test throw from
- * inside the completion stream itself.
+ * inside the completion stream itself. `configure` runs before `ready()` so a
+ * test can attach hooks (for example to simulate socket backpressure).
  */
 async function makeApp(
   options: TestContextOptions = {},
   run?: CompletionRunner["run"],
+  configure?: (app: FastifyInstance) => void,
 ): Promise<FastifyInstance> {
   const base = createTestContext(options);
   const ctx: AppContext = run === undefined ? base : { ...base, completion: { ...base.completion, run } };
@@ -57,6 +59,7 @@ async function makeApp(
     const apiError = error instanceof ApiError ? error : toApiError(error, "Internal server error.");
     return reply.status(apiError.status).send(toOpenAiError(apiError));
   });
+  configure?.(app);
   registerOpenAiResponsesRoutes(app, ctx);
 
   await app.ready();
@@ -92,7 +95,7 @@ interface ResponsePayload {
     total_tokens: number;
     input_tokens_details: { cached_tokens: number };
     output_tokens_details: { reasoning_tokens: number };
-  };
+  } | null;
   parallel_tool_calls: boolean;
   tool_choice: string;
   tools: Array<Record<string, unknown>>;
@@ -102,7 +105,7 @@ interface ResponsePayload {
   reasoning: { effort: string | null; summary: string | null };
   incomplete_details: { reason: string } | null;
   error: { code: string; message: string } | null;
-  instructions: null;
+  instructions: string | null;
   previous_response_id: null;
   store: boolean;
   truncation: string;
@@ -112,6 +115,7 @@ interface ResponsePayload {
     variant: string | null;
     reused_session: boolean;
     native_tool_calls: unknown[];
+    unapplied?: string[];
   };
 }
 
@@ -190,7 +194,7 @@ describe("POST /v1/responses (non-streaming)", () => {
             role: "user",
             content: [
               { type: "input_text", text: "What is in this picture?" },
-              { type: "input_image", image_url: PNG_DATA_URI, detail: "high" },
+              { type: "input_image", image_url: PNG_DATA_URI, detail: "auto" },
             ],
           },
         ],
@@ -274,14 +278,37 @@ describe("POST /v1/responses (non-streaming)", () => {
 
     expect(response.statusCode).toBe(200);
     const body = response.json() as ResponsePayload;
-    expect(body.instructions).toBeNull();
+    // The real API echoes the instructions that were used; the gateway always
+    // reported `null` even when the caller sent them.
+    expect(body.instructions).toBe("You are terse.");
     expect(captured?.messages).toEqual([
       { role: "system", text: "You are terse." },
       { role: "user", text: "Say hello." },
     ]);
   });
 
-  it("forwards headers, tools, reasoning effort and max_output_tokens", async () => {
+  it("echoes the request instructions on the streamed response object too", async () => {
+    const app = await makeApp();
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: {
+        model: "opencode/deepseek-v4.1-flash-free",
+        instructions: "You are terse.",
+        input: "Say hello.",
+        stream: true,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const created = frames(response.payload)[0]?.json["response"] as ResponsePayload;
+    const completed = frames(response.payload).at(-1)?.json["response"] as ResponsePayload;
+    expect(created.instructions).toBe("You are terse.");
+    expect(completed.instructions).toBe("You are terse.");
+  });
+
+  it("forwards headers, tools, reasoning effort and echoes the request options", async () => {
     let captured: InternalRequest | undefined;
     const app = await makeApp({ onRun: (request) => (captured = request) });
 
@@ -308,6 +335,7 @@ describe("POST /v1/responses (non-streaming)", () => {
 
     expect(captured?.conversationKey).toBe("conv_42");
     expect(captured?.agent).toBe("plan");
+    // Accepted and recorded; `x_opencode.unapplied` says they were not applied.
     expect(captured?.maxTokens).toBe(512);
     expect(captured?.temperature).toBe(0.3);
     expect(captured?.topP).toBe(0.9);
@@ -327,6 +355,131 @@ describe("POST /v1/responses (non-streaming)", () => {
     expect(body.tools).toHaveLength(1);
     expect(body.store).toBe(false);
     expect(body.truncation).toBe("disabled");
+    expect(body.x_opencode.unapplied).toEqual(["temperature", "top_p", "max_output_tokens"]);
+  });
+
+  it("reports x_opencode.unapplied on the streamed response object and omits it when empty", async () => {
+    const app = await makeApp();
+
+    const withKnobs = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: {
+        model: "opencode/deepseek-v4.1-flash-free",
+        input: "hi",
+        temperature: 0.3,
+        max_output_tokens: 64,
+        seed: 7,
+        stream: true,
+      },
+    });
+    expect(withKnobs.statusCode).toBe(200);
+    const streamed = frames(withKnobs.payload);
+    const created = streamed[0]?.json["response"] as ResponsePayload;
+    const completed = streamed.at(-1)?.json["response"] as ResponsePayload;
+    expect(created.x_opencode.unapplied).toEqual(["temperature", "seed", "max_output_tokens"]);
+    expect(completed.x_opencode.unapplied).toEqual(["temperature", "seed", "max_output_tokens"]);
+
+    const plain = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "hi", stream: true },
+    });
+    expect(plain.statusCode).toBe(200);
+    const plainCreated = frames(plain.payload)[0]?.json["response"] as ResponsePayload;
+    expect(plainCreated.x_opencode.unapplied).toBeUndefined();
+  });
+
+  it("rejects every field that changes the response shape with 400 unsupported_parameter", async () => {
+    const app = await makeApp();
+    const rejections: Array<{ field: string; payload: Record<string, unknown>; param: string }> = [
+      { field: "logprobs", payload: { logprobs: true }, param: "logprobs" },
+      { field: "top_logprobs", payload: { top_logprobs: 3 }, param: "top_logprobs" },
+      { field: "modalities", payload: { modalities: ["text", "audio"] }, param: "modalities" },
+      { field: "audio", payload: { audio: { voice: "alloy" } }, param: "audio" },
+      { field: "prediction", payload: { prediction: { type: "content", content: "x" } }, param: "prediction" },
+      { field: "store", payload: { store: true }, param: "store" },
+      { field: "web_search_options", payload: { web_search_options: {} }, param: "web_search_options" },
+      { field: "functions", payload: { functions: [{ name: "lookup" }] }, param: "functions" },
+      { field: "function_call", payload: { function_call: "auto" }, param: "function_call" },
+      {
+        field: "previous_response_id",
+        payload: { previous_response_id: "resp_x" },
+        param: "previous_response_id",
+      },
+      {
+        field: "include",
+        payload: { include: ["reasoning.encrypted_content"] },
+        param: "include",
+      },
+      {
+        field: "input_image.detail",
+        payload: {
+          input: [
+            {
+              role: "user",
+              content: [
+                { type: "input_text", text: "what is this?" },
+                { type: "input_image", image_url: PNG_DATA_URI, detail: "low" },
+              ],
+            },
+          ],
+        },
+        param: "input",
+      },
+    ];
+
+    for (const { field, payload, param } of rejections) {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/responses",
+        headers: AUTH,
+        payload: { model: "opencode/deepseek-v4.1-flash-free", input: "hi", ...payload },
+      });
+      expect(response.statusCode, `${field} must be rejected`).toBe(400);
+      const body = response.json() as { error: { code: string; param: string | null } };
+      expect(body.error.code, `${field} must be unsupported_parameter`).toBe("unsupported_parameter");
+      expect(body.error.param, `${field} must name itself`).toBe(param);
+    }
+
+    // The stateless pattern's harmless values stay accepted.
+    const accepted = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: {
+        model: "opencode/deepseek-v4.1-flash-free",
+        input: "hi",
+        store: false,
+        include: [],
+        modalities: ["text"],
+        function_call: "none",
+        functions: [],
+        logprobs: false,
+      },
+    });
+    expect(accepted.statusCode).toBe(200);
+  });
+
+  it("rejects previous_response_id with a diagnostic message", async () => {
+    const app = await makeApp();
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: {
+        model: "opencode/deepseek-v4.1-flash-free",
+        input: "hi",
+        previous_response_id: "resp_x",
+      },
+    });
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as { error: { code: string; message: string } };
+    expect(body.error.code).toBe("unsupported_parameter");
+    expect(body.error.message).toContain("resend the full `input`");
   });
 
   it("emits one function_call item per tool call", async () => {
@@ -378,7 +531,7 @@ describe("POST /v1/responses (non-streaming)", () => {
       method: "POST",
       url: "/v1/responses",
       headers: AUTH,
-      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Count forever.", max_output_tokens: 8 },
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Count forever." },
     });
 
     expect(response.statusCode).toBe(200);
@@ -386,9 +539,41 @@ describe("POST /v1/responses (non-streaming)", () => {
     expect(body.status).toBe("incomplete");
     expect(body.incomplete_details).toEqual({ reason: "max_output_tokens" });
     expect(body.output_text).toBe("truncated");
-    expect(body.max_output_tokens).toBe(8);
+    expect(body.max_output_tokens).toBeNull();
     expect(body.output).toHaveLength(1);
-    expect(body.output[0]?.status).toBe("completed");
+    // The message item is incomplete on the buffered path too, matching the
+    // streamed `response.output_item.done` shape.
+    expect(body.output[0]?.status).toBe("incomplete");
+  });
+
+  it("reports a content-filtered turn as an incomplete response", async () => {
+    const app = await makeApp({
+      script: (request): CompletionEvent[] => {
+        const usage = { ...EMPTY_USAGE, inputTokens: 3, outputTokens: 2, totalTokens: 5 };
+        return [
+          { kind: "start", sessionId: "ses_filter", messageId: "msg_filter", model: request.model, agent: "build", reusedSession: false, reasoningEnabled: false },
+          { kind: "text_delta", text: "blocked", ordinal: 0 },
+          { kind: "end", finishReason: "content_filter", usage, messageId: "msg_filter" },
+        ];
+      },
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Go." },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as ResponsePayload;
+    // A filtered turn is incomplete, not completed: the caller must be able to
+    // tell it apart from a full answer.
+    expect(body.status).toBe("incomplete");
+    expect(body.incomplete_details).toEqual({ reason: "content_filter" });
+    expect(body.error).toBeNull();
+    expect(body.output_text).toBe("blocked");
+    expect(body.output[0]?.status).toBe("incomplete");
   });
 
   it("surfaces reasoning as a reasoning item when requested", async () => {
@@ -423,8 +608,9 @@ describe("POST /v1/responses (non-streaming)", () => {
     expect(reasoning?.type).toBe("reasoning");
     expect(reasoning?.id).toMatch(/^rs_[0-9a-f]{32}$/);
     expect(reasoning?.summary).toEqual([{ type: "summary_text", text: "thinking hard" }]);
+    expect(reasoning?.status).toBe("completed");
     expect(body.output[1]?.type).toBe("message");
-    expect(body.usage.output_tokens_details.reasoning_tokens).toBe(6);
+    expect(body.usage?.output_tokens_details.reasoning_tokens).toBe(6);
   });
 
   it("rejects a body without input with 400", async () => {
@@ -543,7 +729,9 @@ describe("POST /v1/responses (non-streaming)", () => {
       total_tokens: 18,
       output_tokens_details: { reasoning_tokens: 3 },
     });
-    expect(bufferedBody.usage.input_tokens + bufferedBody.usage.output_tokens).toBe(bufferedBody.usage.total_tokens);
+    expect((bufferedBody.usage?.input_tokens ?? 0) + (bufferedBody.usage?.output_tokens ?? 0)).toBe(
+      bufferedBody.usage?.total_tokens,
+    );
 
     const streamed = await app.inject({
       method: "POST",
@@ -554,8 +742,10 @@ describe("POST /v1/responses (non-streaming)", () => {
     expect(streamed.statusCode).toBe(200);
     const streamedBody = frames(streamed.payload).at(-1)?.json["response"] as ResponsePayload;
     expect(streamedBody.usage).toMatchObject({ input_tokens: 10, output_tokens: 8, total_tokens: 18 });
-    expect(streamedBody.usage.output_tokens_details.reasoning_tokens).toBe(3);
-    expect(streamedBody.usage.input_tokens + streamedBody.usage.output_tokens).toBe(streamedBody.usage.total_tokens);
+    expect(streamedBody.usage?.output_tokens_details.reasoning_tokens).toBe(3);
+    expect((streamedBody.usage?.input_tokens ?? 0) + (streamedBody.usage?.output_tokens ?? 0)).toBe(
+      streamedBody.usage?.total_tokens,
+    );
   });
 
   it("reports a failed turn as status failed with an error object", async () => {
@@ -785,6 +975,9 @@ describe("POST /v1/responses (streaming)", () => {
     expect(eventTypes(response.payload)).toEqual([
       "response.created",
       "response.in_progress",
+      // The reasoning item must be announced before its summary part: the old
+      // stream opened index 1 and closed index 0, leaving a hole.
+      "response.output_item.added",
       "response.reasoning_summary_part.added",
       "response.reasoning_summary_text.delta",
       "response.reasoning_summary_text.done",
@@ -804,6 +997,27 @@ describe("POST /v1/responses (streaming)", () => {
       "response.completed",
     ]);
 
+    // Every index that receives content was announced by an `.added` frame
+    // first, and the reasoning item is the first one at index 0.
+    const addedIndexes: number[] = [];
+    const announced = new Set<number>();
+    for (const frame of parsed) {
+      const type = frame.json["type"];
+      const index = frame.json["output_index"];
+      if (type === "response.output_item.added") {
+        addedIndexes.push(index as number);
+        announced.add(index as number);
+        continue;
+      }
+      if (typeof index === "number") {
+        expect(announced.has(index), `output_index ${index} was used before it was added`).toBe(true);
+      }
+    }
+    expect(addedIndexes[0]).toBe(0);
+    const firstAdded = parsed.find((frame) => frame.json["type"] === "response.output_item.added");
+    expect((firstAdded?.json["item"] as ResponseItem | undefined)?.type).toBe("reasoning");
+    expect((firstAdded?.json["item"] as ResponseItem | undefined)?.status).toBe("in_progress");
+
     const created = parsed[0]?.json["response"] as ResponsePayload;
     expect((parsed[0]?.json["response"] as Record<string, unknown>)["status"]).toBe("in_progress");
     expect(created.output).toEqual([]);
@@ -816,7 +1030,7 @@ describe("POST /v1/responses (streaming)", () => {
     expect(completed.x_opencode.session_id).toBe("ses_stream");
     expect(completed.x_opencode.variant).toBe("high");
     expect(completed.x_opencode.reused_session).toBe(true);
-    expect(completed.usage.output_tokens_details.reasoning_tokens).toBe(2);
+    expect(completed.usage?.output_tokens_details.reasoning_tokens).toBe(2);
 
     const deltas = parsed.filter((frame) => frame.json["type"] === "response.output_text.delta");
     expect(deltas.map((frame) => frame.json["delta"])).toEqual(["He", "llo"]);
@@ -839,7 +1053,7 @@ describe("POST /v1/responses (streaming)", () => {
       method: "POST",
       url: "/v1/responses",
       headers: AUTH,
-      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Go.", stream: true, max_output_tokens: 4 },
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Go.", stream: true },
     });
 
     expect(response.statusCode).toBe(200);
@@ -852,6 +1066,40 @@ describe("POST /v1/responses (streaming)", () => {
     expect(final.status).toBe("incomplete");
     expect(final.incomplete_details).toEqual({ reason: "max_output_tokens" });
     expect(final.output_text).toBe("partial");
+    expect(final.output[0]?.status).toBe("incomplete");
+  });
+
+  it("emits response.incomplete with reason content_filter for a filtered streamed turn", async () => {
+    const app = await makeApp({
+      script: (request): CompletionEvent[] => {
+        const usage = { ...EMPTY_USAGE, inputTokens: 2, outputTokens: 3, totalTokens: 5 };
+        return [
+          { kind: "start", sessionId: "ses_filter_stream", messageId: "msg_filter_stream", model: request.model, agent: "build", reusedSession: false, reasoningEnabled: false },
+          { kind: "text_delta", text: "blocked", ordinal: 0 },
+          { kind: "end", finishReason: "content_filter", usage, messageId: "msg_filter_stream" },
+        ];
+      },
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Go.", stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const parsed = frames(response.payload);
+    const types = parsed.map((frame) => frame.json["type"]);
+    expect(types).toContain("response.incomplete");
+    expect(types).not.toContain("response.completed");
+    expect(types).not.toContain("response.failed");
+
+    const final = parsed.at(-1)?.json["response"] as ResponsePayload;
+    expect(final.status).toBe("incomplete");
+    expect(final.incomplete_details).toEqual({ reason: "content_filter" });
+    expect(final.output_text).toBe("blocked");
+    expect(final.output[0]?.status).toBe("incomplete");
   });
 
   it("emits a typed error frame when the completion fails", async () => {
@@ -1028,6 +1276,213 @@ describe("POST /v1/responses (streaming)", () => {
     expect(response.headers["content-type"]).toContain("application/json");
     expect((response.json() as ResponsePayload).object).toBe("response");
   });
+
+  it("keeps created_at constant across every frame and the buffered body", async () => {
+    const BASE_MS = 1_700_000_000_000;
+    const now = vi.spyOn(Date, "now").mockReturnValue(BASE_MS);
+    try {
+      const usage = { ...EMPTY_USAGE, inputTokens: 1, outputTokens: 1, totalTokens: 2 };
+      const streamApp = await makeApp({}, async function* (request: InternalRequest): AsyncGenerator<CompletionEvent> {
+        yield {
+          kind: "start",
+          sessionId: "ses_clock",
+          messageId: "msg_clock",
+          model: request.model,
+          agent: "build",
+          reusedSession: false,
+          reasoningEnabled: false,
+        };
+        // Cross a second boundary in the middle of the turn.
+        now.mockReturnValue(BASE_MS + 5_000);
+        yield { kind: "text_delta", text: "Hello", ordinal: 0 };
+        yield { kind: "end", finishReason: "stop", usage, messageId: "msg_clock" };
+      });
+
+      const streamed = await streamApp.inject({
+        method: "POST",
+        url: "/v1/responses",
+        headers: AUTH,
+        payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Hi.", stream: true },
+      });
+      expect(streamed.statusCode).toBe(200);
+      const createdAts = frames(streamed.payload)
+        .filter((frame) => frame.json["response"] !== undefined)
+        .map((frame) => (frame.json["response"] as ResponsePayload).created_at);
+      expect(createdAts.length).toBeGreaterThan(2);
+      expect(new Set(createdAts).size).toBe(1);
+      expect(createdAts[0]).toBe(BASE_MS / 1000);
+
+      // The buffered body is built from the response that was created at the
+      // start of the request, not at the moment the turn happened to finish.
+      now.mockReturnValue(BASE_MS);
+      const bufferedApp = await makeApp({
+        script: async (request): Promise<CompletionEvent[]> => {
+          now.mockReturnValue(BASE_MS + 9_000);
+          return [
+            { kind: "start", sessionId: "ses_clock_b", messageId: "msg_clock_b", model: request.model, agent: "build", reusedSession: false, reasoningEnabled: false },
+            { kind: "text_delta", text: "Hello", ordinal: 0 },
+            { kind: "end", finishReason: "stop", usage, messageId: "msg_clock_b" },
+          ];
+        },
+      });
+      const buffered = await bufferedApp.inject({
+        method: "POST",
+        url: "/v1/responses",
+        headers: AUTH,
+        payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Hi." },
+      });
+      expect(buffered.statusCode).toBe(200);
+      expect((buffered.json() as ResponsePayload).created_at).toBe(BASE_MS / 1000);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it("reports null usage when a streamed turn fails before any usage event", async () => {
+    const app = await makeApp({
+      script: (request): CompletionEvent[] => [
+        { kind: "start", sessionId: "ses_no_usage", messageId: "msg_no_usage", model: request.model, agent: "build", reusedSession: false, reasoningEnabled: false },
+        { kind: "text_delta", text: "partial", ordinal: 0 },
+        { kind: "error", error: new ApiError(502, "upstream_error", "boom") },
+      ],
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Go.", stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const terminal = frames(response.payload).at(-1);
+    expect(terminal?.event).toBe("response.failed");
+    const body = terminal?.json["response"] as ResponsePayload;
+    expect(body.status).toBe("failed");
+    // A fabricated all-zero usage asserted a cost for a turn that failed before
+    // the gateway saw any token accounting.
+    expect(body.usage).toBeNull();
+  });
+
+  it("announces the message item when the text only arrives in text_end", async () => {
+    const app = await makeApp({
+      script: (request): CompletionEvent[] => {
+        const usage = { ...EMPTY_USAGE, inputTokens: 2, outputTokens: 3, totalTokens: 5 };
+        return [
+          { kind: "start", sessionId: "ses_text_end", messageId: "msg_text_end", model: request.model, agent: "build", reusedSession: false, reasoningEnabled: false },
+          // No `text_delta` at all: the provider sent the consolidated text.
+          { kind: "text_end", text: "all at once", ordinal: 0 },
+          { kind: "end", finishReason: "stop", usage, messageId: "msg_text_end" },
+        ];
+      },
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Go.", stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const parsed = frames(response.payload);
+    const types = parsed.map((frame) => frame.json["type"]);
+    expect(types).toContain("response.output_item.added");
+    expect(types).toContain("response.content_part.added");
+    expect(types).toContain("response.output_text.done");
+    expect(types).not.toContain("response.output_text.delta");
+
+    const final = parsed.at(-1)?.json["response"] as ResponsePayload;
+    expect(final.output_text).toBe("all at once");
+    expect(final.output).toHaveLength(1);
+    expect(final.output[0]?.type).toBe("message");
+    expect(final.output[0]?.content?.[0]?.text).toBe("all at once");
+  });
+
+  it("streams 5000 deltas and joins the text once", async () => {
+    const pieces = Array.from({ length: 5_000 }, (_, index) => `chunk-${index};`);
+    const app = await makeApp({
+      script: (request): CompletionEvent[] => {
+        const usage = { ...EMPTY_USAGE, inputTokens: 1, outputTokens: pieces.length, totalTokens: pieces.length + 1 };
+        const events: CompletionEvent[] = [
+          { kind: "start", sessionId: "ses_many", messageId: "msg_many", model: request.model, agent: "build", reusedSession: false, reasoningEnabled: false },
+          ...pieces.map((text): CompletionEvent => ({ kind: "text_delta", text, ordinal: 0 })),
+          { kind: "end", finishReason: "stop", usage, messageId: "msg_many" },
+        ];
+        return events;
+      },
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Go.", stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const expected = pieces.join("");
+    const final = frames(response.payload).at(-1)?.json["response"] as ResponsePayload;
+    expect(final.output_text).toBe(expected);
+    expect(final.output[0]?.content?.[0]?.text).toBe(expected);
+    expect(frames(response.payload).filter((frame) => frame.json["type"] === "response.output_text.delta")).toHaveLength(
+      pieces.length,
+    );
+  });
+
+  it("awaits writer drain under backpressure and still closes the stream", async () => {
+    // Force the first `raw.write()` to report a full socket buffer, then emit
+    // `drain` asynchronously. The loop only resumes producing after it has
+    // awaited `writer.drain()`, so frames written after the real drain event
+    // prove the backpressure wait is wired in; without it every frame would be
+    // written synchronously before the timer fires.
+    let drainedAt = 0;
+    let writesAfterDrain = 0;
+    let ended = false;
+    const app = await makeApp({}, undefined, (application) => {
+      application.addHook("preHandler", async (_request, reply) => {
+        const raw = reply.raw;
+        const originalWrite = raw.write.bind(raw);
+        let backpressured = false;
+        raw.write = ((chunk: string, ...rest: unknown[]) => {
+          const result = (originalWrite as (chunk: string, ...args: unknown[]) => boolean)(chunk, ...rest);
+          if (!backpressured) {
+            // The chunk is buffered (as a real backpressured write would be) but
+            // the buffer is reported full until the socket drains.
+            backpressured = true;
+            setTimeout(() => {
+              drainedAt = Date.now();
+              raw.emit("drain");
+            }, 10);
+            return false;
+          }
+          if (drainedAt > 0) writesAfterDrain += 1;
+          return result;
+        }) as typeof raw.write;
+        const originalEnd = raw.end.bind(raw);
+        raw.end = ((...args: unknown[]) => {
+          ended = true;
+          return (originalEnd as (...inner: unknown[]) => unknown)(...args);
+        }) as typeof raw.end;
+      });
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Go.", stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const parsed = frames(response.payload);
+    expect(parsed.at(-1)?.event).toBe("response.completed");
+    expect(parsed.map((frame) => frame.json.sequence_number)).toEqual(parsed.map((_, index) => index));
+    expect(drainedAt).toBeGreaterThan(0);
+    expect(writesAfterDrain).toBeGreaterThan(0);
+    // `SseWriter.close()` ends the response; the stream must not stay open.
+    expect(ended).toBe(true);
+  });
 });
 
 describe("POST /v1/responses (media concurrency)", () => {
@@ -1087,6 +1542,39 @@ describe("POST /v1/responses (media concurrency)", () => {
     ]);
     expect(attachments.every((attachment) => attachment.mime === "image/png")).toBe(true);
     // Serial resolution would need at least two full fixture delays.
+    expect(elapsed).toBeLessThan(MEDIA_DELAY_MS * 2 - 10);
+  });
+
+  it("downloads the media of different input items through one request pool", async () => {
+    let captured: InternalRequest | undefined;
+    const app = await makeApp({
+      config: { allowPrivateMediaUrls: true },
+      onRun: (request) => (captured = request),
+    });
+
+    const startedAt = Date.now();
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: {
+        model: "opencode/deepseek-v4.1-flash-free",
+        input: [
+          { role: "user", content: [{ type: "input_image", image_url: `${baseUrl}/first.png` }] },
+          { role: "assistant", content: "ok" },
+          { role: "user", content: [{ type: "input_image", image_url: `${baseUrl}/second.png` }] },
+        ],
+      },
+    });
+    const elapsed = Date.now() - startedAt;
+
+    expect(response.statusCode).toBe(200);
+    const attachments = captured?.messages.flatMap((message) => message.attachments ?? []) ?? [];
+    expect(attachments.map((attachment) => attachment.origin)).toEqual([
+      `${baseUrl}/first.png`,
+      `${baseUrl}/second.png`,
+    ]);
+    // Resolving item by item would serialise two pools and cost two delays.
     expect(elapsed).toBeLessThan(MEDIA_DELAY_MS * 2 - 10);
   });
 });
