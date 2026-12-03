@@ -783,7 +783,22 @@ async function resolveLocalFile(
     });
   }
 
-  if (!isWithinRoots(realPath, config.allowedFileRoots)) {
+  // The candidate is canonicalised, so the roots must be too: on Windows a root
+  // reached through an 8.3 short name or a junction (`RUNNER~1`, a mapped temp
+  // directory) resolves to a different string than `realpath` returns for a file
+  // inside it, which would reject every file under a legitimate root. A root that
+  // cannot be resolved (it does not exist yet) keeps its lexical form.
+  const roots = await Promise.all(
+    config.allowedFileRoots.map(async (root) => {
+      try {
+        return await fsp.realpath(path.resolve(root));
+      } catch {
+        return path.resolve(root);
+      }
+    }),
+  );
+
+  if (!isWithinRoots(realPath, roots)) {
     throw ApiError.badRequest(
       `Attachment path is outside the allowed roots (${config.allowedFileRoots.join(", ")}).`,
       { code: "attachment_path_forbidden", param: field },

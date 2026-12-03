@@ -613,6 +613,39 @@ describe("resolveAttachment", () => {
       expect(attachment.name).toBe("image.png");
     });
 
+    // A root that is itself a link (a junction on Windows, a directory symlink
+    // elsewhere, and an 8.3 short name on a CI runner) resolves to a different
+    // string than a file below it, so the roots have to be canonicalised before
+    // the containment check or every file under a legitimate root is rejected.
+    it("accepts a file below a root that is itself a directory link", async (ctx) => {
+      const target = await fsp.mkdtemp(path.join(os.tmpdir(), "opencode-api-link-target-"));
+      const link = `${target}-link`;
+      try {
+        await fsp.symlink(target, link, process.platform === "win32" ? "junction" : "dir");
+      } catch (error) {
+        await fsp.rm(target, { recursive: true, force: true });
+        const code = (error as NodeJS.ErrnoException).code;
+        // Creating a link needs a privilege this environment may not grant; the
+        // containment check itself is still covered by the other local-file tests.
+        if (code === "EPERM" || code === "EACCES" || code === "ENOTSUP") {
+          ctx.skip();
+          return;
+        }
+        throw error;
+      }
+      try {
+        await fsp.writeFile(path.join(target, "image.png"), PNG_BUFFER);
+        const attachment = await resolveAttachment(
+          { path: path.join(link, "image.png") },
+          config({ allowLocalFiles: true, allowedFileRoots: [link] }),
+        );
+        expect(attachment.mime).toBe("image/png");
+      } finally {
+        await fsp.rm(link, { recursive: true, force: true });
+        await fsp.rm(target, { recursive: true, force: true });
+      }
+    });
+
     it("re-checks the size after reading, through the open handle", async () => {
       // The post-read check must be asserted against the handle the code really
       // reads from: spying on `fsp.readFile` no longer intercepts anything once
