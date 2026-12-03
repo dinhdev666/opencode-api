@@ -121,4 +121,39 @@ describe("UpstreamProcess", () => {
     expect(process.status().ready).toBe(false);
     expect(process.status().lastError).toContain("exited");
   });
+
+  it("kills a stale spawned server and spawns a replacement on the next resolve", async () => {
+    const { process, children } = harness();
+
+    const first = await process.resolve();
+    expect(process.status().ready).toBe(true);
+
+    process.markStale("hung upstream");
+
+    // A hung spawned server used to keep `ready: true` and be reused forever.
+    expect(process.status().ready).toBe(false);
+    expect(process.status().lastError).toBe("hung upstream");
+
+    const second = await process.resolve();
+    expect(children).toHaveLength(2);
+    expect(second.pid).not.toBe(first.pid);
+    expect(children[0]?.signals).toContain("SIGKILL");
+    expect(process.status().ready).toBe(true);
+    expect(process.status().url).toBe(second.url);
+  });
+
+  it("does not report a late stale-server exit over the replacement", async () => {
+    const { process, children } = harness();
+    await process.resolve();
+    process.markStale("slow");
+    const second = await process.resolve();
+    await tick(); // the killed child reports its exit here
+
+    // A successful resolve clears the error; the late exit of the killed child
+    // must not clear the tracking of the live replacement.
+    expect(process.status().ready).toBe(true);
+    expect(process.status().url).toBe(second.url);
+    await process.stop();
+    expect(children[1]?.signals).toContain("SIGTERM");
+  });
 });

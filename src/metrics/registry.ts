@@ -38,7 +38,7 @@ export function createMetrics(options: { enabled: boolean; prefix?: string } = {
     name: `${prefix}http_request_duration_seconds`,
     help: "HTTP request latency in seconds.",
     labelNames: ["method", "route", "status"] as const,
-    buckets: [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120],
+    buckets: [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600],
     registers: [registry],
   });
 

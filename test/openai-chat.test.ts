@@ -2,6 +2,8 @@
  * Unit tests for the OpenAI-compatible chat completions surface.
  */
 import { afterEach, describe, expect, it } from "vitest";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { ApiError } from "../src/errors.js";
 import { buildServer } from "../src/server.js";
 import { EMPTY_USAGE, type CompletionEvent, type InternalRequest, type Usage } from "../src/types/internal.js";
@@ -9,6 +11,26 @@ import { createTestContext, defaultScript, parseSse, parseSseJson, testConfig } 
 
 const AUTH = { authorization: "Bearer test-key" };
 const MODEL = "opencode/deepseek-v4.1-flash-free";
+
+const PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+/** Serve one tiny PNG per request after `delayMs`, so serial fetches are measurable. */
+async function startPngFixture(delayMs: number): Promise<{ origin: string; close: () => Promise<void> }> {
+  const body = Buffer.from(PNG_BASE64, "base64");
+  const server = http.createServer((_request, response) => {
+    setTimeout(() => {
+      response.writeHead(200, { "content-type": "image/png", "content-length": String(body.byteLength) });
+      response.end(body);
+    }, delayMs);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address() as AddressInfo;
+  return {
+    origin: `http://127.0.0.1:${address.port}`,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
 
 const USAGE: Usage = { ...EMPTY_USAGE, inputTokens: 12, outputTokens: 4, totalTokens: 16 };
 
@@ -192,8 +214,160 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
     await app.close();
   });
 
-  it("includes cot-style reasoning_content when reasoning_effort is set", async () => {
-    const script = (request: InternalRequest): CompletionEvent[] => [
+  it("treats explicit null optionals as absent", async () => {
+    const captured: InternalRequest[] = [];
+    const ctx = createTestContext({ onRun: (request) => captured.push(request) });
+    const app = await buildServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Hi" }],
+        stream: null,
+        stream_options: null,
+        temperature: null,
+        top_p: null,
+        max_tokens: null,
+        max_completion_tokens: null,
+        stop: null,
+        n: null,
+        reasoning_effort: null,
+        reasoning: null,
+        user: null,
+        metadata: null,
+        service_tier: null,
+        parallel_tool_calls: null,
+        seed: null,
+        logprobs: null,
+        logit_bias: null,
+        presence_penalty: null,
+        frequency_penalty: null,
+        response_format: null,
+        tools: null,
+        tool_choice: null,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const request = captured[0];
+    expect(request?.stream).toBe(false);
+    expect(request?.temperature).toBeUndefined();
+    expect(request?.topP).toBeUndefined();
+    expect(request?.maxTokens).toBeUndefined();
+    expect(request?.stop).toBeUndefined();
+    expect(request?.reasoning).toBeUndefined();
+    expect(request?.responseFormat).toBeUndefined();
+    expect(request?.toolChoice).toBeUndefined();
+    expect(request?.parallelToolCalls).toBeUndefined();
+    expect(request?.metadata).toBeUndefined();
+    expect(request?.tools).toEqual([]);
+    expect(request?.messages).toEqual([{ role: "user", text: "Hi" }]);
+
+    await app.close();
+  });
+
+  it("still accepts a null messages[].content", async () => {
+    const captured: InternalRequest[] = [];
+    const ctx = createTestContext({ onRun: (request) => captured.push(request) });
+    const app = await buildServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: "{}" } }],
+          },
+        ],
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(captured[0]?.messages[0]?.text).toBe("");
+    expect(captured[0]?.messages[0]?.toolCalls).toHaveLength(1);
+    await app.close();
+  });
+
+  it("rejects role tool without a tool_call_id", async () => {
+    const app = await buildServer(createTestContext());
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "tool", content: "42" }] },
+    });
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as { error: { code: string; param: string } };
+    expect(body.error.code).toBe("invalid_request");
+    expect(body.error.param).toBe("messages");
+    await app.close();
+  });
+
+  it("accepts role tool with a non-empty tool_call_id", async () => {
+    const captured: InternalRequest[] = [];
+    const ctx = createTestContext({ onRun: (request) => captured.push(request) });
+    const app = await buildServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "tool", tool_call_id: "call_1", content: "42" }] },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(captured[0]?.messages[0]).toMatchObject({ role: "tool", text: "42", toolCallId: "call_1" });
+    await app.close();
+  });
+
+  it("records parallel_tool_calls: false on the internal request", async () => {
+    const captured: InternalRequest[] = [];
+    const ctx = createTestContext({ onRun: (request) => captured.push(request) });
+    const app = await buildServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Hi" }],
+        tools: [{ type: "function", function: { name: "ping" } }],
+        parallel_tool_calls: false,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(captured[0]?.parallelToolCalls).toBe(false);
+    await app.close();
+  });
+
+  it("leaves parallelToolCalls unset when the caller did not send the flag", async () => {
+    const captured: InternalRequest[] = [];
+    const ctx = createTestContext({ onRun: (request) => captured.push(request) });
+    const app = await buildServer(ctx);
+
+    await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }] },
+    });
+
+    expect(captured[0]?.parallelToolCalls).toBeUndefined();
+    await app.close();
+  });
+
+  it("includes cot-style reasoning_content when reasoning_effort is set", async () => {    const script = (request: InternalRequest): CompletionEvent[] => [
       {
         kind: "start",
         sessionId: "ses_reason",
@@ -367,7 +541,8 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
 
     expect(response.statusCode).toBe(200);
     const message = captured[0]?.messages[0];
-    expect(message?.text).toBe("what is this?");    const attachments = message?.attachments ?? [];
+    expect(message?.text).toBe("what is this?");
+    const attachments = message?.attachments ?? [];
     expect(attachments).toHaveLength(4);
     expect(attachments[0]).toMatchObject({ kind: "image", mime: "image/png" });
     expect(attachments[1]?.kind).toBe("audio");
@@ -376,6 +551,51 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
     expect(attachments[3]?.kind).toBe("image");
 
     await app.close();
+  });
+
+  it("resolves a message's remote media parts concurrently, in declaration order", async () => {
+    const DELAY_MS = 80;
+    const fixture = await startPngFixture(DELAY_MS);
+    try {
+      const captured: InternalRequest[] = [];
+      const ctx = createTestContext({ onRun: (request) => captured.push(request) });
+      const app = await buildServer(ctx);
+
+      const startedAt = Date.now();
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: AUTH,
+        payload: {
+          model: MODEL,
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "image_url", image_url: { url: `${fixture.origin}/first.png` } },
+                { type: "image_url", image_url: { url: `${fixture.origin}/second.png` } },
+              ],
+            },
+          ],
+        },
+      });
+      const elapsed = Date.now() - startedAt;
+
+      expect(response.statusCode).toBe(200);
+      const attachments = captured[0]?.messages[0]?.attachments ?? [];
+      expect(attachments).toHaveLength(2);
+      // Declaration order is preserved even though both downloads run at once.
+      expect(attachments[0]?.origin).toBe(`${fixture.origin}/first.png`);
+      expect(attachments[1]?.origin).toBe(`${fixture.origin}/second.png`);
+
+      // Serial resolution would cost at least 2 x 80 ms; concurrent resolution
+      // costs max(latency), so anything well under the serial sum proves the overlap.
+      expect(elapsed).toBeLessThan(DELAY_MS * 2 - 40);
+
+      await app.close();
+    } finally {
+      await fixture.close();
+    }
   });
 
   it("rejects a file part that only carries a file_id", async () => {
@@ -452,6 +672,84 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
       { id: "call_9", name: "lookup", arguments: '{"q":"x"}' },
     ]);
     expect(request?.messages[3]).toMatchObject({ role: "tool", text: "42", toolCallId: "call_9", name: "lookup" });
+
+    await app.close();
+  });
+});
+
+describe("usage accounting", () => {
+  // Reasoning tokens are a subset of completion tokens: 5 + 3 = 8.
+  const REASONING_USAGE: Usage = {
+    ...EMPTY_USAGE,
+    inputTokens: 10,
+    outputTokens: 5,
+    reasoningTokens: 3,
+    totalTokens: 18,
+  };
+
+  const usageScript = (request: InternalRequest): CompletionEvent[] => [
+    {
+      kind: "start",
+      sessionId: "ses_usage",
+      messageId: "msg_usage",
+      model: request.model,
+      agent: "build",
+      reusedSession: false,
+      reasoningEnabled: true,
+    },
+    { kind: "text_delta", text: "Answer", ordinal: 0 },
+    { kind: "end", finishReason: "stop", usage: REASONING_USAGE, messageId: "msg_usage" },
+  ];
+
+  it("counts reasoning tokens inside completion_tokens in the buffered body", async () => {
+    const app = await buildServer(createTestContext({ script: usageScript }));
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], reasoning_effort: "high" },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const usage = (response.json() as ChatBody).usage;
+    expect(usage).toEqual({
+      prompt_tokens: 10,
+      completion_tokens: 8,
+      total_tokens: 18,
+      completion_tokens_details: { reasoning_tokens: 3 },
+      prompt_tokens_details: { cached_tokens: 0 },
+    });
+    expect((usage["prompt_tokens"] as number) + (usage["completion_tokens"] as number)).toBe(usage["total_tokens"]);
+
+    await app.close();
+  });
+
+  it("counts reasoning tokens inside completion_tokens in the streamed usage chunk", async () => {
+    const app = await buildServer(createTestContext({ script: usageScript }));
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Hi" }],
+        reasoning_effort: "high",
+        stream: true,
+        stream_options: { include_usage: true },
+      },
+    });
+
+    const chunks = parseSseJson<Chunk>(response.body).map((frame) => frame.json);
+    const usage = chunks.at(-1)?.usage ?? {};
+    expect(usage).toEqual({
+      prompt_tokens: 10,
+      completion_tokens: 8,
+      total_tokens: 18,
+      completion_tokens_details: { reasoning_tokens: 3 },
+      prompt_tokens_details: { cached_tokens: 0 },
+    });
+    expect((usage["prompt_tokens"] as number) + (usage["completion_tokens"] as number)).toBe(usage["total_tokens"]);
+    expect(parseSse(response.body).at(-1)?.data).toBe("[DONE]");
 
     await app.close();
   });

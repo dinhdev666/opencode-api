@@ -4,18 +4,25 @@
  * The upstream is fully scripted through `createTestContext`, so no live
  * OpenCode server is required.
  */
-import { afterEach, describe, expect, it } from "vitest";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { registerOpenAiResponsesRoutes } from "../src/adapter/openai/responses.js";
 import { requireApiKey } from "../src/auth.js";
+import type { AppContext, CompletionRunner } from "../src/context.js";
 import { ApiError, toApiError, toOpenAiError } from "../src/errors.js";
-import { EMPTY_USAGE, type CompletionEvent, type InternalRequest } from "../src/types/internal.js";
+import { EMPTY_USAGE, type CompletionEvent, type InternalRequest, type Usage } from "../src/types/internal.js";
 import { createTestContext, defaultScript, parseSse, type TestContextOptions } from "./helpers/context.js";
 
 /** 1x1 transparent PNG. */
 const PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 const PNG_DATA_URI = `data:image/png;base64,${PNG_BASE64}`;
+const PNG_BUFFER = Buffer.from(PNG_BASE64, "base64");
+
+/** Delay the media fixture applies to every response, in milliseconds. */
+const MEDIA_DELAY_MS = 120;
 
 const apps: FastifyInstance[] = [];
 
@@ -33,9 +40,16 @@ afterEach(async () => {
  * parallel workstreams. This test only exercises the Responses surface, so it
  * mounts that route plus the same auth hook and OpenAI-shaped error rendering
  * the real server uses, keeping the unit test independent of the other files.
+ *
+ * `run` optionally replaces the scripted runner, which lets a test throw from
+ * inside the completion stream itself.
  */
-async function makeApp(options: TestContextOptions = {}): Promise<FastifyInstance> {
-  const ctx = createTestContext(options);
+async function makeApp(
+  options: TestContextOptions = {},
+  run?: CompletionRunner["run"],
+): Promise<FastifyInstance> {
+  const base = createTestContext(options);
+  const ctx: AppContext = run === undefined ? base : { ...base, completion: { ...base.completion, run } };
   const app = Fastify({ requestTimeout: 0, connectionTimeout: 0 });
 
   app.addHook("preHandler", requireApiKey(ctx.config));
@@ -87,7 +101,7 @@ interface ResponsePayload {
   max_output_tokens: number | null;
   reasoning: { effort: string | null; summary: string | null };
   incomplete_details: { reason: string } | null;
-  error: null;
+  error: { code: string; message: string } | null;
   instructions: null;
   previous_response_id: null;
   store: boolean;
@@ -298,6 +312,7 @@ describe("POST /v1/responses (non-streaming)", () => {
     expect(captured?.temperature).toBe(0.3);
     expect(captured?.topP).toBe(0.9);
     expect(captured?.toolChoice).toBe("required");
+    expect(captured?.parallelToolCalls).toBe(false);
     expect(captured?.reasoning).toEqual({ enabled: true, effort: "high" });
     expect(captured?.tools).toEqual([
       { name: "lookup", description: "Look something up", parameters: { type: "object", properties: {} } },
@@ -443,9 +458,161 @@ describe("POST /v1/responses (non-streaming)", () => {
     const body = response.json() as { error: { param: string | null } };
     expect(body.error.param).toBe("model");
   });
+
+  it("forwards the canonical model and the #variant suffix, and echoes the canonical id", async () => {
+    let captured: InternalRequest | undefined;
+    const app = await makeApp({ onRun: (request) => (captured = request) });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free#high", input: "Say hello." },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as ResponsePayload;
+    expect(captured?.model).toBe("opencode/deepseek-v4.1-flash-free");
+    expect(captured?.variant).toBe("high");
+    expect(body.model).toBe("opencode/deepseek-v4.1-flash-free");
+  });
+
+  it("treats an explicit top-level null on optional fields as absent", async () => {
+    const captured: InternalRequest[] = [];
+    const app = await makeApp({ onRun: (request) => captured.push(request) });
+
+    const nullish = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: {
+        model: "opencode/deepseek-v4.1-flash-free",
+        input: "hi",
+        instructions: null,
+        stream: null,
+        temperature: null,
+        top_p: null,
+        max_output_tokens: null,
+        metadata: null,
+        parallel_tool_calls: null,
+        truncation: null,
+        tools: null,
+        tool_choice: null,
+        text: null,
+        reasoning: null,
+        include: null,
+        user: null,
+      },
+    });
+    const plain = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "hi" },
+    });
+
+    expect(nullish.statusCode).toBe(200);
+    expect(plain.statusCode).toBe(200);
+    expect(captured).toHaveLength(2);
+    expect(captured[0]).toEqual(captured[1]);
+  });
+
+  it("folds reasoning tokens into output_tokens and keeps total = input + output", async () => {
+    const usage: Usage = { ...EMPTY_USAGE, inputTokens: 10, outputTokens: 5, reasoningTokens: 3, totalTokens: 18 };
+    const app = await makeApp({
+      script: (request): CompletionEvent[] => [
+        { kind: "start", sessionId: "ses_usage", messageId: "msg_usage", model: request.model, agent: "build", reusedSession: false, reasoningEnabled: true },
+        { kind: "reasoning_delta", text: "think", ordinal: 0 },
+        { kind: "reasoning_end", text: "think", ordinal: 0 },
+        { kind: "text_delta", text: "answer", ordinal: 0 },
+        { kind: "end", finishReason: "stop", usage, messageId: "msg_usage" },
+      ],
+    });
+    const payload = {
+      model: "opencode/deepseek-v4.1-flash-free",
+      input: "Think.",
+      reasoning: { effort: "high" },
+    };
+
+    const buffered = await app.inject({ method: "POST", url: "/v1/responses", headers: AUTH, payload });
+    expect(buffered.statusCode).toBe(200);
+    const bufferedBody = buffered.json() as ResponsePayload;
+    expect(bufferedBody.usage).toMatchObject({
+      input_tokens: 10,
+      output_tokens: 8,
+      total_tokens: 18,
+      output_tokens_details: { reasoning_tokens: 3 },
+    });
+    expect(bufferedBody.usage.input_tokens + bufferedBody.usage.output_tokens).toBe(bufferedBody.usage.total_tokens);
+
+    const streamed = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { ...payload, stream: true },
+    });
+    expect(streamed.statusCode).toBe(200);
+    const streamedBody = frames(streamed.payload).at(-1)?.json["response"] as ResponsePayload;
+    expect(streamedBody.usage).toMatchObject({ input_tokens: 10, output_tokens: 8, total_tokens: 18 });
+    expect(streamedBody.usage.output_tokens_details.reasoning_tokens).toBe(3);
+    expect(streamedBody.usage.input_tokens + streamedBody.usage.output_tokens).toBe(streamedBody.usage.total_tokens);
+  });
+
+  it("reports a failed turn as status failed with an error object", async () => {
+    const app = await makeApp({
+      script: (request): CompletionEvent[] => {
+        const usage = { ...EMPTY_USAGE, inputTokens: 3, outputTokens: 2, totalTokens: 5 };
+        return [
+          { kind: "start", sessionId: "ses_fail", messageId: "msg_fail", model: request.model, agent: "build", reusedSession: false, reasoningEnabled: false },
+          { kind: "text_delta", text: "partial", ordinal: 0 },
+          { kind: "end", finishReason: "error", usage, messageId: "msg_fail" },
+        ];
+      },
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Go." },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as ResponsePayload;
+    expect(body.status).toBe("failed");
+    expect(body.error).toEqual({
+      code: "upstream_error",
+      message: "The upstream completion ended with an error.",
+    });
+    expect(body.incomplete_details).toBeNull();
+    expect(body.output_text).toBe("partial");
+  });
 });
 
 describe("POST /v1/responses (streaming)", () => {
+  it("reports a failure raised before the first event with a real HTTP status", async () => {
+    const app = await makeApp({
+      script: () => {
+        // Same class of pre-flight failure as an unavailable upstream event
+        // stream: it surfaces while the orchestrator prepares the turn.
+        throw new ApiError(503, "overloaded_error", "event stream unavailable", {
+          code: "event_stream_unavailable",
+        });
+      },
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "hi", stream: true },
+    });
+
+    // The SSE head must not be committed before the first event is known.
+    expect(response.statusCode).toBe(503);
+    expect(response.headers["content-type"]).toContain("application/json");
+  });
+
   it("emits the typed event sequence with monotonic sequence numbers", async () => {
     const app = await makeApp({
       script: (): CompletionEvent[] => {
@@ -583,6 +750,106 @@ describe("POST /v1/responses (streaming)", () => {
     expect(parsed.some((frame) => frame.json["type"] === "response.completed")).toBe(false);
   });
 
+  it("ends a failed turn with a terminal response.failed event", async () => {
+    const app = await makeApp({
+      script: (request): CompletionEvent[] => {
+        const usage = { ...EMPTY_USAGE, inputTokens: 3, outputTokens: 2, totalTokens: 5 };
+        return [
+          { kind: "start", sessionId: "ses_fail_stream", messageId: "msg_fail_stream", model: request.model, agent: "build", reusedSession: false, reasoningEnabled: false },
+          { kind: "text_delta", text: "partial", ordinal: 0 },
+          { kind: "end", finishReason: "error", usage, messageId: "msg_fail_stream" },
+        ];
+      },
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Go.", stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const parsed = frames(response.payload);
+    const terminal = parsed.at(-1);
+    expect(terminal?.event).toBe("response.failed");
+    expect(terminal?.json["type"]).toBe("response.failed");
+    const body = terminal?.json["response"] as ResponsePayload;
+    expect(body.status).toBe("failed");
+    expect(body.error).toEqual({
+      code: "upstream_error",
+      message: "The upstream completion ended with an error.",
+    });
+    expect(body.output_text).toBe("partial");
+    // The flat `error` frame is kept next to the spec-shaped terminal event.
+    expect(parsed.some((frame) => frame.event === "error")).toBe(true);
+    expect(parsed.map((frame) => frame.json.sequence_number)).toEqual(parsed.map((_, index) => index));
+  });
+
+  it("keeps sequence numbers contiguous when the completion generator throws", async () => {
+    const app = await makeApp({}, async function* (request: InternalRequest): AsyncGenerator<CompletionEvent> {
+      yield {
+        kind: "start",
+        sessionId: "ses_throw",
+        messageId: "msg_throw",
+        model: request.model,
+        agent: "build",
+        reusedSession: false,
+        reasoningEnabled: false,
+      };
+      throw new ApiError(502, "upstream_error", "boom");
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Go.", stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const parsed = frames(response.payload);
+    const numbers = parsed.map((frame) => frame.json.sequence_number);
+    expect(numbers).not.toContain(Number.MAX_SAFE_INTEGER);
+    expect(numbers).toEqual(numbers.map((_, index) => index));
+    expect(parsed.at(-1)?.event).toBe("response.failed");
+  });
+
+  it("keeps the live counter when the stream fails after its first frames", async () => {
+    // The first serialisation of this tool call throws, aborting
+    // `finaliseStream` and routing the failure through the outer stream catch;
+    // the second serialisation (of the `response.failed` payload) succeeds.
+    let serialisations = 0;
+    const flakyArguments = {
+      toJSON: (): string => {
+        serialisations += 1;
+        if (serialisations === 1) throw new Error("unserialisable frame");
+        return "{}";
+      },
+    };
+    const app = await makeApp({
+      script: (request): CompletionEvent[] => [
+        { kind: "start", sessionId: "ses_outer", messageId: "msg_outer", model: request.model, agent: "build", reusedSession: false, reasoningEnabled: false },
+        { kind: "tool_calls", calls: [{ id: "call_1", name: "lookup", arguments: flakyArguments as unknown as string }] },
+        { kind: "end", finishReason: "stop", usage: { ...EMPTY_USAGE }, messageId: "msg_outer" },
+      ],
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Go.", stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const parsed = frames(response.payload);
+    const numbers = parsed.map((frame) => frame.json.sequence_number);
+    expect(numbers).not.toContain(Number.MAX_SAFE_INTEGER);
+    expect(numbers).toEqual(numbers.map((_, index) => index));
+    expect(parsed.at(-1)?.event).toBe("response.failed");
+  });
+
   it("surfaces a consolidated reasoning summary sent without deltas", async () => {
     const app = await makeApp({
       script: (): CompletionEvent[] => {
@@ -630,5 +897,66 @@ describe("POST /v1/responses (streaming)", () => {
     expect(response.statusCode).toBe(200);
     expect(response.headers["content-type"]).toContain("application/json");
     expect((response.json() as ResponsePayload).object).toBe("response");
+  });
+});
+
+describe("POST /v1/responses (media concurrency)", () => {
+  let server: http.Server;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    server = http.createServer((_request, response) => {
+      // Every response is delayed, so resolving N parts serially costs N times
+      // the delay while resolving them concurrently costs roughly one delay.
+      setTimeout(() => {
+        response.writeHead(200, { "content-type": "image/png" });
+        response.end(PNG_BUFFER);
+      }, MEDIA_DELAY_MS);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  it("resolves the media parts of one message concurrently, in declaration order", async () => {
+    let captured: InternalRequest | undefined;
+    const app = await makeApp({
+      config: { allowPrivateMediaUrls: true },
+      onRun: (request) => (captured = request),
+    });
+
+    const startedAt = Date.now();
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: {
+        model: "opencode/deepseek-v4.1-flash-free",
+        input: [
+          {
+            role: "user",
+            content: [
+              { type: "input_text", text: "two images" },
+              { type: "input_image", image_url: `${baseUrl}/first.png` },
+              { type: "input_image", image_url: `${baseUrl}/second.png` },
+            ],
+          },
+        ],
+      },
+    });
+    const elapsed = Date.now() - startedAt;
+
+    expect(response.statusCode).toBe(200);
+    const attachments = captured?.messages.at(-1)?.attachments ?? [];
+    expect(attachments.map((attachment) => attachment.origin)).toEqual([
+      `${baseUrl}/first.png`,
+      `${baseUrl}/second.png`,
+    ]);
+    expect(attachments.every((attachment) => attachment.mime === "image/png")).toBe(true);
+    // Serial resolution would need at least two full fixture delays.
+    expect(elapsed).toBeLessThan(MEDIA_DELAY_MS * 2 - 10);
   });
 });

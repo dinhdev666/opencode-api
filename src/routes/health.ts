@@ -17,25 +17,23 @@ export function registerHealthRoutes(app: FastifyInstance, ctx: AppContext): voi
     },
   }));
 
+  /**
+   * Readiness probe.
+   *
+   * This route is public and unauthenticated, so it must never trigger upstream
+   * work: refreshing the catalogue is the job of `POST /admin/models/refresh`.
+   * It only reports the state the gateway already holds.
+   */
   app.get("/ready", async (request, reply) => {
     const status = ctx.upstream.status();
-    try {
-      await ctx.models.catalog();
-      const models = await ctx.models.list();
-      return {
-        status: "ready",
-        service: SERVICE_NAME,
-        version: VERSION,
-        upstream: {
-          ready: true,
-          source: status.source ?? null,
-          url: status.url ?? null,
-          models: models.length,
-        },
-      };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      request.log.warn({ err: message }, "readiness probe failed");
+    const catalog = ctx.models.cached;
+    const ready = status.ready && catalog !== undefined;
+
+    if (!ready) {
+      request.log.debug(
+        { upstreamReady: status.ready, hasCatalog: catalog !== undefined },
+        "readiness probe: cached state is not ready",
+      );
       return reply.status(503).send({
         status: "unavailable",
         service: SERVICE_NAME,
@@ -44,10 +42,23 @@ export function registerHealthRoutes(app: FastifyInstance, ctx: AppContext): voi
           ready: false,
           source: status.source ?? null,
           url: status.url ?? null,
-          error: message,
+          models: catalog?.models.length ?? 0,
+          error: catalog === undefined ? "model catalogue is not cached" : "upstream endpoint is not ready",
         },
       });
     }
+
+    return {
+      status: "ready",
+      service: SERVICE_NAME,
+      version: VERSION,
+      upstream: {
+        ready: true,
+        source: status.source ?? null,
+        url: status.url ?? null,
+        models: catalog.models.length,
+      },
+    };
   });
 
   // Common alias used by container orchestrators.

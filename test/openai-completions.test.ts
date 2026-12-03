@@ -1,0 +1,339 @@
+/**
+ * Unit tests for the OpenAI-compatible legacy completions surface.
+ */
+import { describe, expect, it } from "vitest";
+import type { FastifyInstance } from "fastify";
+import { ApiError } from "../src/errors.js";
+import { buildServer } from "../src/server.js";
+import { EMPTY_USAGE, type CompletionEvent, type InternalRequest } from "../src/types/internal.js";
+import { createTestContext, parseSse, parseSseJson } from "./helpers/context.js";
+
+const AUTH = { authorization: "Bearer test-key" };
+const MODEL = "opencode/deepseek-v4.1-flash-free";
+
+/** Build the real gateway; `buildServer` registers the completions surface. */
+async function buildCompletionServer(ctx: ReturnType<typeof createTestContext>): Promise<FastifyInstance> {
+  return buildServer(ctx);
+}
+
+interface CompletionChoice {
+  text: string;
+  index: number;
+  logprobs: null;
+  finish_reason: string | null;
+}
+
+interface CompletionBody {
+  id: string;
+  object: string;
+  created: number;
+  model: string;
+  choices: CompletionChoice[];
+  usage: Record<string, unknown>;
+  x_opencode: Record<string, unknown>;
+}
+
+function textScript(request: InternalRequest): CompletionEvent[] {
+  return [
+    {
+      kind: "start",
+      sessionId: "ses_cmpl",
+      messageId: "msg_cmpl",
+      model: request.model,
+      agent: "build",
+      reusedSession: false,
+      reasoningEnabled: false,
+    },
+    { kind: "text_delta", text: "Hello", ordinal: 0 },
+    { kind: "text_delta", text: " world", ordinal: 0 },
+    { kind: "end", finishReason: "stop", usage: { ...EMPTY_USAGE, inputTokens: 12, outputTokens: 4, totalTokens: 16 }, messageId: "msg_cmpl" },
+  ];
+}
+
+describe("POST /v1/completions (non-streaming)", () => {
+  it("returns an OpenAI text_completion object and maps the prompt to one user message", async () => {
+    const captured: InternalRequest[] = [];
+    const ctx = createTestContext({ script: textScript, onRun: (request) => captured.push(request) });
+    const app = await buildCompletionServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "Say hello", max_tokens: 32, temperature: 0.2, stop: "END", user: "u-1" },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as CompletionBody;
+    expect(body.id).toMatch(/^cmpl-/);
+    expect(body.object).toBe("text_completion");
+    expect(body.model).toBe(MODEL);
+    expect(body.created).toBeGreaterThan(0);
+    expect(body.choices).toEqual([
+      { text: "Hello world", index: 0, logprobs: null, finish_reason: "stop" },
+    ]);
+    expect(body.usage).toEqual({
+      prompt_tokens: 12,
+      completion_tokens: 4,
+      total_tokens: 16,
+      completion_tokens_details: { reasoning_tokens: 0 },
+      prompt_tokens_details: { cached_tokens: 0 },
+    });
+    expect(body.x_opencode).toMatchObject({
+      session_id: "ses_cmpl",
+      agent: "build",
+      variant: null,
+      reused_session: false,
+      reasoning: { enabled: false, note: null },
+      native_tool_calls: [],
+    });
+
+    expect(captured[0]?.surface).toBe("openai.completions");
+    expect(captured[0]?.messages).toEqual([{ role: "user", text: "Say hello" }]);
+    expect(captured[0]?.maxTokens).toBe(32);
+    expect(captured[0]?.temperature).toBe(0.2);
+    expect(captured[0]?.stop).toEqual(["END"]);
+    expect(captured[0]?.stream).toBe(false);
+
+    await app.close();
+  });
+
+  it("forwards x-conversation-id and x-opencode-agent", async () => {
+    const captured: InternalRequest[] = [];
+    const ctx = createTestContext({ onRun: (request) => captured.push(request) });
+
+    const app = await buildCompletionServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: { ...AUTH, "x-conversation-id": "conv-42", "x-opencode-agent": "plan" },
+      payload: { model: MODEL, prompt: "Continue this thought" },
+    });
+    expect(response.statusCode).toBe(200);
+    // The correlation header and the agent override work exactly as on the chat
+    // surface.
+    expect(captured[0]?.conversationKey).toBe("conv-42");
+    expect(captured[0]?.agent).toBe("plan");
+    await app.close();
+  });
+
+  it("joins an array prompt into one user turn with n: 1", async () => {
+    const captured: InternalRequest[] = [];
+    const ctx = createTestContext({ onRun: (request) => captured.push(request) });
+
+    const app = await buildCompletionServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: ["first", "second"], n: 1 },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(captured[0]?.messages).toEqual([{ role: "user", text: "first\nsecond" }]);
+    await app.close();
+  });
+
+  it("rejects n != 1 with 400", async () => {
+    const ctx = createTestContext();
+    const app = await buildCompletionServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "hi", n: 2 },
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect((response.json() as { error: { param: string } }).error.param).toBe("n");
+    await app.close();
+  });
+
+  it("rejects an array prompt without n: 1", async () => {
+    const ctx = createTestContext();
+    const app = await buildCompletionServer(ctx);
+
+    const missingN = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: ["a", "b"] },
+    });
+    expect(missingN.statusCode).toBe(400);
+    expect((missingN.json() as { error: { param: string } }).error.param).toBe("prompt");
+
+    const nIsTwo = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: ["a", "b"], n: 2 },
+    });
+    expect(nIsTwo.statusCode).toBe(400);
+    expect((nIsTwo.json() as { error: { param: string } }).error.param).toBe("n");
+    await app.close();
+  });
+
+  it("rejects echo: true with 400 unsupported_parameter", async () => {
+    const ctx = createTestContext();
+    const app = await buildCompletionServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "hi", echo: true },
+    });
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as { error: { code: string; param: string } };
+    expect(body.error.code).toBe("unsupported_parameter");
+    expect(body.error.param).toBe("echo");
+    await app.close();
+  });
+
+  it("rejects an unknown model with 404 before streaming", async () => {
+    const ctx = createTestContext();
+    const app = await buildCompletionServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: "opencode/nope", prompt: "hi", stream: true },
+    });
+
+    expect(response.statusCode).toBe(404);
+    expect(response.headers["content-type"]).toContain("application/json");
+    expect((response.json() as { error: { code: string } }).error.code).toBe("model_not_found");
+    await app.close();
+  });
+
+  it("rejects a missing prompt and a missing model with 400", async () => {
+    const ctx = createTestContext();
+    const app = await buildCompletionServer(ctx);
+
+    const missingPrompt = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL },
+    });
+    expect(missingPrompt.statusCode).toBe(400);
+
+    const missingModel = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { prompt: "hi" },
+    });
+    expect(missingModel.statusCode).toBe(400);
+    await app.close();
+  });
+});
+
+describe("POST /v1/completions (streaming)", () => {
+  it("emits text_completion chunks in order and terminates with [DONE]", async () => {
+    const ctx = createTestContext({ script: textScript });
+    const app = await buildCompletionServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "Say hello", stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["content-type"]).toContain("text/event-stream");
+
+    const frames = parseSse(response.body);
+    expect(frames.at(-1)?.data).toBe("[DONE]");
+
+    const chunks = parseSseJson<{ id: string; object: string; created: number; model: string; choices: CompletionChoice[] }>(
+      response.body,
+    ).map((frame) => frame.json);
+    expect(chunks.length).toBeGreaterThanOrEqual(3);
+    expect(new Set(chunks.map((chunk) => chunk.id)).size).toBe(1);
+    expect(chunks.every((chunk) => chunk.object === "text_completion")).toBe(true);
+    expect(chunks.every((chunk) => chunk.model === MODEL)).toBe(true);
+    expect(chunks.map((chunk) => chunk.choices[0]?.text)).toEqual(["Hello", " world", ""]);
+    expect(chunks[0]?.choices[0]?.logprobs).toBeNull();
+    expect(chunks[0]?.choices[0]?.index).toBe(0);
+    expect(chunks[0]?.choices[0]?.finish_reason).toBeNull();
+    expect(chunks.at(-1)?.choices[0]?.finish_reason).toBe("stop");
+
+    await app.close();
+  });
+
+  it("appends a usage chunk before [DONE] when include_usage is set", async () => {
+    const ctx = createTestContext({ script: textScript });
+    const app = await buildCompletionServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "Say hello", stream: true, stream_options: { include_usage: true } },
+    });
+
+    const chunks = parseSseJson<{ choices: CompletionChoice[]; usage?: Record<string, unknown> }>(response.body).map(
+      (frame) => frame.json,
+    );
+    const usageChunk = chunks.at(-1);
+    expect(usageChunk?.choices).toEqual([]);
+    expect(usageChunk?.usage).toEqual({
+      prompt_tokens: 12,
+      completion_tokens: 4,
+      total_tokens: 16,
+      completion_tokens_details: { reasoning_tokens: 0 },
+      prompt_tokens_details: { cached_tokens: 0 },
+    });
+    expect(parseSse(response.body).at(-1)?.data).toBe("[DONE]");
+
+    await app.close();
+  });
+
+  it("reports a pre-stream failure with a real HTTP status", async () => {
+    const ctx = createTestContext({
+      script: () => {
+        throw new Error("upstream exploded");
+      },
+    });
+    const app = await buildCompletionServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "hi", stream: true },
+    });
+
+    expect(response.statusCode).toBe(500);
+    expect((response.json() as { error: { type: string } }).error.type).toBe("api_error");
+    await app.close();
+  });
+
+  it("reports an error frame when the stream fails after the first chunk", async () => {
+    const ctx = createTestContext({
+      script: (request: InternalRequest): CompletionEvent[] => [
+        ...textScript(request).slice(0, -1),
+        { kind: "error", error: ApiError.unavailable("late failure") },
+      ],
+    });
+    const app = await buildCompletionServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "hi", stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const frames = parseSseJson<{ error?: { message: string } }>(response.body);
+    expect(frames.at(-1)?.json.error?.message).toBe("late failure");
+    await app.close();
+  });
+});

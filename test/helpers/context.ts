@@ -31,6 +31,7 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
   resetConfigCache();
   return loadConfig({
     apiKeys: ["test-key"],
+    usingDefaultApiKey: false,
     allowNoAuth: false,
     upstreamAutostart: false,
     logLevel: "silent",
@@ -174,6 +175,9 @@ export function aggregate(request: InternalRequest, events: CompletionEvent[]) {
       case "end":
         result.finishReason = event.finishReason as never;
         result.usage = event.usage;
+        // Mirror `collectCompletion`: the terminal event carries the upstream
+        // assistant message id, which the surfaces use for thinking signatures.
+        result.messageId = event.messageId || result.messageId;
         break;
       case "error":
         throw event.error;

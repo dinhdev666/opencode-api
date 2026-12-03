@@ -37,6 +37,73 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
     };
   });
 
+  app.get("/admin/config", async () => {
+    const config = ctx.config;
+    // Redacted on purpose: the response is reachable by any authenticated
+    // caller, so secrets (API keys, the upstream password) are never echoed.
+    return {
+      host: config.host,
+      port: config.port,
+      bodyLimitBytes: config.bodyLimitBytes,
+      trustProxy: config.trustProxy,
+      auth: {
+        apiKeyCount: config.apiKeys.length,
+        usingDefaultApiKey: config.usingDefaultApiKey,
+        allowNoAuth: config.allowNoAuth,
+        metricsPublic: config.metricsPublic,
+      },
+      corsOrigins: config.corsOrigins,
+      upstream: {
+        url: config.upstreamUrl ?? null,
+        passwordConfigured: config.upstreamPassword !== undefined,
+        autostart: config.upstreamAutostart,
+        binary: config.upstreamBin ?? null,
+        host: config.upstreamHost,
+        port: config.upstreamPort,
+        extraArgs: config.upstreamExtraArgs,
+        startTimeoutMs: config.upstreamStartTimeoutMs,
+        requestTimeoutMs: config.upstreamRequestTimeoutMs,
+        firstTokenTimeoutMs: config.upstreamFirstTokenTimeoutMs,
+      },
+      agent: {
+        name: config.agent,
+        workdir: config.workdir,
+        maxSteps: config.agentMaxSteps ?? null,
+        permissionRuleCount: config.agentPermissions?.length ?? 0,
+      },
+      sessions: {
+        dataDir: config.dataDir,
+        cacheEnabled: config.sessionCacheEnabled,
+        ttlMs: config.sessionTtlMs,
+        maxEntries: config.sessionMaxEntries,
+        persist: config.sessionPersist,
+      },
+      models: {
+        cacheTtlMs: config.modelCacheTtlMs,
+        aliases: Object.keys(config.modelAliases ?? {}),
+      },
+      media: {
+        allowLocalFiles: config.allowLocalFiles,
+        allowedFileRoots: config.allowedFileRoots,
+        allowRemoteMediaUrls: config.allowRemoteMediaUrls,
+        allowPrivateMediaUrls: config.allowPrivateMediaUrls,
+        maxAttachmentBytes: config.maxAttachmentBytes,
+        maxAttachments: config.maxAttachments,
+        fetchTimeoutMs: config.mediaFetchTimeoutMs,
+      },
+      reasoning: {
+        default: config.reasoningDefault,
+        field: config.reasoningField,
+        toolBridgeDenyNativeTools: config.toolBridgeDenyNativeTools,
+        exposeNativeTools: config.exposeNativeTools,
+        nativeToolEventName: config.nativeToolEventName,
+      },
+      logLevel: config.logLevel,
+      metricsEnabled: config.metricsEnabled,
+      instanceId: config.instanceId,
+    };
+  });
+
   app.post("/admin/models/refresh", async () => {
     const catalog = await ctx.models.catalog(true);
     return {

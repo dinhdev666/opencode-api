@@ -1,8 +1,10 @@
 # OpenCode API — configuration reference
 
 Every setting is read from the process environment at startup. The gateway also
-loads a `.env` file from the current working directory (`dotenv`); values already
-present in the real environment win.
+loads `.env` files with `dotenv`: the project root first, then the current working
+directory. Variables already present in the real environment win, and because
+`dotenv` never overrides, a root `.env` wins over a `.env` in the directory you
+started from.
 
 An empty value is treated as "not set": `OPENCODE_AGENT=""` behaves exactly like
 an unset `OPENCODE_AGENT`. List variables are comma separated, with surrounding
@@ -11,7 +13,9 @@ whitespace trimmed and empty entries dropped.
 Paths starting with `~` are expanded to the home directory and then resolved
 against the current working directory.
 
-This table is derived from `src/config.ts`; no other variable is read.
+This table is derived from `src/config.ts`; `src/config.ts` reads no other
+variable. (Discovery and the spawned CLI read the variables listed in
+"Environment variables read by other libraries".)
 
 ## HTTP server
 
@@ -27,7 +31,7 @@ This table is derived from `src/config.ts`; no other variable is read.
 
 | Variable | Type | Default | Description | Security implication |
 | --- | --- | --- | --- | --- |
-| `OPENCODE_API_KEYS` | CSV list | `sk-dummy-123` | Keys accepted from callers. When unset, the built-in development key `sk-dummy-123` is used and a warning is logged at startup. | The default key is public knowledge (it ships in `.env.example` and the README). Set your own secret before exposing the port; rotate by listing old and new keys together. |
+| `OPENCODE_API_KEYS` | CSV list | `sk-dummy-123` | Keys accepted from callers. When unset, the built-in development key `sk-dummy-123` is used and a warning is logged at startup. When set but empty (`OPENCODE_API_KEYS=","`) the gateway refuses to start instead of silently accepting the public default. | The default key is public knowledge (it ships in `.env.example` and the README). Set your own secret before exposing the port; rotate by listing old and new keys together. |
 | `OPENCODE_API_KEY` | string | *(unset)* | Single-key alias appended to `OPENCODE_API_KEYS`. | Same as above; convenient for local use only. |
 | `OPENCODE_ALLOW_NO_AUTH` | boolean | `false` | Accept every caller, ignoring keys. | Full unauthenticated access to every model and to the OpenCode agent. Use only on a trusted loopback host. |
 | `OPENCODE_METRICS_PUBLIC` | boolean | `false` | Exempt `GET /metrics` from authentication. | Metrics expose model names, route traffic and token volumes. |
@@ -62,7 +66,7 @@ existing custom key.
 | `OPENCODE_WORKDIR` | path | `<OPENCODE_DATA_DIR>/workspace` | Directory handed to OpenCode as the session location. | The agent runs with its tools inside this directory. Point it at a scratch directory, never at a source tree or your home directory. |
 | `OPENCODE_AGENT` | string | `build` | OpenCode agent used for API-driven turns. | `build` can edit files and run commands in `OPENCODE_WORKDIR`. Choose a read-only agent for untrusted callers. |
 | `OPENCODE_AGENT_MAX_STEPS` | integer > 0 | *(unset)* | Maximum agent steps per turn. | A cap limits how much work (and cost) one request can trigger. |
-| `OPENCODE_AGENT_PERMISSIONS` | JSON array | *(unset)* | Permission rules `[{action, resource, effect}]` applied to every API session. | A rule of `{"action":"*","resource":"*","effect":"allow"}` grants the agent unrestricted tool access. Deny rules are the safer default. Must be valid JSON or the gateway refuses to start. |
+| `OPENCODE_AGENT_PERMISSIONS` | JSON array | *(unset)* | Permission rules `[{action, resource, effect}]` applied to every API session. A rule without `effect` defaults to `ask`. | A rule of `{"action":"*","resource":"*","effect":"allow"}` grants the agent unrestricted tool access. Deny rules are the safer default. Must be a JSON array of objects or the gateway refuses to start. |
 
 ## Gateway state, sticky sessions and models
 
@@ -74,7 +78,7 @@ existing custom key.
 | `OPENCODE_SESSION_MAX` | integer ≥ 1 | `500` | Maximum cached sessions (least recently used are evicted). | — |
 | `OPENCODE_SESSION_PERSIST` | boolean | `false` | Persist the session cache to `<OPENCODE_DATA_DIR>/sessions.json`. | The file records session ids and message prefixes; keep the data directory private. |
 | `OPENCODE_MODEL_CACHE_TTL_MS` | integer ≥ 1000 | `300000` (5 min) | Model catalog cache lifetime. | — |
-| `OPENCODE_MODEL_ALIASES` | JSON object | *(unset)* | Alias map applied before resolution, e.g. `{"gpt-4o":"opencode/big-pickle"}`. | Aliases can silently redirect a familiar name to another provider model. Must be valid JSON or the gateway refuses to start. |
+| `OPENCODE_MODEL_ALIASES` | JSON object | *(unset)* | Alias map applied before resolution, e.g. `{"gpt-4o":"opencode/big-pickle"}`. | Aliases can silently redirect a familiar name to another provider model. Must be a JSON object of string values or the gateway refuses to start. |
 
 ## Media and vision input
 
@@ -109,26 +113,34 @@ uploads are always inlined for OpenCode as a `data:` URI. See the README section
 Boolean values accept `1/true/yes/on/enabled` and `0/false/no/off/disabled`
 (case-insensitive). Any other value falls back to the default.
 
+Integer values must be a whole number: the entire value is parsed, so
+`OPENCODE_REQUEST_TIMEOUT_MS=10m` is **not** read as 10 seconds — it is treated as
+unrecognised, the default is kept and a warning naming the variable is logged.
+Out-of-range integers are clamped to the documented bounds.
+
 ## Environment variables read by other libraries
 
-`dotenv` loads `.env` in the working directory. The upstream launcher inherits the
-gateway's full environment (so the OpenCode CLI sees its own provider
-credentials), and the CLI discovery code reads `PATH`, `APPDATA`,
-`LOCALAPPDATA`, `PNPM_HOME`, `NVM_BIN`, `VOLTA_HOME`, `XDG_STATE_HOME` and
-`XDG_CONFIG_HOME` when searching for the executable and a background server
-descriptor.
+`dotenv` loads `.env` from the project root and then the working directory. The
+upstream launcher inherits the gateway's full environment (so the OpenCode CLI
+sees its own provider credentials), and the CLI discovery code reads `PATH`,
+`APPDATA`, `LOCALAPPDATA`, `PNPM_HOME`, `NVM_BIN`, `VOLTA_HOME`,
+`XDG_STATE_HOME` and `XDG_CONFIG_HOME` when searching for the executable and a
+background server descriptor.
 
 ## Startup validation
 
 The gateway exits with code 1 (before it listens) when:
 
-1. `OPENCODE_AGENT_PERMISSIONS` is set but is not a JSON array;
-2. `OPENCODE_MODEL_ALIASES` is set but is not a JSON object.
+1. `OPENCODE_AGENT_PERMISSIONS` is set but is not a JSON array of objects;
+2. `OPENCODE_MODEL_ALIASES` is set but is not a JSON object of string values;
+3. `OPENCODE_API_KEYS` / `OPENCODE_API_KEY` is set but yields no usable key
+   (`OPENCODE_API_KEYS=","`), because silently falling back to the published
+   default key would leave the operator believing a secret is configured.
 
 A missing key is **not** fatal: with neither `OPENCODE_API_KEYS` nor
 `OPENCODE_API_KEY` set, the gateway starts with the built-in development key
 `sk-dummy-123` and logs a warning. Every variable is otherwise clamped to its
-documented bounds, and an unrecognised boolean/value falls back to the default.
+documented bounds, and an unrecognised boolean/integer falls back to the default.
 
 ## Recommended hardening for a reachable deployment
 

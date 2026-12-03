@@ -17,6 +17,7 @@ import type { FastifyInstance } from "fastify";
 
 import type { AppContext } from "../../context.js";
 import type { InternalRequest } from "../../types/internal.js";
+import { createToolBridge } from "../common/tools.js";
 import { estimateConversationTokens, estimateTokens } from "../common/usage.js";
 import {
   parseAnthropicCountTokensBody,
@@ -32,7 +33,8 @@ const TOOL_OVERHEAD_TOKENS = 4;
  *
  * The conversation contributes one part per message (with the per-part overhead
  * built into `estimateConversationTokens`), then every tool declaration
- * contributes its name, description and JSON Schema.
+ * contributes its name, description and JSON Schema, plus the tool-bridge
+ * instructions that `buildPrompt` prepends for the real turn.
  */
 export function estimateRequestTokens(request: InternalRequest): number {
   const parts: string[] = [];
@@ -52,9 +54,10 @@ export function estimateRequestTokens(request: InternalRequest): number {
       TOOL_OVERHEAD_TOKENS,
     0,
   );
+  const bridgeTokens = estimateTokens(createToolBridge(request.tools, request.toolChoice).instructions);
 
   // Counts are documented as "at least one token", never zero.
-  return Math.max(1, conversationTokens + toolTokens);
+  return Math.max(1, conversationTokens + toolTokens + bridgeTokens);
 }
 
 export function registerAnthropicCountTokenRoutes(app: FastifyInstance, ctx: AppContext): void {

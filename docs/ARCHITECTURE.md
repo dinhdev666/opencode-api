@@ -7,12 +7,13 @@ changed without updating all call sites.
 ## 1. What the gateway does
 
 `opencode-api` exposes the AI models that the **OpenCode CLI 2.x** runtime can
-reach through three industry-standard HTTP surfaces:
+reach through industry-standard HTTP surfaces:
 
 | Surface | Endpoints |
 | --- | --- |
 | OpenAI chat | `POST /v1/chat/completions` |
 | OpenAI responses | `POST /v1/responses` |
+| OpenAI completions | `POST /v1/completions` (legacy prompt completions) |
 | OpenAI models | `GET /v1/models`, `GET /v1/models/{id}` |
 | OpenAI embeddings | `POST /v1/embeddings` (explicitly unsupported → 501) |
 | Anthropic messages | `POST /v1/messages` |
@@ -137,7 +138,12 @@ Event types the gateway consumes:
 
 The stream is documented as volatile: a slow consumer overflows and fails it, and
 events during a disconnect are lost. `EventHub` reconnects with backoff and
-notifies subscribers so in-flight completions can reconcile.
+notifies subscribers so in-flight completions can reconcile. A half-open socket
+never rejects `read()`, so every read is bounded by an idle watchdog (three
+documented heartbeats, overridable through `EventHubOptions.idleTimeoutMs` in
+tests); expiry fails the connection so the loop reconnects. `stop()` and every
+other exit cancel the response body reader, and `#controller` is cleared when a
+connection attempt returns.
 
 ### 2.5 Free-tier limits
 
@@ -182,6 +188,13 @@ completion work.
 `InternalRequest`, `Usage`, `FinishReason`, `NativeToolActivity`,
 `CompletionEvent`.
 
+`InternalRequest.parallelToolCalls?: boolean` (absent/`true` = the model may emit
+several bridged calls) was added; the unused `InternalRequest.sticky` flag was
+removed; `Surface` gained the `openai.completions` member for the legacy
+completions endpoint. `CompletionEvent` `text_end` and `reasoning_end` gained an
+optional `messageId` (the upstream assistant message id when known) so streamed
+surfaces can use the same identifiers as the buffered aggregate.
+
 ### 4.2 `src/errors.ts` (frozen)
 
 ```ts
@@ -206,12 +219,22 @@ class OpencodeClient  { request<T>(path, options): Promise<T>; listModels(); lis
 class EventHub        { start(); stop(); ensureConnected(timeoutMs); subscribe(sessionId, listener); onReconnect(cb) }
 class ModelRegistry   { catalog(force?); list(); agents(); providers(); find(name); resolve(name);
                         variantsOf(info); supportsInput(info, modality) }
-class SessionStore    { acquire(input): AcquireResult; commit(key, sessionId, input); release(key, keep?);
-                        invalidate(key, reason); clear(); sweep(); list(); size(); onEvict(handler) }
+class SessionStore    { acquire(input): AcquireResult; commit(key, sessionId, input);
+                        release(key, sessionId?, keep?); invalidate(key, reason, sessionId?);
+                        clear(); sweep(now?); list(); size(); startSweeper(intervalMs?); stop(); onEvict(handler) }
 runCompletion(request, deps, options?): AsyncGenerator<CompletionEvent>
 collectCompletion(request, deps, options?): Promise<CollectedCompletion>
 hashTools(tools): string
 ```
+
+`markStale(reason)` always drops the cached endpoint; when it was a spawned child
+it also kills and forgets the process, so the next `resolve()` spawns a
+replacement instead of retrying a dead URL. Catalogue calls (`listModels`,
+`listProviders`, `listAgents`) use a short dedicated timeout
+(`OpencodeClientOptions.catalogueTimeoutMs`, default 10 s) rather than the
+600 s turn budget. `SessionStore.acquire({ fresh: true })` skips cached
+candidates while keeping the conversation key, so a stale-session replay caches
+its replacement where the next turn of that conversation will find it.
 
 ### 4.4 `src/adapter/common/*` (frozen)
 
@@ -222,7 +245,8 @@ supportsReasoning(variants), resolveVariant(input): VariantDecision,
 reasoningFromEffort(v), reasoningFromThinking(obj)
 
 // tools.ts
-TOOL_CALL_OPEN, TOOL_CALL_CLOSE, createToolBridge(tools, choice): ToolBridge,
+TOOL_CALL_OPEN, TOOL_CALL_CLOSE,
+createToolBridge(tools, choice?, options?: { parallelToolCalls?: boolean }): ToolBridge,
 parseAssistantText(text): {text, calls}, parseToolCallBody(body): ToolCall[],
 normaliseArguments(args): string, renderTranscript(messages): string,
 renderToolResult(message): string, class ToolCallFilter
@@ -256,7 +280,11 @@ Rules: reject `http(s)` when `config.allowRemoteMediaUrls` is false; reject
 private/loopback hosts when `config.allowPrivateMediaUrls` is false; reject local
 paths when `config.allowLocalFiles` is false and when the resolved real path is
 outside `config.allowedFileRoots`; enforce `config.maxAttachmentBytes` while
-streaming the download (do not buffer unbounded).
+streaming the download (do not buffer unbounded) and again after reading a local
+file (the `stat` size can be stale). When private URLs are blocked the remote
+download is dialled with `node:http`/`node:https` and a `lookup` callback pinned
+to the validated address, so the guard and the connection cannot disagree (DNS
+rebinding); redirects are followed manually with per-hop re-validation.
 
 ### 4.6 Surface adapters
 
@@ -268,6 +296,9 @@ export function registerOpenAiChatRoutes(app: FastifyInstance, ctx: AppContext):
 
 // src/adapter/openai/responses.ts
 export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppContext): void; // POST /v1/responses
+
+// src/adapter/openai/completions.ts
+export function registerOpenAiCompletionRoutes(app: FastifyInstance, ctx: AppContext): void; // POST /v1/completions
 
 // src/adapter/openai/models.ts
 export function registerOpenAiModelRoutes(app: FastifyInstance, ctx: AppContext): void; // GET /v1/models, /v1/models/:id
@@ -294,6 +325,9 @@ Shared helpers each adapter may use:
 * `ApiError` from `src/errors.ts` (throw it; the global error handler renders the
   right shape — Anthropic shape for `/v1/messages*`, OpenAI shape otherwise)
 * `resolveAttachment` from `src/media/resolve.ts`
+* `shutdown(deps, app, drainMs?)` from `src/http/shutdown.ts` — bounded drain used
+  by the SIGINT/SIGTERM handler (`forceCloseConnections: true` on the Fastify
+  instance is the first line of defence)
 
 **Never import `runCompletion` directly.** Always go through `ctx.completion`, so
 tests can substitute a scripted runner (`test/helpers/context.ts`).
@@ -327,7 +361,10 @@ tests can substitute a scripted runner (`test/helpers/context.ts`).
 * Anthropic: `/v1/messages` accepts `thinking: { type, budget_tokens }` — the
   documented Anthropic shape — and additionally tolerates a non-standard
   `thinking.effort` / top-level `reasoning_effort` as a convenience. Reasoning
-  becomes a `thinking` content block with a deterministic `signature`.
+  becomes a `thinking` content block with a deterministic `signature`; the
+  streamed form emits the same signature as `signature_delta` before the block
+  stops, using the upstream assistant message id carried by `reasoning_end` /
+  `text_end`, so streamed and buffered signatures agree.
 * When a request declares client `tools`, the created session is given `deny`
   permission rules for OpenCode's built-in actions (`bash`, `webfetch`,
   `websearch`, `edit`, `write`, `patch`, `task`, `skill`), merged on top of
@@ -359,3 +396,19 @@ tests can substitute a scripted runner (`test/helpers/context.ts`).
 * Client disconnects are detected from the response connection
   (`src/http/disconnect.ts`); an in-flight turn is interrupted, the sticky slot
   is released and a pending media download is aborted.
+* `POST /v1/completions` maps a legacy `prompt` (a string, or a single-element
+  array with `n: 1`) onto one user turn and re-frames the same normalised events
+  as `text_completion` objects or `text_completion` SSE chunks; `echo: true` is
+  rejected with `400 unsupported_parameter` because the prompt is not replayed
+  verbatim by the agent.
+* `parallel_tool_calls: false` on the OpenAI surfaces reaches the tool bridge and
+  caps the model at one bridged call per turn; the default wording is unchanged.
+* `/v1/responses` reports `status: "failed"` with an `error` object when the turn
+  ends with `finishReason: "error"`, and the streamed form emits a terminal
+  `response.failed` event (the `event: error` frame is kept for compatibility).
+* `/ready` is public and therefore reads **cached** state only; it answers `503`
+  until an upstream endpoint is resolved and a model catalogue has been loaded.
+  Forcing a refresh happens through `POST /admin/models/refresh`, which is
+  authenticated.
+* `GET /admin/config` returns the effective configuration with the API keys and
+  the upstream password redacted (`apiKeyCount`, `passwordConfigured`).

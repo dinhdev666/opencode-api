@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { registerOpenAiChatRoutes } from "./adapter/openai/chat.js";
+import { registerOpenAiCompletionRoutes } from "./adapter/openai/completions.js";
 import { registerOpenAiEmbeddingRoutes } from "./adapter/openai/embeddings.js";
 import { registerOpenAiModelRoutes } from "./adapter/openai/models.js";
 import { registerOpenAiResponsesRoutes } from "./adapter/openai/responses.js";
@@ -51,6 +52,10 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     // Upstream calls are long; never let Fastify cut a streaming response short.
     requestTimeout: 0,
     connectionTimeout: 0,
+    // Shutdown must not wait for an in-flight SSE stream to finish: `close()`
+    // also tears down hijacked sockets, so SIGTERM cannot hang for the whole
+    // upstream timeout budget.
+    forceCloseConnections: true,
   }) as unknown as FastifyInstance;
 
   // Every response — JSON, error and SSE alike — carries the request id.
@@ -81,7 +86,10 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
 
   // ------------------------------------------------------------- metrics ---
   app.addHook("onResponse", async (request, reply) => {
-    const route = request.routeOptions?.url ?? request.url.split("?")[0] ?? "unknown";
+    // Never use the raw request URL as a label: prom-client keeps one series per
+    // label set forever, so an anonymous caller hitting random paths could grow
+    // the process heap without bound. Unmatched requests share one sentinel.
+    const route = request.routeOptions?.url ?? "unmatched";
     const labels = { method: request.method, route, status: String(reply.statusCode) };
     ctx.metrics.httpRequests.inc(labels);
     const elapsed = reply.elapsedTime;
@@ -137,6 +145,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   registerOpenAiModelRoutes(app, ctx);
   registerOpenAiChatRoutes(app, ctx);
   registerOpenAiResponsesRoutes(app, ctx);
+  registerOpenAiCompletionRoutes(app, ctx);
   registerOpenAiEmbeddingRoutes(app, ctx);
 
   registerAnthropicMessageRoutes(app, ctx);
@@ -148,6 +157,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     endpoints: [
       "POST /v1/chat/completions",
       "POST /v1/responses",
+      "POST /v1/completions",
       "POST /v1/messages",
       "POST /v1/messages/count_tokens",
       "GET  /v1/models",
@@ -157,6 +167,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
       "GET  /ready",
       "GET  /metrics",
       "GET  /admin/status",
+      "GET  /admin/config",
     ],
   }));
 

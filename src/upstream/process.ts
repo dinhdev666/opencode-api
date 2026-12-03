@@ -432,12 +432,33 @@ export class UpstreamProcess {
     this.#child = undefined;
   }
 
-  /** Mark the current endpoint dead, e.g. after an authentication failure. */
+  /**
+   * Mark the current endpoint dead, e.g. after a timeout, a network error or an
+   * authentication failure.
+   *
+   * The endpoint is always dropped, including a spawned one: keeping it would
+   * make every later request reuse a URL that just failed. A spawned server is
+   * also killed here, so the next `resolve()` starts a replacement instead of
+   * leaving a hung child listening on the internal port.
+   */
   markStale(reason: string): void {
-    if (this.#endpoint?.source !== "spawned") {
-      this.#endpoint = undefined;
-    }
+    const stale = this.#endpoint;
+    this.#endpoint = undefined;
     this.#lastError = reason;
+
+    if (stale?.source !== "spawned") return;
+    const child = this.#child;
+    if (!child || child.exitCode !== null) return;
+
+    // Clear the handle before killing: the exit of a server we no longer track
+    // must not overwrite `lastError` (see `#onChildExit`).
+    this.#child = undefined;
+    this.#log.warn({ pid: child.pid, reason }, "terminating the stale OpenCode server");
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      /* already gone */
+    }
   }
 }
 

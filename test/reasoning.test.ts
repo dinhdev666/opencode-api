@@ -116,6 +116,28 @@ describe("reasoning effort helpers", () => {
     expect(decision.note).toContain("does not expose");
   });
 
+  it("never selects a 'none' variant when reasoning was requested", () => {
+    // A model whose only effort variant is `none` cannot think at all.
+    expect(supportsReasoning(["default", "none"])).toBe(false);
+    const unsupported = resolveVariant({
+      available: ["default", "none"],
+      reasoning: { enabled: true, effort: "minimal" },
+      mode: "on-request",
+    });
+    expect(unsupported.variant).toBeUndefined();
+    expect(unsupported.reasoningEnabled).toBe(false);
+
+    // With a real effort variant available, `none` must be skipped, not chosen
+    // just because it is the closest entry on the ladder.
+    const decision = resolveVariant({
+      available: ["default", "none", "high"],
+      reasoning: { enabled: true, effort: "minimal" },
+      mode: "on-request",
+    });
+    expect(decision.variant).toBe("high");
+    expect(decision.reasoningEnabled).toBe(true);
+  });
+
   it("forces medium when the server policy is 'always'", () => {
     const decision = resolveVariant({ available: FULL_LADDER, mode: "always" });
     expect(decision.variant).toBe("medium");

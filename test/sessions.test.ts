@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
 import { createLogger } from "../src/logger.js";
 import { createMetrics } from "../src/metrics/registry.js";
 import { SessionStore, deriveKey, hashMessages, hashTools } from "../src/upstream/sessions.js";
@@ -12,6 +15,24 @@ const ASSISTANT_2: InternalMessage = { role: "assistant", text: "4" };
 
 function store(overrides: Parameters<typeof testConfig>[0] = {}): SessionStore {
   const config = testConfig({ sessionPersist: false, ...overrides });
+  return new SessionStore(config, createLogger(config), createMetrics({ enabled: false }));
+}
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** Construct a persistent store whose `sessions.json` contains `records`. */
+function persistedStore(records: Record<string, unknown>): SessionStore {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sessions-"));
+  tempDirs.push(dataDir);
+  fs.writeFileSync(path.join(dataDir, "sessions.json"), JSON.stringify(records), "utf8");
+  const config = testConfig({ sessionPersist: true, dataDir });
   return new SessionStore(config, createLogger(config), createMetrics({ enabled: false }));
 }
 
@@ -149,6 +170,43 @@ describe("SessionStore", () => {
     sessions.commit(first.key, "ses_1", { ...BASE_INPUT, messages: [USER_1] });
     expect(sessions.sweep(Date.now() + 1_000)).toBe(1);
     expect(sessions.size()).toBe(0);
+  });
+
+  it("restores only valid persisted records and recovers a missing lastUsedAt", () => {
+    const now = Date.now();
+    const base = {
+      model: "opencode/big-pickle",
+      agent: "build",
+      prefixHash: "hash",
+      createdAt: now,
+      busy: false,
+      reusedCount: 0,
+    };
+    const sessions = persistedStore({
+      "k-valid:ses_valid": { ...base, key: "k-valid", sessionId: "ses_valid", deliveredCount: 2, lastUsedAt: now },
+      // Older records may predate `lastUsedAt`; it must be recovered from
+      // `createdAt` instead of leaving an entry that `sweep()` can never expire.
+      "k-recovered:ses_recovered": { ...base, key: "k-recovered", sessionId: "ses_recovered", deliveredCount: 1 },
+      "k-zero:ses_zero": {
+        ...base,
+        key: "k-zero",
+        sessionId: "ses_zero",
+        deliveredCount: 0,
+        lastUsedAt: now,
+      },
+    });
+
+    try {
+      const restored = sessions.list();
+      expect(restored.map((record) => record.sessionId).sort()).toEqual(["ses_recovered", "ses_valid"]);
+      expect(restored.find((record) => record.sessionId === "ses_recovered")?.lastUsedAt).toBe(now);
+      expect(sessions.size()).toBe(2);
+
+      expect(sessions.sweep(now + 3_600_000)).toBe(2);
+      expect(sessions.size()).toBe(0);
+    } finally {
+      sessions.stop();
+    }
   });
 
   it("evicts the least recently used session past the limit", () => {

@@ -21,6 +21,11 @@ export const TOOL_CALL_CLOSE = "[[/OPENCODE_TOOL_CALL]]";
 
 export type ToolChoice = "auto" | "none" | "required" | { name: string };
 
+export interface ToolBridgeOptions {
+  /** When `false`, the prompt asks the model for at most one tool call block. */
+  parallelToolCalls?: boolean;
+}
+
 export interface ToolBridge {
   /** Prompt fragment describing the available tools and the required protocol. */
   instructions: string;
@@ -68,7 +73,11 @@ function choiceInstruction(tools: ToolDefinition[], choice: ToolChoice | undefin
  * Build the prompt fragment that teaches the model the tool protocol.
  * Returns an inactive bridge when there is nothing to bridge.
  */
-export function createToolBridge(tools: ToolDefinition[], choice?: ToolChoice): ToolBridge {
+export function createToolBridge(
+  tools: ToolDefinition[],
+  choice?: ToolChoice,
+  options: ToolBridgeOptions = {},
+): ToolBridge {
   const active = tools.length > 0 && choice !== "none";
 
   const instructions = active
@@ -92,6 +101,12 @@ export function createToolBridge(tools: ToolDefinition[], choice?: ToolChoice): 
         "",
         "`arguments` must validate against the tool's JSON Schema. Never wrap the block in a code",
         "fence, never add commentary inside the block, and never mention the block markers in prose.",
+        ...(options.parallelToolCalls === false
+          ? [
+              "",
+              "The caller does not support parallel tool calls: emit at most one tool call block per turn.",
+            ]
+          : []),
         "",
         "## Available tools",
         "",
@@ -203,29 +218,18 @@ export function parseToolCallBody(body: string): ToolCall[] {
     .trim();
   if (cleaned === "") return [];
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(cleaned);
-  } catch {
-    // The model may have emitted a trailing comma or an unquoted key; try a
-    // light repair before giving up.
-    const repaired = cleaned.replace(/,\s*([}\]])/g, "$1");
-    try {
-      parsed = JSON.parse(repaired);
-    } catch {
-      return [];
-    }
-  }
-
   const results: ToolCall[] = [];
   const pushCall = (name: unknown, args: unknown): void => {
     if (typeof name !== "string" || name.trim() === "") return;
     results.push({ id: `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`, name: name.trim(), arguments: normaliseArguments(args) });
   };
 
-  if (Array.isArray(parsed)) {
-    for (const entry of parsed) collectFromObject(entry, pushCall);
-  } else if (typeof parsed === "object" && parsed !== null) {
+  const collectParsed = (parsed: unknown): void => {
+    if (Array.isArray(parsed)) {
+      for (const entry of parsed) collectFromObject(entry, pushCall);
+      return;
+    }
+    if (typeof parsed !== "object" || parsed === null) return;
     const record = parsed as Record<string, unknown>;
     const nested = record["tool_calls"] ?? record["calls"] ?? record["toolCalls"];
     if (Array.isArray(nested)) {
@@ -243,9 +247,83 @@ export function parseToolCallBody(body: string): ToolCall[] {
         pushCall(name, args);
       }
     }
+  };
+
+  const whole = parseJsonValue(cleaned);
+  if (whole) {
+    collectParsed(whole.value);
+    return results;
   }
 
+  // The model may have emitted several adjacent top-level JSON values inside one
+  // envelope (one per call). Parse each complete value instead of leaking the
+  // markers into the assistant text.
+  for (const value of scanTopLevelJsonValues(cleaned)) collectParsed(value);
   return results;
+}
+
+/** Parse one JSON value, retrying after the light trailing-comma repair. */
+function parseJsonValue(text: string): { value: unknown } | undefined {
+  try {
+    return { value: JSON.parse(text) };
+  } catch {
+    // The model may have emitted a trailing comma or an unquoted key; try a
+    // light repair before giving up.
+    const repaired = text.replace(/,\s*([}\]])/g, "$1");
+    try {
+      return { value: JSON.parse(repaired) };
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+/**
+ * Extract every complete top-level JSON object/array from `text`.
+ *
+ * String literals are skipped so a brace inside a string cannot desynchronise
+ * the depth counter. Values that do not parse are ignored.
+ */
+function scanTopLevelJsonValues(text: string): unknown[] {
+  const values: unknown[] = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      continue;
+    }
+    if (char === "{" || char === "[") {
+      if (depth === 0) {
+        start = index;
+        depth = 1;
+      } else {
+        depth += 1;
+      }
+      continue;
+    }
+    if (char === "}" || char === "]") {
+      if (depth === 0) continue;
+      depth -= 1;
+      if (depth === 0 && start !== -1) {
+        const parsed = parseJsonValue(text.slice(start, index + 1));
+        if (parsed) values.push(parsed.value);
+        start = -1;
+      }
+    }
+  }
+
+  return values;
 }
 
 /** Keys that describe arguments rather than name a tool in the map shorthand. */

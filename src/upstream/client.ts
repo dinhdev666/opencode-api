@@ -31,6 +31,18 @@ export interface RequestOptions {
   operation: string;
 }
 
+/**
+ * Catalogue and probe calls must not inherit the turn budget (600 s by default):
+ * a hung upstream would block `/v1/models`, `/ready`, the startup warm-up and
+ * every `ModelRegistry.resolve()` for minutes.
+ */
+const CATALOGUE_TIMEOUT_MS = 10_000;
+
+export interface OpencodeClientOptions {
+  /** Override the catalogue budget; tests use a small value instead of waiting 10 s. */
+  catalogueTimeoutMs?: number;
+}
+
 interface UpstreamErrorEnvelope {
   _tag?: string;
   message?: string;
@@ -55,12 +67,20 @@ export class OpencodeClient {
   readonly #log: Logger;
   readonly #metrics: Metrics;
   readonly #config: Config;
+  readonly #catalogueTimeoutMs: number;
 
-  constructor(upstream: UpstreamProcess, config: Config, log: Logger, metrics: Metrics) {
+  constructor(
+    upstream: UpstreamProcess,
+    config: Config,
+    log: Logger,
+    metrics: Metrics,
+    options: OpencodeClientOptions = {},
+  ) {
     this.#process = upstream;
     this.#config = config;
     this.#log = log;
     this.#metrics = metrics;
+    this.#catalogueTimeoutMs = options.catalogueTimeoutMs ?? CATALOGUE_TIMEOUT_MS;
   }
 
   get config(): Config {
@@ -101,8 +121,6 @@ export class OpencodeClient {
         body: options.body === undefined ? undefined : JSON.stringify(options.body),
         signal: controller.signal,
       });
-
-      duration(this.#metrics, options.operation, startedAt);
 
       if (response.status === 401) {
         outcome = "unauthorized";
@@ -167,6 +185,9 @@ export class OpencodeClient {
     } finally {
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", onAbort);
+      // Observed exactly once for every outcome: success, HTTP error, timeout,
+      // network error and abort.
+      duration(this.#metrics, options.operation, startedAt);
       if (outcome === "success") {
         this.#metrics.upstreamRequests.inc({ operation: options.operation, outcome });
       }
@@ -176,7 +197,7 @@ export class OpencodeClient {
   async listModels(): Promise<OpencodeModelInfo[]> {
     const response = await this.request<OpencodeListEnvelope<OpencodeModelInfo> & { location?: unknown }>(
       "/api/model",
-      { operation: "model.list" },
+      { operation: "model.list", timeoutMs: this.#catalogueTimeoutMs },
     );
     return response.data ?? [];
   }
@@ -184,6 +205,7 @@ export class OpencodeClient {
   async listProviders(): Promise<OpencodeProviderInfo[]> {
     const response = await this.request<OpencodeListEnvelope<OpencodeProviderInfo>>("/api/provider", {
       operation: "provider.list",
+      timeoutMs: this.#catalogueTimeoutMs,
     });
     return response.data ?? [];
   }
@@ -191,6 +213,7 @@ export class OpencodeClient {
   async listAgents(): Promise<OpencodeAgentInfo[]> {
     const response = await this.request<OpencodeListEnvelope<OpencodeAgentInfo>>("/api/agent", {
       operation: "agent.list",
+      timeoutMs: this.#catalogueTimeoutMs,
     });
     return response.data ?? [];
   }

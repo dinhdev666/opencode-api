@@ -48,6 +48,12 @@ export interface AcquireInput {
   messages: InternalMessage[];
   /** Fingerprint of the tool definitions, so sessions are not shared across tool sets. */
   toolsHash: string;
+  /**
+   * Skip every cached candidate and start a new upstream session while keeping
+   * the conversation key, so the replacement is cached under the same key (used
+   * to recover after the upstream session vanished).
+   */
+  fresh?: boolean;
 }
 
 export interface AcquireResult {
@@ -124,6 +130,11 @@ export class SessionStore {
     }
     if (messages.length === 0) {
       return { reused: false, pending: messages, messages, key, reason: "empty-conversation" };
+    }
+    if (input.fresh === true) {
+      // Force a brand-new upstream session but keep `key`, so `commit()` caches
+      // the replacement where the next turn will look for it.
+      return { reused: false, pending: messages, messages, key, reason: "forced-fresh" };
     }
 
     const candidates = this.#records.get(key);
@@ -356,12 +367,10 @@ export class SessionStore {
       const now = Date.now();
       let restored = 0;
       for (const value of Object.values(parsed as Record<string, unknown>)) {
-        if (typeof value !== "object" || value === null) continue;
-        const record = value as SessionRecord;
-        if (typeof record.sessionId !== "string" || typeof record.prefixHash !== "string") continue;
-        if (now - (record.lastUsedAt ?? 0) > this.#config.sessionTtlMs) continue;
+        const record = restoreRecord(value, now, this.#config.sessionTtlMs);
+        if (!record) continue;
         const candidates = this.#records.get(record.key) ?? [];
-        candidates.push({ ...record, busy: false });
+        candidates.push(record);
         this.#records.set(record.key, candidates);
         restored += 1;
       }
@@ -391,6 +400,64 @@ export class SessionStore {
       this.#log.warn({ err: error instanceof Error ? error.message : String(error) }, "could not persist sessions");
     }
   }
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+/**
+ * Validate one persisted record.
+ *
+ * A corrupt or older entry used to be restored anyway: with a missing
+ * `lastUsedAt` every comparison in `sweep()` is false (`NaN`), so the record was
+ * immortal. `lastUsedAt` is recovered from `createdAt` instead of dropping an
+ * otherwise usable session.
+ */
+function restoreRecord(value: unknown, now: number, ttlMs: number): SessionRecord | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const candidate = value as Record<string, unknown>;
+
+  const key = candidate["key"];
+  const sessionId = candidate["sessionId"];
+  const model = candidate["model"];
+  const agent = candidate["agent"];
+  const prefixHash = candidate["prefixHash"];
+  if (!isNonEmptyString(key)) return undefined;
+  if (!isNonEmptyString(sessionId)) return undefined;
+  if (!isNonEmptyString(model)) return undefined;
+  if (!isNonEmptyString(agent)) return undefined;
+  if (!isNonEmptyString(prefixHash)) return undefined;
+
+  const deliveredCount = candidate["deliveredCount"];
+  if (!isFiniteNumber(deliveredCount) || deliveredCount <= 0) return undefined;
+
+  const createdAt = candidate["createdAt"];
+  if (!isFiniteNumber(createdAt)) return undefined;
+
+  const persistedLastUsedAt = candidate["lastUsedAt"];
+  const lastUsedAt = isFiniteNumber(persistedLastUsedAt) ? persistedLastUsedAt : createdAt;
+  if (now - lastUsedAt > ttlMs) return undefined;
+
+  const variant = candidate["variant"];
+  const reusedCount = candidate["reusedCount"];
+  return {
+    key,
+    sessionId,
+    model,
+    agent,
+    variant: isNonEmptyString(variant) ? variant : undefined,
+    deliveredCount,
+    prefixHash,
+    createdAt,
+    lastUsedAt,
+    busy: false,
+    reusedCount: isFiniteNumber(reusedCount) && reusedCount >= 0 ? reusedCount : 0,
+  };
 }
 
 /**
