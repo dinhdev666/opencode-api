@@ -4,13 +4,14 @@
  * IMPORTANT — the count is an approximation. OpenCode exposes no tokenizer
  * endpoint (`POST /api/session/{id}/generate` is the closest thing and still
  * requires a live session), so the gateway cannot reproduce Anthropic's exact
- * tokenizer. Instead it reports `characters / 4` (see `estimateTokens` and
- * `estimateConversationTokens` in `src/adapter/common/usage.ts`) over the
+ * tokenizer. Instead it reports a mixed estimate — one token per CJK character
+ * and `characters / 4` for the rest (see `estimateTokens` and
+ * `estimateConversationTokens` in `src/adapter/common/usage.ts`) — over the
  * rendered text of every message, the system prompt and the tool JSON schemas,
  * plus a small per-message overhead.
  *
  * Every response carries a non-standard `x_opencode` object that marks the value
- * as an estimate (`estimated: true`, `method: "chars/4"`) so callers can decide
+ * as an estimate (`estimated: true`, `method: "mixed"`) so callers can decide
  * whether an approximate budget check is good enough for them.
  */
 import type { FastifyInstance } from "fastify";
@@ -75,7 +76,7 @@ export function registerAnthropicCountTokenRoutes(app: FastifyInstance, ctx: App
 
     return reply.status(200).send({
       input_tokens: estimateRequestTokens(internal),
-      x_opencode: { estimated: true, method: "chars/4" },
+      x_opencode: { estimated: true, method: "mixed" },
     });
   });
 }

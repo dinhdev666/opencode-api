@@ -10,12 +10,16 @@ import type { FastifyInstance } from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { createToolBridge } from "../src/adapter/common/tools.js";
+import { parseAnthropicCountTokensBody, toInternalRequest } from "../src/adapter/anthropic/messages.js";
 import { buildServer } from "../src/server.js";
 import type { ToolDefinition } from "../src/types/internal.js";
 import { createTestContext } from "./helpers/context.js";
 
 const AUTH = { authorization: "Bearer test-key" };
 const MODEL = "deepseek-v4.1-flash-free";
+/** 1x1 PNG, matching the fixture used by the messages tests. */
+const PNG_1X1 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
 const apps: FastifyInstance[] = [];
 
@@ -81,5 +85,37 @@ describe("POST /v1/messages/count_tokens estimate", () => {
 
     expect(disabled).toBeLessThan(auto);
     expect(createToolBridge([{ name: "noop", description: "Do nothing", parameters: { type: "object" } }], "none").instructions).toBe("");
+  });
+
+  it("keeps a media placeholder inside tool_result content without resolving it", async () => {
+    const body = parseAnthropicCountTokensBody({
+      model: MODEL,
+      messages: [
+        { role: "user", content: "Look it up" },
+        { role: "assistant", content: [{ type: "tool_use", id: "toolu_1", name: "lookup", input: {} }] },
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_1",
+              content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: PNG_1X1 } }],
+            },
+          ],
+        },
+      ],
+    });
+
+    const internal = await toInternalRequest(body, {
+      ctx: createTestContext(),
+      model: `opencode/${MODEL}`,
+      resolveMedia: false,
+    });
+
+    const tool = internal.messages.at(-1);
+    expect(tool?.role).toBe("tool");
+    expect(tool?.text).toBe("[image: image/png]");
+    // `count_tokens` never fetches or decodes media, so nothing is attached.
+    expect(internal.messages.every((message) => (message.attachments ?? []).length === 0)).toBe(true);
   });
 });

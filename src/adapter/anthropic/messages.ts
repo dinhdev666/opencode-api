@@ -20,7 +20,12 @@ import { completionDeps, type AppContext } from "../../context.js";
 import { ApiError, toAnthropicError, toApiError } from "../../errors.js";
 import { createDisconnectSignal } from "../../http/disconnect.js";
 import { SseWriter } from "../../http/sse.js";
-import { resolveAttachment } from "../../media/resolve.js";
+import {
+  AttachmentOmittedError,
+  createMediaBudget,
+  resolveAttachment,
+  type MediaBudget,
+} from "../../media/resolve.js";
 import type { CollectedCompletion } from "../../upstream/completion.js";
 import type {
   Attachment,
@@ -213,6 +218,9 @@ export type AnthropicRequestInput = AnthropicCountTokensBody;
 type ContentBlock = z.infer<typeof contentBlockSchema>;
 type MediaBlock = Extract<ContentBlock, { type: "audio" | "document" | "image" | "video" }>;
 type ToolResultContent = z.infer<typeof toolResultContentSchema>;
+/** Image/document blocks nested in a `tool_result` content array. */
+type ToolResultMediaBlock = Extract<ContentBlock, { type: "image" | "document" }>;
+type ToolResultBlock = Extract<ContentBlock, { type: "tool_result" }>;
 
 // ------------------------------------------------------------ response ---
 
@@ -284,6 +292,12 @@ export interface ToInternalOptions {
    * short placeholder instead. Used by `count_tokens`, which only needs text.
    */
   resolveMedia?: boolean;
+  /**
+   * Request-level media budget. Every media block of the request (including the
+   * `image`/`document` blocks nested in a `tool_result`) shares it, so the
+   * attachment caps bound the work before anything is fetched.
+   */
+  budget?: MediaBudget;
 }
 
 function parseOrThrow<S extends z.ZodType>(schema: S, body: unknown, label: string): z.output<S> {
@@ -326,16 +340,44 @@ function argumentsFromInput(input: unknown): string {
   }
 }
 
-function toolResultText(content: ToolResultContent | undefined): string {
+/** Image and document blocks carried by a `tool_result` content array. */
+function toolResultMediaBlocks(content: ToolResultContent | undefined): ToolResultMediaBlock[] {
+  if (content === undefined || typeof content === "string") return [];
+  return content.filter(
+    (block): block is ToolResultMediaBlock => block.type === "image" || block.type === "document",
+  );
+}
+
+/**
+ * Render the textual part of a `tool_result`.
+ *
+ * `resolved` holds one entry per media block, in declaration order: a resolved
+ * `Attachment` contributes its MIME placeholder (the bytes themselves ride on the
+ * user turn), and a string — an inline-text document, or the placeholder used
+ * when resolution is switched off — contributes its own text.
+ */
+function toolResultText(content: ToolResultContent | undefined, resolved: readonly (Attachment | string)[]): string {
   if (content === undefined) return "";
   if (typeof content === "string") return content;
   const parts: string[] = [];
+  let cursor = 0;
   for (const block of content) {
-    if (block.type === "text") parts.push(block.text);
-    else if (block.type === "image") parts.push("[image content omitted]");
-    else parts.push("[document content omitted]");
+    if (block.type === "text") {
+      parts.push(block.text);
+      continue;
+    }
+    const value = resolved[cursor];
+    cursor += 1;
+    if (typeof value === "string") parts.push(value);
+    else parts.push(mediaPlaceholder(block));
   }
   return parts.join("\n");
+}
+
+/** Prefix a failed `tool_result` so the model can tell a failure from a success. */
+function withToolError(label: boolean, text: string): string {
+  if (!label) return text;
+  return text.length > 0 ? `[tool error]\n${text}` : "[tool error]";
 }
 
 function mediaPlaceholder(block: MediaBlock): string {
@@ -359,17 +401,26 @@ async function resolveMediaBlock(block: MediaBlock, options: ToInternalOptions):
   if (options.resolveMedia === false) return mediaPlaceholder(block);
 
   const source = block.source;
-  if (source.type === "base64") {
-    return await resolveAttachment({ base64: source.data, mime: source.media_type }, options.ctx.config, {
-      field: "messages",
-      signal: options.signal,
-    });
-  }
-  if (source.type === "url") {
-    return await resolveAttachment({ url: source.url }, options.ctx.config, {
-      field: "messages",
-      signal: options.signal,
-    });
+  try {
+    if (source.type === "base64") {
+      return await resolveAttachment({ base64: source.data, mime: source.media_type }, options.ctx.config, {
+        field: "messages",
+        signal: options.signal,
+        ...(options.budget !== undefined ? { budget: options.budget } : {}),
+      });
+    }
+    if (source.type === "url") {
+      return await resolveAttachment({ url: source.url }, options.ctx.config, {
+        field: "messages",
+        signal: options.signal,
+        ...(options.budget !== undefined ? { budget: options.budget } : {}),
+      });
+    }
+  } catch (error) {
+    // A block the request budget cannot fit is announced, not fetched: the model
+    // still learns that something was there, and the turn continues.
+    if (error instanceof AttachmentOmittedError) return mediaPlaceholder(block);
+    throw error;
   }
   return mediaPlaceholder(block);
 }
@@ -408,6 +459,16 @@ export async function toInternalRequest(
   if (systemText.length > 0) messages.push({ role: "system", text: systemText });
 
   const toolNames = new Map<string, string>();
+  // One budget for the whole request: every media block — including the nested
+  // tool_result ones — shares the attachment caps, and the count slot is claimed
+  // synchronously so concurrent blocks can never all take the last slot.
+  const budget =
+    options.budget ??
+    createMediaBudget({
+      maxCount: options.ctx.config.maxAttachments,
+      maxBytes: options.ctx.config.maxAttachmentBytes,
+    });
+  const scoped: ToInternalOptions = { ...options, budget };
 
   for (const message of body.messages) {
     if (typeof message.content === "string") {
@@ -419,16 +480,29 @@ export async function toInternalRequest(
     const attachments: Attachment[] = [];
     const toolCalls: ToolCall[] = [];
     const toolResults: InternalMessage[] = [];
+    // Media carried by a tool_result rides on the user turn: that is the only
+    // turn `collectAttachments` forwards upstream.
+    const toolResultAttachments: Attachment[] = [];
 
-    // Media resolution is the only asynchronous part of a message. The blocks are
-    // independent, so resolve them concurrently and re-assemble the results in
-    // declaration order; the attachment caps still bound the work.
+    // Media resolution is the only asynchronous part of a message. The top-level
+    // blocks and the image/document blocks nested in a tool_result are resolved
+    // concurrently and re-assembled in declaration order.
     const mediaBlocks = message.content.filter(
       (block): block is MediaBlock =>
         block.type === "image" || block.type === "document" || block.type === "audio" || block.type === "video",
     );
-    const resolvedMedia = await Promise.all(mediaBlocks.map((block) => resolveMediaBlock(block, options)));
+    const toolResultBlocks = message.content.filter(
+      (block): block is ToolResultBlock => block.type === "tool_result",
+    );
+    const nestedToolResultMedia = toolResultBlocks.map((block) => toolResultMediaBlocks(block.content));
+    const [resolvedMedia, resolvedToolResultMedia] = await Promise.all([
+      Promise.all(mediaBlocks.map((block) => resolveMediaBlock(block, scoped))),
+      Promise.all(
+        nestedToolResultMedia.map((blocks) => Promise.all(blocks.map((block) => resolveMediaBlock(block, scoped)))),
+      ),
+    ]);
     let mediaCursor = 0;
+    let toolResultCursor = 0;
 
     for (const block of message.content) {
       switch (block.type) {
@@ -471,9 +545,14 @@ export async function toInternalRequest(
               param: "messages",
             });
           }
+          const nested = resolvedToolResultMedia[toolResultCursor] ?? [];
+          toolResultCursor += 1;
+          for (const value of nested) {
+            if (typeof value !== "string") toolResultAttachments.push(value);
+          }
           const result: InternalMessage = {
             role: "tool",
-            text: toolResultText(block.content),
+            text: withToolError(block.is_error === true, toolResultText(block.content, nested)),
             toolCallId: block.tool_use_id,
           };
           const name = toolNames.get(block.tool_use_id);
@@ -494,9 +573,11 @@ export async function toInternalRequest(
         if (toolCalls.length > 0) assistant.toolCalls = toolCalls;
         messages.push(assistant);
       }
-    } else if (text.length > 0 || attachments.length > 0) {
+    } else if (text.length > 0 || attachments.length > 0 || toolResultAttachments.length > 0) {
       const user: InternalMessage = { role: "user", text };
-      if (attachments.length > 0) user.attachments = attachments;
+      // Top-level media first, then tool-result media, both in declaration order.
+      const carried = [...attachments, ...toolResultAttachments];
+      if (carried.length > 0) user.attachments = carried;
       messages.push(user);
     }
 
@@ -526,7 +607,10 @@ export async function toInternalRequest(
   if (body.temperature !== undefined) request.temperature = body.temperature;
   if (body.top_p !== undefined) request.topP = body.top_p;
   if (body.max_tokens !== undefined) request.maxTokens = body.max_tokens;
-  if (body.stop_sequences !== undefined && body.stop_sequences.length > 0) request.stop = body.stop_sequences;
+  // An empty sequence would match at position 0 and truncate every turn, so
+  // empty entries are dropped before the value reaches the internal request.
+  const stopSequences = (body.stop_sequences ?? []).filter((sequence) => sequence.length > 0);
+  if (stopSequences.length > 0) request.stop = stopSequences;
   const toolChoice = mapToolChoice(body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
   if (body.metadata !== undefined) request.metadata = { ...body.metadata };
@@ -597,6 +681,126 @@ function mapStopReason(finishReason: FinishReason, calls: ToolCall[], toolsOffer
   }
 }
 
+/**
+ * Terminal stop reason.
+ *
+ * A caller-supplied sequence that ended the visible answer wins over the upstream
+ * finish reason, so the streamed and buffered paths always agree.
+ */
+function stopReasonFor(
+  matched: string | undefined,
+  finishReason: FinishReason,
+  calls: ToolCall[],
+  toolsOffered: boolean,
+): AnthropicStopReason {
+  if (matched !== undefined) return "stop_sequence";
+  return mapStopReason(finishReason, calls, toolsOffered);
+}
+
+/**
+ * Streaming filter for `stop_sequences`.
+ *
+ * Text deltas arrive in arbitrary chunks, so a sequence can straddle a delta
+ * boundary ("hello E" + "ND world"). The filter emits everything that cannot be
+ * part of a sequence and withholds the longest suffix that is still a proper
+ * prefix of one; when a sequence completes it records the match and suppresses
+ * every later delta. `flush()` releases a withheld suffix that never completed,
+ * so text is never lost. Only assistant text is filtered: reasoning and tool
+ * arguments are never truncated.
+ */
+class StopSequenceFilter {
+  readonly #sequences: readonly string[];
+  #pending = "";
+  #matched: string | undefined;
+
+  constructor(sequences: readonly string[]) {
+    this.#sequences = sequences.filter((sequence) => sequence.length > 0);
+  }
+
+  /** The sequence that ended the turn, once one has matched. */
+  get matched(): string | undefined {
+    return this.#matched;
+  }
+
+  /** Feed a text delta; returns the text that is safe to emit. */
+  push(delta: string): string {
+    if (this.#matched !== undefined || delta.length === 0) return "";
+    this.#pending += delta;
+
+    const hit = this.#earliestMatch();
+    if (hit !== undefined) {
+      const safe = this.#pending.slice(0, hit.index);
+      this.#pending = "";
+      this.#matched = hit.sequence;
+      return safe;
+    }
+
+    const held = this.#heldSuffixLength();
+    if (held === 0) {
+      const safe = this.#pending;
+      this.#pending = "";
+      return safe;
+    }
+    const safe = this.#pending.slice(0, this.#pending.length - held);
+    this.#pending = this.#pending.slice(this.#pending.length - held);
+    return safe;
+  }
+
+  /** Release what is still withheld; a matched sequence itself is never emitted. */
+  flush(): string {
+    const tail = this.#matched === undefined ? this.#pending : "";
+    this.#pending = "";
+    return tail;
+  }
+
+  /** Earliest match; the longest sequence breaks a tie so the match is specific. */
+  #earliestMatch(): { index: number; sequence: string } | undefined {
+    let best: { index: number; sequence: string } | undefined;
+    for (const sequence of this.#sequences) {
+      const index = this.#pending.indexOf(sequence);
+      if (index === -1) continue;
+      if (
+        best === undefined ||
+        index < best.index ||
+        (index === best.index && sequence.length > best.sequence.length)
+      ) {
+        best = { index, sequence };
+      }
+    }
+    return best;
+  }
+
+  /** Length of the longest suffix that is a proper prefix of some sequence. */
+  #heldSuffixLength(): number {
+    if (this.#sequences.length === 0) return 0;
+    let longest = 0;
+    for (const sequence of this.#sequences) longest = Math.max(longest, sequence.length);
+    const limit = Math.min(this.#pending.length, longest - 1);
+    for (let length = limit; length > 0; length -= 1) {
+      const suffix = this.#pending.slice(this.#pending.length - length);
+      if (this.#sequences.some((sequence) => sequence.length > length && sequence.startsWith(suffix))) {
+        return length;
+      }
+    }
+    return 0;
+  }
+}
+
+/**
+ * Apply `stop_sequences` to a complete assistant text.
+ *
+ * Shared by the buffered route and the streaming filter so both paths truncate
+ * identically; when nothing matches the original text is returned unchanged.
+ */
+export function truncateAtStopSequence(
+  text: string,
+  sequences: readonly string[] | undefined,
+): { text: string; stopSequence: string | null } {
+  const filter = new StopSequenceFilter(sequences ?? []);
+  const kept = `${filter.push(text)}${filter.flush()}`;
+  return { text: kept, stopSequence: filter.matched ?? null };
+}
+
 /** Parse model-supplied tool arguments into the JSON object Anthropic expects. */
 function parseToolInput(raw: string): Record<string, unknown> {
   try {
@@ -615,10 +819,17 @@ function reasoningRequested(request: InternalRequest, fromUpstream: boolean): bo
   return fromUpstream;
 }
 
-/** Build the non-streaming Anthropic response payload. */
+/**
+ * Build the non-streaming Anthropic response payload.
+ *
+ * `stopSequence` is the sequence that truncated `collected.text` (the route
+ * applies the filter with `truncateAtStopSequence`), so the payload always agrees
+ * with the streamed one; `null` means no sequence matched.
+ */
 export function renderAnthropicMessage(
   collected: CollectedCompletion,
   request: InternalRequest,
+  stopSequence: string | null = null,
 ): AnthropicMessageResponse {
   const id = newMessageId();
   const content: AnthropicContentBlock[] = [];
@@ -643,8 +854,13 @@ export function renderAnthropicMessage(
     role: "assistant",
     model: collected.model.length > 0 ? collected.model : request.model,
     content,
-    stop_reason: mapStopReason(collected.finishReason, collected.calls, request.tools.length > 0),
-    stop_sequence: null,
+    stop_reason: stopReasonFor(
+      stopSequence ?? undefined,
+      collected.finishReason,
+      collected.calls,
+      request.tools.length > 0,
+    ),
+    stop_sequence: stopSequence,
     usage: usagePayload(collected.usage),
     x_opencode: {
       session_id: collected.sessionId,
@@ -689,11 +905,11 @@ async function streamAnthropicMessage(
     let index = 0;
     let openIndex = -1;
     let openKind: "thinking" | "text" | null = null;
-    let textStarted = false;
     let reasoningEnabled = request.reasoning?.enabled === true && request.reasoning.disabled !== true;
     let finishReason: FinishReason = "stop";
     let usage: Usage = { ...EMPTY_USAGE };
     const calls: ToolCall[] = [];
+    const stopFilter = new StopSequenceFilter(request.stop ?? []);
 
     const send = (payload: string | object, event: string): void => {
       if (!opened) {
@@ -707,14 +923,13 @@ async function streamAnthropicMessage(
       openIndex = index;
       index += 1;
       openKind = "thinking";
-      send({ type: "content_block_start", index: openIndex, content_block: { type: "thinking", thinking: "" } }, "content_block_start");
+      send({ type: "content_block_start", index: openIndex, content_block: { type: "thinking", thinking: "", signature: "" } }, "content_block_start");
     };
 
     const openText = (): void => {
       openIndex = index;
       index += 1;
       openKind = "text";
-      textStarted = true;
       send({ type: "content_block_start", index: openIndex, content_block: { type: "text", text: "" } }, "content_block_start");
     };
 
@@ -736,6 +951,23 @@ async function streamAnthropicMessage(
       send({ type: "content_block_stop", index: openIndex }, "content_block_stop");
       openKind = null;
       openIndex = -1;
+    };
+
+    /**
+     * Emit assistant text, opening the text block lazily. Text withheld by the
+     * stop-sequence filter never opens a block, so a truncated turn cannot emit
+     * an empty one.
+     */
+    const sendText = (text: string): void => {
+      if (text.length === 0) return;
+      if (openKind !== "text") {
+        closeOpen();
+        openText();
+      }
+      send(
+        { type: "content_block_delta", index: openIndex, delta: { type: "text_delta", text } },
+        "content_block_delta",
+      );
     };
 
     const stream = ctx.completion.run(request, completionDeps(ctx), { signal });
@@ -788,14 +1020,9 @@ async function streamAnthropicMessage(
             break;
           }
           case "text_delta": {
-            if (openKind !== "text") {
-              closeOpen();
-              openText();
-            }
-            send(
-              { type: "content_block_delta", index: openIndex, delta: { type: "text_delta", text: event.text } },
-              "content_block_delta",
-            );
+            // Only assistant text is subject to `stop_sequences`; the filter
+            // withholds a suffix that may still grow into a sequence.
+            sendText(stopFilter.push(event.text));
             break;
           }
           case "text_end": {
@@ -809,7 +1036,9 @@ async function streamAnthropicMessage(
             break;
           }
           case "tool_calls": {
-            calls.push(...event.calls);
+            // A stop sequence ended the visible answer, so no further tool block
+            // is emitted; calls collected before the match still are.
+            if (stopFilter.matched === undefined) calls.push(...event.calls);
             break;
           }
           case "usage": {
@@ -839,12 +1068,12 @@ async function streamAnthropicMessage(
       return reply;
     }
 
+    // A withheld suffix that never completed a stop sequence is still real text,
+    // so it is flushed before the text block closes. A matched sequence is never
+    // emitted. No text block is opened for a turn that produced none: the
+    // buffered path contains no text block either.
+    sendText(stopFilter.flush());
     closeOpen();
-    // Anthropic always carries a text block; emit an empty one for tool-only turns.
-    if (!textStarted) {
-      openText();
-      closeOpen();
-    }
 
     for (const call of calls) {
       const blockIndex = index;
@@ -872,8 +1101,8 @@ async function streamAnthropicMessage(
       {
         type: "message_delta",
         delta: {
-          stop_reason: mapStopReason(finishReason, calls, request.tools.length > 0),
-          stop_sequence: null,
+          stop_reason: stopReasonFor(stopFilter.matched, finishReason, calls, request.tools.length > 0),
+          stop_sequence: stopFilter.matched ?? null,
         },
         usage: {
           // Anthropic counts thinking tokens inside `output_tokens`.
@@ -917,7 +1146,13 @@ export function registerAnthropicMessageRoutes(app: FastifyInstance, ctx: AppCon
       }
 
       const collected = await ctx.completion.collect(internal, completionDeps(ctx), { signal: abort.signal });
-      return reply.status(200).send(renderAnthropicMessage(collected, internal));
+      // The same filter the streaming path uses, so both paths truncate
+      // identically. The upstream turn is not interrupted: `usage` still reports
+      // every token it produced, including the text after the stop sequence.
+      const truncated = truncateAtStopSequence(collected.text, internal.stop);
+      return reply
+        .status(200)
+        .send(renderAnthropicMessage({ ...collected, text: truncated.text }, internal, truncated.stopSequence));
     } finally {
       abort.dispose();
     }
