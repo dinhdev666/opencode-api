@@ -76,6 +76,15 @@ const VERSION_PATTERN = /opencode\s+v?(\d+\.\d+\.\d+\S*)/i;
 const OUTPUT_TAIL_CHARS = 4_096;
 /** How many recent stderr lines `status()` exposes. */
 const STDERR_TAIL_LINES = 50;
+/**
+ * How much of an unterminated stderr line is retained.
+ *
+ * Only the completed lines are bounded by the ring buffer, so an unterminated
+ * "line" (a child that writes binary garbage, or simply never emits a newline)
+ * used to grow `#partial` without limit and made every later chunk cost
+ * O(partial). An over-long line is diagnostic only, so only its tail is kept.
+ */
+const STDERR_PARTIAL_LIMIT_CHARS = 8_192;
 /** First failure window; doubles per consecutive failure up to the cap. */
 const START_BACKOFF_BASE_MS = 1_000;
 const START_BACKOFF_MAX_MS = 30_000;
@@ -135,7 +144,9 @@ export class StderrTail {
   }
 
   push(chunk: string): void {
-    this.#partial += chunk;
+    // Clamp before splitting so the buffer never grows past the cap, and each
+    // splice below stays O(partial) instead of O(total bytes ever written).
+    this.#partial = clampTail(this.#partial + chunk, STDERR_PARTIAL_LIMIT_CHARS);
     const parts = this.#partial.split("\n");
     this.#partial = parts.pop() ?? "";
     for (const part of parts) this.#append(part.replace(/\r$/, ""));
@@ -159,6 +170,11 @@ export class StderrTail {
     this.#lines.push(line);
     if (this.#lines.length > this.#limit) this.#lines.shift();
   }
+}
+
+/** Keep at most the last `limit` characters, without copying a short string. */
+function clampTail(value: string, limit: number): string {
+  return value.length > limit ? value.slice(-limit) : value;
 }
 
 export class UpstreamProcess {
