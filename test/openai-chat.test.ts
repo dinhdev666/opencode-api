@@ -598,6 +598,53 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
     }
   });
 
+  it("fetches no more media than the request budget allows", async () => {
+    const cap = testConfig().maxAttachments;
+    const body = Buffer.from(PNG_BASE64, "base64");
+    let fetched = 0;
+    const server = http.createServer((_request, response) => {
+      fetched += 1;
+      response.writeHead(200, { "content-type": "image/png", "content-length": String(body.byteLength) });
+      response.end(body);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const captured: InternalRequest[] = [];
+      const ctx = createTestContext({ onRun: (request) => captured.push(request) });
+      const app = await buildServer(ctx);
+
+      const image = { type: "image_url", image_url: { url: `http://127.0.0.1:${port}/image.png` } };
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: AUTH,
+        payload: {
+          model: MODEL,
+          messages: [
+            { role: "user", content: Array.from({ length: cap }, () => image) },
+            { role: "user", content: Array.from({ length: 5 }, () => image) },
+          ],
+        },
+      });
+
+      expect(response.statusCode).toBe(200);
+      // The budget is per request, not per message: the extra parts are reported
+      // in the prompt instead of being fetched, so the upstream sees exactly one
+      // GET per admitted attachment.
+      expect(fetched).toBe(cap);
+      const attachments = captured[0]?.messages.flatMap((message) => message.attachments ?? []) ?? [];
+      expect(attachments).toHaveLength(cap);
+      const promptText = (captured[0]?.messages ?? []).map((message) => message.text).join("\n");
+      expect(promptText).toContain("attachments omitted");
+
+      await app.close();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it("rejects a file part that only carries a file_id", async () => {
     const app = await buildServer(createTestContext());
     const response = await app.inject({
@@ -672,6 +719,43 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
       { id: "call_9", name: "lookup", arguments: '{"q":"x"}' },
     ]);
     expect(request?.messages[3]).toMatchObject({ role: "tool", text: "42", toolCallId: "call_9", name: "lookup" });
+
+    await app.close();
+  });
+
+  it("reports an errored turn as 502 upstream_error instead of a completed 200", async () => {
+    const ctx = createTestContext({
+      script: (request: InternalRequest): CompletionEvent[] => [
+        {
+          kind: "start",
+          sessionId: "ses_error_turn",
+          messageId: "msg_error_turn",
+          model: request.model,
+          agent: "build",
+          reusedSession: false,
+          reasoningEnabled: false,
+        },
+        { kind: "text_delta", text: "partial", ordinal: 0 },
+        { kind: "end", finishReason: "error", usage: USAGE, messageId: "msg_error_turn" },
+      ],
+    });
+    const app = await buildServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Go." }] },
+    });
+
+    // Same cause, same code as /v1/responses (`status: "failed"` +
+    // `code: "upstream_error"`): an upstream failure must never look like a
+    // completed turn with `finish_reason: "stop"`.
+    expect(response.statusCode).toBe(502);
+    const body = response.json() as { error: { message: string; type: string; code: string } };
+    expect(body.error.code).toBe("upstream_error");
+    expect(body.error.type).toBe("api_error");
+    expect(body.error.message).toBe("The upstream completion ended with an error.");
 
     await app.close();
   });
@@ -947,6 +1031,70 @@ describe("POST /v1/chat/completions (streaming)", () => {
     const frames = parseSseJson<{ error?: { message: string; type: string } }>(response.body);
     expect(frames.at(-1)?.json.error?.message).toBe("upstream exploded");
     expect(frames.at(-1)?.json.error?.type).toBe("api_error");
+    await app.close();
+  });
+
+  it("ends an errored turn with an error frame and no finish chunk or [DONE]", async () => {
+    const ctx = createTestContext({
+      script: (request: InternalRequest): CompletionEvent[] => [
+        {
+          kind: "start",
+          sessionId: "ses_error_stream",
+          messageId: "msg_error_stream",
+          model: request.model,
+          agent: "build",
+          reusedSession: false,
+          reasoningEnabled: false,
+        },
+        { kind: "text_delta", text: "partial", ordinal: 0 },
+        { kind: "end", finishReason: "error", usage: USAGE, messageId: "msg_error_stream" },
+      ],
+    });
+    const app = await buildServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Go." }], stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const frames = parseSseJson<{ error?: { code: string }; choices?: Chunk["choices"] }>(response.body);
+    // Role chunk, one text delta, then the terminal error frame.
+    expect(frames).toHaveLength(3);
+    expect(frames.at(-1)?.json.error?.code).toBe("upstream_error");
+    expect(frames.some((frame) => frame.json.choices?.[0]?.finish_reason === "stop")).toBe(false);
+    expect(parseSse(response.body).some((frame) => frame.data === "[DONE]")).toBe(false);
+
+    await app.close();
+  });
+
+  it("reports a first-event error with a real HTTP status", async () => {
+    const ctx = createTestContext({
+      script: (): CompletionEvent[] => [
+        {
+          kind: "error",
+          error: ApiError.unavailable("OpenCode event stream is not connected.", {
+            code: "event_stream_unavailable",
+          }),
+        },
+      ],
+    });
+    const app = await buildServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], stream: true },
+    });
+
+    // A failure known before the first event must not commit the SSE head.
+    expect(response.statusCode).toBe(503);
+    expect(response.headers["content-type"]).toContain("application/json");
+    expect((response.json() as { error: { code: string } }).error.code).toBe("event_stream_unavailable");
+
     await app.close();
   });
 });

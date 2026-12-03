@@ -587,6 +587,106 @@ describe("POST /v1/responses (non-streaming)", () => {
     expect(body.incomplete_details).toBeNull();
     expect(body.output_text).toBe("partial");
   });
+
+  it("accepts an echoed reasoning input item and ignores it", async () => {
+    let captured: InternalRequest | undefined;
+    const app = await makeApp({ onRun: (request) => (captured = request) });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: {
+        model: "opencode/deepseek-v4.1-flash-free",
+        input: [
+          {
+            type: "reasoning",
+            id: "rs_0123456789abcdef",
+            summary: [{ type: "summary_text", text: "thought" }],
+            content: [{ type: "reasoning_text", text: "thought" }],
+            encrypted_content: null,
+          },
+          { role: "user", content: "Next." },
+        ],
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    // The gateway has nowhere to store provider-side thinking state, so the
+    // item is validated and dropped instead of being rejected (same policy as
+    // the Anthropic surface's `thinking`/`redacted_thinking` blocks).
+    expect(captured?.messages).toHaveLength(1);
+    expect(captured?.messages[0]).toMatchObject({ role: "user", text: "Next." });
+  });
+
+  it("accepts its own reasoning output fed back as input", async () => {
+    const app = await makeApp({
+      script: (request): CompletionEvent[] => {
+        const usage = { ...EMPTY_USAGE, inputTokens: 4, outputTokens: 2, reasoningTokens: 3, totalTokens: 9 };
+        return [
+          {
+            kind: "start",
+            sessionId: "ses_round_trip",
+            messageId: "msg_round_trip",
+            model: request.model,
+            agent: "build",
+            reusedSession: false,
+            reasoningEnabled: true,
+          },
+          { kind: "reasoning_delta", text: "thought", ordinal: 0 },
+          { kind: "reasoning_end", text: "thought", ordinal: 0, messageId: "msg_round_trip" },
+          { kind: "text_delta", text: "Answer", ordinal: 0 },
+          { kind: "end", finishReason: "stop", usage, messageId: "msg_round_trip" },
+        ];
+      },
+    });
+
+    const first = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: {
+        model: "opencode/deepseek-v4.1-flash-free",
+        input: "Think.",
+        reasoning: { effort: "high" },
+      },
+    });
+    expect(first.statusCode).toBe(200);
+    const firstBody = first.json() as ResponsePayload;
+    expect(firstBody.output.map((item) => item.type)).toEqual(["reasoning", "message"]);
+
+    // The documented stateless pattern: the previous `output` becomes `input`.
+    const second = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: firstBody.output },
+    });
+
+    expect(second.statusCode).toBe(200);
+    expect((second.json() as ResponsePayload).status).toBe("completed");
+  });
+
+  it("still rejects a genuinely unknown input item type with 400", async () => {
+    const app = await makeApp();
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: {
+        model: "opencode/deepseek-v4.1-flash-free",
+        input: [{ type: "bogus", id: "x" }, { role: "user", content: "Hi" }],
+      },
+    });
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as { error: { code: string; param: string } };
+    expect(body.error.code).toBe("invalid_request");
+    // The outer `string | array` union reports the failure at `input`, not at the
+    // offending item index: zod collapses the per-item issue into the union.
+    expect(body.error.param).toBe("input");
+  });
 });
 
 describe("POST /v1/responses (streaming)", () => {
@@ -611,6 +711,36 @@ describe("POST /v1/responses (streaming)", () => {
     // The SSE head must not be committed before the first event is known.
     expect(response.statusCode).toBe(503);
     expect(response.headers["content-type"]).toContain("application/json");
+  });
+
+  it("reports a yielded first-event error with a real HTTP status", async () => {
+    const app = await makeApp({
+      script: (): CompletionEvent[] => [
+        // The orchestrator turns a pre-flight throw into a yielded `error`
+        // event, so the adapter must inspect the first event itself.
+        {
+          kind: "error",
+          error: ApiError.unavailable("OpenCode event stream is not connected.", {
+            code: "event_stream_unavailable",
+          }),
+        },
+      ],
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "hi", stream: true },
+    });
+
+    expect(response.statusCode).toBe(503);
+    expect(response.headers["content-type"]).toContain("application/json");
+    expect((response.json() as { error: { code: string } }).error.code).toBe("event_stream_unavailable");
+    // No part of the SSE sequence may have been written.
+    expect(response.body).not.toContain("response.created");
+    expect(response.body).not.toContain("response.in_progress");
+    expect(response.body).not.toContain("response.failed");
   });
 
   it("emits the typed event sequence with monotonic sequence numbers", async () => {

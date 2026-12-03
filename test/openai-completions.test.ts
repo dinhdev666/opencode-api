@@ -231,6 +231,39 @@ describe("POST /v1/completions (non-streaming)", () => {
     expect(missingModel.statusCode).toBe(400);
     await app.close();
   });
+
+  it("reports an errored turn as 502 upstream_error instead of a completed 200", async () => {
+    const ctx = createTestContext({
+      script: (request: InternalRequest): CompletionEvent[] => [
+        ...textScript(request).slice(0, -1),
+        {
+          kind: "end",
+          finishReason: "error",
+          usage: { ...EMPTY_USAGE, inputTokens: 12, outputTokens: 4, totalTokens: 16 },
+          messageId: "msg_cmpl",
+        },
+      ],
+    });
+    const app = await buildCompletionServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "Say hello" },
+    });
+
+    // Same cause, same code as /v1/responses (`status: "failed"` +
+    // `code: "upstream_error"`): an upstream failure must never look like a
+    // completed turn with `finish_reason: "stop"`.
+    expect(response.statusCode).toBe(502);
+    const body = response.json() as { error: { message: string; type: string; code: string } };
+    expect(body.error.code).toBe("upstream_error");
+    expect(body.error.type).toBe("api_error");
+    expect(body.error.message).toBe("The upstream completion ended with an error.");
+
+    await app.close();
+  });
 });
 
 describe("POST /v1/completions (streaming)", () => {
@@ -334,6 +367,38 @@ describe("POST /v1/completions (streaming)", () => {
     expect(response.statusCode).toBe(200);
     const frames = parseSseJson<{ error?: { message: string } }>(response.body);
     expect(frames.at(-1)?.json.error?.message).toBe("late failure");
+    await app.close();
+  });
+
+  it("ends an errored turn with an error frame and no finish chunk or [DONE]", async () => {
+    const ctx = createTestContext({
+      script: (request: InternalRequest): CompletionEvent[] => [
+        ...textScript(request).slice(0, -1),
+        {
+          kind: "end",
+          finishReason: "error",
+          usage: { ...EMPTY_USAGE, inputTokens: 12, outputTokens: 4, totalTokens: 16 },
+          messageId: "msg_cmpl",
+        },
+      ],
+    });
+    const app = await buildCompletionServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "Say hello", stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const frames = parseSseJson<{ error?: { code: string }; choices?: CompletionChoice[] }>(response.body);
+    // Two text chunks, then the terminal error frame.
+    expect(frames).toHaveLength(3);
+    expect(frames.at(-1)?.json.error?.code).toBe("upstream_error");
+    expect(frames.some((frame) => frame.json.choices?.[0]?.finish_reason === "stop")).toBe(false);
+    expect(parseSse(response.body).some((frame) => frame.data === "[DONE]")).toBe(false);
+
     await app.close();
   });
 });
