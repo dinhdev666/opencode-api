@@ -180,7 +180,9 @@ jobs:
         run: pnpm test
 
   # The README documents a Docker deployment; nothing verified the Dockerfile
-  # until this job existed, so a broken image could merge unnoticed.
+  # until this job existed, so a broken image could merge unnoticed. Building is
+  # not enough: the image is started and probed so `pnpm prune --prod`, the
+  # copied file set and the runtime entry point are exercised too.
   docker:
     name: Docker image
     runs-on: ubuntu-latest
@@ -201,3 +203,52 @@ jobs:
         run: |
           cp .env.example .env
           docker compose config --quiet
+
+      # The image does not contain the OpenCode CLI, so the container is started
+      # with OPENCODE_AUTOSTART=false: /health must answer without any upstream
+      # being reachable. `-p 127.0.0.1:0:20123` lets Docker choose a free host
+      # port, which is then read back with `docker port`, so this never
+      # conflicts with a gateway already listening on the runner.
+      - name: Run the image and probe /health
+        run: |
+          set -euo pipefail
+
+          container_id="$(docker run --detach --rm \
+            --name opencode-api-ci \
+            -p 127.0.0.1:0:20123 \
+            --env OPENCODE_AUTOSTART=false \
+            --env OPENCODE_API_KEYS=ci-docker-smoke-key \
+            opencode-api:ci)"
+
+          # Always stop and remove the container, also when the probe fails.
+          cleanup() {
+            docker stop "$container_id" >/dev/null 2>&1 || true
+            docker rm --force "$container_id" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          probing="$(docker port "$container_id" 20123/tcp)"
+          port="${probing##*:}"
+          echo "Probing http://127.0.0.1:${port}/health"
+
+          healthy="false"
+          for _ in $(seq 1 30); do
+            if [ "$(docker inspect --format '{{.State.Running}}' "$container_id")" != "true" ]; then
+              echo "::error::the gateway container exited before answering /health"
+              docker logs "$container_id" || true
+              exit 1
+            fi
+            if curl --fail --silent --show-error --max-time 2 \
+              "http://127.0.0.1:${port}/health" >/dev/null; then
+              healthy="true"
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$healthy" != "true" ]; then
+            echo "::error::/health did not answer within 30 s"
+            docker logs "$container_id" || true
+            exit 1
+          fi
+          echo "The image answers /health."
