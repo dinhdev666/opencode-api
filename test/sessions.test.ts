@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -114,6 +115,29 @@ describe("SessionStore", () => {
     const fourth = sessions.acquire({ ...BASE_INPUT, messages: [USER_1, { role: "assistant", text: "B" }, USER_2] });
     expect(fourth.reused).toBe(true);
     expect(fourth.sessionId).toBe("ses_b");
+  });
+
+  it("counts every reuse of a session on the record", () => {
+    const sessions = store();
+    const first = sessions.acquire({ ...BASE_INPUT, key: "conversation-1", messages: [USER_1] });
+    sessions.commit(first.key, "ses_1", { ...BASE_INPUT, messages: [USER_1] });
+    // The record was created by the first turn: it has not been reused yet.
+    expect(sessions.list()[0]?.reusedCount).toBe(0);
+
+    const turnTwo: InternalMessage[] = [USER_1, ASSISTANT_1, USER_2];
+    const second = sessions.acquire({ ...BASE_INPUT, key: "conversation-1", messages: turnTwo });
+    expect(second.reused).toBe(true);
+    sessions.commit(second.key, "ses_1", { ...BASE_INPUT, messages: turnTwo });
+    expect(sessions.list()[0]?.reusedCount).toBe(1);
+
+    const turnThree: InternalMessage[] = [...turnTwo, ASSISTANT_2, { role: "user", text: "And 3+3?" }];
+    const third = sessions.acquire({ ...BASE_INPUT, key: "conversation-1", messages: turnThree });
+    expect(third.reused).toBe(true);
+    sessions.commit(third.key, "ses_1", { ...BASE_INPUT, messages: turnThree });
+
+    // `/admin/sessions` reports this; the old code always answered 0.
+    expect(sessions.list()).toHaveLength(1);
+    expect(sessions.list()[0]?.reusedCount).toBe(2);
   });
 
   it("does not reuse a session for another model or agent", () => {
@@ -473,5 +497,93 @@ describe("hashing helpers", () => {
     expect(hashTools([a, b])).toBe(hashTools([b, a]));
     expect(hashTools([])).toBe("none");
     expect(hashTools([a])).not.toBe(hashTools([b]));
+  });
+});
+
+describe("message serialisation", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("serialises each message object at most once across one acquire() and commit() pair", () => {
+    const sessions = store();
+    const shared: InternalMessage = { role: "user", text: "Hello" };
+    const branch: InternalMessage = { role: "user", text: "What is 2+2?" };
+    const assistant: InternalMessage = { role: "assistant", text: "4" };
+    // The base64 payload stands in for an attachment: serialising it three times
+    // per turn was the cost this avoids.
+    const media: InternalMessage = {
+      role: "user",
+      text: "look",
+      attachments: [{ data: "A".repeat(200_000), mime: "image/png", kind: "image" }],
+    };
+
+    const first = sessions.acquire({ ...BASE_INPUT, messages: [shared, media] });
+    sessions.commit(first.key, "ses_1", { ...BASE_INPUT, messages: [shared, media] });
+
+    // Turn two resends the root turn and adds one user turn. `acquire()` hashes
+    // the delivered prefix and `commit()` hashes the whole conversation; before
+    // the fix each hashed `JSON.stringify(messages)` from scratch.
+    const json = vi.spyOn(JSON, "stringify");
+    const second = sessions.acquire({ ...BASE_INPUT, messages: [shared, media, assistant, branch] });
+    expect(second.reused).toBe(true);
+    sessions.commit(second.key, "ses_1", { ...BASE_INPUT, messages: [shared, media, assistant, branch] });
+    const observed = json.mock.calls.map((call) => call[0]);
+    json.mockRestore();
+
+    const isMessage = (value: unknown): value is InternalMessage =>
+      typeof value === "object" && value !== null && !Array.isArray(value) && "role" in value;
+
+    // `shared` and `media` were already serialised while turn one was committed,
+    // so the fixed code serialises only the two new messages of this turn, even
+    // though both hashes traverse the whole conversation.
+    const messages = observed.filter(isMessage);
+    expect(messages).toHaveLength(2);
+    expect(new Set(messages).size).toBe(messages.length);
+    expect(messages).toContain(branch);
+    expect(messages).toContain(assistant);
+    expect(messages).not.toContain(shared);
+    expect(messages).not.toContain(media);
+
+    // The array form is assembled from the memoised parts instead of being
+    // stringified as a whole, so the second turn costs no array serialisation.
+    const arrays = observed.filter((value) => Array.isArray(value));
+    expect(arrays).toHaveLength(0);
+  });
+
+  it("hashes byte-identically to the un-memoised JSON serialisation", () => {
+    const messages: InternalMessage[] = [
+      { role: "user", text: "Hello", attachments: [{ data: "QUJD", mime: "image/png", kind: "image" }] },
+      { role: "assistant", text: "Hi", toolCalls: [{ id: "call_1", name: "lookup", arguments: "{}" }] },
+    ];
+    const beforeFix = createHash("sha256").update(JSON.stringify(messages)).digest("hex");
+
+    expect(hashMessages(messages)).toBe(beforeFix);
+    // `deriveKey()` folds the root message into its own payload; the memoised
+    // serialisation must not change the key it derives.
+    const rootInput = {
+      model: "opencode/big-pickle",
+      agent: "build",
+      toolsHash: "none",
+      permissionProfile: "default",
+      messages,
+    };
+    const rootKey = createHash("sha256")
+      .update(
+        JSON.stringify({
+          model: rootInput.model,
+          agent: rootInput.agent,
+          variant: null,
+          tools: rootInput.toolsHash,
+          permissions: rootInput.permissionProfile,
+          root: messages[0],
+        }),
+      )
+      .digest("hex")
+      .slice(0, 32);
+    expect(deriveKey(rootInput)).toBe(rootKey);
+    expect(hashMessages([messages[0] as InternalMessage])).toBe(
+      createHash("sha256").update(JSON.stringify([messages[0]])).digest("hex"),
+    );
   });
 });
