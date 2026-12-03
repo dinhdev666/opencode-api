@@ -4,7 +4,12 @@ import type { AddressInfo } from "node:net";
 import { createLogger } from "../src/logger.js";
 import { createMetrics, type Metrics } from "../src/metrics/registry.js";
 import { ApiError } from "../src/errors.js";
-import { BRIDGE_DENIED_ACTIONS, collectCompletion, runCompletion, type CompletionDeps } from "../src/upstream/completion.js";
+import {
+  BRIDGE_DENIED_ACTIONS,
+  collectCompletion,
+  runCompletion,
+  type CompletionDeps,
+} from "../src/upstream/completion.js";
 import { EventHub, type EventListener } from "../src/upstream/events.js";
 import { ModelRegistry } from "../src/upstream/models.js";
 import { SessionStore, deriveKey } from "../src/upstream/sessions.js";
@@ -23,6 +28,8 @@ interface Harness {
   promptCalls: Array<{ sessionId: string; text: string; files: unknown[] }>;
   /** Options every `prompt()` call received. */
   promptOptions: Array<{ signal?: AbortSignal }>;
+  /** Session ids passed to `client.deleteSession()`. */
+  deletedSessions: string[];
   /** A promise that resolves once `prompt()` has been called at least once. */
   waitForPrompt: () => Promise<void>;
 }
@@ -54,7 +61,12 @@ function matches(labels: Record<string, string>, expected: Record<string, string
 function harness(
   script: (sessionId: string, call: number) => OpencodeEvent[],
   configOverrides: Parameters<typeof testConfig>[0] = {},
-  options: { ensureConnected?: () => Promise<boolean>; promptAbortsWithSignal?: boolean } = {},
+  options: {
+    ensureConnected?: () => Promise<boolean>;
+    promptAbortsWithSignal?: boolean;
+    /** Fail `prompt()` with this error after its first successful call. */
+    failPromptsAfterFirst?: () => Error;
+  } = {},
 ): Harness {
   const config = testConfig({ modelCacheTtlMs: 60_000, ...configOverrides });
   const log = createLogger(config);
@@ -64,6 +76,7 @@ function harness(
   const createSessionCalls: Array<Record<string, unknown>> = [];
   const promptCalls: Array<{ sessionId: string; text: string; files: unknown[] }> = [];
   const promptOptions: Array<{ signal?: AbortSignal }> = [];
+  const deletedSessions: string[] = [];
   let markPrompted: () => void = () => undefined;
   const prompted = new Promise<void>((resolve) => {
     markPrompted = resolve;
@@ -103,6 +116,11 @@ function harness(
       promptCalls.push({ sessionId, text, files });
       promptOptions.push(requestOptions);
       markPrompted();
+      if (options.failPromptsAfterFirst !== undefined && promptCalls.length > 1) {
+        // The upstream rejects the turn after the session was created: the
+        // orchestrator sees a failure with a fresh (never committed) session.
+        throw options.failPromptsAfterFirst();
+      }
       if (options.promptAbortsWithSignal === true) {
         // Never resolves on its own: only the caller's signal can settle it,
         // exactly like a real request against a hung upstream.
@@ -125,7 +143,8 @@ function harness(
     async interrupt() {
       return undefined;
     },
-    async deleteSession() {
+    async deleteSession(sessionId: string) {
+      deletedSessions.push(sessionId);
       return undefined;
     },
   } as unknown as OpencodeClient;
@@ -140,6 +159,7 @@ function harness(
     createSessionCalls,
     promptCalls,
     promptOptions,
+    deletedSessions,
     waitForPrompt: async () => {
       await prompted;
     },
@@ -790,6 +810,200 @@ describe("completion outcome metrics", () => {
     expect(series).toHaveLength(1);
     expect(series[0]?.labels["finish_reason"]).toBe("stop");
     expect(series[0]?.labels["error_code"]).toBe("");
+  });
+
+  it("lands every upstream-controlled error code on the same bounded label", async () => {
+    // The closed `error_code` allow-list is a documented contract
+    // (`docs/ARCHITECTURE.md` §4.3), so these are the only values a failure may
+    // put in the label. Two arbitrary upstream `type` values must not each become
+    // a new time series in the prom-client registry.
+    const allowed = new Set([
+      "invalid_request",
+      "unsupported_parameter",
+      "unsupported_file_reference",
+      "unsupported_modality",
+      "invalid_attachment",
+      "attachment_omitted",
+      "attachment_download_failed",
+      "attachment_too_large",
+      "attachment_not_found",
+      "attachment_path_forbidden",
+      "remote_media_disabled",
+      "local_files_disabled",
+      "private_media_blocked",
+      "model_not_found",
+      "model_disabled",
+      "rate_limit_exceeded",
+      "metrics_disabled",
+      "event_stream_unavailable",
+      "event_stream_lost",
+      "upstream_unauthorized",
+      "upstream_invalid_json",
+      "upstream_timeout",
+      "upstream_unreachable",
+      "upstream_unavailable",
+      "provider.free-limit",
+      "provider.rate-limit",
+      "provider.unavailable",
+      "provider.not-found",
+      "provider.error",
+      "overloaded_error",
+      "invalid_request_error",
+      "authentication_error",
+      "permission_error",
+      "not_found_error",
+      "rate_limit_error",
+      "upstream_error",
+      "timeout_error",
+      "internal_error",
+      "not_implemented_error",
+      "other",
+      "",
+    ]);
+
+    const seen: string[] = [];
+    for (const upstreamType of ["made.up-1", "made.up-2", "made.up-3"]) {
+      const { deps, metrics } = harness(() => [
+        event("session.step.started", { assistantMessageID: "msg_a1" }),
+        event("session.step.failed", {
+          assistantMessageID: "msg_a1",
+          error: { type: upstreamType, message: "upstream exploded.", status: 400 },
+        }),
+      ]);
+
+      await expect(collectCompletion(request(), deps)).rejects.toMatchObject({ status: 400 });
+
+      const failures = (await metricSeries(metrics, "opencode_api_completions_total")).filter((entry) =>
+        matches(entry.labels, { finish_reason: "error" }),
+      );
+      // Before the fix the label was the raw tag, so every arbitrary value made
+      // its own permanent series.
+      expect(failures).toHaveLength(1);
+      expect(failures[0]?.value).toBe(1);
+      const code = failures[0]?.labels["error_code"] ?? "";
+      expect(allowed.has(code)).toBe(true);
+      seen.push(code);
+    }
+    // Three unrelated upstream strings share one bounded label value.
+    expect(new Set(seen)).toEqual(new Set(["other"]));
+  });
+
+  it("counts an unknown model exactly once with a bounded error code", async () => {
+    const { deps, metrics, createSessionCalls } = harness(() => simpleTurn("ok"));
+
+    await expect(collectCompletion(request({ model: "opencode/nope" }), deps)).rejects.toMatchObject({
+      status: 404,
+      code: "model_not_found",
+    });
+    // The failure happens before any upstream session exists.
+    expect(createSessionCalls).toHaveLength(0);
+
+    const failures = (await metricSeries(metrics, "opencode_api_completions_total")).filter((entry) =>
+      matches(entry.labels, { finish_reason: "error" }),
+    );
+    // Pre-fix `prepare()` ran outside the `try`, so a request that failed at
+    // model resolution recorded nothing at all and a gateway that failed every
+    // request looked idle.
+    expect(failures).toHaveLength(1);
+    expect(failures[0]?.value).toBe(1);
+    expect(failures[0]?.labels["model"]).toBe("unknown");
+    expect(failures[0]?.labels["error_code"]).toBe("model_not_found");
+  });
+
+  it("counts a pre-flight validation failure once with the resolved model", async () => {
+    const { deps, metrics, sessions } = harness(() => simpleTurn("ok"));
+
+    await expect(
+      collectCompletion(
+        request({
+          model: "opencode/big-pickle",
+          messages: [
+            { role: "user", text: "look", attachments: [{ data: "AAAA", mime: "image/png", kind: "image", name: "a.png" }] },
+          ],
+        }),
+        deps,
+      ),
+    ).rejects.toMatchObject({ status: 400, code: "unsupported_modality" });
+    expect(sessions.list()).toHaveLength(0);
+
+    const failures = (await metricSeries(metrics, "opencode_api_completions_total")).filter((entry) =>
+      matches(entry.labels, { finish_reason: "error" }),
+    );
+    // The model resolved, so the label names it instead of "unknown".
+    expect(failures).toHaveLength(1);
+    expect(failures[0]?.value).toBe(1);
+    expect(failures[0]?.labels["model"]).toBe("opencode/big-pickle");
+    expect(failures[0]?.labels["error_code"]).toBe("unsupported_modality");
+  });
+});
+
+describe("orphaned upstream sessions", () => {
+  it("deletes the upstream session of a failed fresh turn exactly once", async () => {
+    const harnessed = harness(() => simpleTurn("unused"), {}, {
+      failPromptsAfterFirst: () => new ApiError(429, "rate_limit_error", "Free usage limit reached."),
+    });
+
+    // A successful first turn commits a record, so the second (failed) turn is
+    // the one under test and the session it uses was not created by it.
+    await collectCompletion(request({ conversationKey: "orphan-conv", messages: [{ role: "user", text: "Hello" }] }), harnessed.deps);
+    expect(harnessed.deletedSessions).toEqual([]);
+
+    const failed = request({
+      conversationKey: "orphan-fresh",
+      messages: [{ role: "user", text: "Hello" }],
+    });
+    await expect(collectCompletion(failed, harnessed.deps)).rejects.toMatchObject({ status: 429 });
+
+    // `release()` finds no record for a session created for this turn, so the
+    // session-store eviction hook never fires: without the fix the upstream
+    // session outlived the failed turn for the life of `opencode serve`.
+    expect(harnessed.deletedSessions).toEqual(["ses_test"]);
+    expect(harnessed.sessions.list().map((record) => record.key)).not.toContain("orphan-fresh");
+  });
+
+  it("does not delete the session of a failed reused turn", async () => {
+    const harnessed = harness(() => simpleTurn("Hi there"), {}, {
+      failPromptsAfterFirst: () => new ApiError(429, "rate_limit_error", "Free usage limit reached."),
+    });
+
+    // Turn 1 creates and commits the sticky session; turn 2 reuses it and then
+    // fails. A reused session is deleted by the eviction hook, not here.
+    await collectCompletion(request({ conversationKey: "reused-conv", messages: [{ role: "user", text: "Hello" }] }), harnessed.deps);
+    await expect(
+      collectCompletion(
+        request({
+          conversationKey: "reused-conv",
+          messages: [
+            { role: "user", text: "Hello" },
+            { role: "assistant", text: "Hi there" },
+            { role: "user", text: "again" },
+          ],
+        }),
+        harnessed.deps,
+      ),
+    ).rejects.toMatchObject({ status: 429 });
+
+    expect(harnessed.deletedSessions).toEqual([]);
+  });
+
+  it("never deletes the session of a successful turn", async () => {
+    const harnessed = harness(() => simpleTurn("Hi there"));
+
+    await collectCompletion(request({ conversationKey: "ok-conv", messages: [{ role: "user", text: "Hello" }] }), harnessed.deps);
+    await collectCompletion(
+      request({
+        conversationKey: "ok-conv",
+        messages: [
+          { role: "user", text: "Hello" },
+          { role: "assistant", text: "Hi there" },
+          { role: "user", text: "again" },
+        ],
+      }),
+      harnessed.deps,
+    );
+
+    expect(harnessed.deletedSessions).toEqual([]);
+    expect(harnessed.sessions.list()).toHaveLength(1);
   });
 });
 

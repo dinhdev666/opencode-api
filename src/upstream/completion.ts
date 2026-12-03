@@ -36,7 +36,7 @@ import type {
 } from "../types/opencode.js";
 import type { OpencodeClient } from "./client.js";
 import type { EventHub } from "./events.js";
-import type { ModelRegistry } from "./models.js";
+import type { ModelRegistry, ResolvedModel } from "./models.js";
 import { hashTools, type AcquireResult, type SessionStore } from "./sessions.js";
 
 export interface CompletionDeps {
@@ -91,9 +91,12 @@ export interface CollectedCompletion {
 /**
  * Run one completion, emitting normalised events.
  *
- * Errors raised while preparing (unknown model, unsupported modality) are
- * thrown before any output; failures after the upstream turn has started are
- * emitted as an `error` event so streaming callers can report them mid-stream.
+ * Errors raised while preparing (unknown model, unsupported modality, session
+ * creation) are thrown before any output; failures after the upstream turn has
+ * started are emitted as an `error` event so streaming callers can report them
+ * mid-stream. Every pre-flight failure is counted in `completions_total` with
+ * the model label that is actually known: `"unknown"` when resolution itself
+ * failed, the resolved `provider/model` otherwise.
  */
 export async function* runCompletion(
   request: InternalRequest,
@@ -101,45 +104,146 @@ export async function* runCompletion(
   options: CompletionOptions = {},
 ): AsyncGenerator<CompletionEvent> {
   const agent = request.agent ?? deps.config.agent;
-  const prepared = await prepare(request, deps, agent, { forceFresh: false });
+  let resolved: ResolvedModel | undefined;
+  let prepared: Prepared | undefined;
 
   try {
-    yield* execute(prepared, deps, options);
-  } catch (error) {
-    const apiError = toApiError(error, "OpenCode completion failed.");
-    if (prepared.reused && isStaleSession(apiError)) {
-      deps.log.info({ sessionId: prepared.sessionId }, "sticky session vanished upstream; replaying on a new session");
-      deps.sessions.invalidate(prepared.key, "stale-session", prepared.sessionId);
-      // The replay is itself fallible. `execute()` releases its own record in
-      // `finally`, so never let a replay failure escape the generator: surface
-      // it as an `error` event and make sure the fresh slot is not left busy.
-      let fresh: Prepared | undefined;
-      try {
-        fresh = await prepare(request, deps, agent, { forceFresh: true, ...(options.signal ? { signal: options.signal } : {}) });
-        yield* execute(fresh, deps, options);
-      } catch (replayError) {
-        const replayApiError = toApiError(replayError, "OpenCode completion replay failed.");
-        if (fresh) deps.sessions.release(fresh.key, fresh.sessionId, false);
-        recordCompletionFailure(deps, prepared, replayApiError);
-        yield { kind: "error", error: replayApiError };
+    // Model resolution and the rest of the pre-flight work sit inside the same
+    // `try` so a failure in either is counted exactly once; `prepared` staying
+    // `undefined` is what distinguishes a pre-flight failure below.
+    resolved = await deps.models.resolve(request.model);
+    prepared = await prepare(resolved, request, deps, agent, { forceFresh: false });
+
+    try {
+      yield* execute(prepared, deps, options);
+    } catch (error) {
+      const apiError = toApiError(error, "OpenCode completion failed.");
+      if (prepared.reused && isStaleSession(apiError)) {
+        deps.log.info({ sessionId: prepared.sessionId }, "sticky session vanished upstream; replaying on a new session");
+        deps.sessions.invalidate(prepared.key, "stale-session", prepared.sessionId);
+        // The replay is itself fallible. `execute()` releases its own record in
+        // `finally`, so never let a replay failure escape the generator: surface
+        // it as an `error` event and make sure the fresh slot is not left busy.
+        let fresh: Prepared | undefined;
+        try {
+          fresh = await prepare(resolved, request, deps, agent, { forceFresh: true, ...(options.signal ? { signal: options.signal } : {}) });
+          yield* execute(fresh, deps, options);
+        } catch (replayError) {
+          const replayApiError = toApiError(replayError, "OpenCode completion replay failed.");
+          if (fresh) deps.sessions.release(fresh.key, fresh.sessionId, false);
+          recordCompletionFailure(deps, request, resolved.canonical, replayApiError);
+          yield { kind: "error", error: replayApiError };
+        }
+        return;
       }
-      return;
+      deps.sessions.release(prepared.key, prepared.sessionId, false);
+      recordCompletionFailure(deps, request, prepared.resolved.canonical, apiError);
+      yield { kind: "error", error: apiError };
     }
-    deps.sessions.release(prepared.key, prepared.sessionId, false);
-    recordCompletionFailure(deps, prepared, apiError);
-    yield { kind: "error", error: apiError };
+  } catch (error) {
+    // Pre-flight failure: model resolution, modality validation or session
+    // creation. Before this, `prepare()` ran outside any handler, so those exits
+    // never reached `completions_total` at all (`docs/API.md` and
+    // `docs/ARCHITECTURE.md` §4.3 promise an outcome for every exit). The thrown
+    // error is passed through unchanged.
+    if (prepared !== undefined) throw error;
+    recordPreflightFailure(deps, request, resolved?.canonical ?? "unknown", error);
+    throw error;
   }
 }
 
+/**
+ * Count a pre-flight failure — anything thrown before `execute()` can report
+ * its own outcome, including model resolution, modality validation and session
+ * creation.
+ */
+function recordPreflightFailure(deps: CompletionDeps, request: InternalRequest, model: string, error: unknown): void {
+  recordCompletionFailure(deps, request, model, toApiError(error, "OpenCode completion failed."));
+}
+
 /** Count a turn that failed before `execute()` could report its own outcome. */
-function recordCompletionFailure(deps: CompletionDeps, prepared: Prepared, error: ApiError): void {
+function recordCompletionFailure(
+  deps: CompletionDeps,
+  request: InternalRequest,
+  model: string,
+  error: ApiError,
+): void {
   deps.metrics.completions.inc({
-    surface: prepared.request.surface,
-    model: prepared.resolved.canonical,
-    stream: String(prepared.request.stream),
+    surface: request.surface,
+    model,
+    stream: String(request.stream),
     finish_reason: "error",
-    error_code: error.code,
+    error_code: metricErrorCode(error.code, deps.log),
   });
+}
+
+/**
+ * Closed set of `error_code` label values, so a chatty or compromised upstream
+ * cannot grow the prom-client registry without bound (`docs/ARCHITECTURE.md`
+ * §4.3 promises a bounded label).
+ */
+const COMPLETION_ERROR_CODES: readonly string[] = [
+  // Gateway error codes (`ApiError.code`).
+  "invalid_request",
+  "unsupported_parameter",
+  "unsupported_file_reference",
+  "unsupported_modality",
+  "invalid_attachment",
+  "attachment_omitted",
+  "attachment_download_failed",
+  "attachment_too_large",
+  "attachment_not_found",
+  "attachment_path_forbidden",
+  "remote_media_disabled",
+  "local_files_disabled",
+  "private_media_blocked",
+  "model_not_found",
+  "model_disabled",
+  "rate_limit_exceeded",
+  "metrics_disabled",
+  "event_stream_unavailable",
+  "event_stream_lost",
+  "upstream_unauthorized",
+  "upstream_invalid_json",
+  "upstream_timeout",
+  "upstream_unreachable",
+  "upstream_unavailable",
+  // Provider codes documented in `docs/API.md` and `docs/ARCHITECTURE.md` §2.
+  "provider.free-limit",
+  "provider.rate-limit",
+  "provider.unavailable",
+  "provider.not-found",
+  "provider.error",
+  "overloaded_error",
+  // The `ApiError.kind` values, used whenever a caller did not set an explicit code.
+  "invalid_request_error",
+  "authentication_error",
+  "permission_error",
+  "not_found_error",
+  "rate_limit_error",
+  "upstream_error",
+  "timeout_error",
+  "internal_error",
+  "not_implemented_error",
+];
+
+const COMPLETION_ERROR_CODE_SET: ReadonlySet<string> = new Set(COMPLETION_ERROR_CODES);
+const OTHER_ERROR_CODE = "other";
+const HTTP_STATUS_CODE = /^http_\d{3}$/;
+
+/**
+ * Map an `ApiError.code` onto a bounded `error_code` label.
+ *
+ * The code is copied verbatim from upstream payloads (`record.type` / `_tag`)
+ * in several paths, so anything outside the allow-list becomes `"other"` and
+ * the raw value is logged at debug level instead of becoming a time series.
+ * An empty code (a successful turn) is passed through unchanged.
+ */
+function metricErrorCode(code: string, log: Logger): string {
+  if (code === "") return code;
+  if (COMPLETION_ERROR_CODE_SET.has(code) || HTTP_STATUS_CODE.test(code)) return code;
+  log.debug({ code }, "unmapped upstream error code reported as other");
+  return OTHER_ERROR_CODE;
 }
 
 /** Run a completion and aggregate the events into a single response. */
@@ -217,6 +321,7 @@ export async function collectCompletion(
 }
 
 async function prepare(
+  resolved: ResolvedModel,
   request: InternalRequest,
   deps: CompletionDeps,
   agent: string,
@@ -224,7 +329,6 @@ async function prepare(
 ): Promise<Prepared> {
   const { client, config, models, sessions } = deps;
 
-  const resolved = await models.resolve(request.model);
   const modelInfo = resolved.info;
   const variants = models.variantsOf(modelInfo);
   const decision = resolveVariant({
@@ -349,7 +453,10 @@ async function* execute(
       model: prepared.resolved.canonical,
       stream: String(prepared.request.stream),
       finish_reason: finishReason,
-      error_code: errorCode,
+      // `errorCode` is an `ApiError.code`, which several paths copy verbatim
+      // from the upstream payload (`record.type` / `_tag`); the label is closed
+      // so a chatty upstream cannot grow the registry without bound.
+      error_code: metricErrorCode(errorCode, log),
     });
   };
   const recordError = (error: ApiError): void => {
@@ -701,6 +808,20 @@ async function* execute(
     // every later request for that conversation would be forced onto a fresh
     // session (or, worse, blocked).
     if (!sessionSettled) sessions.release(key, sessionId, false);
+    // A session created for this turn has no record to evict yet, so `release()`
+    // above finds nothing and the eviction hook never fires. Without this the
+    // upstream session outlives the failed turn for the life of `opencode serve`
+    // — one orphan per failed first turn. Best-effort, after the interrupt paths
+    // that already ran inside the loop; reused sessions keep being deleted by the
+    // session-store eviction hook.
+    if (!sessionSettled && !prepared.reused) {
+      void client.deleteSession(sessionId).catch((error: unknown) => {
+        log.debug(
+          { sessionId, err: error instanceof Error ? error.message : String(error) },
+          "could not delete the upstream session of a failed turn",
+        );
+      });
+    }
   }
 }
 
