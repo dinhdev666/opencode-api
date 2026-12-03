@@ -45,14 +45,15 @@
   "scripts": {
     "setup": "node scripts/init-env.mjs",
     "dev": "tsx watch src/index.ts",
-    "build": "tsc -p tsconfig.build.json",
+    "clean": "node scripts/clean-dist.mjs",
+    "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.build.json",
     "start": "node dist/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint:commits": "commitlint --last --verbose",
     "test": "vitest run --exclude 'test/integration/**'",
     "test:watch": "vitest --exclude 'test/integration/**'",
     "test:integration": "vitest run test/integration",
-    "test:all": "vitest run",
+    "test:all": "node scripts/test-all.mjs",
     "smoke": "node scripts/smoke.mjs",
     "smoke:dist": "node scripts/smoke-dist.mjs"
   },
