@@ -21,6 +21,7 @@ import type { InternalRequest } from "../../types/internal.js";
 import { createToolBridge } from "../common/tools.js";
 import { estimateConversationTokens, estimateTokens } from "../common/usage.js";
 import {
+  estimateMediaTokens,
   parseAnthropicCountTokensBody,
   toInternalRequest,
   type AnthropicCountTokensBody,
@@ -74,9 +75,14 @@ export function registerAnthropicCountTokenRoutes(app: FastifyInstance, ctx: App
       resolveMedia: false,
     });
 
+    // Inline media still costs prompt tokens even though it is never downloaded
+    // here: charge the documented per-byte constant so a large image no longer
+    // looks like a five-token placeholder.
+    const mediaTokens = estimateMediaTokens(body);
+
     return reply.status(200).send({
-      input_tokens: estimateRequestTokens(internal),
-      x_opencode: { estimated: true, method: "mixed" },
+      input_tokens: Math.max(1, estimateRequestTokens(internal) + mediaTokens),
+      x_opencode: { estimated: true, method: mediaTokens > 0 ? "mixed+media" : "mixed" },
     });
   });
 }
