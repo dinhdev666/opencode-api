@@ -52,10 +52,12 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     // Upstream calls are long; never let Fastify cut a streaming response short.
     requestTimeout: 0,
     connectionTimeout: 0,
-    // Shutdown must not wait for an in-flight SSE stream to finish: `close()`
-    // also tears down hijacked sockets, so SIGTERM cannot hang for the whole
-    // upstream timeout budget.
-    forceCloseConnections: true,
+    // Shutdown must not wait for an in-flight SSE stream to finish, and an
+    // in-flight buffered completion must not be cut off either. `"idle"` closes
+    // keep-alive sockets immediately but lets active requests run, so the
+    // bounded drain in `http/shutdown.ts` is what force-closes the remainder
+    // (including hijacked SSE sockets) once the deadline expires.
+    forceCloseConnections: "idle",
   }) as unknown as FastifyInstance;
 
   // Every response — JSON, error and SSE alike — carries the request id.
@@ -66,17 +68,54 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   // ---------------------------------------------------------------- CORS ---
   const allowedOrigins = new Set(ctx.config.corsOrigins);
   const allowAnyOrigin = allowedOrigins.has("*");
+
+  /**
+   * Request headers a browser client is allowed to send.
+   *
+   * Beyond this gateway's own headers (`authorization`, `x-api-key`,
+   * `x-conversation-id`, `x-opencode-agent`) this lists what the official SDKs
+   * attach: the OpenAI SDKs send `openai-organization`/`openai-project` and
+   * `x-stainless-*` runtime tags, and the Anthropic SDK refuses to run in a
+   * browser unless the caller opts in with
+   * `anthropic-dangerous-direct-browser-access`.
+   */
+  const ALLOWED_REQUEST_HEADERS = [
+    "authorization",
+    "content-type",
+    "x-api-key",
+    "x-conversation-id",
+    "x-opencode-agent",
+    "anthropic-version",
+    "anthropic-beta",
+    "anthropic-dangerous-direct-browser-access",
+    "openai-beta",
+    "openai-organization",
+    "openai-project",
+    "x-stainless-arch",
+    "x-stainless-lang",
+    "x-stainless-os",
+    "x-stainless-package-version",
+    "x-stainless-runtime",
+    "x-stainless-runtime-version",
+  ].join(", ");
+
   app.addHook("onRequest", async (request, reply) => {
     const origin = request.headers.origin;
     if (typeof origin !== "string" || origin.length === 0) return;
     if (allowAnyOrigin || allowedOrigins.has(origin)) {
       reply.header("access-control-allow-origin", allowAnyOrigin ? "*" : origin);
-      reply.header("access-control-allow-headers", "authorization, content-type, x-api-key, x-conversation-id, x-opencode-agent, anthropic-version, anthropic-beta, openai-beta");
+      reply.header("access-control-allow-headers", ALLOWED_REQUEST_HEADERS);
       reply.header("access-control-allow-methods", "GET, POST, DELETE, OPTIONS");
       reply.header("access-control-max-age", "86400");
+      // `x-request-id` is set on every response; without this a browser cannot
+      // read it, although the reference documents it as the correlation id.
+      reply.header("access-control-expose-headers", "x-request-id");
       reply.header("vary", "origin");
     }
     if (request.method === "OPTIONS") {
+      // A disallowed origin still gets 204 without the CORS headers, so the
+      // browser blocks the response and never sends the real request. No
+      // gateway state or upstream work is involved.
       return reply.status(204).send();
     }
   });

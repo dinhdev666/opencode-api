@@ -15,7 +15,13 @@ import { completionDeps, type AppContext } from "../../context.js";
 import { ApiError, toApiError, toOpenAiError } from "../../errors.js";
 import { createDisconnectSignal } from "../../http/disconnect.js";
 import { SseWriter } from "../../http/sse.js";
-import { resolveAttachment, type MediaSource } from "../../media/resolve.js";
+import {
+  createMediaBudget,
+  formatOmissionNote,
+  resolveAttachments,
+  type MediaBudget,
+  type MediaSource,
+} from "../../media/resolve.js";
 import {
   EMPTY_USAGE,
   type Attachment,
@@ -264,6 +270,7 @@ export function registerOpenAiChatRoutes(app: FastifyInstance, ctx: AppContext):
         const collected = await ctx.completion.collect(internal, completionDeps(ctx), {
           signal: abort.signal,
         });
+        if (collected.finishReason === "error") throw failedTurnError();
         return reply.send(chatCompletionBody(collected, ctx.config.reasoningField));
       }
 
@@ -288,8 +295,11 @@ async function buildRequest(
   signal: AbortSignal,
 ): Promise<InternalRequest> {
   const messages: InternalMessage[] = [];
+  // One budget for the whole request, so the attachment caps bound the work of
+  // every message together rather than each message separately.
+  const budget = createMediaBudget({ maxCount: config.maxAttachments, maxBytes: config.maxAttachmentBytes });
   for (const message of body.messages) {
-    messages.push(await toInternalMessage(message, config, signal));
+    messages.push(await toInternalMessage(message, config, signal, budget));
   }
 
   const internal: InternalRequest = {
@@ -333,9 +343,14 @@ async function buildRequest(
   return internal;
 }
 
-async function toInternalMessage(message: ChatMessage, config: Config, signal: AbortSignal): Promise<InternalMessage> {
+async function toInternalMessage(
+  message: ChatMessage,
+  config: Config,
+  signal: AbortSignal,
+  budget: MediaBudget,
+): Promise<InternalMessage> {
   const texts: string[] = [];
-  const pending: Array<Promise<Attachment>> = [];
+  const sources: MediaSource[] = [];
 
   if (typeof message.content === "string") {
     texts.push(message.content);
@@ -346,17 +361,26 @@ async function toInternalMessage(message: ChatMessage, config: Config, signal: A
         continue;
       }
       const source = mediaSourceOf(part);
-      if (source !== undefined) pending.push(resolveAttachment(source, config, { signal }));
+      if (source !== undefined) sources.push(source);
     }
   }
 
-  // Media parts are independent: resolve them concurrently and keep the
-  // declaration order, so N remote attachments cost max(latency), not the sum.
-  const attachments = pending.length > 0 ? await Promise.all(pending) : [];
+  // One request-level budget across every message: media parts are independent,
+  // so they are resolved concurrently in declaration order under the same caps,
+  // and a source beyond them is reported instead of being fetched.
+  const { attachments, omitted } =
+    sources.length > 0
+      ? await resolveAttachments(sources, config, { signal, budget, field: "messages" })
+      : { attachments: [], omitted: [] };
 
   const internal: InternalMessage = {
     role: message.role,
-    text: texts.filter((text) => text.length > 0).join("\n"),
+    text: [
+      texts.filter((text) => text.length > 0).join("\n"),
+      formatOmissionNote(omitted, { maxCount: config.maxAttachments, maxBytes: config.maxAttachmentBytes }),
+    ]
+      .filter((text) => text.length > 0)
+      .join("\n"),
   };
 
   if (attachments.length > 0) internal.attachments = attachments;
@@ -606,6 +630,7 @@ async function streamChat(
   let writer: SseWriter | undefined;
   let started = false;
   let finishReason: FinishReason = "stop";
+  let failure: ApiError | undefined;
   let usage: Usage = { ...EMPTY_USAGE };
   let toolIndex = 0;
 
@@ -673,6 +698,7 @@ async function streamChat(
 
         case "end":
           finishReason = event.finishReason;
+          if (event.finishReason === "error") failure = failedTurnError();
           usage = event.usage;
           break;
 
@@ -685,6 +711,12 @@ async function streamChat(
           break;
       }
     }
+
+    // A turn the upstream ended with `error` is a failure, not a completion:
+    // route it through the same paths as `kind: "error"` so the caller gets a
+    // real HTTP status when nothing was sent yet, an in-band error frame once
+    // the head is committed, and never a finish chunk or `[DONE]`.
+    if (failure !== undefined) throw failure;
 
     const active = ensure();
     active.send({
@@ -754,6 +786,19 @@ function openAiErrorFrame(error: ApiError): Record<string, unknown> {
     body["retry_after_ms"] = error.retryAfterMs;
   }
   return body;
+}
+
+/**
+ * Surrogate error for a turn the upstream ended with `finishReason: "error"`.
+ *
+ * The orchestrator does not carry the upstream error object on the terminal
+ * `end` event, so every surface reports this stable `502 upstream_error`
+ * surrogate — `/v1/responses` already does. Without it a failed turn renders as
+ * a successful `finish_reason: "stop"` (or an SSE stream that ends with
+ * `[DONE]`), which callers treat as a completed answer.
+ */
+function failedTurnError(): ApiError {
+  return new ApiError(502, "upstream_error", "The upstream completion ended with an error.");
 }
 
 function invalidRequestFromZod(error: z.ZodError): ApiError {

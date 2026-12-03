@@ -535,7 +535,11 @@ describe("responses media cancellation", () => {
 });
 
 describe("stream accounting", () => {
-  it("leaves no active stream behind after a streamed responses request", async () => {
+  /** The gauge must be back to zero after every streaming surface settles. */
+  async function activeStreamsAfter(
+    url: string,
+    payload: Record<string, unknown>,
+  ): Promise<Array<{ value: number }>> {
     const ctx = createTestContext({
       script: () => [
         { kind: "start", sessionId: "s", messageId: "m", model: MODEL, reusedSession: false, reasoningEnabled: false },
@@ -544,17 +548,41 @@ describe("stream accounting", () => {
     });
     const app = await buildServer(ctx);
 
-    const response = await app.inject({
-      method: "POST",
-      url: "/v1/responses",
-      headers: AUTH,
-      payload: { model: MODEL, input: "go", stream: true },
-    });
+    const response = await app.inject({ method: "POST", url, headers: AUTH, payload });
     expect(response.statusCode).toBe(200);
 
     const values = (await ctx.metrics.activeStreams.get()).values;
-    expect(values.every((entry) => entry.value === 0)).toBe(true);
     await app.close();
+    return values;
+  }
+
+  it("leaves no active stream behind after a streamed responses request", async () => {
+    const values = await activeStreamsAfter("/v1/responses", { model: MODEL, input: "go", stream: true });
+    expect(values.every((entry) => entry.value === 0)).toBe(true);
+  });
+
+  it("leaves no active stream behind after a streamed chat request", async () => {
+    const values = await activeStreamsAfter("/v1/chat/completions", {
+      model: MODEL,
+      messages: [{ role: "user", content: "go" }],
+      stream: true,
+    });
+    expect(values.every((entry) => entry.value === 0)).toBe(true);
+  });
+
+  it("leaves no active stream behind after a streamed legacy completions request", async () => {
+    const values = await activeStreamsAfter("/v1/completions", { model: MODEL, prompt: "go", stream: true });
+    expect(values.every((entry) => entry.value === 0)).toBe(true);
+  });
+
+  it("leaves no active stream behind after a streamed anthropic request", async () => {
+    const values = await activeStreamsAfter("/v1/messages", {
+      model: MODEL,
+      max_tokens: 64,
+      messages: [{ role: "user", content: "go" }],
+      stream: true,
+    });
+    expect(values.every((entry) => entry.value === 0)).toBe(true);
   });
 });
 

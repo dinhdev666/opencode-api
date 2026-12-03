@@ -21,6 +21,7 @@ import { ModelRegistry } from "./upstream/models.js";
 import { UpstreamProcess } from "./upstream/process.js";
 import { SessionStore } from "./upstream/sessions.js";
 import { SERVICE_NAME, VERSION } from "./version.js";
+import { defaultApiKeyNote } from "./startup.js";
 
 /** Directory holding this file: `<root>/dist` when built, `<root>/src` under tsx. */
 const moduleDir = path.dirname(fileURLToPath(import.meta.url));
@@ -47,15 +48,8 @@ async function main(): Promise<void> {
   if (config.usingDefaultApiKey) {
     // Readable on the terminal as well as in the structured log: a published
     // default key means anyone who can reach the port can use the gateway.
-    const note =
-      `Using the built-in default API key "${DEFAULT_API_KEY}" because OPENCODE_API_KEYS is not set.\n` +
-      `That key is public knowledge (it ships with the project), so replace it in ${path.join(projectRoot, ".env")} ` +
-      "before exposing this port to anything but localhost.\n" +
-      `Set OPENCODE_ALLOW_NO_AUTH=true to disable authentication entirely on a trusted host.`;
-    // The structured log never carries the key itself (AGENTS.md forbids logging
-    // credentials); the stderr note below is the operator-facing explanation.
     log.warn({ usingDefaultApiKey: true }, "using the built-in default API key");
-    process.stderr.write(`\n${note}\n\n`);
+    process.stderr.write(`\n${defaultApiKeyNote(projectRoot)}\n\n`);
   }
 
   for (const key of config.apiKeys) {

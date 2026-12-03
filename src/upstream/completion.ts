@@ -66,6 +66,8 @@ interface Prepared {
   promptText: string;
   promptFiles: OpencodePromptFileAttachment[];
   key: string;
+  /** Permission profile the upstream session was created under. */
+  permissionProfile: string;
 }
 
 /** Aggregated result of a non-streaming completion. */
@@ -213,6 +215,13 @@ async function prepare(
   const bridge = createToolBridge(request.tools, request.toolChoice, {
     parallelToolCalls: request.parallelToolCalls,
   });
+  // Containment is a property of the request, not of the bridge: a caller that
+  // declares tools but disables them for this turn (`tool_choice: "none"`) still
+  // gets a session whose built-in tools are denied. A request that declares no
+  // tools keeps the unrestricted agent.
+  const denyNativeTools = request.tools.length > 0;
+  const permissionProfile = permissionProfileFor(config, denyNativeTools);
+  const permissions = permissionsFor(config, denyNativeTools);
   const toolsHash = hashTools(request.tools);
   const acquire = sessions.acquire({
     key: request.conversationKey,
@@ -222,6 +231,7 @@ async function prepare(
     variant: decision.variant,
     messages: request.messages,
     toolsHash,
+    permissionProfile,
   });
 
   const key = acquire.key;
@@ -240,7 +250,7 @@ async function prepare(
         title: deriveTitle(request.messages),
         location: { directory: config.workdir },
         metadata: { gateway: "opencode-api", surface: request.surface },
-        ...(permissionsFor(config, bridge.active) ? { permissions: permissionsFor(config, bridge.active) as never } : {}),
+        ...(permissions ? { permissions: permissions as never } : {}),
       });
       sessionId = created.id;
       reused = false;
@@ -261,6 +271,7 @@ async function prepare(
       promptText: text,
       promptFiles: files,
       key,
+      permissionProfile,
     };
   } catch (error) {
     // `acquire()` already reserved the record when it reused a session. Anything
@@ -270,6 +281,14 @@ async function prepare(
     throw error;
   }
 }
+
+/**
+ * How long a turn keeps waiting for a terminal event after the upstream event
+ * stream reconnected. The frames inside the gap are gone for good, so the wait
+ * is bounded: a terminal event that arrives inside the window still completes
+ * the turn normally, and anything later fails the turn explicitly.
+ */
+const STREAM_GAP_GRACE_MS = 5_000;
 
 async function* execute(
   prepared: Prepared,
@@ -281,6 +300,13 @@ async function* execute(
 
   const queue = new EventQueue();
   const unsubscribe = events.subscribe(sessionId, (event) => queue.push(event));
+  // A reconnect means the frames inside the gap were dropped, so this turn can no
+  // longer be trusted to reach a terminal event. Record the gap and bound the
+  // wait in the loop below; the same flag decides whether the turn fails.
+  let streamGap = false;
+  const offReconnect = events.onReconnect(() => {
+    streamGap = true;
+  });
   let sessionSettled = false;
 
   try {
@@ -321,9 +347,35 @@ async function* execute(
     let bridgedToolCalls = 0;
     const deadline = Date.now() + config.upstreamRequestTimeoutMs;
     let firstTokenDeadline = Date.now() + config.upstreamFirstTokenTimeoutMs;
+    let gapDeadline: number | undefined;
 
     for (;;) {
       const remaining = deadline - Date.now();
+      if (streamGap) {
+        // Anchor the grace window once, on the first iteration that observes the
+        // gap: every frame inside it was lost, so waiting for the full request
+        // budget (default 10 min) would either 504 or, worse, report a truncated
+        // answer as a normal stop. `Math.min(remaining, …)` keeps a short global
+        // budget authoritative, and the specific error wins over a generic timeout.
+        const graceExpiry = gapDeadline ?? Date.now() + Math.min(Math.max(remaining, 0), STREAM_GAP_GRACE_MS);
+        gapDeadline = graceExpiry;
+        if (Date.now() >= graceExpiry) {
+          await safeInterrupt(client, sessionId, log);
+          metrics.completions.inc({
+            surface: prepared.request.surface,
+            model: prepared.resolved.canonical,
+            stream: String(prepared.request.stream),
+            finish_reason: "event_stream_lost",
+          });
+          yield {
+            kind: "error",
+            error: ApiError.unavailable("OpenCode event stream reconnected mid-turn; the response may be incomplete.", {
+              code: "event_stream_lost",
+            }),
+          };
+          return;
+        }
+      }
       if (remaining <= 0) {
         await safeInterrupt(client, sessionId, log);
         yield { kind: "error", error: ApiError.timeout("OpenCode did not finish the request in time.") };
@@ -335,7 +387,8 @@ async function* execute(
         return;
       }
 
-      const next = await queue.next(Math.min(remaining, 1_000), options.signal);
+      const waitBudget = gapDeadline === undefined ? remaining : Math.min(remaining, gapDeadline - Date.now());
+      const next = await queue.next(Math.min(Math.max(waitBudget, 0), 1_000), options.signal);
       if (next === "aborted") {
         await safeInterrupt(client, sessionId, log);
         yield { kind: "error", error: new ApiError(499, "timeout_error", "Client disconnected.") };
@@ -567,6 +620,7 @@ async function* execute(
           variant: prepared.decision.variant,
           messages: prepared.request.messages,
           toolsHash: hashTools(prepared.request.tools),
+          permissionProfile: prepared.permissionProfile,
         });
 
         yield {
@@ -580,6 +634,7 @@ async function* execute(
     }
   } finally {
     unsubscribe();
+    offReconnect();
     // The record is only cleared by `finalise()` when the turn completed. On any
     // other exit — abort, timeout, upstream failure, or the consumer abandoning
     // the generator — drop it, otherwise the record would stay `busy: true` and
@@ -742,15 +797,31 @@ function modalityFor(kind: Attachment["kind"]): string | undefined {
  * Built-in OpenCode tool actions denied for sessions whose tools are bridged
  * through the prompt. Without this the model reaches for its own shell or web
  * tools instead of emitting a bridged tool call.
+ *
+ * Exported so the bridge prompt and the enforcement can be asserted against the
+ * same list.
  */
-const BRIDGE_DENIED_ACTIONS = ["bash", "webfetch", "websearch", "edit", "write", "patch", "task", "skill"] as const;
+export const BRIDGE_DENIED_ACTIONS = ["bash", "webfetch", "websearch", "edit", "write", "patch", "task", "skill"] as const;
+
+/**
+ * Permission profile of the upstream session a request needs.
+ *
+ * A session is created with, or without, the bridge deny rules; that decision is
+ * part of its identity, so a session created under one profile is never handed
+ * to a request that needs the other. Derived from the effective decision rather
+ * than from `config.toolBridgeDenyNativeTools` alone: a request that declares no
+ * tools runs unrestricted even when the deny list is enabled.
+ */
+function permissionProfileFor(config: Config, denyNativeTools: boolean): string {
+  return denyNativeTools && config.toolBridgeDenyNativeTools ? "deny-native-tools" : "default";
+}
 
 function permissionsFor(
   config: Config,
-  bridgeActive: boolean,
+  denyNativeTools: boolean,
 ): { action: string; resource: string; effect: string }[] | undefined {
   const rules: { action: string; resource: string; effect: string }[] = [...(config.agentPermissions ?? [])];
-  if (bridgeActive && config.toolBridgeDenyNativeTools) {
+  if (denyNativeTools && config.toolBridgeDenyNativeTools) {
     for (const action of BRIDGE_DENIED_ACTIONS) {
       rules.push({ action, resource: "*", effect: "deny" });
     }

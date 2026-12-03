@@ -1,8 +1,11 @@
+import { readFileSync } from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isAuthorized } from "../src/auth.js";
 import { DEFAULT_API_KEY, loadConfig, resetConfigCache, type Config } from "../src/config.js";
 import { buildServer } from "../src/server.js";
+import { defaultApiKeyNote } from "../src/startup.js";
 import { createTestContext } from "./helpers/context.js";
 
 const KEY_VARS = ["OPENCODE_API_KEYS", "OPENCODE_API_KEY"] as const;
@@ -192,11 +195,146 @@ describe("explicitly empty key configuration", () => {
     expect(() => config()).toThrow(/no usable key/);
   });
 
+  it("is true when the published key is listed explicitly, as .env.example ships it", () => {
+    clearKeyEnv();
+    process.env["OPENCODE_API_KEYS"] = DEFAULT_API_KEY;
+    const resolved = config();
+    expect(resolved.apiKeys).toEqual([DEFAULT_API_KEY]);
+    expect(resolved.usingDefaultApiKey).toBe(true);
+  });
+
+  it("is true when the published key is listed next to a real secret", () => {
+    clearKeyEnv();
+    process.env["OPENCODE_API_KEYS"] = `${DEFAULT_API_KEY},a-real-secret`;
+    const resolved = config();
+    expect(resolved.apiKeys).toEqual([DEFAULT_API_KEY, "a-real-secret"]);
+    expect(resolved.usingDefaultApiKey).toBe(true);
+  });
+
+  it("is false when only other keys are configured", () => {
+    clearKeyEnv();
+    process.env["OPENCODE_API_KEYS"] = "alpha,beta,gamma";
+    const resolved = config();
+    expect(resolved.usingDefaultApiKey).toBe(false);
+    expect(resolved.apiKeys).not.toContain(DEFAULT_API_KEY);
+  });
+
+  it("produces a startup note that names the published key and the remedy", () => {
+    const note = defaultApiKeyNote(path.join(os.tmpdir(), "opencode-api"));
+    expect(note).toContain(DEFAULT_API_KEY);
+    expect(note).toContain("OPENCODE_ALLOW_NO_AUTH");
+    expect(note).not.toContain("because OPENCODE_API_KEYS is not set");
+  });
+
   it("still uses the default key when the variable is unset", () => {
     setEnv("OPENCODE_API_KEYS", "");
     setEnv("OPENCODE_API_KEY", undefined);
     const resolved = config();
     expect(resolved.apiKeys).toEqual([DEFAULT_API_KEY]);
     expect(resolved.usingDefaultApiKey).toBe(true);
+  });
+});
+
+describe(".env.example", () => {
+  const EXPECTED_ACTIVE = new Map<string, string>([
+    ["OPENCODE_API_KEYS", DEFAULT_API_KEY],
+    ["HOST", "127.0.0.1"],
+    ["PORT", "20123"],
+  ]);
+
+  it("only activates assignments that match the built-in defaults", () => {
+    // `.env.example` documents that the values shown are the built-in defaults,
+    // and `pnpm setup` copies it verbatim into `.env`. An uncommented assignment
+    // that is NOT a default (for example a pinned OPENCODE_SERVER_URL) silently
+    // changes the documented quickstart behaviour, so pin the invariant here.
+    const file = readFileSync(new URL("../.env.example", import.meta.url), "utf8");
+    const active = file
+      .split(/\r?\n/)
+      .map((line, index) => ({ line: line.trim(), number: index + 1 }))
+      .filter(({ line }) => /^[A-Z][A-Z0-9_]*=/.test(line));
+
+    expect(active.length).toBeGreaterThan(0);
+    for (const { line, number } of active) {
+      const [name = "", value = ""] = line.split("=", 2);
+      expect(
+        EXPECTED_ACTIVE.get(name),
+        `.env.example:${number} activates ${name}="${value}", which is not a documented built-in default`,
+      ).toBe(value);
+    }
+  });
+});
+
+describe("HTTP server shutdown and CORS", () => {
+  it("closes idle connections without destroying in-flight requests", async () => {
+    // `true` would call server.closeAllConnections() inside Fastify's onClose
+    // hook, destroying active requests at t=0 and making the bounded drain in
+    // src/http/shutdown.ts dead code. `"idle"` is the documented pairing.
+    const ctx = createTestContext();
+    const app = await buildServer(ctx);
+    expect(app.initialConfig.forceCloseConnections).toBe("idle");
+    await app.close();
+  });
+
+  it("answers an allowed preflight with the SDK headers and the request id exposed", async () => {
+    const ctx = createTestContext({ config: { corsOrigins: ["https://app.example"] } });
+    const app = await buildServer(ctx);
+
+    const response = await app.inject({
+      method: "OPTIONS",
+      url: "/v1/chat/completions",
+      headers: { origin: "https://app.example", "access-control-request-method": "POST" },
+    });
+
+    expect(response.statusCode).toBe(204);
+    expect(response.headers["access-control-allow-origin"]).toBe("https://app.example");
+    const allowed = String(response.headers["access-control-allow-headers"]);
+    for (const header of [
+      "authorization",
+      "x-api-key",
+      "x-conversation-id",
+      "anthropic-version",
+      "anthropic-dangerous-direct-browser-access",
+      "openai-organization",
+      "openai-project",
+      "x-stainless-lang",
+    ]) {
+      expect(allowed).toContain(header);
+    }
+    expect(String(response.headers["access-control-expose-headers"])).toContain("x-request-id");
+
+    await app.close();
+  });
+
+  it("omits the CORS headers for an origin that is not allowed", async () => {
+    const ctx = createTestContext({ config: { corsOrigins: ["https://app.example"] } });
+    const app = await buildServer(ctx);
+
+    const response = await app.inject({
+      method: "OPTIONS",
+      url: "/v1/chat/completions",
+      headers: { origin: "https://evil.example", "access-control-request-method": "POST" },
+    });
+
+    expect(response.statusCode).toBe(204);
+    expect(response.headers["access-control-allow-origin"]).toBeUndefined();
+    expect(response.headers["access-control-allow-headers"]).toBeUndefined();
+
+    await app.close();
+  });
+
+  it("allows any origin when the allow-list is *", async () => {
+    const ctx = createTestContext({ config: { corsOrigins: ["*"] } });
+    const app = await buildServer(ctx);
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/health",
+      headers: { origin: "https://anything.example" },
+    });
+
+    expect(response.headers["access-control-allow-origin"]).toBe("*");
+    expect(response.headers["vary"]).toBe("origin");
+
+    await app.close();
   });
 });

@@ -16,7 +16,11 @@ export interface Config {
 
   /** API keys accepted from callers. Never empty: the built-in default applies. */
   readonly apiKeys: readonly string[];
-  /** True when no key was configured and the built-in development key is in use. */
+  /**
+   * True when the published built-in development key is among the accepted keys
+   * — either because nothing was configured (so the default was installed) or
+   * because the caller listed it explicitly, as `.env.example` ships it.
+   */
   readonly usingDefaultApiKey: boolean;
   readonly allowNoAuth: boolean;
   readonly metricsPublic: boolean;
@@ -272,8 +276,14 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
   // The gateway always accepts at least one key, so it starts out of the box.
   // `sk-dummy-123` is a well-known development placeholder: anyone who can reach
   // the port can use it, so it must be replaced before exposing the gateway.
-  const usingDefaultApiKey = apiKeys.length === 0;
-  if (usingDefaultApiKey) apiKeys.push(DEFAULT_API_KEY);
+  if (apiKeys.length === 0) apiKeys.push(DEFAULT_API_KEY);
+
+  // Installing the default is not the same as accepting it: `.env.example`
+  // ships `OPENCODE_API_KEYS=sk-dummy-123`, so the documented `pnpm setup` flow
+  // configures the published key explicitly. Both cases must warn, otherwise a
+  // caller probing a real installation never learns that the gateway accepts a
+  // key that ships with the project.
+  const usingDefaultApiKey = apiKeys.includes(DEFAULT_API_KEY);
 
   const config: Config = {
     host: envStr("HOST", "127.0.0.1"),

@@ -2,12 +2,12 @@ import { describe, expect, it } from "vitest";
 import { createLogger } from "../src/logger.js";
 import { createMetrics } from "../src/metrics/registry.js";
 import { ApiError } from "../src/errors.js";
-import { collectCompletion, runCompletion, type CompletionDeps } from "../src/upstream/completion.js";
+import { BRIDGE_DENIED_ACTIONS, collectCompletion, runCompletion, type CompletionDeps } from "../src/upstream/completion.js";
 import { EventHub, type EventListener } from "../src/upstream/events.js";
 import { ModelRegistry } from "../src/upstream/models.js";
 import { SessionStore } from "../src/upstream/sessions.js";
-import { TOOL_CALL_CLOSE, TOOL_CALL_OPEN } from "../src/adapter/common/tools.js";
-import type { CompletionEvent, InternalRequest } from "../src/types/internal.js";
+import { TOOL_CALL_CLOSE, TOOL_CALL_OPEN, createToolBridge } from "../src/adapter/common/tools.js";
+import type { CompletionEvent, InternalRequest, ToolDefinition } from "../src/types/internal.js";
 import type { OpencodeEvent } from "../src/types/opencode.js";
 import type { OpencodeClient } from "../src/upstream/client.js";
 import { defaultModels, testConfig } from "./helpers/context.js";
@@ -116,6 +116,18 @@ function simpleTurn(text: string, finish = "stop"): OpencodeEvent[] {
   ];
 }
 
+const WEATHER: ToolDefinition = { name: "get_weather", description: "weather", parameters: { type: "object" } };
+
+/** The `permissions` array the harness captured for one `createSession` call. */
+function capturedPermissions(
+  createSessionCalls: Array<Record<string, unknown>>,
+  index = 0,
+): Array<{ action: string; resource: string; effect: string }> | undefined {
+  return createSessionCalls[index]?.["permissions"] as
+    | Array<{ action: string; resource: string; effect: string }>
+    | undefined;
+}
+
 describe("collectCompletion", () => {
   it("aggregates text, usage and the finish reason", async () => {
     const { deps } = harness(() => simpleTurn("Hello world"));
@@ -212,6 +224,33 @@ describe("collectCompletion", () => {
       deps,
     );
     expect(promptCalls[0]?.text).toContain("at most one tool call block");
+  });
+
+  it("denies the native tools whenever the request declares tools, even with tool_choice none", async () => {
+    const { deps, createSessionCalls } = harness(() => simpleTurn("ok"));
+    await collectCompletion(request({ tools: [WEATHER], toolChoice: "none" }), deps);
+
+    const permissions = capturedPermissions(createSessionCalls);
+    expect(permissions?.map((rule) => rule.action).sort()).toEqual([...BRIDGE_DENIED_ACTIONS].sort());
+    expect(permissions?.every((rule) => rule.effect === "deny" && rule.resource === "*")).toBe(true);
+  });
+
+  it("leaves the agent unrestricted for a request that declares no tools", async () => {
+    const { deps, createSessionCalls } = harness(() => simpleTurn("ok"));
+    await collectCompletion(request({ toolChoice: "none" }), deps);
+    expect(capturedPermissions(createSessionCalls)).toBeUndefined();
+  });
+
+  it("honours OPENCODE_TOOL_BRIDGE_DENY_NATIVE_TOOLS=false", async () => {
+    const { deps, createSessionCalls } = harness(() => simpleTurn("ok"), { toolBridgeDenyNativeTools: false });
+    await collectCompletion(request({ tools: [WEATHER] }), deps);
+    expect(capturedPermissions(createSessionCalls)).toBeUndefined();
+  });
+
+  it("bridges with the deny rules when tools are declared", async () => {
+    const { deps, createSessionCalls } = harness(() => simpleTurn("ok"));
+    await collectCompletion(request({ tools: [WEATHER] }), deps);
+    expect(capturedPermissions(createSessionCalls)).toHaveLength(BRIDGE_DENIED_ACTIONS.length);
   });
 
   it("renders the requested JSON output format into the prompt", async () => {
@@ -579,8 +618,136 @@ describe("runCompletion streaming", () => {
       agent: "build",
       messages: [{ role: "user", text: "hang" }],
       toolsHash: "none",
+      permissionProfile: "default",
     });
     expect(next.reason).not.toBe("session-busy");
     expect(sessions.list().every((record) => !record.busy)).toBe(true);
+  });
+});
+
+describe("session permission profiles", () => {
+  const MESSAGES: InternalRequest["messages"] = [{ role: "user", text: "Hello" }];
+  const FOLLOW_UP: InternalRequest["messages"] = [
+    { role: "user", text: "Hello" },
+    { role: "assistant", text: "Hi there" },
+    { role: "user", text: "How are you?" },
+  ];
+
+  it("does not hand an unrestricted session to a turn that needs the deny rules", async () => {
+    const { deps, createSessionCalls } = harness(() => simpleTurn("Hi there"));
+
+    // Turn 1 declares no tools, so its session has no deny rules. Turn 2 declares
+    // tools and must not inherit it: the session would keep its permissive
+    // permissions and the model could reach for its own shell and web tools.
+    await collectCompletion(request({ conversationKey: "profile-conv", messages: MESSAGES }), deps);
+    await collectCompletion(request({ conversationKey: "profile-conv", tools: [WEATHER], messages: FOLLOW_UP }), deps);
+
+    expect(createSessionCalls).toHaveLength(2);
+    expect(capturedPermissions(createSessionCalls, 0)).toBeUndefined();
+    expect(capturedPermissions(createSessionCalls, 1)).toHaveLength(BRIDGE_DENIED_ACTIONS.length);
+  });
+
+  it("does not hand a deny-listed session to a later tool-less turn", async () => {
+    const { deps, createSessionCalls } = harness(() => simpleTurn("Hi there"));
+
+    await collectCompletion(request({ conversationKey: "profile-conv", tools: [WEATHER], messages: MESSAGES }), deps);
+    await collectCompletion(request({ conversationKey: "profile-conv", messages: FOLLOW_UP }), deps);
+
+    expect(createSessionCalls).toHaveLength(2);
+    expect(capturedPermissions(createSessionCalls, 0)).toHaveLength(BRIDGE_DENIED_ACTIONS.length);
+    expect(capturedPermissions(createSessionCalls, 1)).toBeUndefined();
+  });
+
+  it("still reuses a session created for the same tools and permission profile", async () => {
+    const { deps, createSessionCalls } = harness(() => simpleTurn("Hi there"));
+
+    await collectCompletion(request({ conversationKey: "profile-conv", tools: [WEATHER], messages: MESSAGES }), deps);
+    await collectCompletion(request({ conversationKey: "profile-conv", tools: [WEATHER], messages: FOLLOW_UP }), deps);
+
+    expect(createSessionCalls).toHaveLength(1);
+  });
+
+  it("does not share one x-conversation-id between two different tool sets", async () => {
+    const other: ToolDefinition = { name: "search", description: "search", parameters: { type: "object" } };
+    const { deps, createSessionCalls } = harness(() => simpleTurn("Hi there"));
+
+    // Same explicit key and the same conversation prefix, so only the tool
+    // fingerprint can keep the two turns apart.
+    await collectCompletion(request({ conversationKey: "shared-conv", tools: [WEATHER], messages: MESSAGES }), deps);
+    await collectCompletion(request({ conversationKey: "shared-conv", tools: [other], messages: FOLLOW_UP }), deps);
+
+    expect(createSessionCalls).toHaveLength(2);
+  });
+});
+
+describe("bridge prompt and enforcement", () => {
+  it("never names a built-in tool the deny list does not cover", () => {
+    const instructions = createToolBridge([WEATHER]).instructions;
+    const sentence = /Never call ([\s\S]+?) or\s+any other built-in tool/.exec(instructions);
+    expect(sentence).not.toBeNull();
+
+    const denied: readonly string[] = BRIDGE_DENIED_ACTIONS;
+    const named = (sentence?.[1] ?? "")
+      .split(/[,\s]+/)
+      .map((name) => name.trim())
+      .filter((name) => name.length > 0);
+    expect(named.length).toBeGreaterThan(0);
+    for (const name of named) expect(denied).toContain(name);
+
+    // The prompt must not promise file-read containment the deny rules cannot
+    // enforce: `read` (and the unenforced `glob`/`grep`) is not denied.
+    expect(instructions).not.toContain("no file access");
+    expect(instructions).toContain("no shell");
+  });
+});
+
+describe("tool_choice that requires a tool", () => {
+  it("rejects required with no declared tools before contacting the upstream", async () => {
+    const { deps, createSessionCalls, promptCalls } = harness(() => simpleTurn("ok"));
+
+    await expect(collectCompletion(request({ toolChoice: "required" }), deps)).rejects.toMatchObject({
+      status: 400,
+      code: "invalid_request",
+      param: "tool_choice",
+    });
+
+    expect(createSessionCalls).toHaveLength(0);
+    expect(promptCalls).toHaveLength(0);
+  });
+
+  it("rejects a named tool_choice with an empty tools array on the Anthropic surface", async () => {
+    const { deps, createSessionCalls } = harness(() => simpleTurn("ok"));
+
+    // `{type:"any"}` and `{type:"tool"}` both map onto these internal values, so
+    // the check covers `/v1/messages` as well as `/v1/chat/completions`.
+    await expect(
+      collectCompletion(
+        request({ surface: "anthropic.messages", tools: [], toolChoice: { name: "lookup" } }),
+        deps,
+      ),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_request", param: "tool_choice" });
+
+    expect(createSessionCalls).toHaveLength(0);
+  });
+
+  it("fails a streaming turn before the first event instead of opening a stream", async () => {
+    const { deps } = harness(() => simpleTurn("ok"));
+    const events: CompletionEvent[] = [];
+
+    await expect(
+      (async () => {
+        for await (const item of runCompletion(request({ stream: true, toolChoice: "required" }), deps)) {
+          events.push(item);
+        }
+      })(),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+
+    expect(events).toHaveLength(0);
+  });
+
+  it("still accepts a tool_choice that requires a declared tool", async () => {
+    const { deps, createSessionCalls } = harness(() => simpleTurn("ok"));
+    await collectCompletion(request({ tools: [WEATHER], toolChoice: "required" }), deps);
+    expect(createSessionCalls).toHaveLength(1);
   });
 });

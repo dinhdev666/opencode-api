@@ -27,16 +27,29 @@ afterEach(() => {
   }
 });
 
-/** Construct a persistent store whose `sessions.json` contains `records`. */
-function persistedStore(records: Record<string, unknown>): SessionStore {
+/**
+ * Construct a persistent store whose `sessions.json` contains `records`.
+ *
+ * The file is written in the persisted envelope and, unless `fingerprint` says
+ * otherwise, claims to have been written by the store's own instance (the
+ * matching case). Pass a different fingerprint to simulate a file left behind by
+ * an earlier gateway run.
+ */
+function persistedStore(records: Record<string, unknown>, fingerprint?: string): SessionStore {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sessions-"));
   tempDirs.push(dataDir);
-  fs.writeFileSync(path.join(dataDir, "sessions.json"), JSON.stringify(records), "utf8");
   const config = testConfig({ sessionPersist: true, dataDir });
+  const payload = { version: 1, fingerprint: fingerprint ?? config.instanceId, records };
+  fs.writeFileSync(path.join(dataDir, "sessions.json"), JSON.stringify(payload), "utf8");
   return new SessionStore(config, createLogger(config), createMetrics({ enabled: false }));
 }
 
-const BASE_INPUT = { model: "opencode/big-pickle", agent: "build", toolsHash: "none" } as const;
+const BASE_INPUT = {
+  model: "opencode/big-pickle",
+  agent: "build",
+  toolsHash: "none",
+  permissionProfile: "default",
+} as const;
 
 describe("SessionStore", () => {
   it("starts a fresh session when nothing is cached", () => {
@@ -114,6 +127,168 @@ describe("SessionStore", () => {
     sessions.commit(first.key, "ses_1", { ...BASE_INPUT, messages: [USER_1] });
     const otherAgent = sessions.acquire({ ...BASE_INPUT, agent: "plan", messages: [USER_1, ASSISTANT_1, USER_2] });
     expect(otherAgent.reason).toBe("no-record");
+  });
+
+  it("does not reuse a session created under another permission profile", () => {
+    const sessions = store();
+    // An explicit key keeps both turns in the same candidate list, so the profile
+    // comparison is what has to reject the reuse. Without a key the profile is
+    // part of `deriveKey` and the two turns land under different roots.
+    const first = sessions.acquire({ ...BASE_INPUT, key: "conversation-1", messages: [USER_1] });
+    sessions.commit(first.key, "ses_1", { ...BASE_INPUT, key: "conversation-1", messages: [USER_1] });
+
+    const bridged = sessions.acquire({
+      ...BASE_INPUT,
+      key: "conversation-1",
+      permissionProfile: "deny-native-tools",
+      messages: [USER_1, ASSISTANT_1, USER_2],
+    });
+    expect(bridged.reused).toBe(false);
+    expect(bridged.reason).toBe("permission-profile-changed");
+  });
+
+  it("does not reuse a session created for another tool set on an explicit key", () => {
+    // `x-conversation-id` bypasses `deriveKey`, so the tool fingerprint has to be
+    // compared here as well.
+    const sessions = store();
+    const first = sessions.acquire({ ...BASE_INPUT, key: "conversation-1", messages: [USER_1] });
+    sessions.commit(first.key, "ses_1", { ...BASE_INPUT, key: "conversation-1", messages: [USER_1] });
+
+    const otherTools = sessions.acquire({
+      ...BASE_INPUT,
+      key: "conversation-1",
+      toolsHash: "abc123",
+      messages: [USER_1, ASSISTANT_1, USER_2],
+    });
+    expect(otherTools.reused).toBe(false);
+    expect(otherTools.reason).toBe("tool-set-changed");
+  });
+
+  it("treats a persisted record without a permission profile as never reusable", () => {
+    const now = Date.now();
+    const sessions = persistedStore({
+      "k:ses_legacy": {
+        key: "k",
+        sessionId: "ses_legacy",
+        model: "opencode/big-pickle",
+        agent: "build",
+        prefixHash: hashMessages([USER_1]),
+        deliveredCount: 1,
+        createdAt: now,
+        lastUsedAt: now,
+        busy: false,
+        reusedCount: 0,
+      },
+    });
+
+    try {
+      const restored = sessions.list()[0];
+      // The record was written before the field existed: it must not be assumed
+      // to match any live profile.
+      expect(restored?.permissionProfile).not.toBe(BASE_INPUT.permissionProfile);
+
+      const result = sessions.acquire({
+        ...BASE_INPUT,
+        key: "k",
+        messages: [USER_1, ASSISTANT_1, USER_2],
+      });
+      expect(result.reused).toBe(false);
+      expect(result.reason).toBe("permission-profile-changed");
+    } finally {
+      sessions.stop();
+    }
+  });
+
+  it("does not restore a session cache written by another gateway instance", () => {
+    const now = Date.now();
+    const sessions = persistedStore(
+      {
+        "k:ses_stale": {
+          key: "k",
+          sessionId: "ses_stale",
+          model: "opencode/big-pickle",
+          agent: "build",
+          permissionProfile: "default",
+          prefixHash: hashMessages([USER_1]),
+          deliveredCount: 1,
+          createdAt: now,
+          lastUsedAt: now,
+          busy: false,
+          reusedCount: 0,
+        },
+      },
+      "opencode-api-previous-run",
+    );
+
+    try {
+      // A `ses_*` id is only valid inside the upstream server that created it, so
+      // a file left behind by a dead process must not hand one back.
+      expect(sessions.list()).toEqual([]);
+      const result = sessions.acquire({ ...BASE_INPUT, key: "k", messages: [USER_1, ASSISTANT_1, USER_2] });
+      expect(result.reused).toBe(false);
+    } finally {
+      sessions.stop();
+    }
+  });
+
+  it("does not restore an unversioned sessions.json left by an earlier version", () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sessions-"));
+    tempDirs.push(dataDir);
+    const now = Date.now();
+    // The pre-P14 format: a bare map with no fingerprint, which the old loader
+    // restored unconditionally.
+    fs.writeFileSync(
+      path.join(dataDir, "sessions.json"),
+      JSON.stringify({
+        "k:ses_legacy": {
+          key: "k",
+          sessionId: "ses_legacy",
+          model: "opencode/big-pickle",
+          agent: "build",
+          prefixHash: hashMessages([USER_1]),
+          deliveredCount: 1,
+          createdAt: now,
+          lastUsedAt: now,
+          busy: false,
+          reusedCount: 0,
+        },
+      }),
+      "utf8",
+    );
+    const config = testConfig({ sessionPersist: true, dataDir });
+    const sessions = new SessionStore(config, createLogger(config), createMetrics({ enabled: false }));
+
+    try {
+      expect(sessions.list()).toEqual([]);
+    } finally {
+      sessions.stop();
+    }
+  });
+
+  it("restores its own records and drops them after a restart", () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sessions-"));
+    tempDirs.push(dataDir);
+
+    const persist = (instanceId: string): SessionStore => {
+      const config = testConfig({ sessionPersist: true, dataDir, instanceId });
+      return new SessionStore(config, createLogger(config), createMetrics({ enabled: false }));
+    };
+
+    const first = persist("gateway-run-1");
+    const acquired = first.acquire({ ...BASE_INPUT, messages: [USER_1] });
+    first.commit(acquired.key, "ses_1", { ...BASE_INPUT, messages: [USER_1] });
+    first.stop(); // flushes sessions.json
+
+    // Same instance: the envelope round trip still restores the cache.
+    expect(persist("gateway-run-1").list().map((record) => record.sessionId)).toEqual(["ses_1"]);
+
+    // The default instance id embeds the gateway pid, so a restart reads a
+    // different fingerprint and must not reuse the previous upstream's id.
+    const restarted = persist("gateway-run-2");
+    expect(restarted.list()).toEqual([]);
+    const result = restarted.acquire({ ...BASE_INPUT, messages: [USER_1, ASSISTANT_1, USER_2] });
+    expect(result.reused).toBe(false);
+    expect(result.reason).toBe("no-record");
   });
 
   it("refuses to interleave a busy session", () => {
@@ -239,17 +414,19 @@ describe("SessionStore", () => {
 });
 
 describe("key derivation", () => {
+  const base = { model: "m", agent: "build", toolsHash: "none", permissionProfile: "default", messages: [USER_1] };
+
   it("is stable for the same conversation root", () => {
-    const a = deriveKey({ model: "m", agent: "build", toolsHash: "none", messages: [USER_1, ASSISTANT_1, USER_2] });
-    const b = deriveKey({ model: "m", agent: "build", toolsHash: "none", messages: [USER_1, ASSISTANT_1] });
+    const a = deriveKey({ ...base, messages: [USER_1, ASSISTANT_1, USER_2] });
+    const b = deriveKey({ ...base, messages: [USER_1, ASSISTANT_1] });
     expect(a).toBe(b);
   });
 
-  it("changes with the model, agent, tools or conversation root", () => {
-    const base = { model: "m", agent: "build", toolsHash: "none", messages: [USER_1] };
+  it("changes with the model, agent, tools, permission profile or conversation root", () => {
     expect(deriveKey(base)).not.toBe(deriveKey({ ...base, model: "n" }));
     expect(deriveKey(base)).not.toBe(deriveKey({ ...base, agent: "plan" }));
     expect(deriveKey(base)).not.toBe(deriveKey({ ...base, toolsHash: "abc" }));
+    expect(deriveKey(base)).not.toBe(deriveKey({ ...base, permissionProfile: "deny-native-tools" }));
     expect(deriveKey(base)).not.toBe(deriveKey({ ...base, messages: [{ role: "user", text: "different" }] }));
   });
 });

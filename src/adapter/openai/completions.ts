@@ -108,6 +108,7 @@ export function registerOpenAiCompletionRoutes(app: FastifyInstance, ctx: AppCon
         const collected = await ctx.completion.collect(internal, completionDeps(ctx), {
           signal: abort.signal,
         });
+        if (collected.finishReason === "error") throw failedTurnError();
         return reply.send(completionBody(collected));
       }
 
@@ -193,6 +194,7 @@ async function streamCompletion(
   let writer: SseWriter | undefined;
   let startEmitted = false;
   let finishReason: FinishReason = "stop";
+  let failure: ApiError | undefined;
   let usage: Usage = { ...EMPTY_USAGE };
 
   // Headers are sent lazily so that a failure before the first event is still
@@ -229,6 +231,7 @@ async function streamCompletion(
 
         case "end":
           finishReason = event.finishReason;
+          if (event.finishReason === "error") failure = failedTurnError();
           usage = event.usage;
           break;
 
@@ -243,6 +246,12 @@ async function streamCompletion(
           break;
       }
     }
+
+    // A turn the upstream ended with `error` is a failure, not a completion:
+    // route it through the same paths as `kind: "error"` so the caller gets a
+    // real HTTP status when nothing was sent yet, an in-band error frame once
+    // the head is committed, and never a finish chunk or `[DONE]`.
+    if (failure !== undefined) throw failure;
 
     const active = ensure();
     active.send(chunk("", mapFinishReason(finishReason)));
@@ -261,6 +270,19 @@ async function streamCompletion(
 }
 
 // ------------------------------------------------------------------ helpers ---
+
+/**
+ * Surrogate error for a turn the upstream ended with `finishReason: "error"`.
+ *
+ * The orchestrator does not carry the upstream error object on the terminal
+ * `end` event, so every surface reports this stable `502 upstream_error`
+ * surrogate — `/v1/responses` already does. Without it a failed turn renders as
+ * a successful `finish_reason: "stop"` (or an SSE stream that ends with
+ * `[DONE]`), which callers treat as a completed answer.
+ */
+function failedTurnError(): ApiError {
+  return new ApiError(502, "upstream_error", "The upstream completion ended with an error.");
+}
 
 /**
  * Build an in-stream OpenAI error frame.

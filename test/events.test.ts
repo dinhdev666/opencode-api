@@ -255,6 +255,63 @@ describe("EventHub", () => {
     // The abandoned connection is cancelled, not left open.
     await waitFor(() => item.closedCount() >= 1);
   });
+
+  it("does not carry a partial frame across a reconnect", async () => {
+    const item = await fixture((response, connection) => {
+      if (connection === 1) {
+        response.write(frame({ id: "e0", type: "server.connected", data: {} }));
+        // A frame cut in half: the terminating blank line never arrives before
+        // the connection drops, so its buffered bytes must be discarded rather
+        // than prefixed to the first frame of the next connection.
+        response.write('data: {"id":"e1","type":"session.text.delta","data":{"sessionID":"ses_1","delta":"stale');
+        const timer = setTimeout(() => response.end(), 20);
+        return () => clearTimeout(timer);
+      }
+      response.write(frame({ id: "e2", type: "server.connected", data: {} }));
+      response.write(frame({ id: "e3", type: "session.text.delta", data: { sessionID: "ses_1", delta: "intact" } }));
+      return () => undefined;
+    });
+    active.push(item);
+
+    const received: OpencodeEvent[] = [];
+    item.hub.subscribe("ses_1", (event) => received.push(event));
+    item.hub.start();
+
+    await waitFor(() => received.length >= 1, 8_000);
+    // Let any later dispatch land, so a cross-connection leak cannot hide.
+    await delay(80);
+
+    expect(received.map((event) => event.id)).toEqual(["e3"]);
+    expect(received.map((event) => (event.data as { delta?: unknown }).delta)).toEqual(["intact"]);
+  });
+
+  it("decodes a multi-byte character split across two chunks", async () => {
+    const payload = frame({
+      id: "e1",
+      type: "session.text.delta",
+      data: { sessionID: "ses_1", delta: "héllo ✓" },
+    });
+    const bytes = Buffer.from(payload, "utf8");
+    // Split the two-byte "é" across two chunks: the streaming decoder must hold
+    // the partial code point until the second chunk completes it.
+    const splitAt = bytes.indexOf(Buffer.from("é", "utf8")) + 1;
+    expect(splitAt).toBeGreaterThan(0);
+
+    const item = await fixture((response) => {
+      response.write(frame({ id: "e0", type: "server.connected", data: {} }));
+      response.write(bytes.subarray(0, splitAt));
+      const timer = setTimeout(() => response.write(bytes.subarray(splitAt)), 20);
+      return () => clearTimeout(timer);
+    });
+    active.push(item);
+
+    const deltas: unknown[] = [];
+    item.hub.subscribe("ses_1", (event) => deltas.push((event.data as { delta?: unknown }).delta));
+    item.hub.start();
+
+    await waitFor(() => deltas.length === 1);
+    expect(deltas).toEqual(["héllo ✓"]);
+  });
 });
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {

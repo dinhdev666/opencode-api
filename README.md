@@ -49,7 +49,10 @@ Both print the resulting key; edit `.env` directly to set a specific value. Run
 `pnpm setup -- --random --force` to rotate an existing custom key.
 
 With no `.env` at all the gateway still starts and logs a warning that the default
-key is in use. `OPENCODE_ALLOW_NO_AUTH=true` disables authentication entirely on a
+key is in use. The same warning is logged when `.env` lists the published key
+explicitly, which is what `.env.example` and `pnpm setup` do — `GET /admin/config`
+reports `auth.usingDefaultApiKey: true` in both cases.
+`OPENCODE_ALLOW_NO_AUTH=true` disables authentication entirely on a
 trusted loopback host.
 
 Health check:
@@ -403,9 +406,13 @@ Limitations, stated plainly:
   `patch`, `task`, `skill`) for that session, so the model cannot "answer" your
   request by running its own shell or web tools instead of emitting a bridged
   call. This is controlled by `OPENCODE_TOOL_BRIDGE_DENY_NATIVE_TOOLS` (default
-  `true`); the deny rules are merged on top of `OPENCODE_AGENT_PERMISSIONS`.
+  `true`); the deny rules are merged on top of `OPENCODE_AGENT_PERMISSIONS`. The
+  rules apply whenever `tools` is non-empty — even with `tool_choice: "none"`,
+  which disables the bridge instructions but never the containment.
 * `tool_choice: "none"` disables the bridge; `"required"` and a named tool are
-  rendered as instructions, not as a hard guarantee.
+  rendered as instructions, not as a hard guarantee. A `tool_choice` that requires
+  a tool while `tools` is absent or empty is rejected with
+  `400 invalid_request` (`param: "tool_choice"`).
 * **Native** OpenCode tool activity (the `build` agent reading files, running
   commands) is *not* part of the OpenAI or Anthropic contract. It is reported as
   the non-standard `x_opencode.native_tool_calls` field of the final payload (an
@@ -509,9 +516,12 @@ Every variable, with types, defaults and security notes:
   hashed and compared, so reuse can never change semantics: on any mismatch the
   gateway starts a fresh session and replays. The cache holds
   `OPENCODE_SESSION_MAX` entries for `OPENCODE_SESSION_TTL_MS` and is keyed by
-  model + agent + variant + tool-set hash + conversation root. Pass
+  model + agent + variant + tool-set hash + permission profile + conversation
+  root. Pass
   `x-conversation-id` to control the key explicitly, or set
-  `OPENCODE_SESSION_CACHE=false` for fully stateless routing.
+  `OPENCODE_SESSION_CACHE=false` for fully stateless routing. An explicit key is
+  still only reused while the message prefix, the model, the agent, the variant,
+  the tool set and the permission profile match.
 * **Free-tier rate limits.** The bundled free models are limited per model and
   per window upstream. The gateway answers `429` with a `retry-after` header in
   seconds and repeats the upstream message; back off for that long. A stream

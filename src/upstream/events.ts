@@ -166,6 +166,10 @@ export class EventHub {
       this.#reconnectDelayMs = 250;
 
       const reader = response.body.getReader();
+      // `decoder` and `buffer` are locals of this method ON PURPOSE: they hold
+      // half-received frame state, which must never survive into the next
+      // connection. Hoisting them would let a truncated frame from the previous
+      // connection prefix the first frame of the new one.
       const decoder = new TextDecoder();
       let buffer = "";
 

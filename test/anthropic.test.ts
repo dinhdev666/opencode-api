@@ -9,6 +9,7 @@ import type { FastifyInstance } from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { ApiError } from "../src/errors.js";
+import { truncateAtStopSequence } from "../src/adapter/anthropic/messages.js";
 import { buildServer } from "../src/server.js";
 import { EMPTY_USAGE, type CompletionEvent, type InternalRequest, type Usage } from "../src/types/internal.js";
 import { createTestContext, defaultScript, parseSse, type TestContextOptions } from "./helpers/context.js";
@@ -40,8 +41,23 @@ interface AnthropicErrorBody {
 interface StreamFrame {
   type: string;
   index?: number;
-  content_block?: { type?: string; id?: string; name?: string };
-  delta?: { type?: string; stop_reason?: string | null; partial_json?: string; signature?: string };
+  content_block?: {
+    type?: string;
+    id?: string;
+    name?: string;
+    thinking?: string;
+    text?: string;
+    signature?: string;
+  };
+  delta?: {
+    type?: string;
+    stop_reason?: string | null;
+    stop_sequence?: string | null;
+    partial_json?: string;
+    signature?: string;
+    thinking?: string;
+    text?: string;
+  };
   usage?: Record<string, number>;
   message?: { id?: string; model?: string; role?: string };
 }
@@ -180,6 +196,120 @@ describe("POST /v1/messages", () => {
     expect(capture.request?.conversationKey).toBe("conv-42");
     expect(capture.request?.agent).toBe("plan");
     expect(capture.request?.maxTokens).toBe(64);
+  });
+
+  it("resolves media inside tool_result content onto the user turn", async () => {
+    const capture: { request?: InternalRequest } = {};
+    const { app } = await serverWith({
+      onRun: (request) => {
+        capture.request = request;
+      },
+    });
+
+    const response = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 64,
+      messages: [
+        { role: "user", content: "What is the weather?" },
+        { role: "assistant", content: [{ type: "tool_use", id: "toolu_shot", name: "screenshot", input: {} }] },
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_shot",
+              content: [
+                { type: "text", text: "15 degrees" },
+                { type: "image", source: { type: "base64", media_type: "image/png", data: PNG_1X1 } },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(response.statusCode).toBe(200);
+    const messages = capture.request?.messages ?? [];
+    const tool = messages.at(-1);
+    expect(tool?.role).toBe("tool");
+    expect(tool?.text).toContain("15 degrees");
+    expect(tool?.text).not.toContain("[image content omitted]");
+
+    // The attachment must ride on the user turn: that is the only turn
+    // `collectAttachments` forwards upstream.
+    const user = messages.filter((message) => message.role === "user").at(-1);
+    expect(user?.attachments?.[0]?.mime).toBe("image/png");
+    expect(user?.attachments?.[0]?.kind).toBe("image");
+  });
+
+  it("merges an inline-text document in tool_result content into the tool text", async () => {
+    const capture: { request?: InternalRequest } = {};
+    const { app } = await serverWith({
+      onRun: (request) => {
+        capture.request = request;
+      },
+    });
+
+    const response = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 64,
+      messages: [
+        { role: "user", content: "Read the report" },
+        { role: "assistant", content: [{ type: "tool_use", id: "toolu_doc", name: "read", input: {} }] },
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_doc",
+              content: [
+                { type: "text", text: "see" },
+                { type: "document", source: { type: "text", media_type: "text/plain", data: "15 degrees" } },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(response.statusCode).toBe(200);
+    const messages = capture.request?.messages ?? [];
+    const tool = messages.at(-1);
+    expect(tool?.role).toBe("tool");
+    expect(tool?.text).toContain("see");
+    expect(tool?.text).toContain("15 degrees");
+    expect(tool?.text).not.toContain("[document content omitted]");
+    // An inline-text document carries no bytes, so nothing is forwarded.
+    expect(messages.every((message) => (message.attachments ?? []).length === 0)).toBe(true);
+  });
+
+  it("marks a failed tool_result in the tool text", async () => {
+    const capture: { request?: InternalRequest } = {};
+    const { app } = await serverWith({
+      onRun: (request) => {
+        capture.request = request;
+      },
+    });
+
+    const response = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 64,
+      messages: [
+        { role: "user", content: "Check the status" },
+        { role: "assistant", content: [{ type: "tool_use", id: "toolu_err", name: "status", input: {} }] },
+        {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "toolu_err", is_error: true, content: "boom" },
+          ],
+        },
+      ],
+    });
+
+    expect(response.statusCode).toBe(200);
+    const tool = (capture.request?.messages ?? []).at(-1);
+    expect(tool?.role).toBe("tool");
+    expect(tool?.text).toBe("[tool error]\nboom");
   });
 
   it("resolves the media blocks of one message concurrently, keeping declaration order", async () => {
@@ -343,6 +473,14 @@ describe("POST /v1/messages", () => {
     expect(typeof bufferedSignature).toBe("string");
     expect(payloads[signatureAt]?.delta?.signature).toBe(bufferedSignature);
     expect(Buffer.from(String(bufferedSignature), "base64").toString("utf8")).toBe("opencode-api:msg_sig");
+
+    // Anthropic's streaming reference opens the thinking block with an empty
+    // `signature` field and delivers the real value in the signature_delta; the
+    // Python SDK types `ThinkingBlock.signature` as a required `str`.
+    const thinkingStart = payloads.find(
+      (frame) => frame.type === "content_block_start" && frame.content_block?.type === "thinking",
+    );
+    expect(thinkingStart?.content_block).toEqual({ type: "thinking", thinking: "", signature: "" });
   });
 
   it("keeps one thinking and one text block across agent steps", async () => {
@@ -681,6 +819,91 @@ describe("POST /v1/messages", () => {
     const payloads = parseSse(streamed.body).map((frame) => JSON.parse(frame.data) as StreamFrame);
     const inputDelta = payloads.find((frame) => frame.delta?.type === "input_json_delta");
     expect(inputDelta?.delta?.partial_json).toBe("{}");
+
+    // A tool-only turn has no text block, so the streamed content must match the
+    // buffered array: one tool_use block at index 0 and no synthetic empty text.
+    const starts = payloads.filter((frame) => frame.type === "content_block_start");
+    expect(starts.map((frame) => [frame.index, frame.content_block?.type])).toEqual([[0, "tool_use"]]);
+    expect(starts.some((frame) => frame.content_block?.type === "text")).toBe(false);
+    expect(starts.map((frame) => [frame.content_block?.type, frame.content_block?.name])).toEqual(
+      bufferedBody.content.map((block) => [block["type"], block["name"]]),
+    );
+  });
+
+  it("keeps a thinking-plus-tool turn at matching block indexes on both paths", async () => {
+    const events: CompletionEvent[] = [
+      {
+        kind: "start",
+        sessionId: "ses_think_tool",
+        messageId: "msg_think_tool",
+        model: CANONICAL_MODEL,
+        agent: "build",
+        reusedSession: false,
+        reasoningEnabled: true,
+      },
+      { kind: "reasoning_delta", text: "Weighing.", ordinal: 0 },
+      { kind: "reasoning_end", text: "Weighing.", ordinal: 0 },
+      { kind: "tool_calls", calls: [{ id: "toolu_think", name: "lookup", arguments: "{}" }] },
+      { kind: "usage", usage: usage(6, 3) },
+      { kind: "end", finishReason: "tool_calls", usage: usage(6, 3), messageId: "msg_think_tool" },
+    ];
+    const { app } = await serverWith({ script: () => events });
+    const payload = (stream: boolean) => ({
+      model: MODEL,
+      max_tokens: 64,
+      stream,
+      thinking: { type: "enabled", budget_tokens: 2_048 },
+      messages: [{ role: "user", content: "Think and look it up" }],
+      tools: [{ name: "lookup", input_schema: { type: "object" } }],
+    });
+
+    const buffered = await post(app, "/v1/messages", payload(false));
+    const streamed = await post(app, "/v1/messages", payload(true));
+    expect(buffered.statusCode).toBe(200);
+    expect(streamed.statusCode).toBe(200);
+
+    const bufferedBody = JSON.parse(buffered.body) as AnthropicResponseBody;
+    expect(bufferedBody.content.map((block) => block["type"])).toEqual(["thinking", "tool_use"]);
+
+    const payloads = parseSse(streamed.body).map((frame) => JSON.parse(frame.data) as StreamFrame);
+    const starts = payloads.filter((frame) => frame.type === "content_block_start");
+    expect(starts.map((frame) => [frame.index, frame.content_block?.type])).toEqual([
+      [0, "thinking"],
+      [1, "tool_use"],
+    ]);
+  });
+
+  it("emits no content block when the turn produced nothing", async () => {
+    const events: CompletionEvent[] = [
+      {
+        kind: "start",
+        sessionId: "ses_empty",
+        messageId: "msg_empty",
+        model: CANONICAL_MODEL,
+        agent: "build",
+        reusedSession: false,
+        reasoningEnabled: false,
+      },
+      { kind: "end", finishReason: "stop", usage: usage(2, 0), messageId: "msg_empty" },
+    ];
+    const { app } = await serverWith({ script: () => events });
+    const payload = (stream: boolean) => ({
+      model: MODEL,
+      max_tokens: 8,
+      stream,
+      messages: [{ role: "user", content: "hi" }],
+    });
+
+    const buffered = await post(app, "/v1/messages", payload(false));
+    const body = JSON.parse(buffered.body) as AnthropicResponseBody;
+    expect(body.content).toEqual([]);
+    expect(body.stop_reason).toBe("end_turn");
+
+    const streamed = await post(app, "/v1/messages", payload(true));
+    expect(streamed.statusCode).toBe(200);
+    const payloads = parseSse(streamed.body).map((frame) => JSON.parse(frame.data) as StreamFrame);
+    expect(payloads.some((frame) => frame.type === "content_block_start")).toBe(false);
+    expect(payloads.at(-1)?.type).toBe("message_stop");
   });
 
   it("emits an SSE error frame for a mid-stream failure", async () => {
@@ -713,6 +936,208 @@ describe("POST /v1/messages", () => {
     expect(payload.error.type).toBe("overloaded_error");
     expect(payload.error.message).toBe("Model is unavailable.");
   });
+
+  it("honours stop_sequences identically on the buffered and streamed paths", async () => {
+    // The sequence is split across deltas on purpose: "hello E" + "ND wor" + "ld".
+    // Session consequence: generation is *not* interrupted, so the upstream turn
+    // completes and the sticky record keeps the caller's input prefix. A client
+    // that replays the conversation containing the truncated assistant text sends
+    // a different prefix, which fails `acquire()`'s prefix check, so the session
+    // is not reused; concurrent work on that session is never disturbed.
+    const events: CompletionEvent[] = [
+      {
+        kind: "start",
+        sessionId: "ses_stop",
+        messageId: "msg_stop",
+        model: CANONICAL_MODEL,
+        agent: "build",
+        reusedSession: false,
+        reasoningEnabled: false,
+      },
+      { kind: "text_delta", text: "hello E", ordinal: 0 },
+      { kind: "text_delta", text: "ND wor", ordinal: 0 },
+      { kind: "text_delta", text: "ld", ordinal: 0 },
+      { kind: "usage", usage: usage(5, 4) },
+      { kind: "end", finishReason: "stop", usage: usage(5, 4), messageId: "msg_stop" },
+    ];
+    const { app } = await serverWith({ script: () => events });
+    const payload = (stream: boolean) => ({
+      model: MODEL,
+      max_tokens: 64,
+      stream,
+      stop_sequences: ["END"],
+      messages: [{ role: "user", content: "Say something" }],
+    });
+
+    const buffered = await post(app, "/v1/messages", payload(false));
+    expect(buffered.statusCode).toBe(200);
+    const body = JSON.parse(buffered.body) as AnthropicResponseBody;
+    expect(body.content).toEqual([{ type: "text", text: "hello " }]);
+    expect(body.stop_reason).toBe("stop_sequence");
+    expect(body.stop_sequence).toBe("END");
+    // The upstream turn still ran to completion, so `usage` counts every token it
+    // produced, including the text after the stop sequence.
+    expect(body.usage.output_tokens).toBe(4);
+
+    const streamed = await post(app, "/v1/messages", payload(true));
+    expect(streamed.statusCode).toBe(200);
+    const payloads = parseSse(streamed.body).map((frame) => JSON.parse(frame.data) as StreamFrame);
+    const visible = payloads
+      .filter((frame) => frame.delta?.type === "text_delta")
+      .map((frame) => frame.delta?.text ?? "")
+      .join("");
+    expect(visible).toBe("hello ");
+    expect(visible).not.toContain("END");
+    const messageDelta = payloads.find((frame) => frame.type === "message_delta");
+    expect(messageDelta?.delta?.stop_reason).toBe("stop_sequence");
+    expect(messageDelta?.delta?.stop_sequence).toBe("END");
+    // Shared-helper invariant: the streamed text equals the buffered text.
+    expect(visible).toBe(body.content[0]?.["text"]);
+  });
+
+  it("leaves text untouched when no stop sequence matches", async () => {
+    const events: CompletionEvent[] = [
+      {
+        kind: "start",
+        sessionId: "ses_nostop",
+        messageId: "msg_nostop",
+        model: CANONICAL_MODEL,
+        agent: "build",
+        reusedSession: false,
+        reasoningEnabled: false,
+      },
+      { kind: "text_delta", text: "hello ", ordinal: 0 },
+      { kind: "text_delta", text: "world", ordinal: 0 },
+      { kind: "usage", usage: usage(3, 2) },
+      { kind: "end", finishReason: "stop", usage: usage(3, 2), messageId: "msg_nostop" },
+    ];
+    const { app } = await serverWith({ script: () => events });
+    const payload = (stream: boolean) => ({
+      model: MODEL,
+      max_tokens: 64,
+      stream,
+      stop_sequences: ["END"],
+      messages: [{ role: "user", content: "Say something" }],
+    });
+
+    const buffered = await post(app, "/v1/messages", payload(false));
+    const body = JSON.parse(buffered.body) as AnthropicResponseBody;
+    expect(body.content).toEqual([{ type: "text", text: "hello world" }]);
+    expect(body.stop_reason).toBe("end_turn");
+    expect(body.stop_sequence).toBeNull();
+
+    const streamed = await post(app, "/v1/messages", payload(true));
+    const payloads = parseSse(streamed.body).map((frame) => JSON.parse(frame.data) as StreamFrame);
+    const visible = payloads
+      .filter((frame) => frame.delta?.type === "text_delta")
+      .map((frame) => frame.delta?.text ?? "")
+      .join("");
+    // A withheld suffix that never completes a sequence must still be flushed.
+    expect(visible).toBe("hello world");
+    expect(visible).toBe(body.content[0]?.["text"]);
+  });
+
+  it("shares one stop-sequence helper between both paths", () => {
+    // Unmatched: a suffix that never completes a sequence is released, so the
+    // text is unchanged.
+    expect(truncateAtStopSequence("hello E", ["END"])).toEqual({ text: "hello E", stopSequence: null });
+    expect(truncateAtStopSequence("keep", [])).toEqual({ text: "keep", stopSequence: null });
+    // Matched: everything from the sequence onwards is dropped.
+    expect(truncateAtStopSequence("hello END world", ["END"])).toEqual({ text: "hello ", stopSequence: "END" });
+    expect(truncateAtStopSequence("a EN D", ["EN"])).toEqual({ text: "a ", stopSequence: "EN" });
+  });
+
+  it("ignores an empty stop sequence", async () => {
+    const capture: { request?: InternalRequest } = {};
+    const events: CompletionEvent[] = [
+      {
+        kind: "start",
+        sessionId: "ses_empty_stop",
+        messageId: "msg_empty_stop",
+        model: CANONICAL_MODEL,
+        agent: "build",
+        reusedSession: false,
+        reasoningEnabled: false,
+      },
+      { kind: "text_delta", text: "hello END world", ordinal: 0 },
+      { kind: "usage", usage: usage(3, 4) },
+      { kind: "end", finishReason: "stop", usage: usage(3, 4), messageId: "msg_empty_stop" },
+    ];
+    const { app } = await serverWith({
+      script: () => events,
+      onRun: (request) => {
+        capture.request = request;
+      },
+    });
+
+    const response = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 64,
+      stop_sequences: [""],
+      messages: [{ role: "user", content: "Say something" }],
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = JSON.parse(response.body) as AnthropicResponseBody;
+    expect(body.content).toEqual([{ type: "text", text: "hello END world" }]);
+    expect(body.stop_reason).toBe("end_turn");
+    expect(body.stop_sequence).toBeNull();
+    // The empty entry never reaches the internal request, so it cannot match at
+    // position 0.
+    expect(capture.request?.stop).toBeUndefined();
+  });
+
+  it("never truncates reasoning or tool arguments at a stop sequence", async () => {
+    const events: CompletionEvent[] = [
+      {
+        kind: "start",
+        sessionId: "ses_stop_scope",
+        messageId: "msg_stop_scope",
+        model: CANONICAL_MODEL,
+        agent: "build",
+        reusedSession: false,
+        reasoningEnabled: true,
+      },
+      { kind: "reasoning_delta", text: "thinking END here", ordinal: 0 },
+      { kind: "reasoning_end", text: "thinking END here", ordinal: 0 },
+      { kind: "text_delta", text: "hello ", ordinal: 0 },
+      { kind: "tool_calls", calls: [{ id: "toolu_arg", name: "lookup", arguments: '{"q":"END"}' }] },
+      { kind: "usage", usage: usage(4, 5) },
+      { kind: "end", finishReason: "tool_calls", usage: usage(4, 5), messageId: "msg_stop_scope" },
+    ];
+    const { app } = await serverWith({ script: () => events });
+    const payload = (stream: boolean) => ({
+      model: MODEL,
+      max_tokens: 64,
+      stream,
+      thinking: { type: "enabled", budget_tokens: 2_048 },
+      stop_sequences: ["END"],
+      messages: [{ role: "user", content: "Think and look it up" }],
+      tools: [{ name: "lookup", input_schema: { type: "object" } }],
+    });
+
+    const buffered = await post(app, "/v1/messages", payload(false));
+    const body = JSON.parse(buffered.body) as AnthropicResponseBody;
+    expect(body.content[0]?.["thinking"]).toBe("thinking END here");
+    expect(body.content[1]).toEqual({ type: "text", text: "hello " });
+    expect(body.content[2]).toEqual({ type: "tool_use", id: "toolu_arg", name: "lookup", input: { q: "END" } });
+    expect(body.stop_reason).toBe("tool_use");
+    expect(body.stop_sequence).toBeNull();
+
+    const streamed = await post(app, "/v1/messages", payload(true));
+    const payloads = parseSse(streamed.body).map((frame) => JSON.parse(frame.data) as StreamFrame);
+    expect(payloads.find((frame) => frame.delta?.type === "thinking_delta")?.delta?.thinking).toBe(
+      "thinking END here",
+    );
+    expect(payloads.find((frame) => frame.delta?.type === "input_json_delta")?.delta?.partial_json).toBe(
+      '{"q":"END"}',
+    );
+    const visible = payloads
+      .filter((frame) => frame.delta?.type === "text_delta")
+      .map((frame) => frame.delta?.text ?? "")
+      .join("");
+    expect(visible).toBe("hello ");
+  });
 });
 
 describe("POST /v1/messages/count_tokens", () => {
@@ -736,7 +1161,7 @@ describe("POST /v1/messages/count_tokens", () => {
     const body = JSON.parse(response.body) as { input_tokens: number; x_opencode: Record<string, unknown> };
     expect(Number.isInteger(body.input_tokens)).toBe(true);
     expect(body.input_tokens).toBeGreaterThan(0);
-    expect(body.x_opencode).toEqual({ estimated: true, method: "chars/4" });
+    expect(body.x_opencode).toEqual({ estimated: true, method: "mixed" });
   });
 
   it("does not require max_tokens", async () => {

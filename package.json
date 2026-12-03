@@ -29,6 +29,7 @@
   ],
   "type": "module",
   "license": "MIT",
+  "packageManager": "pnpm@12.25.1",
   "engines": {
     "node": ">=20.11.0"
   },
@@ -52,7 +53,8 @@
     "test:watch": "vitest --exclude 'test/integration/**'",
     "test:integration": "vitest run test/integration",
     "test:all": "vitest run",
-    "smoke": "node scripts/smoke.mjs"
+    "smoke": "node scripts/smoke.mjs",
+    "smoke:dist": "node scripts/smoke-dist.mjs"
   },
   "dependencies": {
     "dotenv": "^17.2.3",
@@ -65,6 +67,7 @@
     "@commitlint/cli": "^20.5.3",
     "@commitlint/config-conventional": "^20.5.3",
     "@types/node": "^24.10.1",
+    "pino-pretty": "^13.2.0",
     "tsx": "^4.20.6",
     "typescript": "^5.9.3",
     "vitest": "^3.2.4"

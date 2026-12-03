@@ -24,12 +24,35 @@ import type { InternalMessage } from "../types/internal.js";
 /** Maximum number of cached sessions sharing one conversation root. */
 const MAX_CANDIDATES_PER_ROOT = 4;
 
+/**
+ * Sentinel for a record whose permission profile is unknown.
+ *
+ * A record persisted before the profile existed cannot be proven to match a live
+ * request, so it is loaded (the sweeper still expires it) but never reused. No
+ * request ever produces this value: `permissionProfileFor()` returns either
+ * `"default"` or `"deny-native-tools"`.
+ */
+const UNKNOWN_PERMISSION_PROFILE = "unknown";
+
+/** Sentinel for a record whose tool fingerprint is unknown. Never matches a request. */
+const UNKNOWN_TOOLS_HASH = "unknown";
+
 export interface SessionRecord {
   key: string;
   sessionId: string;
   model: string;
   agent: string;
   variant?: string;
+  /**
+   * Permission profile the upstream session was created under.
+   *
+   * The built-in tool deny rules are applied when the request declares tools, so
+   * a session created without them must never serve a request that needs them
+   * (and vice versa).
+   */
+  permissionProfile: string;
+  /** Fingerprint of the tool definitions the session was created for. */
+  toolsHash: string;
   /** Number of client messages already present in the upstream session. */
   deliveredCount: number;
   /** Hash over the first `deliveredCount` client messages. */
@@ -48,6 +71,12 @@ export interface AcquireInput {
   messages: InternalMessage[];
   /** Fingerprint of the tool definitions, so sessions are not shared across tool sets. */
   toolsHash: string;
+  /**
+   * Permission profile the session needs. Compared against the stored profile so
+   * a session created with a different deny/open decision is never reused; this
+   * also covers the explicit `x-conversation-id` path, which bypasses `deriveKey`.
+   */
+  permissionProfile: string;
   /**
    * Skip every cached candidate and start a new upstream session while keeping
    * the conversation key, so the replacement is cached under the same key (used
@@ -144,6 +173,8 @@ export class SessionStore {
 
     let sawBusy = false;
     let sawModelChange = false;
+    let sawPermissionChange = false;
+    let sawToolChange = false;
     let sawShrink = false;
 
     for (const record of candidates) {
@@ -153,6 +184,18 @@ export class SessionStore {
       }
       if (record.model !== input.model || record.agent !== input.agent || record.variant !== input.variant) {
         sawModelChange = true;
+        continue;
+      }
+      // The session carries the permission set it was created with and the tool
+      // set it was created for. Reusing it for a request that needs either a
+      // different one would leave the agent unrestricted (or deny it tools
+      // nobody asked to deny), so both are part of the identity.
+      if (record.permissionProfile !== input.permissionProfile) {
+        sawPermissionChange = true;
+        continue;
+      }
+      if (record.toolsHash !== input.toolsHash) {
+        sawToolChange = true;
         continue;
       }
       if (record.deliveredCount > messages.length) {
@@ -186,9 +229,13 @@ export class SessionStore {
       ? "session-busy"
       : sawModelChange
         ? "model-or-agent-changed"
-        : sawShrink
-          ? "conversation-shrank"
-          : "prefix-mismatch";
+        : sawPermissionChange
+          ? "permission-profile-changed"
+          : sawToolChange
+            ? "tool-set-changed"
+            : sawShrink
+              ? "conversation-shrank"
+              : "prefix-mismatch";
 
     return { reused: false, pending: messages, messages, key, reason };
   }
@@ -204,6 +251,8 @@ export class SessionStore {
       model: input.model,
       agent: input.agent,
       variant: input.variant,
+      permissionProfile: input.permissionProfile,
+      toolsHash: input.toolsHash,
       deliveredCount: input.messages.length,
       prefixHash: hashMessages(input.messages),
       createdAt: existing?.createdAt ?? Date.now(),
@@ -359,14 +408,45 @@ export class SessionStore {
     return path.join(this.#config.dataDir, "sessions.json");
   }
 
+  /**
+   * Fingerprint of the process that owns the persisted `ses_*` ids.
+   *
+   * `OPENCODE_SESSION_PERSIST` is only meaningful while the upstream server that
+   * created those ids survives: they die with it, and the default configuration
+   * spawns a fresh `opencode serve` for every gateway run
+   * (`UpstreamProcess#spawn`). `Config.instanceId` defaults to
+   * `opencode-api-<pid>`, so a restart reads a different fingerprint and the
+   * stale cache is dropped instead of costing one wasted `prompt()` (404) and one
+   * discarded session per conversation. Pinning `OPENCODE_INSTANCE_ID`
+   * deliberately keeps the cache across restarts, which is only correct for a
+   * long-lived upstream (`OPENCODE_SERVER_URL`).
+   */
+  #fingerprint(): string {
+    return this.#config.instanceId;
+  }
+
   #load(): void {
     try {
       const raw = fs.readFileSync(this.#persistPath(), "utf8");
       const parsed: unknown = JSON.parse(raw);
       if (typeof parsed !== "object" || parsed === null) return;
+      const envelope = parsed as Record<string, unknown>;
+      const fingerprint = envelope["fingerprint"];
+      // An unversioned file (written before this format) has no fingerprint and
+      // is treated like a foreign one: its ids cannot be proven to belong to the
+      // upstream this process is talking to.
+      if (envelope["version"] !== PERSIST_VERSION || fingerprint !== this.#fingerprint()) {
+        this.#log.info(
+          { persistedBy: typeof fingerprint === "string" ? fingerprint : "unknown" },
+          "ignoring sticky sessions persisted by another gateway instance",
+        );
+        return;
+      }
+      const records = envelope["records"];
+      if (typeof records !== "object" || records === null) return;
       const now = Date.now();
       let restored = 0;
-      for (const value of Object.values(parsed as Record<string, unknown>)) {
+      for (const value of Object.values(records as Record<string, unknown>)) {
         const record = restoreRecord(value, now, this.#config.sessionTtlMs);
         if (!record) continue;
         const candidates = this.#records.get(record.key) ?? [];
@@ -391,16 +471,38 @@ export class SessionStore {
     if (!this.#config.sessionPersist) return;
     try {
       fs.mkdirSync(this.#config.dataDir, { recursive: true });
-      const payload: Record<string, SessionRecord> = {};
+      const records: Record<string, SessionRecord> = {};
       for (const record of this.list()) {
-        payload[`${record.key}:${record.sessionId}`] = { ...record, busy: false };
+        records[`${record.key}:${record.sessionId}`] = { ...record, busy: false };
       }
+      const payload: PersistedSessions = {
+        version: PERSIST_VERSION,
+        fingerprint: this.#fingerprint(),
+        records,
+      };
       fs.writeFileSync(this.#persistPath(), JSON.stringify(payload), "utf8");
     } catch (error) {
       this.#log.warn({ err: error instanceof Error ? error.message : String(error) }, "could not persist sessions");
     }
   }
 }
+
+/**
+ * Shape of `<OPENCODE_DATA_DIR>/sessions.json`.
+ *
+ * `fingerprint` identifies the process that owns the persisted `ses_*` ids, so a
+ * cache written by an earlier gateway run (whose upstream server is gone) is
+ * ignored on load. `version` is bumped whenever the record shape or the
+ * fingerprint rule changes; an older or unreadable file is dropped rather than
+ * migrated, because the cache is only an optimisation.
+ */
+interface PersistedSessions {
+  version: number;
+  fingerprint: string;
+  records: Record<string, SessionRecord>;
+}
+
+const PERSIST_VERSION = 1;
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
@@ -445,12 +547,18 @@ function restoreRecord(value: unknown, now: number, ttlMs: number): SessionRecor
 
   const variant = candidate["variant"];
   const reusedCount = candidate["reusedCount"];
+  const permissionProfile = candidate["permissionProfile"];
+  const toolsHash = candidate["toolsHash"];
   return {
     key,
     sessionId,
     model,
     agent,
     variant: isNonEmptyString(variant) ? variant : undefined,
+    // A record written before these fields existed cannot be proven to match the
+    // request in flight, so it is kept but never reused.
+    permissionProfile: isNonEmptyString(permissionProfile) ? permissionProfile : UNKNOWN_PERMISSION_PROFILE,
+    toolsHash: isNonEmptyString(toolsHash) ? toolsHash : UNKNOWN_TOOLS_HASH,
     deliveredCount,
     prefixHash,
     createdAt,
@@ -475,6 +583,7 @@ export function deriveKey(input: AcquireInput): string {
         agent: input.agent,
         variant: input.variant ?? null,
         tools: input.toolsHash,
+        permissions: input.permissionProfile,
         root: input.messages[0] ?? null,
       }),
     )

@@ -12,10 +12,22 @@
  * All reads are bounded by `config.maxAttachmentBytes`, and remote fetches are
  * streamed with a hard cap so a hostile or accidental large response cannot
  * exhaust memory.
+ *
+ * Local-file containment (opt-in through `OPENCODE_ALLOW_LOCAL_FILES`) resolves
+ * the requested path with `realpath`, checks it against `allowedFileRoots`, and
+ * then reads through a single handle opened with `O_NOFOLLOW`, so a final
+ * component swapped for a symlink after the check cannot redirect the read.
+ * Residual risks that remain, by design: a hard link created inside an allowed
+ * root still reaches the outside inode, a parent directory can be swapped
+ * between `realpath` and `open`, and Windows has no `O_NOFOLLOW` equivalent
+ * (the flag is `0` there). Node exposes no `openat2`/`RESOLVE_BENEATH`, so the
+ * allowed roots must not contain untrusted writers.
  */
+import { constants as fsConstants } from "node:fs";
 import type { LookupAddress } from "node:dns";
 import dns from "node:dns/promises";
 import fsp from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
@@ -45,9 +57,164 @@ export interface ResolveOptions {
   field?: string;
   /** Abort signal from the inbound request. */
   signal?: AbortSignal;
+  /**
+   * Shared request budget (see `createMediaBudget`). The count slot is claimed
+   * synchronously before the first `await`; the byte side is checked once the
+   * payload size is known.
+   *
+   * A source the budget cannot fit never yields a partial attachment: it
+   * rejects with `AttachmentOmittedError` instead of returning truncated bytes.
+   * Prefer `resolveAttachments` when resolving more than one source: it reports
+   * the same situation as an `omitted` entry and admits in declaration order,
+   * which a bare loop of concurrent calls cannot guarantee.
+   */
+  budget?: MediaBudget;
 }
 
+/** Why a source was never fetched. */
+export type OmissionReason = "count" | "bytes";
+
+/** Hard ceiling for one request's media. */
+export interface MediaBudgetLimits {
+  /** Maximum number of attachments the request may resolve. */
+  readonly maxCount: number;
+  /** Maximum combined decoded bytes the request may retain. */
+  readonly maxBytes: number;
+}
+
+/**
+ * Request-level media budget.
+ *
+ * The count slot is claimed synchronously, before the first `await` of an
+ * attachment, so concurrent resolutions can never both take the last slot. The
+ * byte side is an admission ledger: bytes are booked only once the payload size
+ * is known, and a payload that does not fit is refused *whole* (nothing is
+ * booked and its buffer is dropped). Booking a fixed per-entry ceiling up front
+ * instead would let the first concurrent download reserve the entire budget and
+ * starve every sibling of a request that fits comfortably.
+ *
+ * The per-item read is bounded by `min(config.maxAttachmentBytes, maxBytes)`, so
+ * a single attachment may still use the whole request budget, while
+ * `usedBytes <= maxBytes` holds at all times.
+ */
+export interface MediaBudget extends MediaBudgetLimits {
+  /** Count slots claimed; released again by `releaseSlot`. */
+  readonly usedCount: number;
+  /** Bytes admitted, i.e. actually retained. */
+  readonly usedBytes: number;
+  /** Claim one of the `maxCount` slots; `false` when they are all taken. */
+  claimSlot(): boolean;
+  /** Give a claimed slot back after a failed resolution. */
+  releaseSlot(): void;
+  /** Book `bytes` when they still fit; `false` books nothing. */
+  admit(bytes: number): boolean;
+}
+
+/** The only budget implementation; `createMediaBudget` is the public factory. */
+class RequestMediaBudget implements MediaBudget {
+  readonly maxCount: number;
+  readonly maxBytes: number;
+  #usedCount = 0;
+  #usedBytes = 0;
+
+  constructor(limits: MediaBudgetLimits) {
+    this.maxCount = Math.max(0, Math.trunc(limits.maxCount));
+    this.maxBytes = Math.max(0, Math.trunc(limits.maxBytes));
+  }
+
+  get usedCount(): number {
+    return this.#usedCount;
+  }
+
+  get usedBytes(): number {
+    return this.#usedBytes;
+  }
+
+  claimSlot(): boolean {
+    if (this.#usedCount >= this.maxCount) return false;
+    this.#usedCount += 1;
+    return true;
+  }
+
+  releaseSlot(): void {
+    this.#usedCount = Math.max(0, this.#usedCount - 1);
+  }
+
+  admit(bytes: number): boolean {
+    const size = Math.max(0, Math.trunc(bytes));
+    if (this.#usedBytes + size > this.maxBytes) return false;
+    this.#usedBytes += size;
+    return true;
+  }
+}
+
+/** Create the per-request budget shared by every attachment of one request. */
+export function createMediaBudget(limits: MediaBudgetLimits): MediaBudget {
+  return new RequestMediaBudget(limits);
+}
+
+/**
+ * Marker rejection for a source the request budget cannot fit.
+ *
+ * It is an `ApiError` (400 `attachment_omitted`) so it can never turn into a
+ * 500 if it escapes. Only direct callers of `resolveAttachment` see it; a batch
+ * that goes through `resolveAttachments` gets the same situation reported as an
+ * `omitted` entry instead.
+ */
+export class AttachmentOmittedError extends ApiError {
+  readonly reason: OmissionReason;
+
+  constructor(reason: OmissionReason, field: string, budget: MediaBudgetLimits) {
+    super(
+      400,
+      "invalid_request_error",
+      reason === "count"
+        ? `Attachment was not fetched: the request already claimed its ${budget.maxCount}-attachment limit.`
+        : `Attachment was not fetched: the request already filled its ${budget.maxBytes}-byte combined attachment budget.`,
+      { code: "attachment_omitted", param: field },
+    );
+    this.name = "AttachmentOmittedError";
+    this.reason = reason;
+  }
+}
+
+/** One source the budget refused, reported so the caller can tell the model. */
+export interface OmittedAttachment {
+  /** Declaration index in the source list. */
+  readonly index: number;
+  /** Name hint, when the source carried one. */
+  readonly name?: string;
+  readonly reason: OmissionReason;
+}
+
+export interface ResolveAttachmentsOptions extends ResolveOptions {
+  /** In-flight downloads; clamped to 1..8. Default 4. */
+  concurrency?: number;
+  /** Called for every omitted source (logging / metrics hook). */
+  onOmit?: (omission: OmittedAttachment) => void;
+}
+
+export interface ResolveAttachmentsResult {
+  /** Resolved attachments, in declaration order. */
+  readonly attachments: Attachment[];
+  /** Sources that were never fetched because the budget was spent. */
+  readonly omitted: OmittedAttachment[];
+}
+
+/** Default worker-pool size for one request's attachments. */
+const DEFAULT_MEDIA_CONCURRENCY = 4;
+/** Hard ceiling for the pool, whatever a caller asks for. */
+const MAX_MEDIA_CONCURRENCY = 8;
+
 const DATA_URI_PATTERN = /^data:([^,]*?),(.*)$/s;
+
+/**
+ * `O_NOFOLLOW` where the platform has it.
+ *
+ * Windows exposes no equivalent flag, so the final-component guarantee is
+ * POSIX-only and the value there is `0` (a plain `O_RDONLY` open).
+ */
+const OPEN_NOFOLLOW: number = process.platform === "win32" ? 0 : fsConstants.O_NOFOLLOW;
 
 /** Resolve any supported media source into an attachment. */
 export async function resolveAttachment(
@@ -56,6 +223,208 @@ export async function resolveAttachment(
   options: ResolveOptions = {},
 ): Promise<Attachment> {
   const field = options.field ?? "attachment";
+  const budget = options.budget;
+  // The count slot is claimed synchronously, before the first `await`, so two
+  // concurrent resolutions can never both take the last slot. Byte admission
+  // happens once the payload size is known: booking a per-entry ceiling up front
+  // would let the first download reserve the whole budget and starve its
+  // siblings.
+  let limitBytes = config.maxAttachmentBytes;
+  if (budget !== undefined) {
+    if (!budget.claimSlot()) throw new AttachmentOmittedError("count", field, budget);
+    limitBytes = Math.min(config.maxAttachmentBytes, budget.maxBytes);
+  }
+
+  try {
+    const attachment = await resolveSource(source, config, field, limitBytes, options.signal);
+    if (budget !== undefined && !budget.admit(retainedBytes(attachment))) {
+      throw new AttachmentOmittedError("bytes", field, budget);
+    }
+    return attachment;
+  } catch (error) {
+    // The slot is given back so a later source can still be tried; no bytes
+    // were admitted for this attachment.
+    if (budget !== undefined) budget.releaseSlot();
+    throw error;
+  }
+}
+
+/**
+ * Resolve many sources under one request budget and one abort controller.
+ *
+ * - At most `budget.maxCount` entries are fetched. A source is skipped without a
+ *   fetch once no count slot is free or the byte budget is already spent, and it
+ *   is reported in `omitted` — so its own validation errors no longer surface.
+ * - Admission is decided in declaration order (the pool hands out indexes
+ *   monotonically and a small ledger admits them in order), so the accepted set
+ *   is deterministic: `usedBytes <= budget.maxBytes` holds after every decision
+ *   and a payload that does not fit is dropped whole rather than truncated.
+ * - Downloads run through a small worker pool (`concurrency`, default 4, hard
+ *   ceiling 8) instead of one unbounded `Promise.all` per message.
+ * - The first hard failure aborts the request-level controller, so siblings stop
+ *   immediately rather than running to `mediaFetchTimeoutMs`, and that error is
+ *   rethrown once the pool settles.
+ * - The caller signal is chained to that controller, so a disconnect cancels
+ *   every in-flight download.
+ *
+ * With no explicit budget the ceiling is `config.maxAttachments` entries and
+ * `config.maxAttachmentBytes` combined bytes — the same limits the prompt
+ * builder applies later, but enforced before anything is fetched.
+ */
+export async function resolveAttachments(
+  sources: readonly MediaSource[],
+  config: Config,
+  options: ResolveAttachmentsOptions = {},
+): Promise<ResolveAttachmentsResult> {
+  const field = options.field ?? "attachment";
+  const budget =
+    options.budget ?? createMediaBudget({ maxCount: config.maxAttachments, maxBytes: config.maxAttachmentBytes });
+  // One attachment may still use the whole request budget; the aggregate is
+  // enforced by admission below, not by shrinking this per-item read bound.
+  const limitBytes = Math.min(config.maxAttachmentBytes, budget.maxBytes);
+
+  const controller = new AbortController();
+  const callerSignal = options.signal;
+  const onAbort = (): void => controller.abort(callerSignal?.reason);
+  if (callerSignal?.aborted) controller.abort(callerSignal.reason);
+  else callerSignal?.addEventListener("abort", onAbort, { once: true });
+
+  type Decision =
+    | { readonly kind: "resolved"; readonly attachment: Attachment }
+    | { readonly kind: "omitted"; readonly reason: OmissionReason };
+
+  const decisions = new Map<number, Decision>();
+  const attachments: Attachment[] = [];
+  const omitted: OmittedAttachment[] = [];
+  let cursor = 0;
+  let nextAdmit = 0;
+  let failure: unknown;
+
+  const recordOmission = (index: number, reason: OmissionReason): void => {
+    const name = sources[index]?.name;
+    const omission: OmittedAttachment = { index, reason, ...(name !== undefined ? { name } : {}) };
+    omitted.push(omission);
+    options.onOmit?.(omission);
+  };
+
+  /** Admit every contiguous decision, oldest index first. */
+  const drain = (): void => {
+    for (;;) {
+      const decision = decisions.get(nextAdmit);
+      if (decision === undefined) return;
+      decisions.delete(nextAdmit);
+
+      if (decision.kind === "omitted") {
+        recordOmission(nextAdmit, decision.reason);
+      } else if (budget.admit(retainedBytes(decision.attachment))) {
+        // `drain()` walks indexes in order, so this array stays ordered.
+        attachments.push(decision.attachment);
+      } else {
+        recordOmission(nextAdmit, "bytes");
+      }
+      nextAdmit += 1;
+    }
+  };
+
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      if (failure !== undefined) return;
+      const index = cursor;
+      cursor += 1;
+      if (index >= sources.length) return;
+      const source = sources[index];
+      if (source === undefined) {
+        // A hole in the list is a caller bug, not user input: fail like an
+        // empty source would, and keep the admission ledger contiguous.
+        failure = ApiError.badRequest("Attachment has no source: provide dataUri, base64, url or path.", {
+          code: "invalid_attachment",
+          param: field,
+        });
+        controller.abort(failure);
+        return;
+      }
+
+      // Never dial a source that cannot be admitted: no count slot, or the byte
+      // budget is already fully spent.
+      if (!budget.claimSlot()) {
+        decisions.set(index, { kind: "omitted", reason: "count" });
+        drain();
+        continue;
+      }
+      if (budget.usedBytes >= budget.maxBytes) {
+        budget.releaseSlot();
+        decisions.set(index, { kind: "omitted", reason: "bytes" });
+        drain();
+        continue;
+      }
+
+      try {
+        const attachment = await resolveSource(source, config, field, limitBytes, controller.signal);
+        decisions.set(index, { kind: "resolved", attachment });
+        drain();
+      } catch (error) {
+        budget.releaseSlot();
+        // The first hard failure wins: stop pulling work and abort the siblings.
+        if (failure === undefined) {
+          failure = error;
+          controller.abort(error);
+        }
+        return;
+      }
+    }
+  };
+
+  const requested = options.concurrency ?? DEFAULT_MEDIA_CONCURRENCY;
+  const poolSize = Math.min(
+    Math.max(1, Math.min(MAX_MEDIA_CONCURRENCY, Math.trunc(requested))),
+    Math.max(1, sources.length),
+  );
+
+  try {
+    await Promise.all(Array.from({ length: poolSize }, () => worker()));
+  } finally {
+    callerSignal?.removeEventListener("abort", onAbort);
+  }
+
+  if (failure !== undefined) throw failure;
+
+  drain();
+  omitted.sort((left, right) => left.index - right.index);
+  return { attachments, omitted };
+}
+
+/**
+ * Render omissions as the prompt note the model reads, mirroring the wording
+ * the prompt builder uses for attachments it drops later. Empty when nothing
+ * was omitted, so a caller can append it unconditionally.
+ *
+ * Pass the limits the request budget was built from — `MediaBudgetLimits`, so
+ * an adapter can hand over its budget (or `{ maxCount: config.maxAttachments,
+ * maxBytes: config.maxAttachmentBytes }`) and the quoted numbers always match
+ * the enforced ones.
+ */
+export function formatOmissionNote(omitted: readonly OmittedAttachment[], limits: MediaBudgetLimits): string {
+  if (omitted.length === 0) return "";
+
+  const overByteBudget = omitted.some((entry) => entry.reason === "bytes");
+  const labels = omitted.map((entry) => {
+    const label = entry.name ?? `attachment #${entry.index + 1}`;
+    return entry.reason === "count" ? `${label} (over the ${limits.maxCount}-file limit)` : label;
+  });
+  const suffix = overByteBudget
+    ? ` - the request exceeded the ${limits.maxBytes}-byte combined attachment budget`
+    : "";
+  return `[attachments omitted: ${labels.join(", ")}${suffix}]`;
+}
+
+/** Validate the source shape and dispatch to the matching resolver. */
+async function resolveSource(
+  source: MediaSource,
+  config: Config,
+  field: string,
+  limitBytes: number,
+  signal: AbortSignal | undefined,
+): Promise<Attachment> {
   const provided = [source.dataUri, source.base64, source.url, source.path].filter(
     (value): value is string => typeof value === "string" && value.length > 0,
   );
@@ -73,10 +442,10 @@ export async function resolveAttachment(
     });
   }
 
-  if (source.dataUri) return resolveDataUri(source, config, field);
-  if (source.base64 !== undefined) return resolveBase64(source, config, field);
-  if (source.url) return resolveUrl(source, config, field, options.signal);
-  return resolveLocalFile(source, config, field);
+  if (source.dataUri) return resolveDataUri(source, config, field, limitBytes);
+  if (source.base64 !== undefined) return resolveBase64(source, config, field, limitBytes);
+  if (source.url) return resolveUrl(source, config, field, limitBytes, signal);
+  return resolveLocalFile(source, config, field, limitBytes);
 }
 
 /** Build a `data:` URI from an attachment payload. */
@@ -84,7 +453,7 @@ export function buildDataUri(attachment: Pick<Attachment, "data" | "mime">): str
   return `data:${attachment.mime};base64,${attachment.data}`;
 }
 
-function resolveDataUri(source: MediaSource, config: Config, field: string): Attachment {
+function resolveDataUri(source: MediaSource, config: Config, field: string, limitBytes: number): Attachment {
   const match = DATA_URI_PATTERN.exec(source.dataUri ?? "");
   if (!match) {
     throw ApiError.badRequest("Malformed data URI in attachment.", { code: "invalid_attachment", param: field });
@@ -108,15 +477,15 @@ function resolveDataUri(source: MediaSource, config: Config, field: string): Att
     }
   }
 
-  assertWithinBudget(buffer.byteLength, config, field, source.name);
+  assertWithinBudget(buffer.byteLength, config, field, source.name, limitBytes);
 
   const mime = sniffOrDeclare(buffer, declaredMime ?? source.mime, source.name);
   return toAttachment(buffer, mime, source.name, field, "data-uri");
 }
 
-function resolveBase64(source: MediaSource, config: Config, field: string): Attachment {
+function resolveBase64(source: MediaSource, config: Config, field: string, limitBytes: number): Attachment {
   const buffer = decodeBase64(source.base64 ?? "", field);
-  assertWithinBudget(buffer.byteLength, config, field, source.name);
+  assertWithinBudget(buffer.byteLength, config, field, source.name, limitBytes);
   const mime = sniffOrDeclare(buffer, source.mime, source.name);
   return toAttachment(buffer, mime, source.name, field, "base64");
 }
@@ -125,6 +494,7 @@ async function resolveUrl(
   source: MediaSource,
   config: Config,
   field: string,
+  limitBytes: number,
   signal: AbortSignal | undefined,
 ): Promise<Attachment> {
   if (!config.allowRemoteMediaUrls) {
@@ -164,15 +534,15 @@ async function resolveUrl(
         }
 
         const declaredLength = Number(headerValue(response.headers["content-length"]) ?? "0");
-        if (Number.isFinite(declaredLength) && declaredLength > config.maxAttachmentBytes) {
+        if (Number.isFinite(declaredLength) && declaredLength > limitBytes) {
           response.body.destroy();
           throw ApiError.badRequest(
-            `Attachment is larger than the ${config.maxAttachmentBytes}-byte limit (content-length: ${declaredLength}).`,
+            `Attachment is larger than the ${limitBytes}-byte limit (content-length: ${declaredLength}).`,
             { code: "attachment_too_large", param: field },
           );
         }
 
-        const buffer = await readBounded(response.body, config.maxAttachmentBytes, field);
+        const buffer = await readBounded(response.body, limitBytes, field);
         const headerMime = normalise(headerValue(response.headers["content-type"]) ?? "") || undefined;
         const name = source.name ?? deriveName(current, headerMime);
         const mime = sniffOrDeclare(buffer, headerMime ?? source.mime, name);
@@ -371,7 +741,12 @@ function parseHttpUrl(value: string | undefined, field: string): URL {
   return parsed;
 }
 
-async function resolveLocalFile(source: MediaSource, config: Config, field: string): Promise<Attachment> {
+async function resolveLocalFile(
+  source: MediaSource,
+  config: Config,
+  field: string,
+  limitBytes: number,
+): Promise<Attachment> {
   if (!config.allowLocalFiles) {
     throw ApiError.badRequest(
       "Local file attachments are disabled on this server (OPENCODE_ALLOW_LOCAL_FILES=false).",
@@ -399,28 +774,70 @@ async function resolveLocalFile(source: MediaSource, config: Config, field: stri
     );
   }
 
-  const stats = await fsp.stat(realPath);
-  if (!stats.isFile()) {
-    throw ApiError.badRequest(`Attachment path is not a regular file: ${requested}`, {
-      code: "invalid_attachment",
-      param: field,
-    });
-  }
-  if (stats.size > config.maxAttachmentBytes) {
-    throw ApiError.badRequest(
-      `Attachment is larger than the ${config.maxAttachmentBytes}-byte limit (${stats.size} bytes).`,
-      { code: "attachment_too_large", param: field },
-    );
+  // One handle owns the whole operation: the `stat` cannot disagree with the
+  // bytes, and `O_NOFOLLOW` refuses a final component that was swapped for a
+  // symlink between `realpath` and this open. Every failure is mapped to the
+  // documented 400 codes instead of escaping as a 500.
+  let handle: FileHandle | undefined;
+  let buffer: Buffer;
+  try {
+    handle = await fsp.open(realPath, fsConstants.O_RDONLY | OPEN_NOFOLLOW);
+    const stats = await handle.stat();
+    if (!stats.isFile()) {
+      throw ApiError.badRequest(`Attachment path is not a regular file: ${requested}`, {
+        code: "invalid_attachment",
+        param: field,
+      });
+    }
+    if (stats.size > limitBytes) {
+      throw ApiError.badRequest(
+        `Attachment is larger than the ${limitBytes}-byte limit (${stats.size} bytes).`,
+        { code: "attachment_too_large", param: field },
+      );
+    }
+    buffer = await handle.readFile();
+  } catch (error) {
+    throw localFileError(error, requested, field);
+  } finally {
+    if (handle !== undefined) await handle.close().catch(() => undefined);
   }
 
-  const buffer = await fsp.readFile(realPath);
   const name = source.name ?? path.basename(realPath);
   // The pre-read `stat` can be stale (a file that grows between the two calls)
   // or meaningless (procfs reports size 0 for a regular file), so the bytes that
   // were actually read are checked against the same budget as well.
-  assertWithinBudget(buffer.byteLength, config, field, name);
+  assertWithinBudget(buffer.byteLength, config, field, name, limitBytes);
   const mime = sniffOrDeclare(buffer, source.mime, name);
   return toAttachment(buffer, mime, name, field, realPath);
+}
+
+/**
+ * Map a filesystem failure on an allowed local file to the documented 400.
+ *
+ * `ENOENT`/`ENOTDIR` keep the historical `attachment_not_found`; the errno
+ * values a caller can trigger by making a file unreadable (`EACCES`, `EPERM`,
+ * `ELOOP` from `O_NOFOLLOW`, `EISDIR`, a Windows lock's `EBUSY`) become
+ * `invalid_attachment`. Anything else stays a 500 on purpose: an unexpected
+ * errno is an operational problem, not a caller error, and must keep surfacing
+ * in the logs.
+ */
+function localFileError(error: unknown, requested: string, field: string): ApiError {
+  if (error instanceof ApiError) return error;
+  const code = typeof error === "object" && error !== null ? (error as NodeJS.ErrnoException).code : undefined;
+
+  if (code === "ENOENT" || code === "ENOTDIR") {
+    return ApiError.badRequest(`Attachment file does not exist or is not readable: ${requested}`, {
+      code: "attachment_not_found",
+      param: field,
+    });
+  }
+  if (code === "EACCES" || code === "EPERM" || code === "ELOOP" || code === "EISDIR" || code === "EBUSY") {
+    return ApiError.badRequest(`Attachment file is not readable: ${requested}`, {
+      code: "invalid_attachment",
+      param: field,
+    });
+  }
+  throw error;
 }
 
 function decodeBase64(payload: string, field: string): Buffer {
@@ -474,10 +891,27 @@ function toAttachment(
   };
 }
 
-function assertWithinBudget(bytes: number, config: Config, field: string, name: string | undefined): void {
-  if (bytes > config.maxAttachmentBytes) {
+/**
+ * Decoded bytes an attachment retains.
+ *
+ * `Attachment.size` is optional in the frozen model even though this module
+ * always sets it; the base64 fallback keeps the budget honest if one ever
+ * arrives without it.
+ */
+function retainedBytes(attachment: Attachment): number {
+  return attachment.size ?? Math.floor((attachment.data.length * 3) / 4);
+}
+
+function assertWithinBudget(
+  bytes: number,
+  config: Config,
+  field: string,
+  name: string | undefined,
+  limitBytes: number = config.maxAttachmentBytes,
+): void {
+  if (bytes > limitBytes) {
     throw ApiError.badRequest(
-      `Attachment${name ? ` '${name}'` : ""} is ${bytes} bytes, above the ${config.maxAttachmentBytes}-byte limit.`,
+      `Attachment${name ? ` '${name}'` : ""} is ${bytes} bytes, above the ${limitBytes}-byte limit.`,
       { code: "attachment_too_large", param: field },
     );
   }

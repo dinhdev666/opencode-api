@@ -12,14 +12,16 @@ interface Stub {
   deps: ShutdownDeps;
   events: ReturnType<typeof vi.fn>;
   sessions: ReturnType<typeof vi.fn>;
-  upstream: ReturnType<typeof vi.fn>;
+  upstreamStop: ReturnType<typeof vi.fn>;
+  upstreamShutdown: ReturnType<typeof vi.fn>;
   warnings: string[];
 }
 
 function stub(): Stub {
   const events = vi.fn(async () => undefined);
   const sessions = vi.fn(() => undefined);
-  const upstream = vi.fn(async () => undefined);
+  const upstreamStop = vi.fn(async () => undefined);
+  const upstreamShutdown = vi.fn(async () => undefined);
   const warnings: string[] = [];
   const log = {
     info: () => undefined,
@@ -28,13 +30,32 @@ function stub(): Stub {
     },
     error: () => undefined,
   } as unknown as ShutdownDeps["log"];
+  const upstream: ShutdownDeps["upstream"] = {
+    stop: upstreamStop,
+    shutdown: upstreamShutdown,
+  };
   return {
-    deps: { log, events: { stop: events }, sessions: { stop: sessions }, upstream: { stop: upstream } },
+    deps: {
+      log,
+      events: { stop: events },
+      sessions: { stop: sessions },
+      upstream,
+    },
     events,
     sessions,
-    upstream,
+    upstreamStop,
+    upstreamShutdown,
     warnings,
   };
+}
+
+/**
+ * The process-exit path must use the terminal `shutdown()`, not the
+ * non-terminal `stop()` that `POST /admin/upstream/restart` relies on.
+ */
+function expectUpstreamHookCalledOnce(s: Stub): void {
+  expect(s.upstreamShutdown).toHaveBeenCalledTimes(1);
+  expect(s.upstreamStop).not.toHaveBeenCalled();
 }
 
 function appWith(close: () => Promise<void>, forceClose?: () => void): ShutdownApp {
@@ -56,7 +77,7 @@ describe("shutdown", () => {
     expect(forceClose).toHaveBeenCalledTimes(1);
     expect(s.events).toHaveBeenCalledTimes(1);
     expect(s.sessions).toHaveBeenCalledTimes(1);
-    expect(s.upstream).toHaveBeenCalledTimes(1);
+    expectUpstreamHookCalledOnce(s);
   });
 
   it("does not run the stop hooks twice on a double invocation", async () => {
@@ -68,7 +89,7 @@ describe("shutdown", () => {
 
     expect(s.events).toHaveBeenCalledTimes(1);
     expect(s.sessions).toHaveBeenCalledTimes(1);
-    expect(s.upstream).toHaveBeenCalledTimes(1);
+    expectUpstreamHookCalledOnce(s);
   });
 
   it("stops the upstream even when closing the server fails", async () => {
@@ -81,7 +102,7 @@ describe("shutdown", () => {
 
     expect(s.events).toHaveBeenCalledTimes(1);
     expect(s.sessions).toHaveBeenCalledTimes(1);
-    expect(s.upstream).toHaveBeenCalledTimes(1);
+    expectUpstreamHookCalledOnce(s);
     expect(s.warnings.some((line) => line.includes("closing the HTTP server failed"))).toBe(true);
   });
 

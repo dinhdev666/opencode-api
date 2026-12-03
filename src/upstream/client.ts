@@ -275,9 +275,10 @@ export class OpencodeClient {
   }
 
   /**
-   * Single-shot generation that bypasses the agent loop. Used by
-   * `count_tokens` estimates and by callers that explicitly request
-   * `x-opencode-raw-generation`.
+   * Single-shot generation that bypasses the agent loop.
+   *
+   * Available as an escape hatch; no request path uses it today (`count_tokens`
+   * reports an estimate instead, see `docs/ARCHITECTURE.md` §2.3).
    */
   async generate(
     sessionId: string,

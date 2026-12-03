@@ -36,16 +36,37 @@ export function addUsage(left: Usage, right: Usage): Usage {
   };
 }
 
+/** Characters of ordinary Latin text that fit in one token, on average. */
+const LATIN_CHARS_PER_TOKEN = 4;
+
+/** Matches one CJK ideograph, kana, Hangul syllable or CJK punctuation mark. */
+const CJK_CHARACTER = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/;
+
 /**
  * Rough token estimate used by `count_tokens`.
  *
  * The OpenCode API exposes no tokenizer endpoint, so the gateway reports an
- * approximation: characters / 4 with a floor of one token per message. The
- * response is documented as an estimate.
+ * approximation. A character/4 rule badly under-counts scripts where one
+ * character is roughly one token — Japanese, Chinese and Korean prompts come out
+ * up to four times too small, exactly where a caller uses the count to check a
+ * budget — so the estimate splits the text: every CJK character counts as one
+ * token, everything else as `LATIN_CHARS_PER_TOKEN` characters per token, and an
+ * empty string is zero. The result is still documented as an estimate.
  */
 export function estimateTokens(text: string): number {
   if (text.length === 0) return 0;
-  return Math.max(1, Math.ceil(text.length / 4));
+
+  let tokens = 0;
+  let latinCharacters = 0;
+  for (const character of text) {
+    if (CJK_CHARACTER.test(character)) {
+      tokens += 1;
+      continue;
+    }
+    latinCharacters += 1;
+  }
+  tokens += Math.ceil(latinCharacters / LATIN_CHARS_PER_TOKEN);
+  return Math.max(1, tokens);
 }
 
 /** Estimate the prompt size of a rendered conversation. */

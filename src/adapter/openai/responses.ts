@@ -14,8 +14,14 @@
  * Not implemented, by design:
  *   - `previous_response_id` is accepted and ignored; the gateway has no
  *     server-side response store, so callers must resend the full `input`.
- *   - `store` is accepted and ignored; responses are never persisted, and the
- *     echoed response always reports `store: false`.
+ *   - `store` is accepted and ignored; responses are never persisted. The value
+ *     is echoed back as the caller sent it, so the field does not claim the
+ *     response was stored.
+ *   - `truncation` is accepted and echoed as given (default `"disabled"`) but
+ *     never applied: the gateway does not trim history.
+ *   - `reasoning` items in `input` are validated and ignored: a caller may
+ *     resend a previous response's `output` verbatim, but provider-side thinking
+ *     state cannot be replayed.
  *   - `include`, `service_tier`, `top_logprobs` and `user` are accepted for API
  *     compatibility and have no effect on the completion. `text.format` is not
  *     in this list: it is rendered into the prompt like the chat
@@ -31,7 +37,13 @@ import { completionDeps, type AppContext } from "../../context.js";
 import { ApiError, toApiError } from "../../errors.js";
 import { createDisconnectSignal } from "../../http/disconnect.js";
 import { SseWriter } from "../../http/sse.js";
-import { resolveAttachment, type MediaSource } from "../../media/resolve.js";
+import {
+  createMediaBudget,
+  formatOmissionNote,
+  resolveAttachments,
+  type MediaBudget,
+  type MediaSource,
+} from "../../media/resolve.js";
 import type { ResolvedModel } from "../../upstream/models.js";
 import type {
   CompletionEvent,
@@ -118,7 +130,43 @@ const functionCallOutputItem = z
 
 const itemReference = z.object({ type: z.literal("item_reference"), id: z.string() }).passthrough();
 
-const inputItem = z.union([functionCallItemSchema, functionCallOutputItem, itemReference, messageItemSchema]);
+/**
+ * One `summary`/`content` part of an echoed `reasoning` item.
+ *
+ * Only the shape matters: the item is validated and then ignored (see
+ * `mapInputItems`), exactly like the Anthropic surface's `thinking` and
+ * `redacted_thinking` blocks.
+ */
+const reasoningPart = z.object({ type: z.string(), text: z.string().optional() }).passthrough();
+
+/**
+ * A `reasoning` item echoed back from a previous response's `output`.
+ *
+ * The real Responses API accepts these in `input`, and this gateway's own
+ * `output` contains them whenever reasoning was surfaced, so rejecting them
+ * broke the documented pattern of resending a previous `output` as `input`.
+ */
+const reasoningInputItem = z
+  .object({
+    type: z.literal("reasoning"),
+    id: z.string().optional(),
+    summary: z.array(reasoningPart).optional(),
+    content: z.array(reasoningPart).optional(),
+    encrypted_content: z.string().nullable().optional(),
+    status: z.string().optional(),
+  })
+  .passthrough();
+
+const inputItem = z.union([
+  functionCallItemSchema,
+  functionCallOutputItem,
+  itemReference,
+  // Before `messageItemSchema`: a reasoning item has no `role`/`content`, so it
+  // is recognised by its `type`, while the type-less message fallback in
+  // `mapInputItems` stays last.
+  reasoningInputItem,
+  messageItemSchema,
+]);
 
 const reasoningOptions = z
   .object({
@@ -426,7 +474,12 @@ async function prepare(
   if (typeof body.input === "string") {
     messages.push({ role: "user", text: body.input });
   } else {
-    messages.push(...(await mapInputItems(body.input, ctx, signal)));
+    // One budget for the whole request: the caps bound every input item together.
+    const budget = createMediaBudget({
+      maxCount: ctx.config.maxAttachments,
+      maxBytes: ctx.config.maxAttachmentBytes,
+    });
+    messages.push(...(await mapInputItems(body.input, ctx, signal, budget)));
   }
 
   const tools: ToolDefinition[] = (body.tools ?? []).map((tool) => ({
@@ -484,7 +537,12 @@ async function prepare(
 }
 
 /** Map the `input` array onto internal messages, preserving order. */
-async function mapInputItems(items: InputItem[], ctx: AppContext, signal: AbortSignal): Promise<InternalMessage[]> {
+async function mapInputItems(
+  items: InputItem[],
+  ctx: AppContext,
+  signal: AbortSignal,
+  budget: MediaBudget,
+): Promise<InternalMessage[]> {
   const messages: InternalMessage[] = [];
 
   for (const item of items) {
@@ -505,9 +563,17 @@ async function mapInputItems(items: InputItem[], ctx: AppContext, signal: AbortS
       // References point at stored responses, which this gateway does not keep.
       continue;
     }
+    if (item.type === "reasoning") {
+      // Accepted for multi-turn replay compatibility and ignored: a `reasoning`
+      // item carries provider-side thinking state the gateway cannot store (the
+      // Anthropic surface does the same for `thinking`/`redacted_thinking`).
+      // Folding the text into the prompt would change token accounting and the
+      // sticky-session prefix hash.
+      continue;
+    }
     // `type` is optional on message items, so discriminate structurally here.
     if (typeof item.role !== "string" || item.content === undefined) continue;
-    messages.push(await mapMessageItem(item.role, item.content, ctx, signal));
+    messages.push(await mapMessageItem(item.role, item.content, ctx, signal, budget));
   }
 
   return messages;
@@ -519,6 +585,7 @@ async function mapMessageItem(
   content: string | ContentPart[],
   ctx: AppContext,
   signal: AbortSignal,
+  budget: MediaBudget,
 ): Promise<InternalMessage> {
   if (typeof content === "string") return { role, text: content };
 
@@ -572,12 +639,19 @@ async function mapMessageItem(
 
   const message: InternalMessage = { role, text: text.join("\n") };
   if (media.length > 0) {
-    // The parts of one message are independent, so they resolve concurrently;
-    // `Promise.all` preserves the declaration order of `media` in the result.
-    // The per-attachment and attachment-count caps still bound the work.
-    message.attachments = await Promise.all(
-      media.map((source) => resolveAttachment(source, ctx.config, { signal })),
-    );
+    // One request-level budget, so the attachment caps bound the work of every
+    // item together: sources beyond it are reported in the text instead of fetched.
+    const { attachments, omitted } = await resolveAttachments(media, ctx.config, {
+      signal,
+      budget,
+      field: "input",
+    });
+    if (attachments.length > 0) message.attachments = attachments;
+    const note = formatOmissionNote(omitted, {
+      maxCount: ctx.config.maxAttachments,
+      maxBytes: ctx.config.maxAttachmentBytes,
+    });
+    if (note.length > 0) message.text = [message.text, note].filter((part) => part.length > 0).join("\n");
   }
   return message;
 }
@@ -972,9 +1046,12 @@ async function pipeEvents(
 
   // Pull the first event before committing the head. A failure raised while the
   // orchestrator prepares the turn (event stream unavailable, upstream refusal)
-  // must reach the caller as a real HTTP status, not as a 200 SSE body.
+  // reaches the adapter as a **yielded** `kind: "error"` event, so it must be
+  // inspected here: emitting the frames below would commit a 200 SSE head and
+  // report a pre-flight failure as an in-band `response.failed`.
   const iterator = events[Symbol.asyncIterator]();
   const first = await iterator.next();
+  if (!first.done && first.value.kind === "error") throw first.value.error;
 
   emitFrame(writer, state, "response.created", (sequence) => ({
     type: "response.created",

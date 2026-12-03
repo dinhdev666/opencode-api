@@ -105,7 +105,8 @@ server normalises attachments to `{data, mime, source}` internally.
 with no agent prompt and no tools (≈100 input tokens) but it does not stream, has
 no multi-turn memory and accepts no attachments. `OpencodeClient.generate()` wraps
 it as an escape hatch, but the gateway does not use it on any request path:
-`count_tokens` returns a documented `chars / 4` estimate instead, because a real
+`count_tokens` returns the mixed estimate documented in `docs/API.md` §5 (one
+token per CJK character, `characters / 4` for the rest) instead, because a real
 count would cost a provider round trip per call.
 
 ### 2.4 Event stream
@@ -138,7 +139,12 @@ Event types the gateway consumes:
 
 The stream is documented as volatile: a slow consumer overflows and fails it, and
 events during a disconnect are lost. `EventHub` reconnects with backoff and
-notifies subscribers so in-flight completions can reconcile. A half-open socket
+notifies subscribers through `onReconnect`. In-flight completions do **not**
+reconcile from `GET /api/session/{id}/message`: `runCompletion` records the gap,
+keeps consuming for a 5 s grace window (bounded by the remaining request budget)
+so a terminal event that arrives in time still completes the turn, and otherwise
+interrupts the session and fails the turn with `503 event_stream_lost` instead of
+returning a silently truncated answer. A half-open socket
 never rejects `read()`, so every read is bounded by an idle watchdog (three
 documented heartbeats, overridable through `EventHubOptions.idleTimeoutMs` in
 tests); expiry fails the connection so the loop reconnects. `stop()` and every
@@ -195,6 +201,10 @@ completions endpoint. `CompletionEvent` `text_end` and `reasoning_end` gained an
 optional `messageId` (the upstream assistant message id when known) so streamed
 surfaces can use the same identifiers as the buffered aggregate.
 
+`InternalRequest.stop`, `maxTokens`, `temperature` and `topP` were write-only for
+a while. `stop` is now consumed by the Anthropic surface (see §6); the other three
+stay recorded-but-not-forwarded, and every reference doc says so per surface.
+
 ### 4.2 `src/errors.ts` (frozen)
 
 ```ts
@@ -212,7 +222,7 @@ toApiError(value, fallbackMessage?): ApiError
 ### 4.3 `src/upstream/*` (frozen)
 
 ```ts
-class UpstreamProcess { resolve(): Promise<UpstreamEndpoint>; status(); invalidate(reason); stop(); markStale(reason) }
+class UpstreamProcess { resolve(): Promise<UpstreamEndpoint>; status(); invalidate(reason); stop(); shutdown(); markStale(reason) }
 class OpencodeClient  { request<T>(path, options): Promise<T>; listModels(); listProviders(); listAgents();
                         createSession(payload); getSession(id); getMessages(id); prompt(id, text, files);
                         interrupt(id); deleteSession(id); generate(id, prompt, opts); ping() }
@@ -225,7 +235,14 @@ class SessionStore    { acquire(input): AcquireResult; commit(key, sessionId, in
 runCompletion(request, deps, options?): AsyncGenerator<CompletionEvent>
 collectCompletion(request, deps, options?): Promise<CollectedCompletion>
 hashTools(tools): string
+BRIDGE_DENIED_ACTIONS: readonly string[]
 ```
+
+The session identity covers the model, agent, variant, tool-set hash and
+permission profile: `AcquireInput.permissionProfile` and `SessionRecord.toolsHash`
+are part of `deriveKey` and are compared when a candidate is reused, so a cached
+session is never handed to a request that needs a different set of native-tool
+permissions — even through an explicit `x-conversation-id`.
 
 `markStale(reason)` always drops the cached endpoint; when it was a spawned child
 it also kills and forgets the process, so the next `resolve()` spawns a
@@ -235,6 +252,20 @@ replacement instead of retrying a dead URL. Catalogue calls (`listModels`,
 600 s turn budget. `SessionStore.acquire({ fresh: true })` skips cached
 candidates while keeping the conversation key, so a stale-session replay caches
 its replacement where the next turn of that conversation will find it.
+
+`stop()` is deliberately **non-terminal**: `POST /admin/upstream/restart` and the
+retry paths call `stop()`/`invalidate()` and then `resolve()` again, and
+`test/process.test.ts` pins that. `shutdown()` is the terminal variant, used only
+by the process-exit path (`src/http/shutdown.ts`): it awaits an in-flight start,
+SIGKILLs every child that never reached `#child`, and makes any later `resolve()`
+reject with `503 upstream_unavailable`.
+
+`<dataDir>/sessions.json` is an envelope `{ version, fingerprint, records }` where
+`fingerprint` is `Config.instanceId`. A `ses_*` id only exists inside the upstream
+process that created it, so on load the store ignores records written by another
+gateway instance instead of replaying prompts against a dead session id. Because
+the default instance id contains the pid, an unpinned `OPENCODE_INSTANCE_ID`
+means a restart starts with an empty persisted cache.
 
 ### 4.4 `src/adapter/common/*` (frozen)
 
@@ -251,6 +282,10 @@ parseAssistantText(text): {text, calls}, parseToolCallBody(body): ToolCall[],
 normaliseArguments(args): string, renderTranscript(messages): string,
 renderToolResult(message): string, class ToolCallFilter
 
+// `createToolBridge` throws `ApiError.badRequest(..., { code: "invalid_request",
+// param: "tool_choice" })` when the choice requires a tool call but `tools` is
+// absent or empty, so the check runs once for every surface.
+
 // usage.ts
 EMPTY_USAGE, toUsage(tokens), addUsage(a, b), estimateTokens(text), estimateConversationTokens(parts)
 ```
@@ -261,13 +296,24 @@ EMPTY_USAGE, toUsage(tokens), addUsage(a, b), estimateTokens(text), estimateConv
 // resolve.ts
 export interface MediaSource { url?: string; dataUri?: string; base64?: string; mime?: string;
                                path?: string; name?: string; }
-export function resolveAttachment(source: MediaSource, config: Config, opts?: { signal?: AbortSignal }):
-  Promise<Attachment>;
-export function kindFromMime(mime: string): AttachmentKind;
-export function sniffMime(buffer: Buffer, fallback?: string): string;
+export interface MediaBudgetLimits { maxCount: number; maxBytes: number }
+export interface MediaBudget extends MediaBudgetLimits {
+  usedCount: number; usedBytes: number; claimSlot(): boolean; releaseSlot(): void; admit(bytes: number): boolean;
+}
+export function createMediaBudget(limits: MediaBudgetLimits): MediaBudget;
+export class AttachmentOmittedError extends ApiError { reason: "count" | "bytes" }
+export function resolveAttachment(source: MediaSource, config: Config,
+  opts?: { field?: string; signal?: AbortSignal; budget?: MediaBudget }): Promise<Attachment>;
+export function resolveAttachments(sources: readonly MediaSource[], config: Config,
+  opts?: { field?: string; signal?: AbortSignal; budget?: MediaBudget; concurrency?: number;
+           onOmit?: (omission: OmittedAttachment) => void }
+): Promise<{ attachments: Attachment[]; omitted: OmittedAttachment[] }>;
+export function formatOmissionNote(omitted: readonly OmittedAttachment[], limits: MediaBudgetLimits): string;
 export function buildDataUri(attachment: Pick<Attachment, "data" | "mime">): string;
 
 // mime.ts
+export function kindFromMime(mime: string): AttachmentKind;
+export function sniffMime(buffer: Buffer, fallback?: string): string;
 export function isImage(mime: string): boolean;
 export function isAudio(mime: string): boolean;
 export function isVideo(mime: string): boolean;
@@ -285,6 +331,31 @@ file (the `stat` size can be stale). When private URLs are blocked the remote
 download is dialled with `node:http`/`node:https` and a `lookup` callback pinned
 to the validated address, so the guard and the connection cannot disagree (DNS
 rebinding); redirects are followed manually with per-hop re-validation.
+
+A local file is read through **one** handle: `realpath` → roots check →
+`fsp.open` with `O_NOFOLLOW` where the platform has it → `fstat` → `read`, so the
+bytes cannot come from a path that was swapped after the check. `ENOENT`/`ENOTDIR`
+map to 400 `attachment_not_found` and `EACCES`/`EPERM`/`ELOOP`/`EISDIR`/`EBUSY`
+to 400 `invalid_attachment`; hard links inside a root, a swapped parent directory
+and Windows reparse points remain outside the guarantee.
+
+Attachment caps are enforced **before** anything is fetched. Each request creates
+one `MediaBudget` (from `config.maxAttachments` and `config.maxAttachmentBytes`)
+and every adapter resolves its media against it: the count slot is claimed
+synchronously, so a burst of blocks cannot all take the last slot, and a source
+the budget cannot fit is reported through `OmittedAttachment` /
+`formatOmissionNote` instead of being downloaded. Downloads run in a bounded pool
+(4 by default, 8 maximum) and the first hard failure aborts the request-level
+controller, which is also chained to the caller's disconnect signal — without
+that, a rejected `Promise.all` left its siblings running to
+`config.mediaFetchTimeoutMs`. The bounds are the same ones the prompt builder
+applies later, so a request inside the caps behaves byte-identically.
+
+Tool-result media: `tool_result.content` `image`/`document` blocks are resolved
+through the same `resolveMediaBlock` path and attached to the enclosing **user**
+turn, because `collectAttachments` forwards user-turn attachments only. The tool
+message keeps a `[<type>: <mime>]` marker; `is_error: true` adds a `[tool error]`
+prefix.
 
 ### 4.6 Surface adapters
 
@@ -326,8 +397,12 @@ Shared helpers each adapter may use:
   right shape — Anthropic shape for `/v1/messages*`, OpenAI shape otherwise)
 * `resolveAttachment` from `src/media/resolve.ts`
 * `shutdown(deps, app, drainMs?)` from `src/http/shutdown.ts` — bounded drain used
-  by the SIGINT/SIGTERM handler (`forceCloseConnections: true` on the Fastify
-  instance is the first line of defence)
+  by the SIGINT/SIGTERM handler. The Fastify instance is built with
+  `forceCloseConnections: "idle"`: idle keep-alive sockets are closed at once,
+  in-flight requests keep running until the deadline, and only then does the
+  helper call `server.closeAllConnections()` — including any hijacked SSE socket.
+  The upstream hook is `deps.upstream.shutdown?.() ?? deps.upstream.stop()`, so
+  the process-exit path is terminal while the admin restart route keeps `stop()`.
 
 **Never import `runCompletion` directly.** Always go through `ctx.completion`, so
 tests can substitute a scripted runner (`test/helpers/context.ts`).
@@ -365,13 +440,23 @@ tests can substitute a scripted runner (`test/helpers/context.ts`).
   streamed form emits the same signature as `signature_delta` before the block
   stops, using the upstream assistant message id carried by `reasoning_end` /
   `text_end`, so streamed and buffered signatures agree.
+* Anthropic `stop_sequences` is honoured by an adapter-local filter over assistant
+  text only, shared by both paths (`truncateAtStopSequence`): the visible text is
+  truncated at the first match, `stop_reason` becomes `stop_sequence` and
+  `stop_sequence` names the entry. Generation is not interrupted, so a sticky
+  session shared with concurrent work is untouched and `usage` still counts the
+  full upstream turn; a client that replays the truncated answer sends a different
+  prefix and therefore gets a fresh session.
 * When a request declares client `tools`, the created session is given `deny`
   permission rules for OpenCode's built-in actions (`bash`, `webfetch`,
   `websearch`, `edit`, `write`, `patch`, `task`, `skill`), merged on top of
   `OPENCODE_AGENT_PERMISSIONS`. Verified live: without the rules the agent loops
   through its own tools and never emits a bridged call; with them the model
   answers with the tool-call envelope. Controlled by
-  `OPENCODE_TOOL_BRIDGE_DENY_NATIVE_TOOLS` (default `true`).
+  `OPENCODE_TOOL_BRIDGE_DENY_NATIVE_TOOLS` (default `true`). The rules are applied
+  whenever `tools` is non-empty — **including `tool_choice: "none"`**, which only
+  disables the bridge instructions, never the containment. A request that declares
+  no tools keeps the unrestricted agent.
 * Bridged tool calls always set `finish_reason: "tool_calls"` /
   `stop_reason: "tool_use"`, even when the upstream turn finished with `stop`,
   because the envelope is plain assistant text.
