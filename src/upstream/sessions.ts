@@ -102,8 +102,27 @@ export class SessionStore {
   readonly #log: Logger;
   readonly #metrics: Metrics;
   readonly #records = new Map<string, SessionRecord[]>();
+  /**
+   * Number of records currently in `#records`.
+   *
+   * Maintained by every mutation so `size()` and the eviction pre-check stay
+   * constant-time: `commit()` runs on the request path of every completed turn,
+   * and counting the entries by traversal made the pre-check a full scan at the
+   * default cap. Every path that adds or drops a record updates it — `#load()`,
+   * `commit()`, `#remove()`, `release()` (only with `keep === false`),
+   * `invalidate()`, `clear()` and `sweep()`.
+   */
+  #entryCount = 0;
   #sweepTimer?: NodeJS.Timeout;
   #saveTimer?: NodeJS.Timeout;
+  /**
+   * Guard against a re-entrant save.
+   *
+   * `#save()` is synchronous, so two writes can never interleave; the flag makes
+   * that explicit and stops a schedule raised while a save is running from
+   * starting a second one.
+   */
+  #saving = false;
   #onEvict?: (sessionId: string) => void;
 
   constructor(config: Config, log: Logger, metrics: Metrics) {
@@ -128,14 +147,15 @@ export class SessionStore {
     if (this.#sweepTimer) clearInterval(this.#sweepTimer);
     if (this.#saveTimer) clearTimeout(this.#saveTimer);
     this.#sweepTimer = undefined;
+    this.#saveTimer = undefined;
+    // The shutdown path has no async contract: flush synchronously so a pending
+    // debounced write cannot be lost when the process exits.
     if (this.#config.sessionPersist) this.#save();
   }
 
   /** Total number of cached sessions. */
   size(): number {
-    let total = 0;
-    for (const candidates of this.#records.values()) total += candidates.length;
-    return total;
+    return this.#entryCount;
   }
 
   list(): SessionRecord[] {
@@ -264,14 +284,21 @@ export class SessionStore {
     };
 
     const others = candidates.filter((candidate) => candidate.sessionId !== sessionId);
+    // The replaced record disappears from the bucket and the new one appears, so
+    // the bucket grows by one at most.
+    const replaced = candidates.length - others.length;
     others.unshift(record);
 
     // Drop the oldest sessions that share this root.
+    let trimmed = 0;
     while (others.length > MAX_CANDIDATES_PER_ROOT) {
-      const dropped = others.pop();
-      if (dropped) this.#notifyEvict(dropped.sessionId);
+      const removed = others.pop();
+      if (!removed) break;
+      trimmed += 1;
+      this.#notifyEvict(removed.sessionId);
     }
 
+    this.#entryCount += 1 - replaced - trimmed;
     this.#records.set(key, others);
     this.#evictIfNeeded();
     this.#publishGauges();
@@ -288,6 +315,7 @@ export class SessionStore {
     const candidates = this.#records.get(key);
     if (!candidates) return;
 
+    let dropped = 0;
     const remaining: SessionRecord[] = [];
     for (const record of candidates) {
       const targeted = sessionId === undefined || record.sessionId === sessionId;
@@ -299,9 +327,13 @@ export class SessionStore {
         remaining.push({ ...record, busy: false });
       } else {
         this.#notifyEvict(record.sessionId);
+        dropped += 1;
       }
     }
 
+    // A release that keeps the record only rewrites it; the failed-turn drop is
+    // the path that removes entries.
+    this.#entryCount -= dropped;
     if (remaining.length === 0) this.#records.delete(key);
     else this.#records.set(key, remaining);
 
@@ -322,6 +354,7 @@ export class SessionStore {
       return false;
     });
 
+    this.#entryCount -= candidates.length - remaining.length;
     if (remaining.length === 0) this.#records.delete(key);
     else this.#records.set(key, remaining);
 
@@ -335,6 +368,7 @@ export class SessionStore {
       for (const record of candidates) this.#notifyEvict(record.sessionId);
     }
     this.#records.clear();
+    this.#entryCount = 0;
     this.#publishGauges();
     this.#scheduleSave();
     return removed;
@@ -358,6 +392,7 @@ export class SessionStore {
       if (remaining.length === 0) this.#records.delete(key);
       else this.#records.set(key, remaining);
     }
+    this.#entryCount -= removed;
     if (removed > 0) {
       this.#log.debug({ removed }, "expired sticky sessions");
       this.#publishGauges();
@@ -368,24 +403,38 @@ export class SessionStore {
 
   #evictIfNeeded(): void {
     const max = this.#config.sessionMaxEntries;
-    if (this.size() <= max) return;
+    if (this.#entryCount <= max) return;
 
-    const ordered = this.list()
-      .filter((record) => !record.busy)
-      .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
-
-    let overflow = this.size() - max;
-    for (const record of ordered) {
-      if (overflow <= 0) break;
-      this.#remove(record.key, record.sessionId);
+    // Evict the least recently used idle record, without flattening and sorting
+    // the cache: one pass over the buckets finds it. Ties (records committed in
+    // the same millisecond) fall back to bucket insertion order, which is what
+    // the previous ascending stable sort produced.
+    let overflow = this.#entryCount - max;
+    while (overflow > 0) {
+      const victim = this.#oldestEvictable();
+      if (victim === undefined) break;
+      this.#remove(victim.key, victim.sessionId);
       overflow -= 1;
     }
+  }
+
+  /** Least recently used idle record; `undefined` when every record is busy. */
+  #oldestEvictable(): SessionRecord | undefined {
+    let oldest: SessionRecord | undefined;
+    for (const candidates of this.#records.values()) {
+      for (const record of candidates) {
+        if (record.busy) continue;
+        if (oldest === undefined || record.lastUsedAt < oldest.lastUsedAt) oldest = record;
+      }
+    }
+    return oldest;
   }
 
   #remove(key: string, sessionId: string): void {
     const candidates = this.#records.get(key);
     if (!candidates) return;
     const remaining = candidates.filter((record) => record.sessionId !== sessionId);
+    this.#entryCount -= candidates.length - remaining.length;
     if (remaining.length === 0) this.#records.delete(key);
     else this.#records.set(key, remaining);
     this.#notifyEvict(sessionId);
@@ -400,16 +449,15 @@ export class SessionStore {
   }
 
   #publishGauges(): void {
-    // Iterated in place: going through `list()` flattened and sorted up to
+    // The entry count is already maintained by every mutation, so only the busy
+    // count needs a walk. Going through `list()` flattened and sorted up to
     // `sessionMaxEntries` records to compute two integers that the order does not
     // affect, on every commit, release, invalidate, clear and sweep.
-    let entries = 0;
     let busy = 0;
     for (const candidates of this.#records.values()) {
-      entries += candidates.length;
       for (const record of candidates) if (record.busy) busy += 1;
     }
-    this.#metrics.sessionCache.set({ state: "entries" }, entries);
+    this.#metrics.sessionCache.set({ state: "entries" }, this.#entryCount);
     this.#metrics.sessionCache.set({ state: "busy" }, busy);
   }
 
@@ -463,6 +511,7 @@ export class SessionStore {
         this.#records.set(record.key, candidates);
         restored += 1;
       }
+      this.#entryCount += restored;
       if (restored > 0) this.#log.info({ restored }, "restored sticky sessions from disk");
     } catch {
       /* no persisted state yet */
@@ -471,13 +520,26 @@ export class SessionStore {
 
   #scheduleSave(): void {
     if (!this.#config.sessionPersist) return;
-    if (this.#saveTimer) clearTimeout(this.#saveTimer);
-    this.#saveTimer = setTimeout(() => this.#save(), 1_000);
+    // Do not restart an armed timer: `commit`/`release`/`invalidate`/`clear`/
+    // `sweep` all call this, so a busy gateway used to push the write out for as
+    // long as traffic lasted and then flush the whole cache in one synchronous
+    // burst on the thread that is delivering SSE frames. The window is anchored
+    // on the first mutation instead, which bounds how long a change can stay
+    // unpersisted.
+    if (this.#saveTimer) return;
+    this.#saveTimer = setTimeout(() => {
+      this.#saveTimer = undefined;
+      this.#save();
+    }, 1_000);
     this.#saveTimer.unref?.();
   }
 
   #save(): void {
     if (!this.#config.sessionPersist) return;
+    // The write is synchronous, so it cannot interleave with another save; the
+    // flag keeps a re-entrant schedule from starting a second one.
+    if (this.#saving) return;
+    this.#saving = true;
     try {
       fs.mkdirSync(this.#config.dataDir, { recursive: true });
       const records: Record<string, SessionRecord> = {};
@@ -492,6 +554,8 @@ export class SessionStore {
       fs.writeFileSync(this.#persistPath(), JSON.stringify(payload), "utf8");
     } catch (error) {
       this.#log.warn({ err: error instanceof Error ? error.message : String(error) }, "could not persist sessions");
+    } finally {
+      this.#saving = false;
     }
   }
 }

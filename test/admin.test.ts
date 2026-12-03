@@ -5,15 +5,34 @@
  * `app.inject()`: each one requires an API key and each answers with the body
  * shape documented in `docs/API.md` §Operational endpoints. The config view is
  * also checked for redaction: it must never echo a secret back to the caller.
+ *
+ * The last two describes cover the credential tier (`OPENCODE_ADMIN_API_KEYS`),
+ * the always-on failed-authentication limiter and the paths the request
+ * limiter must never touch.
  */
-import { describe, expect, it } from "vitest";
+import { request as httpRequest } from "node:http";
+import type { AddressInfo, Socket } from "node:net";
+import pino, { type DestinationStream } from "pino";
+import { describe, expect, it, vi } from "vitest";
 import type { AppContext } from "../src/context.js";
+import type { Config } from "../src/config.js";
+import { armBodyDeadline, clearBodyDeadline } from "../src/http/timeout.js";
+import { loggerOptions } from "../src/logger.js";
 import { buildServer } from "../src/server.js";
 import type { UpstreamEndpoint, UpstreamStatus } from "../src/upstream/process.js";
 import { createTestContext } from "./helpers/context.js";
 
 const AUTH = { authorization: "Bearer test-key" };
 const MODEL = "opencode/big-pickle";
+
+/** A `Config.trustProxy` value narrowed to the allow-list Fastify accepts. */
+function proxyList(config: Config): readonly string[] {
+  const value = config.trustProxy;
+  if (typeof value === "boolean" || typeof value === "number") {
+    throw new Error(`expected a trusted-proxy allow-list, received ${String(value)}`);
+  }
+  return value;
+}
 
 /** Context whose scripted upstream reports exactly this status payload. */
 function contextWithUpstreamStatus(status: UpstreamStatus): AppContext {
@@ -158,6 +177,321 @@ describe("rate limiting", () => {
     } finally {
       await app.close();
     }
+  });
+
+  it("never touches the exempt paths, even with a drained bucket", async () => {
+    // `docs/API.md` and the README promise that `/`, `/health`, `/ready`,
+    // `/healthz` and `/metrics` are not rate limited. Drain the credential-less
+    // bucket first (burst 1, so the eleventh request is certainly over budget),
+    // then prove the probes still answer.
+    const ctx = createTestContext({
+      config: { rateLimitRpm: 1, rateLimitBurst: 1, allowNoAuth: true, metricsEnabled: true, metricsPublic: true },
+    });
+    const app = await buildServer(ctx);
+    try {
+      for (let index = 0; index < 11; index += 1) {
+        const throttled = await app.inject({
+          method: "GET",
+          url: "/v1/models",
+          headers: { "x-forwarded-for": "198.51.100.7" },
+        });
+        if (index === 0) expect(throttled.statusCode).toBe(200);
+        if (index === 10) expect(throttled.statusCode).toBe(429);
+      }
+
+      for (const url of ["/", "/health", "/healthz", "/metrics"]) {
+        const response = await app.inject({ method: "GET", url });
+        expect(response.statusCode, `${url} must not be rate limited`).toBe(200);
+      }
+
+      // `/ready` may answer 503 when no catalogue is cached; what matters is
+      // that the limiter never answers 429 for it.
+      const ready = await app.inject({ method: "GET", url: "/ready" });
+      expect(ready.statusCode).not.toBe(429);
+      expect([200, 503]).toContain(ready.statusCode);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("does not mint a fresh bucket from a spoofed address when only a declared proxy is trusted", async () => {
+    // SEC-10 regression: `trustProxy: true` took `request.ip` straight from
+    // `x-forwarded-for`, so each spoofed value produced a new bucket and the
+    // limit never applied. A CIDR allow-list that does not cover the peer keeps
+    // the address the socket reports.
+    const spoofed = { "x-forwarded-for": "1.1.1.1" };
+    const trusted = createTestContext({
+      config: { allowNoAuth: true, rateLimitRpm: 1, rateLimitBurst: 1, trustProxy: ["10.0.0.0/8"] },
+    });
+    const trustedApp = await buildServer(trusted);
+    try {
+      expect(proxyList(trusted.config)).toEqual(["10.0.0.0/8"]);
+      const first = await trustedApp.inject({
+        method: "GET",
+        url: "/v1/models",
+        headers: spoofed,
+        remoteAddress: "203.0.113.9",
+      });
+      expect(first.statusCode).toBe(200);
+
+      const second = await trustedApp.inject({
+        method: "GET",
+        url: "/v1/models",
+        headers: spoofed,
+        remoteAddress: "203.0.113.9",
+      });
+      expect(second.statusCode).toBe(429);
+    } finally {
+      await trustedApp.close();
+    }
+
+    // The documented contrast: trusting every hop is what makes the bucket
+    // caller-controlled, so the header must be ignored when it is not trusted.
+    const untrusted = createTestContext({
+      config: { allowNoAuth: true, rateLimitRpm: 1, rateLimitBurst: 1, trustProxy: true },
+    });
+    const untrustedApp = await buildServer(untrusted);
+    try {
+      const first = await untrustedApp.inject({
+        method: "GET",
+        url: "/v1/models",
+        headers: { "x-forwarded-for": "1.1.1.1" },
+        remoteAddress: "203.0.113.9",
+      });
+      const second = await untrustedApp.inject({
+        method: "GET",
+        url: "/v1/models",
+        headers: { "x-forwarded-for": "2.2.2.2" },
+        remoteAddress: "203.0.113.9",
+      });
+      expect(first.statusCode).toBe(200);
+      expect(second.statusCode).toBe(200);
+    } finally {
+      await untrustedApp.close();
+    }
+  });
+});
+
+// ------------------------------------------------- OPENCODE_ADMIN_API_KEYS ---
+
+describe("OPENCODE_ADMIN_API_KEYS operator tier (SEC-11)", () => {
+  it("rejects a general key on every /admin/* route once admin keys are configured", async () => {
+    const ctx = createTestContext({
+      config: { apiKeys: ["tenant-key", "operator-key"], adminApiKeys: ["operator-key"] },
+    });
+    const app = await buildServer(ctx);
+    try {
+      const adminKey = { authorization: "Bearer operator-key" };
+      const tenantKey = { authorization: "Bearer tenant-key" };
+
+      const allowed = await app.inject({ method: "GET", url: "/admin/config", headers: adminKey });
+      expect(allowed.statusCode).toBe(200);
+
+      for (const route of ADMIN_ROUTES) {
+        const denied = await app.inject({ ...route, headers: tenantKey });
+        expect(denied.statusCode, `${route.method} ${route.url} must reject a tenant key`).toBe(401);
+      }
+
+      // The tier is scoped to /admin: the tenant key keeps working elsewhere.
+      const completion = await app.inject({ method: "GET", url: "/v1/models", headers: tenantKey });
+      expect(completion.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("keeps accepting a general key when no admin key is configured", async () => {
+    const ctx = createTestContext({ config: { apiKeys: ["only-key"], adminApiKeys: [] } });
+    const app = await buildServer(ctx);
+    try {
+      const response = await app.inject({
+        method: "GET",
+        url: "/admin/status",
+        headers: { authorization: "Bearer only-key" },
+      });
+      expect(response.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+// --------------------------------------- failed-authentication limiter (SEC-12) ---
+
+describe("failed authentication is rate limited and audited", () => {
+  it("answers 429 after the auth burst and never charges a valid key", async () => {
+    // `OPENCODE_RATE_LIMIT_RPM=0` keeps meaning "no request limiter"; the auth
+    // bucket is independent of it and floors at 60 rpm with a burst of 10.
+    const ctx = createTestContext({ config: { rateLimitRpm: 0, rateLimitBurst: 0 } });
+    const app = await buildServer(ctx);
+    try {
+      const rejections: number[] = [];
+      for (let index = 0; index < 11; index += 1) {
+        const response = await app.inject({
+          method: "GET",
+          url: "/v1/models",
+          headers: { authorization: "Bearer wrong-key" },
+        });
+        rejections.push(response.statusCode);
+      }
+
+      expect(rejections.filter((status) => status === 401)).toHaveLength(10);
+      expect(rejections[10]).toBe(429);
+
+      const drained = await app.inject({
+        method: "GET",
+        url: "/v1/models",
+        headers: { authorization: "Bearer wrong-key" },
+      });
+      expect(drained.statusCode).toBe(429);
+      expect(Number(drained.headers["retry-after"])).toBeGreaterThanOrEqual(1);
+
+      // A valid credential never spends the failed-auth budget.
+      const valid = await app.inject({ method: "GET", url: "/v1/models", headers: AUTH });
+      expect(valid.statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("logs a rejected request at warn without the presented credential", async () => {
+    const lines: string[] = [];
+    const destination = {
+      write: (line: string) => {
+        lines.push(line);
+      },
+    } as unknown as DestinationStream;
+    // `debug` is dropped at `warn`, so this also pins that the audit line is
+    // visible at the documented default level.
+    const log = pino(loggerOptions(createTestContext({ config: { logLevel: "warn" } }).config), destination);
+
+    const ctx = createTestContext();
+    const app = await buildServer({ ...ctx, log });
+    try {
+      const rejected = await app.inject({
+        method: "GET",
+        url: "/v1/models",
+        headers: { authorization: "Bearer guessed-secret-value" },
+      });
+      expect(rejected.statusCode).toBe(401);
+
+      const audit = lines.join("");
+      expect(audit).toContain("authentication failed");
+      expect(audit).toContain('"level":40');
+      expect(audit).toContain('"route":"/v1/models"');
+      expect(audit).not.toContain("guessed-secret-value");
+      expect(audit).not.toContain("Bearer");
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+// --------------------------------------------------- body receipt (SEC-14) ---
+
+interface SlowBody {
+  /** Resolves when the server closed the connection before answering. */
+  readonly closed: Promise<void>;
+  /** Resolves with the client socket, so the test can stop the write loop. */
+  readonly socket: Promise<Socket>;
+}
+
+/**
+ * Send an authenticated chunked body that never finishes.
+ *
+ * The body keeps growing, so the socket is never idle: an idle socket timer
+ * cannot catch this, which is exactly why the body deadline is wall-clock.
+ */
+function sendUnterminatedBody(port: number): SlowBody {
+  let ready: (socket: Socket) => void = () => undefined;
+  const socket = new Promise<Socket>((resolve) => {
+    ready = resolve;
+  });
+
+  const closed = new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      clearInterval(ticker);
+      resolve();
+    };
+
+    const request = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        method: "POST",
+        path: "/v1/chat/completions",
+        headers: { ...AUTH, "content-type": "application/json", "transfer-encoding": "chunked" },
+      },
+      (response) => {
+        // A response means the body was accepted, which this test never expects.
+        response.resume();
+      },
+    );
+    request.on("error", finish);
+    request.on("socket", (clientSocket) => {
+      clientSocket.on("error", finish);
+      clientSocket.on("close", finish);
+      ready(clientSocket);
+    });
+    const ticker = setInterval(() => {
+      request.write('10\r\n{"model":"x"}\r\n');
+    }, 10);
+  });
+
+  return { closed, socket };
+}
+
+describe("OPENCODE_BODY_TIMEOUT_MS bounds body receipt (SEC-14)", () => {
+  it("destroys the socket of a caller that never finishes its request body", async () => {
+    const ctx = createTestContext({ config: { allowNoAuth: true, bodyTimeoutMs: 150 } });
+    const app = await buildServer(ctx);
+    await app.listen({ host: "127.0.0.1", port: 0 });
+    const address = app.server.address() as AddressInfo;
+    const body = sendUnterminatedBody(address.port);
+    try {
+      const outcome = await Promise.race([
+        body.closed.then(() => "closed" as const),
+        new Promise<"still-open">((resolve) => setTimeout(() => resolve("still-open"), 1500)),
+      ]);
+      expect(outcome).toBe("closed");
+    } finally {
+      (await body.socket).destroy();
+      await app.close();
+    }
+  });
+});
+
+describe("the body deadline never outlives body receipt (SEC-14)", () => {
+  it("destroys the socket once the wall-clock deadline expires", async () => {
+    const destroy = vi.fn();
+    const request = {
+      raw: { socket: { destroy } },
+    } as unknown as Parameters<typeof armBodyDeadline>[0];
+    const reply = { raw: { once: () => undefined } } as unknown as Parameters<typeof armBodyDeadline>[1];
+
+    // Armed and never cleared: the callback fires and destroys the socket, which
+    // a wall clock does even though the socket is not idle.
+    armBodyDeadline(request, reply, { bodyTimeoutMs: 20 });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it("is inert once cleared, which is what the preHandler hook does", async () => {
+    const destroy = vi.fn();
+    const request = {
+      raw: { socket: { destroy } },
+    } as unknown as Parameters<typeof armBodyDeadline>[0];
+    const reply = { raw: { once: () => undefined } } as unknown as Parameters<typeof armBodyDeadline>[1];
+
+    armBodyDeadline(request, reply, { bodyTimeoutMs: 20 });
+    // The parsed body is complete by `preHandler`; the deadline must not outlive
+    // that point, or a long `stream: true` response would be destroyed.
+    clearBodyDeadline(request);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(destroy).not.toHaveBeenCalled();
   });
 });
 

@@ -50,13 +50,21 @@ export function estimateRequestTokens(request: InternalRequest): number {
   }
 
   const conversationTokens = estimateConversationTokens(parts);
-  const toolTokens = request.tools.reduce(
-    (total, tool) =>
-      total + estimateTokens(`${tool.name}\n${tool.description ?? ""}\n${JSON.stringify(tool.parameters)}`) +
-      TOOL_OVERHEAD_TOKENS,
-    0,
-  );
-  const bridgeTokens = estimateTokens(createToolBridge(request.tools, request.toolChoice).instructions);
+  // The bridge decides what `buildPrompt` actually prepends: with
+  // `tool_choice: "none"` it is inactive, so neither the instructions nor the
+  // `## Available tools` schema block reach the prompt. Charging the schemas
+  // regardless made a tool-less turn look 11 tokens more expensive than the
+  // identical request without `tools`.
+  const bridge = createToolBridge(request.tools, request.toolChoice);
+  const toolTokens = bridge.active
+    ? request.tools.reduce(
+        (total, tool) =>
+          total + estimateTokens(`${tool.name}\n${tool.description ?? ""}\n${JSON.stringify(tool.parameters)}`) +
+          TOOL_OVERHEAD_TOKENS,
+        0,
+      )
+    : 0;
+  const bridgeTokens = estimateTokens(bridge.instructions);
 
   // Counts are documented as "at least one token", never zero.
   return Math.max(1, conversationTokens + toolTokens + bridgeTokens);

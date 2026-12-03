@@ -145,11 +145,15 @@ export function createToolBridge(
       ].join("\n")
     : "";
 
+  // The declared names are the only tool-call surface this turn has, so every
+  // parser the bridge hands out rejects an envelope naming anything else.
+  const declaredNames = new Set(tools.map((tool) => tool.name));
+
   return {
     instructions,
     active,
-    createFilter: () => new ToolCallFilter(),
-    parse: (text: string) => parseAssistantText(text),
+    createFilter: () => new ToolCallFilter(declaredNames),
+    parse: (text: string) => parseAssistantText(text, declaredNames),
   };
 }
 
@@ -164,6 +168,19 @@ export class ToolCallFilter {
   #inCall = false;
   #scanned = 0;
   readonly #calls: ToolCall[] = [];
+  /**
+   * Names the request declared, or `undefined` when the caller did not say.
+   *
+   * A call for a function the request never declared is not a tool call: OpenAI
+   * and Anthropic can never return one, and forwarding it makes SDK agent loops
+   * fail with "unknown function". The body is then surfaced as text instead of
+   * being dropped, which is what the "unparsable body" branch already does.
+   */
+  readonly #allowedNames: ReadonlySet<string> | undefined;
+
+  constructor(allowedNames?: Iterable<string>) {
+    this.#allowedNames = allowedNames === undefined ? undefined : new Set(allowedNames);
+  }
 
   /**
    * Characters examined while looking for an envelope marker.
@@ -200,7 +217,7 @@ export class ToolCallFilter {
         this.#bodyTail = "";
         this.#inCall = false;
         input = combined.slice(end + TOOL_CALL_CLOSE.length);
-        const calls = parseToolCallBody(body);
+        const calls = parseToolCallBody(body, this.#allowedNames);
         if (calls.length > 0) {
           this.#calls.push(...calls);
           // Drop a trailing code fence the model may have added around the block.
@@ -268,8 +285,8 @@ export class ToolCallFilter {
 }
 
 /** Parse an assistant message, extracting any tool-call envelopes. */
-export function parseAssistantText(text: string): ParsedAssistantText {
-  const filter = new ToolCallFilter();
+export function parseAssistantText(text: string, allowedNames?: Iterable<string>): ParsedAssistantText {
+  const filter = new ToolCallFilter(allowedNames);
   const forwarded = filter.push(text);
   const tail = filter.finish();
   return { text: forwarded + tail.text, calls: tail.calls };
@@ -324,15 +341,28 @@ function stripTrailingFence(text: string): string {
   return withoutTrailingSpace.slice(0, after);
 }
 
-/** Parse the JSON payload found between the envelope markers. */
-export function parseToolCallBody(body: string): ToolCall[] {
+/**
+ * Parse the JSON payload found between the envelope markers.
+ *
+ * When `allowedNames` is given, a call whose name is not in it is discarded, so
+ * the caller can treat the whole body as unparsable and keep it as visible text.
+ * The parameter is optional: without it any non-empty name is accepted.
+ */
+export function parseToolCallBody(body: string, allowedNames?: Iterable<string>): ToolCall[] {
   const cleaned = stripTrailingFence(stripOpeningFence(body)).trim();
   if (cleaned === "") return [];
 
+  const allowed: ReadonlySet<string> | undefined = allowedNames === undefined ? undefined : new Set(allowedNames);
   const results: ToolCall[] = [];
   const pushCall = (name: unknown, args: unknown): void => {
     if (typeof name !== "string" || name.trim() === "") return;
-    results.push({ id: `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`, name: name.trim(), arguments: normaliseArguments(args) });
+    const trimmed = name.trim();
+    if (allowed !== undefined && !allowed.has(trimmed)) return;
+    results.push({
+      id: `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`,
+      name: trimmed,
+      arguments: normaliseArguments(args),
+    });
   };
 
   const collectParsed = (parsed: unknown): void => {
@@ -418,7 +448,11 @@ function repairTrailingCommas(text: string): string {
     }
     if (char === ",") {
       let next = index + 1;
-      while (next < text.length && /\s/.test(text.charAt(next))) next += 1;
+      // `/\s/.test(text.charAt(next))` allocated a fresh `RegExp` for every
+      // skipped character, so a long whitespace run before `}` allocated one
+      // object per character. `isFenceSpace` is the allocation-free predicate
+      // the fence walkers already use.
+      while (next < text.length && isFenceSpace(text.charAt(next))) next += 1;
       const following = text.charAt(next);
       // Only a comma directly before a closing bracket is a trailing comma.
       if (following === "}" || following === "]") continue;

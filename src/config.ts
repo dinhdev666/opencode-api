@@ -5,6 +5,7 @@
  * but an API key configured.
  */
 import fs from "node:fs";
+import { isIP } from "node:net";
 import os from "node:os";
 import path from "node:path";
 
@@ -12,10 +13,27 @@ export interface Config {
   readonly host: string;
   readonly port: number;
   readonly bodyLimitBytes: number;
-  readonly trustProxy: boolean;
+  /** Wall-clock bound, in milliseconds, on receiving one request body. */
+  readonly bodyTimeoutMs: number;
+  /**
+   * Fastify's `trustProxy` value: `false` (never trust `x-forwarded-*`),
+   * `true` (trust every hop), a non-negative hop count, or a list of trusted
+   * IPs/CIDRs. `true` and a hop count let the caller influence `request.ip`,
+   * which is the identity the credential-less rate-limit bucket uses, so the
+   * documented option for a real deployment is the CIDR list.
+   */
+  readonly trustProxy: boolean | number | readonly string[];
 
   /** API keys accepted from callers. Never empty: the built-in default applies. */
   readonly apiKeys: readonly string[];
+  /**
+   * Optional dedicated operator credential for `/admin` and `/admin/*`.
+   *
+   * Empty by default, in which case a general API key keeps working. When
+   * non-empty, those routes accept only one of these keys, so a tenant key
+   * cannot restart the shared upstream or wipe the session cache.
+   */
+  readonly adminApiKeys: readonly string[];
   /**
    * True when the published built-in development key is among the accepted keys
    * — either because nothing was configured (so the default was installed) or
@@ -175,6 +193,76 @@ function envList(name: string): string[] {
     .filter((part) => part.length > 0);
 }
 
+/**
+ * True for one trusted-proxy entry that Fastify's `proxy-addr` can compile.
+ *
+ * `proxy-addr` throws on an address it cannot parse (`999.999.999.999`, a prefix
+ * range past the family's width), and that exception happens inside the
+ * `Fastify(...)` constructor — a raw stack trace at startup instead of the
+ * documented "warn and fall back to `false`". The check therefore runs here, with
+ * `node:net`'s own address parser. A zone-qualified IPv6 literal is rejected
+ * because `proxy-addr` does not understand the `%zone` suffix.
+ */
+function isTrustedProxyEntry(entry: string): boolean {
+  if (entry.includes("%")) return false;
+  const parts = entry.split("/");
+  const address = parts[0];
+  if (address === undefined || parts.length > 2) return false;
+  const family = isIP(address);
+  if (family === 0) return false;
+  const prefix = parts[1];
+  if (prefix === undefined) return true;
+  if (!/^\d{1,3}$/.test(prefix)) return false;
+  return Number(prefix) <= (family === 4 ? 32 : 128);
+}
+
+/**
+ * Parse `OPENCODE_TRUST_PROXY` into the value Fastify takes.
+ *
+ * The grammar extends the boolean spellings the gateway always supported with
+ * the two forms a bare `true` cannot express: a hop count and a comma-separated
+ * IP/CIDR allow-list. A positive integer is always a hop count — including `1`,
+ * which trusts the immediate peer only and is therefore strictly safer than
+ * `true` (an untrusted client cannot prepend a forged `x-forwarded-for` entry).
+ * The boolean words keep their old meaning.
+ *
+ * The hop count is kept as a number here for `GET /admin/config`; `src/server.ts`
+ * compiles it into the function form Fastify actually honours (its option parser
+ * only handles boolean/string/string[]/function, so a numeric option would be
+ * silently ignored and trust nothing).
+ *
+ * An unparseable value warns (without echoing it: an operator can paste a
+ * secret into the wrong variable) and falls back to `false`, the conservative
+ * choice — trusting a proxy is what lets a caller steer `request.ip`, and with
+ * it the credential-less rate-limit bucket.
+ */
+function parseTrustProxy(): Config["trustProxy"] {
+  const raw = env("OPENCODE_TRUST_PROXY")?.toLowerCase();
+  if (raw === undefined) return false;
+  if (["true", "yes", "on", "enabled"].includes(raw)) return true;
+  if (["false", "no", "off", "disabled"].includes(raw)) return false;
+
+  const parsed = parseStrictInt(raw);
+  if (parsed !== undefined) {
+    if (parsed === 0) return false;
+    if (parsed > 0) return parsed;
+    warnInvalidEnv("OPENCODE_TRUST_PROXY", 0);
+    return false;
+  }
+
+  // Every remaining value is read as a comma-separated IP/CIDR list. A single
+  // entry is the common case (one trusted proxy), so the list parse must not be
+  // gated on a comma being present.
+  const entries = raw
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (entries.length > 0 && entries.every(isTrustedProxyEntry)) return Object.freeze(entries);
+
+  warnInvalidEnv("OPENCODE_TRUST_PROXY", 0);
+  return false;
+}
+
 /** Resolve a possibly-relative path against the current working directory. */
 export function resolvePath(value: string): string {
   const expanded = value.startsWith("~") ? path.join(os.homedir(), value.slice(1)) : value;
@@ -296,13 +384,28 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
   // key that ships with the project.
   const usingDefaultApiKey = apiKeys.includes(DEFAULT_API_KEY);
 
+  // A dedicated operator credential is opt-in and separate from `apiKeys`:
+  // when it is empty every general key still reaches `/admin/*`.
+  const adminApiKeys = envList("OPENCODE_ADMIN_API_KEYS");
+  if (env("OPENCODE_ADMIN_API_KEYS") !== undefined && adminApiKeys.length === 0) {
+    throw new Error(
+      "OPENCODE_ADMIN_API_KEYS is set but contains no usable key. " +
+        "Provide at least one non-empty key, or unset the variable to keep accepting general API keys on /admin/*.",
+    );
+  }
+
   const config: Config = {
     host: envStr("HOST", "127.0.0.1"),
     port: envInt("PORT", 20123, 1, 65_535),
     bodyLimitBytes: envInt("OPENCODE_MAX_BODY_BYTES", 64 * 1024 * 1024, 1024),
-    trustProxy: envBool("OPENCODE_TRUST_PROXY", false),
+    // Bounds receiving the body itself, which the preHandler socket timeout
+    // cannot: that timer only starts once the body has been parsed. 5 minutes
+    // is generous for a 64 MiB upload and short enough to bound a slow drip.
+    bodyTimeoutMs: envInt("OPENCODE_BODY_TIMEOUT_MS", 300_000, 1000),
+    trustProxy: parseTrustProxy(),
 
     apiKeys: Object.freeze(apiKeys),
+    adminApiKeys: Object.freeze(adminApiKeys),
     usingDefaultApiKey,
     allowNoAuth: envBool("OPENCODE_ALLOW_NO_AUTH", false),
     metricsPublic: envBool("OPENCODE_METRICS_PUBLIC", false),

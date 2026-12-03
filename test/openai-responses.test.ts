@@ -10,6 +10,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { registerOpenAiResponsesRoutes } from "../src/adapter/openai/responses.js";
 import { requireApiKey } from "../src/auth.js";
+import { createRateLimiters } from "../src/http/rateLimit.js";
 import type { AppContext, CompletionRunner } from "../src/context.js";
 import { ApiError, toApiError, toOpenAiError } from "../src/errors.js";
 import { EMPTY_USAGE, type CompletionEvent, type InternalRequest, type Usage } from "../src/types/internal.js";
@@ -54,7 +55,7 @@ async function makeApp(
   const ctx: AppContext = run === undefined ? base : { ...base, completion: { ...base.completion, run } };
   const app = Fastify({ requestTimeout: 0, connectionTimeout: 0 });
 
-  app.addHook("preHandler", requireApiKey(ctx.config));
+  app.addHook("preHandler", requireApiKey(ctx.config, createRateLimiters(ctx.config)));
   app.setErrorHandler((error: unknown, _request: FastifyRequest, reply: FastifyReply) => {
     const apiError = error instanceof ApiError ? error : toApiError(error, "Internal server error.");
     return reply.status(apiError.status).send(toOpenAiError(apiError));
@@ -404,6 +405,7 @@ describe("POST /v1/responses (non-streaming)", () => {
       { field: "web_search_options", payload: { web_search_options: {} }, param: "web_search_options" },
       { field: "functions", payload: { functions: [{ name: "lookup" }] }, param: "functions" },
       { field: "function_call", payload: { function_call: "auto" }, param: "function_call" },
+      { field: "tool_choice", payload: { tool_choice: "bogus" }, param: "tool_choice" },
       {
         field: "previous_response_id",
         payload: { previous_response_id: "resp_x" },
@@ -1129,6 +1131,13 @@ describe("POST /v1/responses (streaming)", () => {
     expect(errorFrame?.json["code"]).toBe("upstream_error");
     expect(errorFrame?.json["param"]).toBeNull();
     expect(parsed.some((frame) => frame.json["type"] === "response.completed")).toBe(false);
+
+    // The terminal `response.failed` frame precedes the flat legacy `error`
+    // frame, matching docs/API.md §2: a client that stops at the first `error`
+    // frame must still have seen the terminal response object.
+    const types = parsed.map((frame) => frame.json["type"]);
+    expect(types).toEqual(["response.created", "response.in_progress", "response.failed", "error"]);
+    expect(parsed.map((frame) => frame.json["sequence_number"])).toEqual(parsed.map((_, index) => index));
   });
 
   it("ends a failed turn with a terminal response.failed event", async () => {
@@ -1152,8 +1161,7 @@ describe("POST /v1/responses (streaming)", () => {
 
     expect(response.statusCode).toBe(200);
     const parsed = frames(response.payload);
-    const terminal = parsed.at(-1);
-    expect(terminal?.event).toBe("response.failed");
+    const terminal = parsed.find((frame) => frame.event === "response.failed");
     expect(terminal?.json["type"]).toBe("response.failed");
     const body = terminal?.json["response"] as ResponsePayload;
     expect(body.status).toBe("failed");
@@ -1162,8 +1170,12 @@ describe("POST /v1/responses (streaming)", () => {
       message: "The upstream completion ended with an error.",
     });
     expect(body.output_text).toBe("partial");
-    // The flat `error` frame is kept next to the spec-shaped terminal event.
-    expect(parsed.some((frame) => frame.event === "error")).toBe(true);
+    // The flat `error` frame is kept next to the spec-shaped terminal event, but
+    // it must follow it (`docs/API.md` §2).
+    const failedAt = parsed.findIndex((frame) => frame.event === "response.failed");
+    const errorAt = parsed.findIndex((frame) => frame.event === "error");
+    expect(failedAt).toBeGreaterThan(-1);
+    expect(errorAt).toBeGreaterThan(failedAt);
     expect(parsed.map((frame) => frame.json.sequence_number)).toEqual(parsed.map((_, index) => index));
   });
 
@@ -1193,7 +1205,9 @@ describe("POST /v1/responses (streaming)", () => {
     const numbers = parsed.map((frame) => frame.json.sequence_number);
     expect(numbers).not.toContain(Number.MAX_SAFE_INTEGER);
     expect(numbers).toEqual(numbers.map((_, index) => index));
-    expect(parsed.at(-1)?.event).toBe("response.failed");
+    // `response.failed` is the terminal response event; the flat `error` frame
+    // follows it (`docs/API.md` §2).
+    expect(parsed.map((frame) => frame.event).slice(-2)).toEqual(["response.failed", "error"]);
   });
 
   it("keeps the live counter when the stream fails after its first frames", async () => {
@@ -1228,7 +1242,7 @@ describe("POST /v1/responses (streaming)", () => {
     const numbers = parsed.map((frame) => frame.json.sequence_number);
     expect(numbers).not.toContain(Number.MAX_SAFE_INTEGER);
     expect(numbers).toEqual(numbers.map((_, index) => index));
-    expect(parsed.at(-1)?.event).toBe("response.failed");
+    expect(parsed.map((frame) => frame.event).slice(-2)).toEqual(["response.failed", "error"]);
   });
 
   it("surfaces a consolidated reasoning summary sent without deltas", async () => {
@@ -1358,8 +1372,7 @@ describe("POST /v1/responses (streaming)", () => {
     });
 
     expect(response.statusCode).toBe(200);
-    const terminal = frames(response.payload).at(-1);
-    expect(terminal?.event).toBe("response.failed");
+    const terminal = frames(response.payload).find((frame) => frame.event === "response.failed");
     const body = terminal?.json["response"] as ResponsePayload;
     expect(body.status).toBe("failed");
     // A fabricated all-zero usage asserted a cost for a turn that failed before
@@ -1367,7 +1380,7 @@ describe("POST /v1/responses (streaming)", () => {
     expect(body.usage).toBeNull();
   });
 
-  it("announces the message item when the text only arrives in text_end", async () => {
+  it("delivers a text_end-only turn through the delta channel", async () => {
     const app = await makeApp({
       script: (request): CompletionEvent[] => {
         const usage = { ...EMPTY_USAGE, inputTokens: 2, outputTokens: 3, totalTokens: 5 };
@@ -1393,13 +1406,111 @@ describe("POST /v1/responses (streaming)", () => {
     expect(types).toContain("response.output_item.added");
     expect(types).toContain("response.content_part.added");
     expect(types).toContain("response.output_text.done");
-    expect(types).not.toContain("response.output_text.delta");
+    // A `text_end`-only turn used to emit no delta at all, so a client that
+    // accumulates `response.output_text.delta` (the documented path, and what
+    // `openai-node`'s `ResponseStream` uses) rendered an empty answer.
+    const deltas = parsed.filter((frame) => frame.json["type"] === "response.output_text.delta");
+    expect(deltas.map((frame) => frame.json["delta"])).toEqual(["all at once"]);
 
     const final = parsed.at(-1)?.json["response"] as ResponsePayload;
     expect(final.output_text).toBe("all at once");
     expect(final.output).toHaveLength(1);
     expect(final.output[0]?.type).toBe("message");
     expect(final.output[0]?.content?.[0]?.text).toBe("all at once");
+  });
+
+  it("emits the unseen suffix when a consolidated text_end is adopted", async () => {
+    const app = await makeApp({
+      script: (request): CompletionEvent[] => {
+        const usage = { ...EMPTY_USAGE, inputTokens: 2, outputTokens: 9, totalTokens: 11 };
+        return [
+          { kind: "start", sessionId: "ses_suffix", messageId: "msg_suffix", model: request.model, agent: "build", reusedSession: false, reasoningEnabled: false },
+          { kind: "text_delta", text: "Hello", ordinal: 0 },
+          // The provider's consolidated snapshot is longer than the deltas.
+          { kind: "text_end", text: "Hello, the whole answer!", ordinal: 0 },
+          { kind: "end", finishReason: "stop", usage, messageId: "msg_suffix" },
+        ];
+      },
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Go.", stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const parsed = frames(response.payload);
+    const deltas = parsed.filter((frame) => frame.json["type"] === "response.output_text.delta");
+    expect(deltas.map((frame) => frame.json["delta"])).toEqual(["Hello", ", the whole answer!"]);
+    // The client-accumulated deltas must equal the terminal payload.
+    const accumulated = deltas.map((frame) => String(frame.json["delta"])).join("");
+    expect(accumulated).toBe("Hello, the whole answer!");
+    expect((parsed.at(-1)?.json["response"] as ResponsePayload).output_text).toBe(accumulated);
+  });
+
+  it("emits the unseen suffix when a consolidated reasoning_end is adopted", async () => {
+    const app = await makeApp({
+      script: (): CompletionEvent[] => {
+        const usage = { ...EMPTY_USAGE, inputTokens: 4, outputTokens: 3, reasoningTokens: 6, totalTokens: 13 };
+        return [
+          { kind: "start", sessionId: "ses_r_suffix", messageId: "msg_r_suffix", model: "opencode/deepseek-v4.1-flash-free", agent: "build", reusedSession: false, reasoningEnabled: true },
+          { kind: "reasoning_delta", text: "first step", ordinal: 0 },
+          { kind: "reasoning_end", text: "first step and a second one", ordinal: 0 },
+          { kind: "text_delta", text: "Done.", ordinal: 0 },
+          { kind: "end", finishReason: "stop", usage, messageId: "msg_r_suffix" },
+        ];
+      },
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Think.", stream: true, reasoning: { effort: "high" } },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const parsed = frames(response.payload);
+    const deltas = parsed.filter((frame) => frame.json["type"] === "response.reasoning_summary_text.delta");
+    expect(deltas.map((frame) => frame.json["delta"])).toEqual(["first step", " and a second one"]);
+    const accumulated = deltas.map((frame) => String(frame.json["delta"])).join("");
+    expect(accumulated).toBe("first step and a second one");
+
+    const final = parsed.at(-1)?.json["response"] as ResponsePayload;
+    expect(final.output.find((item) => item.type === "reasoning")?.summary).toEqual([
+      { type: "summary_text", text: accumulated },
+    ]);
+  });
+
+  it("emits the whole summary when a reasoning summary arrives without deltas", async () => {
+    const app = await makeApp({
+      script: (): CompletionEvent[] => {
+        const usage = { ...EMPTY_USAGE, inputTokens: 4, outputTokens: 3, reasoningTokens: 5, totalTokens: 12 };
+        return [
+          { kind: "start", sessionId: "ses_r2", messageId: "msg_r2", model: "opencode/deepseek-v4.1-flash-free", agent: "build", reusedSession: false, reasoningEnabled: true },
+          { kind: "reasoning_end", text: "summary only", ordinal: 0 },
+          { kind: "end", finishReason: "stop", usage, messageId: "msg_r2" },
+        ];
+      },
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Think.", stream: true, reasoning: { effort: "low" } },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const parsed = frames(response.payload);
+    const deltas = parsed.filter((frame) => frame.json["type"] === "response.reasoning_summary_text.delta");
+    expect(deltas.map((frame) => frame.json["delta"])).toEqual(["summary only"]);
+    const final = parsed.at(-1)?.json["response"] as ResponsePayload;
+    expect(final.output.find((item) => item.type === "reasoning")?.summary).toEqual([
+      { type: "summary_text", text: "summary only" },
+    ]);
   });
 
   it("streams 5000 deltas and joins the text once", async () => {
@@ -1696,5 +1807,178 @@ describe("POST /v1/responses (media concurrency)", () => {
     ]);
     // Resolving item by item would serialise two pools and cost two delays.
     expect(elapsed).toBeLessThan(MEDIA_DELAY_MS * 2 - 10);
+  });
+});
+
+describe("POST /v1/responses (function_call_output media)", () => {
+  it("attaches the media of a function_call_output to a synthetic user turn", async () => {
+    let captured: InternalRequest | undefined;
+    const app = await makeApp({ onRun: (request) => (captured = request) });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: {
+        model: "opencode/deepseek-v4.1-flash-free",
+        input: [
+          { type: "function_call", call_id: "call_1", name: "screenshot", arguments: "{}" },
+          {
+            type: "function_call_output",
+            call_id: "call_1",
+            output: [
+              { type: "input_text", text: "the screenshot" },
+              { type: "input_image", image_url: PNG_DATA_URI },
+              { type: "input_file", file_data: "data:application/pdf;base64,JVBERi0=", filename: "report.pdf" },
+            ],
+          },
+          { role: "user", content: "What does it show?" },
+        ],
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(captured?.messages.map((message) => message.role)).toEqual(["assistant", "tool", "user", "user"]);
+
+    const tool = captured?.messages[1];
+    expect(tool?.role).toBe("tool");
+    // The tool message keeps the placeholder; the bytes ride on the user turn.
+    expect(tool?.text).toBe("the screenshot\n[image: image/png]\n[document: application/pdf]");
+    expect(tool?.toolCallId).toBe("call_1");
+
+    const mediaTurn = captured?.messages[2];
+    expect(mediaTurn?.role).toBe("user");
+    expect(mediaTurn?.attachments?.map((attachment) => attachment.kind)).toEqual(["image", "document"]);
+    expect(mediaTurn?.attachments?.[0]?.data).toBe(PNG_BASE64);
+    expect(mediaTurn?.attachments?.[1]?.mime).toBe("application/pdf");
+    // The caller's own turn keeps its place and its text.
+    expect(captured?.messages[3]).toEqual({ role: "user", text: "What does it show?" });
+  });
+
+  it("keeps a text-only function_call_output in the tool message", async () => {
+    let captured: InternalRequest | undefined;
+    const app = await makeApp({ onRun: (request) => (captured = request) });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: {
+        model: "opencode/deepseek-v4.1-flash-free",
+        input: [
+          { type: "function_call", call_id: "call_1", name: "lookup", arguments: "{}" },
+          {
+            type: "function_call_output",
+            call_id: "call_1",
+            output: [
+              { type: "input_text", text: "line one" },
+              { type: "output_text", text: "line two" },
+            ],
+          },
+        ],
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(captured?.messages).toEqual([
+      { role: "assistant", text: "", toolCalls: [{ id: "call_1", name: "lookup", arguments: "{}" }] },
+      { role: "tool", text: "line one\nline two", toolCallId: "call_1" },
+    ]);
+  });
+});
+
+describe("POST /v1/responses (input validation)", () => {
+  it("rejects an empty input array with 400", async () => {
+    const app = await makeApp();
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: [] },
+    });
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as { error: { code: string; param: string | null } };
+    expect(body.error.code).toBe("invalid_request");
+    expect(body.error.param).toBe("input");
+  });
+
+  it("rejects an empty input string with 400", async () => {
+    // The array form was already rejected; the string form used to prompt the
+    // upstream with an empty turn and answer 200.
+    const app = await makeApp();
+
+    for (const input of ["", "   "]) {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/responses",
+        headers: AUTH,
+        payload: { model: "opencode/deepseek-v4.1-flash-free", input },
+      });
+
+      expect(response.statusCode, JSON.stringify(input)).toBe(400);
+      const body = response.json() as { error: { code: string; param: string | null } };
+      expect(body.error.code).toBe("invalid_request");
+      expect(body.error.param).toBe("input");
+    }
+  });
+
+  it("rejects a tool_choice it cannot honour instead of echoing it", async () => {
+    const app = await makeApp();
+
+    for (const tool_choice of ["bogus", { type: "allowed_tools", mode: "auto", tools: [] }]) {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/responses",
+        headers: AUTH,
+        payload: {
+          model: "opencode/deepseek-v4.1-flash-free",
+          input: "Use the tool.",
+          tools: [{ type: "function", name: "lookup" }],
+          tool_choice,
+        },
+      });
+      expect(response.statusCode, `${JSON.stringify(tool_choice)} must be rejected`).toBe(400);
+      const body = response.json() as { error: { code: string; param: string | null } };
+      expect(body.error.code).toBe("unsupported_parameter");
+      expect(body.error.param).toBe("tool_choice");
+    }
+  });
+
+  it("accepts and echoes the four tool_choice forms it can honour", async () => {
+    const captured: InternalRequest[] = [];
+    const app = await makeApp({ onRun: (request) => captured.push(request) });
+    const send = async (tool_choice: unknown): Promise<ResponsePayload> => {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/responses",
+        headers: AUTH,
+        payload: {
+          model: "opencode/deepseek-v4.1-flash-free",
+          input: "Use the tool.",
+          tools: [{ type: "function", name: "lookup" }],
+          tool_choice,
+        },
+      });
+      expect(response.statusCode).toBe(200);
+      return response.json() as ResponsePayload;
+    };
+
+    expect((await send("auto")).tool_choice).toBe("auto");
+    expect((await send(undefined)).tool_choice).toBe("auto");
+    expect((await send("none")).tool_choice).toBe("none");
+    expect((await send("required")).tool_choice).toBe("required");
+    expect((await send({ type: "function", name: "lookup" })).tool_choice).toBe("function:lookup");
+    expect((await send({ type: "function", function: { name: "lookup" } })).tool_choice).toBe("function:lookup");
+
+    expect(captured.map((request) => request.toolChoice)).toEqual([
+      "auto",
+      undefined,
+      "none",
+      "required",
+      { name: "lookup" },
+      { name: "lookup" },
+    ]);
   });
 });

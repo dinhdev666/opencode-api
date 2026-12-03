@@ -1,0 +1,101 @@
+/**
+ * Startup validation notes.
+ *
+ * `defaultKeyExposureError()` is the fail-closed guard for the documented
+ * container quickstart (`HOST=0.0.0.0` plus the API key published in the
+ * repository); `src/index.ts` writes it to stderr and exits 1.
+ */
+import fs from "node:fs";
+import { describe, expect, it } from "vitest";
+import { DEFAULT_API_KEY } from "../src/config.js";
+import {
+  defaultApiKeyNote,
+  defaultKeyExposureError,
+  isLoopbackHost,
+  privateMediaUrlWarning,
+} from "../src/startup.js";
+
+/** Base configuration for the guard: default key, auth required, exposed host. */
+const EXPOSED = { host: "0.0.0.0", usingDefaultApiKey: true, allowNoAuth: false };
+
+describe("defaultKeyExposureError", () => {
+  it("refuses the exposed host with the published default key", () => {
+    const message = defaultKeyExposureError(EXPOSED);
+
+    expect(message).toBeDefined();
+    expect(message).toContain("OPENCODE_API_KEYS");
+    expect(message).toContain(DEFAULT_API_KEY);
+    expect(message).toContain("HOST=0.0.0.0");
+  });
+
+  it("allows a loopback bind with the default key", () => {
+    for (const host of ["127.0.0.1", "127.5.5.5", "::1", "localhost", "::ffff:127.0.0.1", "[::1]"]) {
+      expect(defaultKeyExposureError({ ...EXPOSED, host })).toBeUndefined();
+    }
+  });
+
+  it("allows an exposed bind with a real key", () => {
+    expect(defaultKeyExposureError({ ...EXPOSED, usingDefaultApiKey: false })).toBeUndefined();
+  });
+
+  it("allows an exposed bind when authentication is disabled on purpose", () => {
+    expect(defaultKeyExposureError({ ...EXPOSED, allowNoAuth: true })).toBeUndefined();
+  });
+
+  it("does not refuse a hostname it cannot classify as network-reachable by accident", () => {
+    // A DNS name is not loopback, so the guard applies.
+    expect(defaultKeyExposureError({ ...EXPOSED, host: "gateway.example.com" })).toBeDefined();
+  });
+});
+
+describe("isLoopbackHost", () => {
+  it("accepts the whole 127.0.0.0/8 block and the literal names only", () => {
+    expect(isLoopbackHost("127.0.0.1")).toBe(true);
+    expect(isLoopbackHost("127.255.255.254")).toBe(true);
+    expect(isLoopbackHost("  LOCALHOST  ")).toBe(true);
+    expect(isLoopbackHost("0.0.0.0")).toBe(false);
+    expect(isLoopbackHost("192.168.1.10")).toBe(false);
+    expect(isLoopbackHost("127.0.0.1.evil.example")).toBe(false);
+  });
+});
+
+describe("existing notes stay unchanged in shape", () => {
+  it("still names the key in the informative note", () => {
+    expect(defaultApiKeyNote("/srv/app")).toContain(DEFAULT_API_KEY);
+  });
+
+  it("still warns only for a non-loopback host with private media URLs", () => {
+    expect(privateMediaUrlWarning({ host: "127.0.0.1", allowPrivateMediaUrls: true })).toBeUndefined();
+    expect(privateMediaUrlWarning({ host: "0.0.0.0", allowPrivateMediaUrls: false })).toBeUndefined();
+    expect(privateMediaUrlWarning({ host: "0.0.0.0", allowPrivateMediaUrls: true })).toContain("SSRF");
+  });
+});
+
+describe("entry point ordering (COR-10)", () => {
+  it("registers the shutdown signals, including SIGHUP, before the upstream warm-up", () => {
+    // The entry point cannot be driven in a unit test without starting a real
+    // listener, so the ordering contract is pinned against its source: a signal
+    // received during the warm-up must reach the handlers (the warm-up spawns
+    // the child, and nothing else reclaims its internal port).
+    const source = fs.readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
+    const registered = source.indexOf('"SIGINT", "SIGTERM", "SIGHUP"');
+    const warmUp = source.indexOf("events.start()");
+
+    expect(registered).toBeGreaterThan(-1);
+    expect(warmUp).toBeGreaterThan(-1);
+    expect(registered).toBeLessThan(warmUp);
+  });
+
+  it("refuses to start before the informational default-key note", () => {
+    const source = fs.readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
+    const refusal = source.indexOf("defaultKeyExposureError(config)");
+    const listen = source.indexOf("await app.listen(");
+
+    expect(refusal).toBeGreaterThan(-1);
+    expect(refusal).toBeLessThan(listen);
+    // The refusal must print to stderr before exiting.
+    const exit = source.indexOf("process.exit(1);", refusal);
+    expect(exit).toBeGreaterThan(refusal);
+    expect(source.slice(refusal, exit)).toContain("process.stderr.write");
+  });
+});

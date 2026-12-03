@@ -33,33 +33,42 @@ export interface ResolveVariantInput {
   mode: "off" | "on-request" | "always";
 }
 
+/**
+ * Every spelling clients use for a thinking effort, mapped to the ladder.
+ *
+ * Hoisted to module scope: `normaliseEffort()` runs for every variant of every
+ * catalogue entry on `GET /v1/models` and several times per completion, and the
+ * object literal used to be allocated on every one of those calls. Frozen so a
+ * stray write cannot corrupt the mapping for the whole process.
+ */
+const EFFORT_ALIASES: Readonly<Record<string, Effort>> = Object.freeze({
+  none: "none",
+  off: "none",
+  disabled: "none",
+  false: "none",
+  minimal: "minimal",
+  min: "minimal",
+  lowest: "minimal",
+  low: "low",
+  medium: "medium",
+  mid: "medium",
+  default: "medium",
+  normal: "medium",
+  high: "high",
+  xhigh: "xhigh",
+  extrahigh: "xhigh",
+  veryhigh: "xhigh",
+  max: "max",
+  maximum: "max",
+  highest: "max",
+});
+
 /** Normalise the many spellings clients use for thinking effort. */
 export function normaliseEffort(value: string | undefined): Effort | undefined {
   if (!value) return undefined;
   const token = value.trim().toLowerCase().replace(/[\s_-]/g, "");
   if (token === "") return undefined;
-  const aliases: Record<string, Effort> = {
-    none: "none",
-    off: "none",
-    disabled: "none",
-    false: "none",
-    minimal: "minimal",
-    min: "minimal",
-    lowest: "minimal",
-    low: "low",
-    medium: "medium",
-    mid: "medium",
-    default: "medium",
-    normal: "medium",
-    high: "high",
-    xhigh: "xhigh",
-    extrahigh: "xhigh",
-    veryhigh: "xhigh",
-    max: "max",
-    maximum: "max",
-    highest: "max",
-  };
-  return aliases[token];
+  return EFFORT_ALIASES[token];
 }
 
 /** Bucket an Anthropic thinking budget into an effort label. */

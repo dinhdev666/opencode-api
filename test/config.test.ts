@@ -401,6 +401,117 @@ describe("OPENCODE_METRICS_TOKEN and the rate-limit variables (A2, A10)", () => 
   });
 });
 
+describe("OPENCODE_TRUST_PROXY grammar (SEC-10)", () => {
+  it("keeps every boolean word working exactly as before", () => {
+    for (const value of ["true", "yes", "on", "enabled", "TRUE"]) {
+      setEnv("OPENCODE_TRUST_PROXY", value);
+      expect(config().trustProxy, `${value} must mean true`).toBe(true);
+    }
+    for (const value of ["false", "no", "off", "disabled"]) {
+      setEnv("OPENCODE_TRUST_PROXY", value);
+      expect(config().trustProxy, `${value} must mean false`).toBe(false);
+    }
+    setEnv("OPENCODE_TRUST_PROXY", undefined);
+    expect(config().trustProxy).toBe(false);
+  });
+
+  it("reads a positive integer as a hop count", () => {
+    // `1` is a hop count, not a synonym for `true`: trusting only the immediate
+    // peer is strictly safer than trusting every hop, and `true` keeps working.
+    setEnv("OPENCODE_TRUST_PROXY", "1");
+    expect(config().trustProxy).toBe(1);
+    setEnv("OPENCODE_TRUST_PROXY", "2");
+    expect(config().trustProxy).toBe(2);
+    // `0` means "trust nothing", like the boolean false spellings.
+    setEnv("OPENCODE_TRUST_PROXY", "0");
+    expect(config().trustProxy).toBe(false);
+  });
+
+  it("accepts a comma-separated IP/CIDR allow-list", () => {
+    setEnv("OPENCODE_TRUST_PROXY", "10.0.0.0/8, 192.168.0.0/16,::1");
+    expect(config().trustProxy).toEqual(["10.0.0.0/8", "192.168.0.0/16", "::1"]);
+  });
+
+  it("accepts a single IP or CIDR entry", () => {
+    // One trusted proxy is the common case, so the list parse must not require a
+    // comma: otherwise the value warns and silently trusts nothing.
+    setEnv("OPENCODE_TRUST_PROXY", "10.0.0.0/8");
+    expect(config().trustProxy).toEqual(["10.0.0.0/8"]);
+    setEnv("OPENCODE_TRUST_PROXY", "::1");
+    expect(config().trustProxy).toEqual(["::1"]);
+  });
+
+  it("rejects an entry Fastify's proxy-addr cannot compile", () => {
+    // These used to pass the shape check and then throw inside the `Fastify()`
+    // constructor, so a typo took the gateway down with a raw stack trace instead
+    // of warning and falling back to `false`.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    for (const value of ["999.999.999.999", "10.0.0.0/33", "2001:db8::/129", "abc", ":::", "::1%eth0"]) {
+      warn.mockClear();
+      setEnv("OPENCODE_TRUST_PROXY", value);
+      expect(config().trustProxy, value).toBe(false);
+      expect(warn, value).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("warns and falls back to false for an unparseable value", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    setEnv("OPENCODE_TRUST_PROXY", "behind-a-proxy");
+    expect(config().trustProxy).toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).toContain("OPENCODE_TRUST_PROXY");
+    // Never echo the value: an operator can paste a secret into the wrong variable.
+    expect(String(warn.mock.calls[0]?.[0])).not.toContain("behind-a-proxy");
+
+    warn.mockClear();
+    setEnv("OPENCODE_TRUST_PROXY", "10.0.0.0/8,not-an-address");
+    expect(config().trustProxy).toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    warn.mockClear();
+    setEnv("OPENCODE_TRUST_PROXY", "-3");
+    expect(config().trustProxy).toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("OPENCODE_ADMIN_API_KEYS operator tier (SEC-11)", () => {
+  it("is empty when unset, so every general key keeps working", () => {
+    setEnv("OPENCODE_ADMIN_API_KEYS", undefined);
+    expect(config().adminApiKeys).toEqual([]);
+  });
+
+  it("parses the list and keeps an explicit empty value a startup error", () => {
+    setEnv("OPENCODE_ADMIN_API_KEYS", "operator-a, operator-b");
+    expect(config().adminApiKeys).toEqual(["operator-a", "operator-b"]);
+
+    setEnv("OPENCODE_ADMIN_API_KEYS", " , ");
+    expect(() => config()).toThrow(/OPENCODE_ADMIN_API_KEYS/);
+  });
+});
+
+describe("OPENCODE_BODY_TIMEOUT_MS (SEC-14)", () => {
+  it("defaults to five minutes and enforces the one-second floor", () => {
+    setEnv("OPENCODE_BODY_TIMEOUT_MS", undefined);
+    expect(config().bodyTimeoutMs).toBe(300_000);
+
+    setEnv("OPENCODE_BODY_TIMEOUT_MS", "1500");
+    expect(config().bodyTimeoutMs).toBe(1500);
+
+    setEnv("OPENCODE_BODY_TIMEOUT_MS", "10");
+    expect(config().bodyTimeoutMs).toBe(1000);
+  });
+
+  it("falls back to the default for a non-numeric value", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    setEnv("OPENCODE_BODY_TIMEOUT_MS", "5m");
+    expect(config().bodyTimeoutMs).toBe(300_000);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("logger redaction (A4)", () => {
   it("redacts every spelling of a secret field, at every nesting level", () => {
     const lines: string[] = [];

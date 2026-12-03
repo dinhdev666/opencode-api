@@ -11,12 +11,21 @@
  *   - `x-api-key: <key>`
  *   - `Authorization: Basic <base64(key:)>` (key as the username)
  *
- * Query-string keys are deliberately not supported: request URLs are logged.
+ * A scheme-less `Authorization` value is rejected: it is not one of the three
+ * documented transports, and accepting it reinterpreted any foreign scheme as a
+ * credential. Query-string keys are deliberately not supported either: request
+ * URLs are logged.
+ *
+ * When `OPENCODE_ADMIN_API_KEYS` is non-empty, `/admin` and `/admin/*` accept
+ * only one of those keys; every other route keeps accepting a general key.
+ * Failed attempts are charged to an always-on limiter and audited at `warn`,
+ * so credential guessing is neither free nor invisible.
  */
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { Config } from "./config.js";
 import { ApiError } from "./errors.js";
+import { chargeFailedAuth, type RateLimiters } from "./http/rateLimit.js";
 
 const PUBLIC_PATHS = new Set(["/", "/health", "/ready", "/healthz"]);
 
@@ -49,7 +58,9 @@ export function isPublicPath(path: string): boolean {
  * API key extraction.
  *
  * Keys are accepted as `Authorization: Bearer <key>`, `x-api-key: <key>` or
- * `Authorization: Basic base64(<key>:)`. Query-string keys are deliberately not
+ * `Authorization: Basic base64(<key>:)`. Any other `Authorization` value —
+ * including a bare key with no scheme — is rejected, so a foreign scheme is
+ * never reinterpreted as a credential. Query-string keys are deliberately not
  * supported: request URLs are logged and end up in proxy access logs.
  */
 export function extractApiKey(request: FastifyRequest): string | undefined {
@@ -68,10 +79,6 @@ export function extractApiKey(request: FastifyRequest): string | undefined {
       } catch {
         return undefined;
       }
-    }
-    // Bare key in the Authorization header.
-    if (!normalised?.includes("bearer") && authorization.length > 0 && !authorization.includes(" ")) {
-      return authorization;
     }
   }
 
@@ -100,6 +107,26 @@ export function isAuthorized(config: Config, presented: string | undefined): boo
   return config.apiKeys.some((key) => safeEqual(key, presented));
 }
 
+/** True for `/admin` and every route below it. */
+export function isAdminPath(path: string): boolean {
+  return path === "/admin" || path.startsWith("/admin/");
+}
+
+/**
+ * True when the presented credential may use `/admin` and `/admin/*`.
+ *
+ * With `OPENCODE_ADMIN_API_KEYS` unset the general key list applies, so the
+ * tier is opt-in and nothing changes. When it is set, only a key from that list
+ * is accepted. `OPENCODE_ALLOW_NO_AUTH` still applies: turning authentication
+ * off deliberately turns the tier off with it.
+ */
+export function isAdminAuthorized(config: Config, presented: string | undefined): boolean {
+  if (config.allowNoAuth) return true;
+  if (config.adminApiKeys.length === 0) return isAuthorized(config, presented);
+  if (!presented) return false;
+  return config.adminApiKeys.some((key) => safeEqual(key, presented));
+}
+
 /**
  * True when the presented credential is the dedicated metrics scrape token.
  *
@@ -112,11 +139,23 @@ export function isMetricsToken(config: Config, presented: string | undefined): b
   return safeEqual(config.metricsToken, presented);
 }
 
-function unauthorized(): ApiError {
+function unauthorized(message?: string): ApiError {
   return ApiError.unauthorized(
-    "Missing or invalid API key. Send it as `Authorization: Bearer <key>`, `x-api-key: <key>`, " +
-      "or `Authorization: Basic <base64(key:)>`.",
+    message ??
+      "Missing or invalid API key. Send it as `Authorization: Bearer <key>`, `x-api-key: <key>`, " +
+        "or `Authorization: Basic <base64(key:)>`.",
   );
+}
+
+/**
+ * Reject an attempt: charge the failed-auth limiter first, then hand back the
+ * 401 to throw. The caller throws, so the type checker sees a rejecting path.
+ */
+function authRejection(limiters: RateLimiters, request: FastifyRequest, message?: string): ApiError {
+  // Charged only on the failure path, so a valid credential never spends this
+  // budget; a drained bucket answers 429 instead of another 401.
+  chargeFailedAuth(limiters, request);
+  return unauthorized(message);
 }
 
 /**
@@ -124,13 +163,28 @@ function unauthorized(): ApiError {
  *
  * It is registered as `onRequest` so an anonymous caller is rejected before
  * Fastify buffers and parses the body (up to `bodyLimitBytes` per connection).
+ *
+ * When `OPENCODE_ADMIN_API_KEYS` is configured, `/admin` and `/admin/*` require
+ * one of those keys and reject a general key. Every failed attempt is charged to
+ * the always-on failed-auth limiter, which answers 429 once the caller has spent
+ * its burst — so guessing costs something even when `OPENCODE_RATE_LIMIT_RPM=0`.
  */
-export function requireApiKey(config: Config) {
+export function requireApiKey(config: Config, limiters: RateLimiters) {
   return async function authenticate(request: FastifyRequest, _reply: FastifyReply): Promise<void> {
     const path = requestPath(request);
     if (isPublicPath(path)) return;
 
     const presented = extractApiKey(request);
+    const adminPath = isAdminPath(path);
+
+    if (adminPath) {
+      if (isAdminAuthorized(config, presented)) return;
+      throw authRejection(
+        limiters,
+        request,
+        "Missing or invalid admin API key. /admin/* requires a key from OPENCODE_ADMIN_API_KEYS.",
+      );
+    }
 
     if (path === "/metrics") {
       // A configured scrape token is checked first, so it works even when the
@@ -139,14 +193,14 @@ export function requireApiKey(config: Config) {
       if (config.metricsToken !== undefined) {
         // With a token configured the endpoint is never anonymous; a general
         // API key is still accepted.
-        if (!isAuthorized(config, presented)) throw unauthorized();
+        if (!isAuthorized(config, presented)) throw authRejection(limiters, request);
         return;
       }
       if (config.metricsPublic) return;
-      if (!isAuthorized(config, presented)) throw unauthorized();
+      if (!isAuthorized(config, presented)) throw authRejection(limiters, request);
       return;
     }
 
-    if (!isAuthorized(config, presented)) throw unauthorized();
+    if (!isAuthorized(config, presented)) throw authRejection(limiters, request);
   };
 }

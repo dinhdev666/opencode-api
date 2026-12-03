@@ -1,7 +1,7 @@
 /**
  * Unit tests for the OpenAI-compatible model listing surface.
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createLogger } from "../src/logger.js";
 import { buildServer } from "../src/server.js";
 import type { OpencodeClient } from "../src/upstream/client.js";
@@ -226,6 +226,112 @@ describe("ModelRegistry catalogue loading", () => {
   });
 });
 
+describe("ModelRegistry catalogue retention after an empty answer", () => {
+  const agent: OpencodeAgentInfo = { id: "build", name: "Build", mode: "primary", hidden: false, request: {} };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("stops serving a retained catalogue once the TTL elapsed since the first empty answer", async () => {
+    const models = defaultModels();
+    // Only `Date.now()` is controlled: `#retryEmpty()`'s 250/750 ms retries run
+    // for real, which is why every assertion below happens after its await.
+    const now = { value: 1_000_000 };
+    vi.spyOn(Date, "now").mockImplementation(() => now.value);
+
+    let current: typeof models = models;
+    const config = testConfig({ modelCacheTtlMs: 1_000 });
+    const reg = new ModelRegistry(
+      {
+        listModels: async () => current,
+        listProviders: async () => [],
+        listAgents: async () => [agent],
+      } as unknown as OpencodeClient,
+      config,
+      createLogger(config),
+    );
+
+    // Warm the cache with a good catalogue. `modelCacheTtlMs` is 1 s, so the
+    // first empty answer below has to land inside that window to be retained.
+    expect((await reg.catalog()).models).toHaveLength(models.length);
+
+    // The upstream is permanently empty from now on. Each answer inside the
+    // grace window keeps the retained catalogue and rewrites `fetchedAt`, which
+    // used to push the expiry out forever: `/ready` stayed ready, `/v1/models`
+    // kept listing dead models and `resolve()` kept succeeding.
+    current = [];
+    now.value = 1_000_500;
+    expect((await reg.catalog(true)).models).toHaveLength(0);
+
+    // Still inside the TTL window that the first empty answer started.
+    now.value = 1_000_501;
+    expect((await reg.catalog(true)).models).toHaveLength(0);
+    expect(await reg.list()).toHaveLength(models.length);
+
+    // Still inside it one TTL later: the retained catalogue is only masked for
+    // one window measured from the first empty answer, so it is not dropped just
+    // because a later empty answer rewrote `fetchedAt`.
+    now.value = 1_000_999;
+    expect((await reg.catalog(true)).models).toHaveLength(0);
+    expect(await reg.list()).toHaveLength(models.length);
+
+    // Once that window elapsed the retained catalogue is gone and `/ready`,
+    // `/v1/models` and `resolve()` follow. This is what used to never happen:
+    // each empty answer rewrote `fetchedAt` without any bound, so the stale
+    // catalogue was renewed forever.
+    now.value = 1_001_501;
+    expect((await reg.catalog(true)).models).toHaveLength(0);
+    expect(await reg.list()).toEqual([]);
+    expect(reg.cached?.models).toHaveLength(0);
+    await expect(reg.resolve("opencode/big-pickle")).rejects.toMatchObject({ code: "model_not_found" });
+  });
+
+  it("clears the empty-answer age when a non-empty answer arrives", async () => {
+    const models = defaultModels();
+    const now = { value: 1_000_000 };
+    vi.spyOn(Date, "now").mockImplementation(() => now.value);
+
+    let current: typeof models = [];
+    const config = testConfig({ modelCacheTtlMs: 1_000 });
+    const reg = new ModelRegistry(
+      {
+        listModels: async () => current,
+        listProviders: async () => [],
+        listAgents: async () => [agent],
+      } as unknown as OpencodeClient,
+      config,
+      createLogger(config),
+    );
+
+    // First answer is empty: there is nothing to retain and no retention clock.
+    expect((await reg.catalog()).models).toHaveLength(0);
+    expect(reg.cached).toBeUndefined();
+
+    // A recovery must restart every clock, not inherit the previous empty answer.
+    current = models;
+    now.value = 3_000;
+    expect((await reg.catalog()).models).toHaveLength(models.length);
+
+    current = [];
+    now.value = 4_000;
+    expect((await reg.catalog(true)).models).toHaveLength(0);
+    expect(await reg.list()).toHaveLength(models.length);
+
+    // The window restarted with the *second* empty answer (and the recovery in
+    // between cleared the previous age), so half a TTL later the catalogue is
+    // still retained. Measuring from the first empty answer would have dropped
+    // it here.
+    now.value = 4_500;
+    expect((await reg.catalog(true)).models).toHaveLength(0);
+    expect(await reg.list()).toHaveLength(models.length);
+
+    // Past the restarted window it is dropped again.
+    now.value = 5_501;
+    expect((await reg.catalog(true)).models).toHaveLength(0);
+    expect(await reg.list()).toEqual([]);
+  });
+});
 describe("GET /v1/models/:id", () => {
   it("returns a single entry with the full capability block for a bare id", async () => {
     const app = await buildServer(createTestContext());

@@ -15,13 +15,14 @@ import { createMetrics } from "./metrics/registry.js";
 import type { AppContext } from "./context.js";
 import { defaultCompletionRunner } from "./context.js";
 import { DEFAULT_DRAIN_MS, shutdown as performShutdown } from "./http/shutdown.js";
+import { setMediaLogger } from "./media/resolve.js";
 import { OpencodeClient } from "./upstream/client.js";
 import { EventHub } from "./upstream/events.js";
 import { ModelRegistry } from "./upstream/models.js";
 import { UpstreamProcess } from "./upstream/process.js";
 import { SessionStore } from "./upstream/sessions.js";
 import { SERVICE_NAME, VERSION } from "./version.js";
-import { defaultApiKeyNote, privateMediaUrlWarning } from "./startup.js";
+import { defaultApiKeyNote, defaultKeyExposureError, privateMediaUrlWarning } from "./startup.js";
 
 /** Directory holding this file: `<root>/dist` when built, `<root>/src` under tsx. */
 const moduleDir = path.dirname(fileURLToPath(import.meta.url));
@@ -44,6 +45,18 @@ async function main(): Promise<void> {
   ensureDataDirs(config);
 
   const log = createLogger(config);
+  // Media failures report a fixed message class to the caller; the transport
+  // detail (errno, URL, status) is logged through this hook instead.
+  setMediaLogger(log);
+
+  // Fail closed on the quickstart that would otherwise be reachable from the
+  // network with a credential published in the repository.
+  const defaultKeyExposure = defaultKeyExposureError(config);
+  if (defaultKeyExposure !== undefined) {
+    log.error({ host: config.host, usingDefaultApiKey: true }, "refusing to start with the published default API key");
+    process.stderr.write(`\n${defaultKeyExposure}\n\n`);
+    process.exit(1);
+  }
 
   if (config.usingDefaultApiKey) {
     // Readable on the terminal as well as in the structured log: a published
@@ -94,7 +107,53 @@ async function main(): Promise<void> {
   };
   const app = await buildServer(ctx);
 
+  let shuttingDown = false;
+  const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log.info({ signal }, "received shutdown signal");
+    await performShutdown(ctx, app, DEFAULT_DRAIN_MS);
+    process.exit(0);
+  };
+
+  /**
+   * Signals handled on every path, registered *before* the upstream warm-up.
+   *
+   * The warm-up below spawns the child before `app.listen` runs, so a signal
+   * received during a slow cold start used to terminate the process with the
+   * child alive (and nothing ever reclaims the internal port). SIGHUP is
+   * included for the same reason. `performShutdown()` wraps every hook in its own
+   * try/catch and its drain tolerates an app that never listened.
+   */
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    process.on(signal, () => {
+      // A failed shutdown has already closed the HTTP server and set
+      // `shuttingDown`, so any later signal is ignored: without an exit code the
+      // supervisor sees a process that is half-alive. Log it and leave with a
+      // failure code instead.
+      void shutdown(signal).catch((error: unknown) => {
+        log.error(
+          { err: error instanceof Error ? error.message : String(error), signal },
+          "shutdown failed; exiting",
+        );
+        process.exit(1);
+      });
+    });
+  }
+
+  process.on("unhandledRejection", (reason) => {
+    log.error({ err: reason instanceof Error ? reason.message : String(reason) }, "unhandled promise rejection");
+  });
+  process.on("uncaughtException", (error) => {
+    // Keep the log line, then leave: a process in an unknown state must not keep
+    // accepting requests.
+    log.error({ err: error.message, stack: error.stack }, "uncaught exception");
+    process.exit(1);
+  });
+
   // Warm the upstream connection and model catalog without blocking startup.
+  // Runs after the signal handlers so a signal during a slow cold start stops
+  // the child it spawns instead of orphaning it.
   void (async () => {
     try {
       events.start();
@@ -123,41 +182,6 @@ async function main(): Promise<void> {
     },
     "opencode-api listening",
   );
-
-  let shuttingDown = false;
-  const shutdown = async (signal: string): Promise<void> => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    log.info({ signal }, "received shutdown signal");
-    await performShutdown(ctx, app, DEFAULT_DRAIN_MS);
-    process.exit(0);
-  };
-
-  for (const signal of ["SIGINT", "SIGTERM"] as const) {
-    process.on(signal, () => {
-      // A failed shutdown has already closed the HTTP server and set
-      // `shuttingDown`, so any later signal is ignored: without an exit code the
-      // supervisor sees a process that is half-alive. Log it and leave with a
-      // failure code instead.
-      void shutdown(signal).catch((error: unknown) => {
-        log.error(
-          { err: error instanceof Error ? error.message : String(error), signal },
-          "shutdown failed; exiting",
-        );
-        process.exit(1);
-      });
-    });
-  }
-
-  process.on("unhandledRejection", (reason) => {
-    log.error({ err: reason instanceof Error ? reason.message : String(reason) }, "unhandled promise rejection");
-  });
-  process.on("uncaughtException", (error) => {
-    // Keep the log line, then leave: a process in an unknown state must not keep
-    // accepting requests.
-    log.error({ err: error.message, stack: error.stack }, "uncaught exception");
-    process.exit(1);
-  });
 }
 
 main().catch((error: unknown) => {

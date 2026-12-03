@@ -172,7 +172,10 @@ export class OpencodeClient {
       if (timedOut) {
         // The abort came from this client's own timer, not from the caller, so
         // this is a gateway timeout (504), not an unreachable upstream (503).
-        this.#process.markStale(`Upstream request timed out: ${reason}`);
+        // A timeout only means the endpoint must be re-verified: killing the
+        // shared child would fail every in-flight turn of every caller, so the
+        // child survives unless its re-probe stops answering.
+        this.#process.reprobe(`Upstream request timed out: ${reason}`);
         throw ApiError.timeout(`OpenCode did not answer within ${timeoutMs} ms.`, {
           code: "upstream_timeout",
           cause: error,

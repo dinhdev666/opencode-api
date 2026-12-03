@@ -209,21 +209,31 @@ const responseTool = z
   })
   .passthrough();
 
+/**
+ * Accepted `tool_choice` forms.
+ *
+ * The Responses API vocabulary this gateway can honour is the three keywords
+ * plus the two spellings of a named function (`{type:"function",name}` and the
+ * `{type:"function",function:{name}}` variant SDKs send). Anything else —
+ * `allowed_tools`, an unknown string, the legacy `{type:"function"}` with no
+ * name — used to be silently ignored while the response echoed the raw caller
+ * value, so a 200 claimed a choice that was never applied. It is rejected with
+ * `400 unsupported_parameter` instead, like the chat surface.
+ */
 const toolChoice = z.union([
-  z.string(),
+  z.enum(["auto", "none", "required"]),
+  z.object({ type: z.literal("function"), name: z.string().min(1) }).passthrough(),
   z
-    .object({
-      type: z.string().optional(),
-      name: z.string().optional(),
-      function: z.object({ name: z.string() }).passthrough().optional(),
-    })
+    .object({ type: z.literal("function"), function: z.object({ name: z.string().min(1) }).passthrough() })
     .passthrough(),
 ]);
 
 const responsesRequest = z
   .object({
     model: z.string(),
-    input: z.union([z.string(), z.array(inputItem)]),
+    // The real API requires at least one input item: an empty array used to run
+    // the upstream turn with an empty prompt and answer 200.
+    input: z.union([z.string().trim().min(1), z.array(inputItem).min(1)]),
     instructions: z.string().optional(),
     stream: z.boolean().optional(),
     max_output_tokens: z.number().optional(),
@@ -479,6 +489,16 @@ export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppCont
   app.post("/v1/responses", async (request: FastifyRequest, reply: FastifyReply) => {
     const parsed = responsesRequest.safeParse(normaliseNullOptionals(request.body ?? {}));
     if (!parsed.success) {
+      const invalidChoice = parsed.error.issues.find((issue) => issue.path[0] === "tool_choice");
+      if (invalidChoice !== undefined) {
+        // A `tool_choice` value outside the accepted vocabulary is an
+        // unsupported parameter, not a malformed body: the chat surface answers
+        // the same way for the same field.
+        throw ApiError.badRequest(
+          "`tool_choice` must be `auto`, `none`, `required`, or a named `function`.",
+          { code: "unsupported_parameter", param: "tool_choice" },
+        );
+      }
       const issue = parsed.error.issues[0];
       const param = issue !== undefined && issue.path.length > 0 ? issue.path.join(".") : undefined;
       throw ApiError.badRequest(issue?.message ?? "Invalid request body.", {
@@ -647,7 +667,33 @@ async function mapInputItems(
       continue;
     }
     if (item.type === "function_call_output") {
-      messages.push({ role: "tool", text: contentToText(item.output), toolCallId: item.call_id });
+      // Media inside an `output` array takes the same path as an Anthropic
+      // `tool_result`: the bytes are resolved and attached to a synthetic user
+      // turn (the only turn upstream forwards attachments for) while the tool
+      // message keeps the `[<kind>: <mime>]` placeholder. Reducing the item with
+      // `contentToText()` alone silently dropped an image the model never saw.
+      const output = item.output;
+      const media = Array.isArray(output) ? output.filter(isMediaPart) : [];
+      if (media.length > 0) {
+        // Reuse `messageDraft()` for the sources (so the bytes take exactly the
+        // message-item path) and render the `[<kind>: <mime>]` markers the
+        // Anthropic `tool_result` text carries, since a `role: "tool"` message
+        // has no attachment slot of its own.
+        const draft = messageDraft("user", media);
+        drafts.push(draft);
+        messages.push({
+          role: "tool",
+          text: [contentToText(output), ...media.map(mediaPlaceholder)]
+            .filter((part) => part.length > 0)
+            .join("\n"),
+          toolCallId: item.call_id,
+        });
+        // The synthetic turn the resolved media rides on. `resolveMessageMedia`
+        // fills this same object in place, so the declaration order is kept.
+        messages.push(draft.message);
+        continue;
+      }
+      messages.push({ role: "tool", text: contentToText(output), toolCallId: item.call_id });
       continue;
     }
     if (item.type === "item_reference") {
@@ -742,6 +788,49 @@ function messageDraft(
   return { message: { role, text: text.join("\n") }, sources: media };
 }
 
+/** A content part that carries media rather than text. */
+type MediaContentPart = Extract<ContentPart, { type: "input_image" | "input_file" | "input_audio" | "video_url" }>;
+
+/** Narrow a `function_call_output.output` entry to the parts the media pool can resolve. */
+function isMediaPart(part: ContentPart): part is MediaContentPart {
+  return (
+    part.type === "input_image" || part.type === "input_file" || part.type === "input_audio" || part.type === "video_url"
+  );
+}
+
+/** `data:<mime>;base64,...` → `<mime>`, when the payload carries one. */
+function mimeOfDataUri(value: string | undefined): string | undefined {
+  if (value === undefined || !isDataUri(value)) return undefined;
+  const comma = value.indexOf(",");
+  const header = comma === -1 ? value.slice(5) : value.slice(5, comma);
+  const mime = header.split(";")[0];
+  return mime !== undefined && mime.includes("/") ? mime : undefined;
+}
+
+/**
+ * Prompt marker for one media part of a `function_call_output`.
+ *
+ * `role: "tool"` has no attachment slot, so the text names what was attached;
+ * the bytes themselves travel on the synthetic user turn. The shape matches the
+ * Anthropic surface's `mediaPlaceholder()`.
+ */
+function mediaPlaceholder(part: MediaContentPart): string {
+  const marker = (kind: string, hint: string | undefined): string =>
+    hint === undefined ? `[${kind}]` : `[${kind}: ${hint}]`;
+  switch (part.type) {
+    case "input_image":
+      return marker("image", mimeOfDataUri(urlOf(part.image_url)));
+    case "input_file":
+      return marker("document", mimeOfDataUri(part.file_data));
+    case "input_audio": {
+      const format = part.input_audio.format;
+      return marker("audio", format.includes("/") ? format : `audio/${format.toLowerCase()}`);
+    }
+    case "video_url":
+      return marker("video", mimeOfDataUri(urlOf(part.video_url)));
+  }
+}
+
 /** `input_image.detail` values the gateway can honour: it always sends full media. */
 function assertImageDetail(detail: string | undefined): void {
   if (detail === undefined || detail === "auto") return;
@@ -801,24 +890,30 @@ function mapResponseFormat(format: z.infer<typeof textFormat> | undefined): Resp
   };
 }
 
-function mapToolChoice(value: unknown): InternalRequest["toolChoice"] | undefined {
-  if (typeof value === "string") {
-    if (value === "auto" || value === "none" || value === "required") return value;
-    return undefined;
+/** The name of a named-function `tool_choice`, whichever SDK spelling it used. */
+function namedToolChoice(value: ResponsesRequest["tool_choice"]): string {
+  if (value !== undefined && typeof value !== "string") {
+    if ("name" in value && typeof value.name === "string") return value.name;
+    if ("function" in value && typeof value.function === "object" && value.function !== null) {
+      const nested = (value.function as { name?: unknown }).name;
+      if (typeof nested === "string") return nested;
+    }
   }
-  if (typeof value !== "object" || value === null) return undefined;
-  const record = value as { name?: unknown; function?: { name?: unknown } };
-  const name = typeof record.name === "string" ? record.name : record.function?.name;
-  return typeof name === "string" && name.length > 0 ? { name } : undefined;
+  // Unreachable for a validated request: every named form carries a name.
+  return "";
 }
 
-/** Render `tool_choice` back into the vocabulary of the Responses API. */
-function echoToolChoice(value: unknown): string {
+function mapToolChoice(value: ResponsesRequest["tool_choice"]): InternalRequest["toolChoice"] | undefined {
+  if (value === undefined) return undefined;
   if (typeof value === "string") return value;
-  const choice = mapToolChoice(value);
-  if (choice === undefined) return "auto";
-  if (typeof choice === "string") return choice;
-  return `function:${choice.name}`;
+  return { name: namedToolChoice(value) };
+}
+
+/** Render the validated `tool_choice` back into the vocabulary of the Responses API. */
+function echoToolChoice(value: ResponsesRequest["tool_choice"]): string {
+  if (value === undefined) return "auto";
+  if (typeof value === "string") return value;
+  return `function:${namedToolChoice(value)}`;
 }
 
 function headerValue(request: FastifyRequest, name: string): string | undefined {
@@ -1179,16 +1274,20 @@ function failedStreamResponse(
 }
 
 /**
- * Emit the legacy flat `event: error` frame followed by the spec-shaped
- * terminal `response.failed` event, both consuming the live counter.
+ * Emit the spec-shaped terminal `response.failed` event first, then the legacy
+ * flat `event: error` frame, both consuming the live counter.
+ *
+ * The order matches `docs/API.md` §2: a client that treats the first `error`
+ * frame as terminal used to see it before `response.failed` and never received
+ * the terminal response object carrying the final `output` and `error`.
  */
 function sendFailure(writer: SseWriter, prepared: Prepared, state: StreamState, error: ApiError): void {
-  emitFrame(writer, state, "error", (sequence) => errorFrame(error, sequence));
   emitFrame(writer, state, "response.failed", (sequence) => ({
     type: "response.failed",
     sequence_number: sequence,
     response: failedStreamResponse(prepared, state, { code: error.code, message: error.message }),
   }));
+  emitFrame(writer, state, "error", (sequence) => errorFrame(error, sequence));
 }
 
 async function pipeEvents(
@@ -1287,36 +1386,51 @@ async function pipeEvents(
         }
 
         case "reasoning_end": {
-          // Adopt the consolidated summary only when it is longer than what the
-          // deltas already produced, mirroring `text_end` and
-          // `collectCompletion()`. Upstream emits one `reasoning.ended` per step
-          // carrying that step's snapshot, so adopting unconditionally truncated
-          // the streamed reasoning to the last (shorter) step.
+          // A turn that does not surface reasoning is unaffected: the event is
+          // ignored before anything is adopted (the same gate the delta branch
+          // applies, and the same one `messagePayload()` uses).
+          if (!state.reasoningEnabled && !state.reasoningRequested) break;
+          if (event.text.length === 0) break;
           if (event.text.length > state.reasoningLength) {
+            // Adopt the consolidated summary only when it is longer than what the
+            // deltas already produced, mirroring `text_end` and
+            // `collectCompletion()`. Upstream emits one `reasoning.ended` per step
+            // carrying that step's snapshot, so adopting unconditionally truncated
+            // the streamed reasoning to the last (shorter) step. The unseen suffix
+            // still has to reach the delta channel, or a client accumulating
+            // `response.reasoning_summary_text.delta` renders a truncated summary
+            // while `response.reasoning_summary_text.done` carries the full text.
+            const delta = event.text.slice(state.reasoningLength);
+            if (!state.reasoningStarted) {
+              // The provider sent the consolidated summary without deltas.
+              state.reasoningStarted = true;
+              state.reasoningVisible = true;
+              const index = state.messageIndex === undefined ? 0 : state.messageIndex + 1;
+              state.reasoningIndex = index;
+              emitFrame(writer, state, "response.output_item.added", (sequence) => ({
+                type: "response.output_item.added",
+                sequence_number: sequence,
+                output_index: index,
+                item: reasoningItem(state.reasoningId, "", "in_progress"),
+              }));
+              emitFrame(writer, state, "response.reasoning_summary_part.added", (sequence) => ({
+                type: "response.reasoning_summary_part.added",
+                sequence_number: sequence,
+                item_id: state.reasoningId,
+                output_index: index,
+                summary_index: 0,
+                part: { type: "summary_text", text: "" },
+              }));
+            }
             state.reasoningParts = [event.text];
             state.reasoningLength = event.text.length;
-          }
-          if (!state.reasoningStarted) {
-            // The provider sent the consolidated summary without deltas.
-            if (!state.reasoningEnabled && !state.reasoningRequested) break;
-            if (state.reasoningLength === 0) break;
-            state.reasoningStarted = true;
-            state.reasoningVisible = true;
-            const index = state.messageIndex === undefined ? 0 : state.messageIndex + 1;
-            state.reasoningIndex = index;
-            emitFrame(writer, state, "response.output_item.added", (sequence) => ({
-              type: "response.output_item.added",
-              sequence_number: sequence,
-              output_index: index,
-              item: reasoningItem(state.reasoningId, "", "in_progress"),
-            }));
-            emitFrame(writer, state, "response.reasoning_summary_part.added", (sequence) => ({
-              type: "response.reasoning_summary_part.added",
+            emitFrame(writer, state, "response.reasoning_summary_text.delta", (sequence) => ({
+              type: "response.reasoning_summary_text.delta",
               sequence_number: sequence,
               item_id: state.reasoningId,
-              output_index: index,
+              output_index: state.reasoningIndex ?? 0,
               summary_index: 0,
-              part: { type: "summary_text", text: "" },
+              delta,
             }));
           }
           // The summary is closed once, by `finaliseStream`, when the turn is
@@ -1363,9 +1477,10 @@ async function pipeEvents(
 
         case "text_end": {
           if (event.text.length <= state.textLength) break;
-          // The provider delivered the consolidated text instead of deltas: the
-          // message item and its content part still have to be announced, or the
-          // final payload would carry `output_text` with an empty `output`.
+          // The provider delivered the consolidated text instead of (or in
+          // addition to) deltas: the message item and its content part still have
+          // to be announced, or the final payload would carry `output_text` with
+          // an empty `output`.
           if (!state.messageStarted) {
             state.messageStarted = true;
             const index = state.reasoningIndex === undefined ? 0 : state.reasoningIndex + 1;
@@ -1385,8 +1500,22 @@ async function pipeEvents(
               part: { type: "output_text", text: "", annotations: [] },
             }));
           }
+          // Only the suffix the deltas have not produced yet is emitted, so a
+          // step-level snapshot can neither truncate the answer nor duplicate it.
+          // Without this frame a client accumulating `response.output_text.delta`
+          // renders a truncated (or, for a `text_end`-only turn, entirely empty)
+          // answer while `response.output_text.done` carries the full text.
+          const delta = event.text.slice(state.textLength);
           state.textParts = [event.text];
           state.textLength = event.text.length;
+          emitFrame(writer, state, "response.output_text.delta", (sequence) => ({
+            type: "response.output_text.delta",
+            sequence_number: sequence,
+            item_id: state.messageId,
+            output_index: state.messageIndex ?? 0,
+            content_index: 0,
+            delta,
+          }));
           break;
         }
 
@@ -1561,12 +1690,13 @@ function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamStat
     error: failed ? FAILED_TURN : null,
   });
 
-  if (failed) {
-    // The flat error frame is kept for clients written against the previous
-    // behaviour; `response.failed` below is the spec-shaped terminal event.
-    emitFrame(writer, state, "error", (sequence) => errorFrame(FAILED_TURN, sequence));
-  }
-
   const type = failed ? "response.failed" : incomplete ? "response.incomplete" : "response.completed";
   emitFrame(writer, state, type, (sequence) => ({ type, sequence_number: sequence, response: final }));
+
+  if (failed) {
+    // The flat error frame is kept for clients written against the previous
+    // behaviour, but it follows the spec-shaped terminal event: a client that
+    // stops at the first `error` frame must still have seen `response.failed`.
+    emitFrame(writer, state, "error", (sequence) => errorFrame(FAILED_TURN, sequence));
+  }
 }

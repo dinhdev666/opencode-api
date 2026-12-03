@@ -94,6 +94,37 @@ export function normalise(mime: string): string {
 }
 
 /**
+ * RFC 6838 `type/subtype` grammar for a MIME value without parameters.
+ *
+ * The media type reaches an upstream `data:<mime>;base64,...` URI, where a comma
+ * would end the media type early and turn the rest of the header into data that
+ * is no longer base64. Control characters would reach the upstream JSON and the
+ * `[<kind>: <mime>]` prompt marker. Both the caller-declared value and a remote
+ * `Content-Type` header are rejected here rather than embedded.
+ */
+const MIME_TYPE_PATTERN = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
+
+/** True when `mime` is a parameter-free `type/subtype` value that may be embedded. */
+export function isValidMimeType(mime: string): boolean {
+  return MIME_TYPE_PATTERN.test(mime);
+}
+
+/**
+ * Normalise a declared MIME value, or `undefined` when it would be unsafe to
+ * embed.
+ *
+ * This is the single choke point for both the caller declaration and a remote
+ * `Content-Type` header: a value that does not match the `type/subtype` grammar
+ * (a comma, a control character, free-form text) must not survive into the
+ * upstream `data:` URI, the transcript marker or the response body. Callers fall
+ * back to sniffing, and then to `application/octet-stream`.
+ */
+export function normaliseMimeType(mime: string): string | undefined {
+  const value = normalise(mime);
+  return isValidMimeType(value) ? value : undefined;
+}
+
+/**
  * Sniff a MIME type from magic bytes.
  *
  * Falls back to `fallback` when the signature is not recognised, so callers can

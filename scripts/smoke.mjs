@@ -12,7 +12,8 @@
  *
  * Environment:
  *   OPENCODE_API_URL   base URL of the gateway (default http://127.0.0.1:20123)
- *   OPENCODE_API_KEY   required API key; the script exits 1 when it is missing
+ *   OPENCODE_API_KEY   API key to send; defaults to the gateway's built-in
+ *                      development key `sk-dummy-123` (a warning is printed)
  *
  * Exit code: 0 when every check passes, 1 otherwise.
  */
@@ -348,7 +349,7 @@ function parseArgs(argv) {
         "Usage: node scripts/smoke.mjs [--model <id>] [--embedding-501]\n\n" +
           "  --model <id>      model to exercise (default: first entry of GET /v1/models)\n" +
           "  --embedding-501   also assert that POST /v1/embeddings returns 501\n\n" +
-          "Environment: OPENCODE_API_URL (default http://127.0.0.1:20123), OPENCODE_API_KEY (required)\n",
+          "Environment: OPENCODE_API_URL (default http://127.0.0.1:20123), OPENCODE_API_KEY (default sk-dummy-123)\n",
       );
       process.exit(0);
     } else {

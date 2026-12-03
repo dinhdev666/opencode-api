@@ -3,8 +3,12 @@
  * OpenCode CLI (see docs/ARCHITECTURE.md sections 2 and 6).
  */
 import { describe, expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { canonicalPath } from "../src/auth.js";
 import { ApiError } from "../src/errors.js";
 import { MAX_RATE_LIMIT_BUCKETS, TokenBucketLimiter } from "../src/http/rateLimit.js";
@@ -689,6 +693,40 @@ describe("adversarial input handling", () => {
     await app.close();
   });
 
+  it("accepts only the three documented credential transports", async () => {
+    const ctx = createTestContext();
+    const app = await buildServer(ctx);
+    try {
+      const documented = [
+        { authorization: "Bearer test-key" },
+        { authorization: `Basic ${Buffer.from("test-key:").toString("base64")}` },
+        { "x-api-key": "test-key" },
+      ];
+      for (const headers of documented) {
+        const response = await app.inject({ method: "GET", url: "/v1/models", headers });
+        expect(response.statusCode, JSON.stringify(headers)).toBe(200);
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("rejects an Authorization header with no scheme", async () => {
+    // The whole header used to be treated as the key when it contained no space,
+    // so a completely different scheme (`Negotiate...`) was reinterpreted as a
+    // credential and `Authorization: <key>` was an undocumented fourth transport.
+    const ctx = createTestContext();
+    const app = await buildServer(ctx);
+    try {
+      for (const value of ["test-key", "NegotiateToken", "Bearer"]) {
+        const response = await app.inject({ method: "GET", url: "/v1/models", headers: { authorization: value } });
+        expect(response.statusCode, value).toBe(401);
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
   it("serves the discovery document without a key", async () => {
     const ctx = createTestContext();
     const app = await buildServer(ctx);
@@ -974,6 +1012,62 @@ describe("P-14 GET / route index", () => {
       expect(listed).toEqual([...registered].sort());
     } finally {
       await app.close();
+    }
+  });
+});
+
+describe("SEC-10 a numeric trust-proxy hop count really takes effect", () => {
+  it("derives the client address from x-forwarded-for when one hop is trusted", async () => {
+    // Fastify's option parser ignores a numeric `trustProxy`, so a hop count has
+    // to be compiled into the function form. Before that, `trustProxy: 1` trusted
+    // nothing and every caller shared the socket address.
+    const ctx = createTestContext({
+      config: { allowNoAuth: true, rateLimitRpm: 1, rateLimitBurst: 1, trustProxy: 1 },
+    });
+    const app = await buildServer(ctx);
+    try {
+      const call = (forwarded: string) =>
+        app.inject({
+          method: "GET",
+          url: "/v1/models",
+          headers: { "x-forwarded-for": forwarded },
+          remoteAddress: "203.0.113.9",
+        });
+
+      expect((await call("1.1.1.1")).statusCode).toBe(200);
+      // The same forwarded address is the same bucket, even from another socket.
+      expect((await call("1.1.1.1")).statusCode).toBe(429);
+      // A different forwarded address is a different bucket, which proves the
+      // hop count reached Fastify instead of being dropped.
+      expect((await call("2.2.2.2")).statusCode).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe("SEC-15 pnpm setup writes an owner-only .env", () => {
+  // `mode` is ignored on Windows, where the concept does not apply; the script
+  // still has to succeed there.
+  it.skipIf(process.platform === "win32")("creates .env with mode 0600", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "opencode-api-setup-"));
+    try {
+      mkdirSync(path.join(root, "scripts"), { recursive: true });
+      cpSync(path.join(process.cwd(), "scripts", "init-env.mjs"), path.join(root, "scripts", "init-env.mjs"));
+      cpSync(path.join(process.cwd(), ".env.example"), path.join(root, ".env.example"));
+
+      const result = spawnSync(process.execPath, [path.join(root, "scripts", "init-env.mjs"), "--random"], {
+        cwd: root,
+        stdio: "ignore",
+      });
+      expect(result.status).toBe(0);
+
+      const envPath = path.join(root, ".env");
+      expect(statSync(envPath).mode & 0o777).toBe(0o600);
+      // A generated key replaced the published default.
+      expect(readFileSync(envPath, "utf8")).toMatch(/^OPENCODE_API_KEYS=(?!sk-dummy-123)\S+$/m);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

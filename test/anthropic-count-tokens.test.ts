@@ -70,11 +70,12 @@ describe("POST /v1/messages/count_tokens estimate", () => {
     expect(withoutTools).toBe(5);
   });
 
-  it("does not charge the bridge when tool_choice disables tool use", async () => {
+  it("does not charge the bridge or the tool schemas when tool_choice disables tool use", async () => {
     const app = await server();
     const messages = [{ role: "user", content: "hi" }];
     const tools = [{ name: "noop", description: "Do nothing", input_schema: { type: "object", properties: {} } }];
 
+    const plain = await estimateInputTokens(app, { model: MODEL, messages });
     const auto = await estimateInputTokens(app, { model: MODEL, messages, tools });
     const disabled = await estimateInputTokens(app, {
       model: MODEL,
@@ -84,6 +85,10 @@ describe("POST /v1/messages/count_tokens estimate", () => {
     });
 
     expect(disabled).toBeLessThan(auto);
+    // `buildPrompt` prepends neither the bridge instructions nor the schema
+    // block when the bridge is inactive, so the estimate must not charge the
+    // schemas either: it is the same prompt as the identical body without tools.
+    expect(disabled).toBe(plain);
     expect(createToolBridge([{ name: "noop", description: "Do nothing", parameters: { type: "object" } }], "none").instructions).toBe("");
   });
 

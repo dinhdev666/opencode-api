@@ -4,11 +4,11 @@ import dns from "node:dns/promises";
 import { constants as fsConstants } from "node:fs";
 import fsp from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig, resetConfigCache, type Config } from "../src/config.js";
 import { ApiError } from "../src/errors.js";
 import {
@@ -19,9 +19,20 @@ import {
   isWithinRoots,
   resolveAttachment,
   resolveAttachments,
+  setMediaLogger,
   type MediaSource,
 } from "../src/media/resolve.js";
-import { extensionToMime, isAudio, isImage, isPdf, isTextual, isVideo, kindFromMime, sniffMime } from "../src/media/mime.js";
+import {
+  extensionToMime,
+  isAudio,
+  isImage,
+  isPdf,
+  isTextual,
+  isVideo,
+  kindFromMime,
+  normaliseMimeType,
+  sniffMime,
+} from "../src/media/mime.js";
 
 /** 1x1 transparent PNG. */
 const PNG_BASE64 =
@@ -56,8 +67,37 @@ function config(overrides: Partial<Config> = {}): Config {
   } as Partial<Config>);
 }
 
+/** Listen on loopback and return the assigned port. */
+async function listen(server: http.Server | net.Server): Promise<number> {
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return (server.address() as AddressInfo).port;
+}
+
+/** Sockets the server currently has open. */
+async function countConnections(server: http.Server): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    server.getConnections((error, count) => (error ? reject(error) : resolve(count)));
+  });
+}
+
+/** Resolve a source and return the `ApiError` it rejected with. */
+async function mediaFailure(
+  source: MediaSource,
+  options: Config,
+  requestOptions: { signal?: AbortSignal } = {},
+): Promise<ApiError> {
+  try {
+    await resolveAttachment(source, options, requestOptions);
+  } catch (error) {
+    if (error instanceof ApiError) return error;
+    throw error;
+  }
+  throw new Error("expected the media resolution to fail");
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
+  setMediaLogger(undefined);
 });
 
 describe("mime helpers", () => {
@@ -91,6 +131,21 @@ describe("mime helpers", () => {
     expect(sniffMime(Buffer.from("RIFF0000WAVE"))).toBe("audio/wav");
     expect(sniffMime(Buffer.from("unknown"), "text/plain")).toBe("text/plain");
     expect(sniffMime(Buffer.from("unknown"))).toBe("application/octet-stream");
+  });
+
+  it("rejects a MIME value that is not a type/subtype token (SEC-07)", () => {
+    expect(normaliseMimeType("image/png; charset=binary")).toBe("image/png");
+    expect(normaliseMimeType("IMAGE/PNG")).toBe("image/png");
+    expect(normaliseMimeType("image/svg+xml")).toBe("image/svg+xml");
+    expect(
+      normaliseMimeType("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    ).toBe("application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+    // A comma ends the media type early in `data:<mime>;base64,...`, so it must
+    // not survive; neither must a control character or free-form text.
+    expect(normaliseMimeType("image/png,text/html")).toBeUndefined();
+    expect(normaliseMimeType("image/png\r\nx")).toBeUndefined();
+    expect(normaliseMimeType("not a mime")).toBeUndefined();
+    expect(normaliseMimeType("")).toBeUndefined();
   });
 });
 
@@ -129,6 +184,91 @@ describe("resolveAttachment", () => {
 
   it("rejects a source with no payload", async () => {
     await expect(resolveAttachment({}, config())).rejects.toMatchObject({ code: "invalid_attachment" });
+  });
+
+  it("refuses an oversized base64 payload before decoding it (SEC-06)", async () => {
+    const limit = 64;
+    const maxEncoded = Math.ceil((limit * 4) / 3) + 4;
+    const payload = "A".repeat(maxEncoded + 1);
+    const fromSpy = vi.spyOn(Buffer, "from");
+
+    await expect(resolveAttachment({ base64: payload, mime: "text/plain" }, config({ maxAttachmentBytes: limit }))).rejects.toMatchObject({
+      code: "attachment_too_large",
+      status: 400,
+    });
+
+    // The encoded-length bound rejected it, so no decoded copy was allocated.
+    expect(
+      fromSpy.mock.calls.some((call) => (call as unknown as unknown[])[1] === "base64"),
+    ).toBe(false);
+    fromSpy.mockRestore();
+  });
+
+  it("refuses an oversized base64 data URI before decoding it (SEC-06)", async () => {
+    const limit = 64;
+    const maxEncoded = Math.ceil((limit * 4) / 3) + 4;
+    const payload = "A".repeat(maxEncoded + 1);
+    const fromSpy = vi.spyOn(Buffer, "from");
+
+    await expect(
+      resolveAttachment({ dataUri: `data:text/plain;base64,${payload}` }, config({ maxAttachmentBytes: limit })),
+    ).rejects.toMatchObject({ code: "attachment_too_large", status: 400 });
+
+    expect(
+      fromSpy.mock.calls.some((call) => (call as unknown as unknown[])[1] === "base64"),
+    ).toBe(false);
+    fromSpy.mockRestore();
+  });
+
+  it("accepts a payload that decodes to exactly the cap (SEC-06)", async () => {
+    // "QUJD" decodes to the three ASCII bytes "ABC": the encoded-length bound
+    // must round up, not truncate, or a payload at the limit is refused.
+    const attachment = await resolveAttachment(
+      { base64: "QUJD", mime: "text/plain" },
+      config({ maxAttachmentBytes: 3 }),
+    );
+
+    expect(attachment.size).toBe(3);
+    expect(attachment.mime).toBe("text/plain");
+  });
+
+  it("still accepts whitespace inside a base64 payload (SEC-06)", async () => {
+    const split = `${PNG_BASE64.slice(0, 20)}\n   ${PNG_BASE64.slice(20)}`;
+
+    const attachment = await resolveAttachment({ base64: split }, config());
+
+    expect(attachment.data).toBe(PNG_BASE64);
+    expect(attachment.mime).toBe("image/png");
+  });
+
+  it("never embeds a declared MIME value that is not a type/subtype token (SEC-07)", async () => {
+    const payload = Buffer.from("plain text, no magic bytes").toString("base64");
+
+    for (const mime of ["image/png,text/html", "image/png\r\nx", "not a mime"]) {
+      const attachment = await resolveAttachment({ base64: payload, mime }, config());
+      const uri = buildDataUri(attachment);
+
+      expect(attachment.mime).toBe("application/octet-stream");
+      expect(uri.startsWith("data:application/octet-stream;base64,")).toBe(true);
+      expect(uri).not.toContain("text/html");
+      expect(uri).not.toContain("\r");
+      expect(uri).not.toContain(mime);
+    }
+  });
+
+  it("keeps a valid exotic MIME declaration unchanged (SEC-07)", async () => {
+    const payload = Buffer.from("plain text, no magic bytes").toString("base64");
+    const exotic = [
+      "image/svg+xml",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ];
+
+    for (const mime of exotic) {
+      const attachment = await resolveAttachment({ base64: payload, mime }, config());
+
+      expect(attachment.mime).toBe(mime);
+      expect(buildDataUri(attachment)).toBe(`data:${mime};base64,${payload}`);
+    }
   });
 
   it("rejects multiple sources", async () => {
@@ -348,6 +488,106 @@ describe("resolveAttachment", () => {
       await expect(
         resolveAttachment({ url: `${baseUrl}/missing.png` }, config({ allowPrivateMediaUrls: true })),
       ).rejects.toMatchObject({ code: "attachment_download_failed" });
+    });
+
+    it("collapses transport failures instead of exposing a connect oracle (SEC-02)", async () => {
+      // A port nothing listens on, and a port that answers something that is not
+      // HTTP: both used to be reported verbatim (`ECONNREFUSED`,
+      // `Parse Error: Expected HTTP/, RTSP/ or ICE/`), which let an authenticated
+      // caller probe arbitrary host:port pairs through the gateway.
+      const closed = http.createServer();
+      const closedPort = await listen(closed);
+      await new Promise<void>((resolve) => closed.close(() => resolve()));
+
+      const rawSockets = new Set<net.Socket>();
+      const raw = net.createServer((socket) => {
+        rawSockets.add(socket);
+        socket.on("close", () => rawSockets.delete(socket));
+        socket.write("SMTP 220 ready\r\n");
+      });
+      const rawPort = await listen(raw);
+      const reasons: string[] = [];
+      setMediaLogger({
+        debug: (details) => {
+          const reason = details["reason"];
+          if (typeof reason === "string") reasons.push(reason);
+        },
+      });
+
+      try {
+        const refused = await mediaFailure(
+          { url: `http://user:s3cret@127.0.0.1:${closedPort}/x.png` },
+          config({ allowRemoteMediaUrls: true, allowPrivateMediaUrls: true }),
+        );
+        const notHttp = await mediaFailure(
+          { url: `http://127.0.0.1:${rawPort}/x.png` },
+          config({ allowRemoteMediaUrls: true, allowPrivateMediaUrls: true }),
+        );
+
+        expect(refused).toMatchObject({ status: 400, code: "attachment_download_failed" });
+        expect(notHttp).toMatchObject({ status: 400, code: "attachment_download_failed" });
+        expect(refused.message).toBe("Attachment download failed.");
+        expect(notHttp.message).toBe(refused.message);
+        expect(refused.message).not.toContain("ECONNREFUSED");
+        expect(notHttp.message).not.toContain("Parse Error");
+        // The userinfo is dropped by the request (`host: url.host`, no `auth`), so
+        // echoing it back would leak a secret the download never used.
+        expect(refused.message).not.toContain("s3cret");
+        expect(refused.message).not.toContain("user:");
+      } finally {
+        for (const socket of rawSockets) socket.destroy();
+        await new Promise<void>((resolve) => raw.close(() => resolve()));
+      }
+
+      // The operator still gets the transport detail, server-side only.
+      expect(reasons).toContain("ECONNREFUSED");
+      expect(reasons.some((reason) => reason.startsWith("HPE_"))).toBe(true);
+    });
+
+    it("does not echo the raw URL when it cannot be parsed (SEC-02)", async () => {
+      const failure = await mediaFailure(
+        { url: "http://exa mple.test/x.png?token=super-secret" },
+        config({ allowRemoteMediaUrls: true }),
+      );
+
+      expect(failure).toMatchObject({ status: 400, code: "invalid_attachment" });
+      expect(failure.message).not.toContain("super-secret");
+      expect(failure.message).not.toContain("exa mple");
+    });
+
+    it("bounds DNS resolution by the fetch budget (SEC-04)", async () => {
+      // A resolver that never answers: `dns.lookup()` is `getaddrinfo`-based and
+      // takes no timeout, so only the race in the media module can settle this.
+      const lookup = vi
+        .spyOn(dns, "lookup")
+        .mockReturnValue(new Promise<LookupAddress>(() => undefined));
+      const startedAt = Date.now();
+
+      await expect(
+        resolveAttachment(
+          { url: "http://blackhole.example.test/x.png" },
+          config({ allowPrivateMediaUrls: false, mediaFetchTimeoutMs: 150 }),
+        ),
+      ).rejects.toMatchObject({ code: "attachment_download_failed", status: 400 });
+
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(lookup).toHaveBeenCalled();
+    });
+
+    it("returns the standard 400 for an already-aborted signal without resolving or dialling (SEC-04)", async () => {
+      const lookup = vi
+        .spyOn(dns, "lookup")
+        .mockResolvedValue([{ address: "93.184.216.34", family: 4 }] as unknown as LookupAddress);
+      const dial = vi.spyOn(http, "request");
+
+      await expect(
+        resolveAttachment({ url: "http://media.example.test/x.png" }, config({ allowPrivateMediaUrls: false }), {
+          signal: AbortSignal.abort(),
+        }),
+      ).rejects.toMatchObject({ code: "attachment_download_failed", status: 400 });
+
+      expect(lookup).not.toHaveBeenCalled();
+      expect(dial).not.toHaveBeenCalled();
     });
 
     it("honours a signal that is already aborted", async () => {
@@ -579,6 +819,114 @@ describe("resolveAttachment", () => {
         await expect(resolveAttachments(sparse, config())).rejects.toMatchObject({ code: "invalid_attachment" });
       });
     });
+
+    describe("redirect re-validation (DOC-04)", () => {
+      /** Answers the redirect chain; reached through the public fixture host. */
+      let hop: http.Server;
+      /** The private target a redirect must never reach. */
+      let target: http.Server;
+      let hopPort = 0;
+      let targetPort = 0;
+      let targetHits = 0;
+
+      beforeAll(async () => {
+        target = http.createServer((_request, response) => {
+          targetHits += 1;
+          response.writeHead(200, { "content-type": "image/png" });
+          response.end(PNG_BUFFER);
+        });
+        targetPort = await listen(target);
+
+        hop = http.createServer((request, response) => {
+          const route = request.url?.split("?")[0] ?? "";
+          if (route === "/to-private") {
+            response.writeHead(302, { location: `http://127.0.0.1:${targetPort}/image.png` });
+            response.end();
+            return;
+          }
+          if (route === "/file-scheme") {
+            response.writeHead(302, { location: "file:///etc/passwd" });
+            response.end();
+            return;
+          }
+          const chain = /^\/chain\/(\d+)$/.exec(route);
+          if (chain) {
+            const step = Number(chain[1]);
+            if (step >= 10) {
+              response.writeHead(200, { "content-type": "image/png" });
+              response.end(PNG_BUFFER);
+              return;
+            }
+            response.writeHead(302, { location: `http://media.example.test:${hopPort}/chain/${step + 1}` });
+            response.end();
+            return;
+          }
+          response.writeHead(404);
+          response.end();
+        });
+        hopPort = await listen(hop);
+      });
+
+      afterAll(async () => {
+        hop.closeAllConnections();
+        target.closeAllConnections();
+        await new Promise<void>((resolve) => hop.close(() => resolve()));
+        await new Promise<void>((resolve) => target.close(() => resolve()));
+      });
+
+      beforeEach(() => {
+        // The public host is dialled at the local fixture while every URL keeps
+        // its public name, so the per-hop address guard really runs.
+        const realRequest = http.request.bind(http);
+        vi.spyOn(http, "request").mockImplementation(((
+          options: http.RequestOptions,
+          callback?: (response: http.IncomingMessage) => void,
+        ) => realRequest({ ...options, hostname: "127.0.0.1", port: hopPort }, callback)) as typeof http.request);
+        vi.spyOn(dns, "lookup").mockResolvedValue([
+          { address: "93.184.216.34", family: 4 },
+        ] as unknown as LookupAddress);
+      });
+
+      it("refuses a redirect to a private address and never dials it (DOC-04)", async () => {
+        const hitsBefore = targetHits;
+
+        await expect(
+          resolveAttachment(
+            { url: `http://media.example.test:${hopPort}/to-private` },
+            config({ allowRemoteMediaUrls: true, allowPrivateMediaUrls: false }),
+          ),
+        ).rejects.toMatchObject({ code: "private_media_blocked", status: 400 });
+
+        // The address guard runs on the redirect target *before* a socket is
+        // opened for that hop.
+        expect(targetHits).toBe(hitsBefore);
+      });
+
+      it("fails a chain longer than five hops (DOC-04)", async () => {
+        await expect(
+          resolveAttachment(
+            { url: `http://media.example.test:${hopPort}/chain/0` },
+            config({ allowRemoteMediaUrls: true, allowPrivateMediaUrls: false }),
+          ),
+        ).rejects.toMatchObject({ code: "attachment_download_failed", status: 400 });
+      });
+
+      it("destroys the body of a redirect rejected by the scheme allow-list (SEC-03)", async () => {
+        for (let attempt = 0; attempt < 8; attempt += 1) {
+          await expect(
+            resolveAttachment(
+              { url: `http://media.example.test:${hopPort}/file-scheme` },
+              config({ allowRemoteMediaUrls: true, allowPrivateMediaUrls: true }),
+            ),
+          ).rejects.toMatchObject({ code: "invalid_attachment", status: 400 });
+        }
+
+        // The scheme re-validation used to throw before the body was destroyed, so
+        // each 302 to a `file:` Location leaked one keep-alive socket until the
+        // agent idle timeout: 8 sequential attachments left 8 sockets open.
+        expect(await countConnections(hop)).toBeLessThanOrEqual(1);
+      });
+    });
   });
 
   describe("local files", () => {
@@ -646,14 +994,19 @@ describe("resolveAttachment", () => {
       }
     });
 
-    it("re-checks the size after reading, through the open handle", async () => {
-      // The post-read check must be asserted against the handle the code really
-      // reads from: spying on `fsp.readFile` no longer intercepts anything once
-      // the read goes through `fsp.open()`.
+    it("re-checks the size while reading, through the open handle (SEC-05)", async () => {
+      // The cap must be enforced against the handle the code really reads from:
+      // the read goes through `handle.read()` in bounded chunks, so spying on
+      // `fsp.readFile`/`handle.readFile` intercepts nothing.
       const cap = PNG_BUFFER.byteLength + 16;
       const handle = {
         stat: vi.fn().mockResolvedValue({ isFile: () => true, size: PNG_BUFFER.byteLength, dev: 7, ino: 8 }),
-        readFile: vi.fn().mockResolvedValue(Buffer.alloc(cap * 2, 7)),
+        // A file that grew past the cap after the `stat`: the first bounded read
+        // already exceeds it.
+        read: vi.fn().mockImplementation((chunk: Buffer, _offset: number, length: number) =>
+          Promise.resolve({ bytesRead: length, buffer: chunk }),
+        ),
+        readFile: vi.fn(),
         close: vi.fn().mockResolvedValue(undefined),
       };
       const openSpy = vi.spyOn(fsp, "open").mockResolvedValue(handle as unknown as FileHandle);
@@ -672,8 +1025,48 @@ describe("resolveAttachment", () => {
           ),
         ).rejects.toMatchObject({ code: "attachment_too_large" });
 
-        expect(handle.readFile).toHaveBeenCalledTimes(1);
+        expect(handle.read).toHaveBeenCalledTimes(1);
+        expect(handle.readFile).not.toHaveBeenCalled();
         expect(handle.close).toHaveBeenCalledTimes(1);
+      } finally {
+        openSpy.mockRestore();
+        lstatSpy.mockRestore();
+      }
+    });
+
+    it("requests no allocation larger than the cap plus one chunk (SEC-05)", async () => {
+      // A file that keeps growing: the read must never allocate more than
+      // `min(64 KiB, limit + 1 - offset)` per iteration, so the whole file is not
+      // materialised before the cap rejects it.
+      const cap = 200_000;
+      const requested: number[] = [];
+      const handle = {
+        stat: vi.fn().mockResolvedValue({ isFile: () => true, size: 1_000, dev: 7, ino: 8 }),
+        read: vi.fn().mockImplementation((chunk: Buffer, _offset: number, length: number) => {
+          requested.push(length);
+          return Promise.resolve({ bytesRead: length, buffer: chunk });
+        }),
+        close: vi.fn().mockResolvedValue(undefined),
+      };
+      const openSpy = vi.spyOn(fsp, "open").mockResolvedValue(handle as unknown as FileHandle);
+      const lstatSpy = vi.spyOn(fsp, "lstat").mockResolvedValue({
+        isSymbolicLink: () => false,
+        dev: 7,
+        ino: 8,
+      } as unknown as Awaited<ReturnType<typeof fsp.lstat>>);
+
+      try {
+        await expect(
+          resolveAttachment(
+            { path: path.join(workspace, "image.png") },
+            config({ allowLocalFiles: true, allowedFileRoots: [workspace], maxAttachmentBytes: cap }),
+          ),
+        ).rejects.toMatchObject({ code: "attachment_too_large" });
+
+        // Several bounded chunks were read instead of one unbounded materialisation.
+        expect(requested.length).toBeGreaterThan(1);
+        expect(Math.max(...requested)).toBeLessThanOrEqual(64 * 1024);
+        expect(requested.reduce((total, size) => total + size, 0)).toBeLessThanOrEqual(cap + 64 * 1024);
       } finally {
         openSpy.mockRestore();
         lstatSpy.mockRestore();
@@ -895,5 +1288,20 @@ describe("host and path guards", () => {
     expect(isWithinRoots(roots[0] as string, roots)).toBe(true);
     expect(isWithinRoots(path.join(roots[0] as string, "..", "escape.png"), roots)).toBe(false);
     expect(isWithinRoots(path.join(os.tmpdir(), "other", "x.png"), roots)).toBe(false);
+  });
+
+  it("accepts a dot-prefixed child directory but not a traversal (SEC-08)", () => {
+    const roots = [path.join(os.tmpdir(), "root")];
+    const root = roots[0] as string;
+
+    // `..foo` is a legal directory name; only `..` (or `../`) escapes the root.
+    expect(isWithinRoots(path.join(root, "..foo", "x.png"), roots)).toBe(true);
+    expect(isWithinRoots(path.join(root, "..cache", "nested", "x.png"), roots)).toBe(true);
+    expect(isWithinRoots("/root/..foo/x.png", ["/root"])).toBe(true);
+
+    expect(isWithinRoots(path.join(root, "..", "evil.png"), roots)).toBe(false);
+    expect(isWithinRoots(`${root}${path.sep}..${path.sep}evil.png`, roots)).toBe(false);
+    // A sibling whose name merely starts with the root's name stays outside.
+    expect(isWithinRoots(path.join(os.tmpdir(), "rootEvil", "x.png"), roots)).toBe(false);
   });
 });
