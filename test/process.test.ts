@@ -9,6 +9,7 @@ import { EventEmitter } from "node:events";
 import os from "node:os";
 import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
+import { ApiError } from "../src/errors.js";
 import { createLogger } from "../src/logger.js";
 import { createMetrics } from "../src/metrics/registry.js";
 import { UpstreamProcess, type SpawnedChild } from "../src/upstream/process.js";
@@ -49,7 +50,16 @@ interface Harness {
   children: FakeChild[];
 }
 
-function harness(): Harness {
+interface HarnessOptions {
+  /**
+   * How long the scripted child waits before reporting readiness.
+   * `"never"` simulates a start that hangs until the readiness timeout.
+   */
+  readyMs?: number | "never";
+}
+
+function harness(options: HarnessOptions = {}): Harness {
+  const readyMs = options.readyMs ?? 0;
   const children: FakeChild[] = [];
   const config = testConfig({
     dataDir: os.tmpdir(),
@@ -66,10 +76,14 @@ function harness(): Harness {
       const child = new FakeChild(4_000 + children.length);
       children.push(child);
       const port = args[args.indexOf("--port") + 1] ?? "0";
-      setImmediate(() => {
-        child.stdout.write(`server listening on http://127.0.0.1:${port}\n`);
-        child.stdout.write("server password fake-password\n");
-      });
+      if (readyMs !== "never") {
+        const announce = (): void => {
+          child.stdout.write(`server listening on http://127.0.0.1:${port}\n`);
+          child.stdout.write("server password fake-password\n");
+        };
+        if (readyMs === 0) setImmediate(announce);
+        else setTimeout(announce, readyMs);
+      }
       return child as unknown as SpawnedChild;
     },
   });
@@ -155,5 +169,65 @@ describe("UpstreamProcess", () => {
     expect(process.status().url).toBe(second.url);
     await process.stop();
     expect(children[1]?.signals).toContain("SIGTERM");
+  });
+
+  it("refuses to resolve after a terminal shutdown", async () => {
+    const { process, children } = harness();
+
+    await process.resolve();
+    await process.shutdown();
+
+    // The adopted server is stopped exactly as `stop()` does.
+    expect(children[0]?.signals).toContain("SIGTERM");
+    expect(process.status().ready).toBe(false);
+
+    // Once terminal, a racing `resolve()` must not start a second server.
+    const error = await process.resolve().catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).code).toBe("upstream_unavailable");
+    expect((error as Error).message).toBe("upstream is shutting down");
+    expect(children).toHaveLength(1);
+  });
+
+  it("kills a start that is still in flight when shutdown begins", async () => {
+    const { process, children } = harness({ readyMs: 200 });
+
+    const pending = process.resolve();
+    // The child exists as soon as `#spawnChild` is called, before readiness.
+    expect(children).toHaveLength(1);
+    await process.shutdown();
+
+    await expect(pending).rejects.toThrow("upstream is shutting down");
+    expect(children[0]?.signals).toContain("SIGKILL");
+    expect(process.status().ready).toBe(false);
+    expect(children).toHaveLength(1);
+  });
+
+  it("kills a child that never reported readiness", async () => {
+    const { process, children } = harness({ readyMs: "never" });
+
+    const pending = process.resolve();
+    const startedAt = Date.now();
+    await process.shutdown();
+
+    // Without the terminal shutdown the pending resolve would only fail at the
+    // readiness timeout (2 s here) and the child would keep holding its port.
+    expect(Date.now() - startedAt).toBeLessThan(1_500);
+    await expect(pending).rejects.toThrow("upstream is shutting down");
+    expect(children[0]?.signals).toContain("SIGKILL");
+    expect(process.status().ready).toBe(false);
+  });
+
+  it("keeps stop() non-terminal so the admin restart path can respawn", async () => {
+    const { process, children } = harness();
+
+    await process.resolve();
+    await process.invalidate("manual restart requested");
+    await process.stop();
+    const replacement = await process.resolve();
+
+    expect(children).toHaveLength(2);
+    expect(replacement.pid).not.toBe(children[0]?.pid);
+    expect(process.status().ready).toBe(true);
   });
 });

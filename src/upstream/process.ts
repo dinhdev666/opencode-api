@@ -30,6 +30,14 @@ export interface UpstreamProcessOptions {
 
 export type EndpointSource = "env" | "spawned" | "discovered";
 
+/**
+ * Message shapes that mean "this port is taken, try the next one".
+ *
+ * Deliberately narrow: `#spawn()` walks ten candidate ports, so a false positive
+ * multiplies a slow failure by ten.
+ */
+const PORT_IN_USE = /EADDRINUSE|address already in use/i;
+
 export interface UpstreamEndpoint {
   url: string;
   password?: string;
@@ -68,6 +76,20 @@ export class UpstreamProcess {
   #child?: SpawnedChild;
   #starting?: Promise<UpstreamEndpoint>;
   #stopping = false;
+  /**
+   * Set by `shutdown()` only. Unlike `#stopping` — which merely suppresses the
+   * crash report for a process the gateway killed itself — this state is
+   * permanent: once the process-exit path ran, no endpoint may be published and
+   * no new `opencode serve` may be started.
+   */
+  #terminated = false;
+  /**
+   * Every child this instance ever spawned, including one that is still waiting
+   * for readiness and therefore not yet tracked by `#child`. The process `exit`
+   * hook and `shutdown()` iterate this set, so such a child cannot outlive the
+   * gateway and keep the internal port.
+   */
+  readonly #liveChildren = new Set<SpawnedChild>();
   #lastError?: string;
   #lastStartedAt?: number;
   #binary?: string;
@@ -117,6 +139,7 @@ export class UpstreamProcess {
 
   /** Return a live endpoint, spawning or discovering one when necessary. */
   async resolve(): Promise<UpstreamEndpoint> {
+    this.#assertNotTerminated();
     if (this.#endpoint && (this.#endpoint.source !== "spawned" || isProcessAlive(this.#endpoint.pid))) {
       return this.#endpoint;
     }
@@ -162,6 +185,42 @@ export class UpstreamProcess {
   }
 
   /**
+   * Terminal counterpart of `stop()` for the process-exit path.
+   *
+   * `stop()` stays deliberately non-terminal: `POST /admin/upstream/restart`
+   * (`src/routes/admin.ts`) and the retry paths call `stop()`/`invalidate()` and
+   * then `resolve()` again to get a replacement server, which
+   * `test/process.test.ts` pins. `shutdown()` marks the instance terminal first,
+   * so a `resolve()` that raced the shutdown can no longer start a server, and
+   * then terminates everything this instance spawned:
+   *
+   * * a start that is still waiting for readiness has not reached `#child` yet
+   *   and is bounded only by `upstreamStartTimeoutMs` (30 s by default, longer
+   *   than the 10 s drain), so its already-spawned children are killed now so
+   *   the pending `resolve()` settles instead of outliving `process.exit(0)`;
+   * * the adopted child is then stopped exactly as `stop()` does.
+   *
+   * After it returns no child of this instance is alive and `resolve()` rejects.
+   */
+  async shutdown(): Promise<void> {
+    this.#terminated = true;
+    this.#stopping = true;
+
+    const starting = this.#starting;
+    if (starting) {
+      // `stop()` handles the adopted child gracefully; every other child this
+      // instance has already spawned is killed here.
+      this.#killLiveChildren(this.#child);
+      await starting.catch(() => undefined);
+    }
+
+    await this.stop();
+    // `stop()` only knows `#child`: nothing else this instance started may
+    // survive a terminal shutdown, in-process or at `process.exit()`.
+    this.#killLiveChildren();
+  }
+
+  /**
    * Take ownership of a freshly spawned server.
    *
    * Exactly one child is supervised at a time. If the previous child is still
@@ -184,6 +243,7 @@ export class UpstreamProcess {
 
   async #resolveInternal(): Promise<UpstreamEndpoint> {
     this.#lastError = undefined;
+    this.#assertNotTerminated();
 
     if (this.#config.upstreamUrl) {
       const endpoint: UpstreamEndpoint = {
@@ -192,6 +252,7 @@ export class UpstreamProcess {
         source: "env",
       };
       if (await this.#probe(endpoint)) {
+        this.#assertNotTerminated();
         this.#endpoint = endpoint;
         return endpoint;
       }
@@ -219,8 +280,13 @@ export class UpstreamProcess {
       }
     }
 
+    // A shutdown that arrived while the spawn was failing must not spend another
+    // probe budget on discovery, and must not publish an endpoint afterwards.
+    this.#assertNotTerminated();
+
     const discovered = await this.#discover();
     if (discovered) {
+      this.#assertNotTerminated();
       this.#endpoint = discovered;
       this.#log.info({ url: discovered.url, pid: discovered.pid }, "using discovered OpenCode service");
       return discovered;
@@ -269,6 +335,7 @@ export class UpstreamProcess {
     // A previous `stop()` set this flag so the exit of the process it killed is
     // not reported as a crash. A fresh spawn starts a new supervision cycle.
     this.#stopping = false;
+    this.#assertNotTerminated();
     if (!this.#binary) {
       this.#binary = this.#findBinary(this.#config.upstreamBin);
     }
@@ -277,6 +344,10 @@ export class UpstreamProcess {
         "OpenCode CLI executable not found. Set OPENCODE_BIN to the full path of the opencode binary.",
       );
     }
+    // Installed before the first child exists, so a start that never reaches
+    // readiness is still covered when the gateway dies without running its
+    // shutdown handler.
+    this.#installExitHook();
 
     const logDir = path.join(this.#config.dataDir, "logs");
     fs.mkdirSync(logDir, { recursive: true });
@@ -289,14 +360,28 @@ export class UpstreamProcess {
       const port = this.#config.upstreamPort + attempt;
       try {
         const spawned = await this.#spawnOnPort(port, logDir);
+        // A `shutdown()` that arrived while the server was starting must not
+        // adopt it: the process-exit path has already cleared the handle it
+        // would look at, so the child would outlive the gateway.
+        if (this.#terminated) {
+          try {
+            spawned.child.kill("SIGKILL");
+          } catch {
+            /* already gone */
+          }
+          throw shuttingDownError();
+        }
         // Track the child so `stop()` and shutdown can terminate it; without
         // this every restart would leak a server process and its port.
         this.#adopt(spawned.child);
-        this.#installExitHook();
         return spawned;
       } catch (error) {
         lastError = error instanceof Error ? error.message : String(error);
-        if (!/EADDRINUSE|address already in use|port/i.test(lastError)) throw error;
+        // Only a port collision justifies the next candidate port. The check
+        // used to include a bare `port`, which also matched "did not report
+        // readiness" — a hung start was then retried ten times, spawning ten
+        // servers over five minutes, instead of failing once.
+        if (!PORT_IN_USE.test(lastError)) throw error;
       }
     }
 
@@ -316,6 +401,13 @@ export class UpstreamProcess {
     this.#log.debug({ binary: this.#binary, args }, "spawning OpenCode server");
 
     const child = this.#spawnChild(this.#binary as string, args);
+
+    // Registered synchronously: from here on the child is a process that exists,
+    // even though it will only become `#child` once it reports readiness.
+    this.#liveChildren.add(child);
+    child.once("exit", () => {
+      this.#liveChildren.delete(child);
+    });
 
     const logStream = fs.createWriteStream(path.join(logDir, `opencode-${port}.log`), { flags: "a" });
 
@@ -401,19 +493,34 @@ export class UpstreamProcess {
    * Best-effort synchronous kill so the private server does not outlive the
    * gateway when the process is terminated without running the shutdown handler
    * (for example SIGKILL, or a task-manager kill on Windows).
+   *
+   * Every child this instance spawned is iterated, not only the adopted
+   * `#child`: a start that is still waiting for readiness has no handle there
+   * yet, and killing it at exit time is the last chance to release its port.
    */
   #installExitHook(): void {
     if (this.#exitHookInstalled) return;
     this.#exitHookInstalled = true;
     process.once("exit", () => {
-      const child = this.#child;
-      if (!child || child.exitCode !== null) return;
+      this.#killLiveChildren();
+    });
+  }
+
+  /** SIGKILL every child this instance spawned that is still alive, except `skip`. */
+  #killLiveChildren(skip?: SpawnedChild): void {
+    for (const child of this.#liveChildren) {
+      if (child === skip || child.exitCode !== null) continue;
       try {
         child.kill("SIGKILL");
       } catch {
-        /* nothing more we can do at exit time */
+        /* already gone */
       }
-    });
+    }
+  }
+
+  /** Terminal-state guard: nothing may resolve or spawn after `shutdown()`. */
+  #assertNotTerminated(): void {
+    if (this.#terminated) throw shuttingDownError();
   }
 
   /**
@@ -460,6 +567,11 @@ export class UpstreamProcess {
       /* already gone */
     }
   }
+}
+
+/** The error every entry point throws once `shutdown()` made the instance terminal. */
+function shuttingDownError(): ApiError {
+  return ApiError.unavailable("upstream is shutting down", { code: "upstream_unavailable" });
 }
 
 export function authHeaders(password: string | undefined): Record<string, string> {
