@@ -71,17 +71,32 @@ export class ModelRegistry {
       // An empty model list is never a usable catalogue: do not cache it, so the
       // next request picks the models up as soon as the provider registers them
       // (previously every request failed with `model_not_found` for the full
-      // cache TTL).
-      this.#catalog = catalog.models.length > 0 ? catalog : undefined;
-      if (catalog.models.length === 0) {
-        this.#log.warn(
-          { agents: catalog.agents.length },
-          "OpenCode reported no models; the catalogue will be retried on the next request",
-        );
-      } else {
+      // cache TTL). A single empty answer — a forced refresh
+      // (`GET /v1/models?refresh=1`, `POST /admin/models/refresh`) or a TTL
+      // expiry, both of which bypass the cache — must not discard a good
+      // catalogue either: keep the previous one and let the TTL decide when it
+      // expires, while still returning the real (empty) answer to the caller.
+      // One transient upstream hiccup otherwise turned every model call into
+      // `404 model_not_found` until a non-empty answer happened to load.
+      if (catalog.models.length > 0) {
+        this.#catalog = catalog;
         this.#log.debug(
           { models: catalog.models.length, agents: catalog.agents.length },
           "refreshed model catalog",
+        );
+      } else if (this.#catalog) {
+        // Refresh the retained catalogue's timestamp: every request would
+        // otherwise see the entry as expired, re-read the empty answer and pay
+        // `#retryEmpty()` again while the provider is still cold.
+        this.#catalog = { ...this.#catalog, fetchedAt: catalog.fetchedAt };
+        this.#log.warn(
+          { agents: catalog.agents.length, retained: this.#catalog.models.length },
+          "OpenCode reported no models; keeping the previous catalogue",
+        );
+      } else {
+        this.#log.warn(
+          { agents: catalog.agents.length },
+          "OpenCode reported no models; the catalogue will be retried on the next request",
         );
       }
       return catalog;
