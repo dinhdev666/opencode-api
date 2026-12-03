@@ -125,14 +125,19 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   });
 
   // ---------------------------------------------------------------- auth ---
-  app.addHook("preHandler", requireApiKey(ctx.config));
+  // `onRequest`, not `preHandler`: Fastify parses the body between `preParsing`
+  // and `preHandler`, so a `preHandler` authenticator lets an anonymous caller
+  // make the gateway buffer and JSON-parse up to `bodyLimitBytes`. Registered
+  // after the CORS hooks above, so a preflight is still answered without a key.
+  app.addHook("onRequest", requireApiKey(ctx.config));
 
   // --------------------------------------------------------- rate limit ---
-  // Beside `requireApiKey`, so a rejected caller is counted against its own
-  // bucket only after authentication; `/admin/*` has a separate bucket.
+  // Beside `requireApiKey`, and for the same reason an `onRequest` hook: the
+  // limiter charges the caller before any body is read, and `/admin/*` has a
+  // separate bucket.
   const limiters = createRateLimiters(ctx.config);
   app.addHook(
-    "preHandler",
+    "onRequest",
     requireRateLimit(ctx.config, limiters, (scope) => {
       ctx.metrics.rateLimitRejections.inc({ scope });
     }),
@@ -140,7 +145,8 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
 
   // ------------------------------------------------------------- timeout ---
   // Buffered routes get a bounded socket timeout; streaming routes stay
-  // unbounded so a long SSE answer is never cut off.
+  // unbounded so a long SSE answer is never cut off. This must stay a
+  // `preHandler` because the bound depends on the parsed request body.
   app.addHook("preHandler", async (request, reply) => {
     applyRequestTimeout(request, reply, ctx.config);
   });
@@ -223,12 +229,18 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
       "POST /v1/messages/count_tokens",
       "GET  /v1/models",
       "GET  /v1/models/{id}",
+      "GET  /v1/models/*",
       "POST /v1/embeddings",
       "GET  /health",
       "GET  /ready",
+      "GET  /healthz",
       "GET  /metrics",
       "GET  /admin/status",
       "GET  /admin/config",
+      "POST /admin/models/refresh",
+      "GET  /admin/sessions",
+      "DELETE /admin/sessions",
+      "POST /admin/upstream/restart",
     ],
   }));
 

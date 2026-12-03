@@ -34,6 +34,17 @@ const MAX_RECONNECT_DELAY_MS = 5_000;
  */
 const HEALTHY_CONNECTION_MS = 5_000;
 
+/**
+ * Hard cap on the unterminated frame remainder kept between reads.
+ *
+ * A stream that never sends a blank line would otherwise grow the buffer without
+ * bound, and every chunk would rescan the whole buffer (`findBoundary()` runs from
+ * offset 0), i.e. O(buffer) per chunk and quadratic CPU for the life of the
+ * stream. An upstream frame is a few KiB at most, so 1 MiB is far above any
+ * legitimate frame while keeping the rescan cost flat.
+ */
+const MAX_FRAME_BUFFER_BYTES = 1024 * 1024;
+
 type ReconnectReason = "idle" | "ended" | "rejected";
 
 export interface EventHubOptions {
@@ -49,6 +60,16 @@ export class EventHub {
 
   #controller?: AbortController;
   #running = false;
+  /**
+   * Incremented by `stop()`; every loop stamps the generation it was started
+   * with and exits as soon as it no longer matches.
+   *
+   * Without this, a `stop()` while the loop is parked in the reconnect delay
+   * followed by a `start()` leaves the old loop alive: it wakes up, observes
+   * `#running === true` again and consumes a second upstream stream in parallel,
+   * delivering every frame twice.
+   */
+  #generation = 0;
   #connected = false;
   #reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
   /** When `server.connected` was parsed on the current connection. */
@@ -90,11 +111,16 @@ export class EventHub {
   start(): void {
     if (this.#running) return;
     this.#running = true;
-    void this.#loop();
+    const generation = this.#generation;
+    void this.#loop(generation);
   }
 
   async stop(): Promise<void> {
     this.#running = false;
+    // Invalidate the current loop *before* aborting: a loop parked in the
+    // reconnect delay would otherwise wake up after a later `start()`, still see
+    // `#running === true` and reconnect next to the loop that replaced it.
+    this.#generation += 1;
     this.#controller?.abort();
     this.#controller = undefined;
     this.#connected = false;
@@ -149,59 +175,99 @@ export class EventHub {
     return () => this.#reconnectListeners.delete(listener);
   }
 
-  async #loop(): Promise<void> {
-    while (this.#running) {
+  async #loop(generation: number): Promise<void> {
+    while (this.#isCurrentLoop(generation)) {
       this.#dropReason = undefined;
       try {
-        await this.#connectOnce();
+        await this.#connectOnce(generation);
       } catch (error) {
-        if (!this.#running) return;
+        if (!this.#isCurrentLoop(generation)) return;
         this.#log.debug({ err: error instanceof Error ? error.message : String(error) }, "event stream ended");
-      } finally {
-        const wasConnected = this.#connected;
-        const connectedAt = this.#connectedAt;
-        const reason = this.#dropReason ?? "ended";
-        this.#connected = false;
-        this.#connectedAt = undefined;
-        if (wasConnected) {
-          this.#metrics.eventStream.set(0);
-          this.#metrics.eventStreamReconnects.inc({ reason });
-          for (const listener of this.#reconnectListeners) {
-            try {
-              listener();
-            } catch {
-              /* listener errors must not kill the hub */
-            }
-          }
-          // A connection that survived long enough to prove it works resets the
-          // backoff; a flapping one keeps doubling it.
-          const lifetime = connectedAt === undefined ? 0 : Date.now() - connectedAt;
-          if (lifetime >= HEALTHY_CONNECTION_MS) this.#reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
-        }
       }
-      if (!this.#running) return;
+      // A `stop()` replaced this loop while it was parked: never reconnect next
+      // to the new one, and never touch shared state on its behalf.
+      if (!this.#isCurrentLoop(generation)) return;
+      this.#recordDisconnect();
       await delay(this.#reconnectDelayMs);
+      if (!this.#isCurrentLoop(generation)) return;
       if (this.#reconnectDelayMs < MAX_RECONNECT_DELAY_MS) this.#reconnectDelayMs *= 2;
     }
   }
 
-  async #connectOnce(): Promise<void> {
+  /** Whether `generation` still owns the hub; `stop()` retires it. */
+  #isCurrentLoop(generation: number): boolean {
+    return this.#running && this.#generation === generation;
+  }
+
+  /** Book-keeping for a connection that just ended, run only by the live loop. */
+  #recordDisconnect(): void {
+    const wasConnected = this.#connected;
+    const connectedAt = this.#connectedAt;
+    const reason = this.#dropReason ?? "ended";
+    this.#connected = false;
+    this.#connectedAt = undefined;
+    if (!wasConnected) return;
+    this.#metrics.eventStream.set(0);
+    this.#metrics.eventStreamReconnects.inc({ reason });
+    for (const listener of this.#reconnectListeners) {
+      try {
+        listener();
+      } catch {
+        /* listener errors must not kill the hub */
+      }
+    }
+    // A connection that survived long enough to prove it works resets the
+    // backoff; a flapping one keeps doubling it.
+    const lifetime = connectedAt === undefined ? 0 : Date.now() - connectedAt;
+    if (lifetime >= HEALTHY_CONNECTION_MS) this.#reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
+  }
+
+  async #connectOnce(generation: number): Promise<void> {
     const endpoint = await this.#upstream.resolve();
-    if (!this.#running) return;
+    if (!this.#isCurrentLoop(generation)) return;
     const controller = new AbortController();
     this.#controller = controller;
-    // The idle watchdog only wraps `reader.read()`, i.e. it is reached after the
-    // response head. A server that accepts the connection and never writes the
-    // head would park this `await` for undici's ~300 s header timeout, during
-    // which the hub is not connected and every turn fails with
-    // `503 event_stream_unavailable`. Bound the connect phase only.
-    const connect = AbortSignal.timeout(this.#idleTimeoutMs);
-
     try {
-      const response = await fetch(`${endpoint.url}/api/event`, {
-        headers: { ...authHeaders(endpoint.password), accept: "text/event-stream", "cache-control": "no-cache" },
-        signal: AbortSignal.any([controller.signal, connect]),
-      });
+      // The idle watchdog only wraps `reader.read()`, i.e. it is reached after the
+      // response head. A server that accepts the connection and never writes the
+      // head would park this `await` for undici's ~300 s header timeout, during
+      // which the hub is not connected and every turn fails with
+      // `503 event_stream_unavailable`. Bound the connect phase only.
+      //
+      // `AbortSignal.timeout()` cannot be disarmed and undici keeps the signal on
+      // the response body, so attaching it to `fetch` used to abort a healthy
+      // stream one `idleTimeoutMs` after it opened. The timer aborts the same
+      // controller `stop()` uses and is cleared as soon as the head arrives.
+      let connectTimedOut = false;
+      const connectTimer = setTimeout(() => {
+        connectTimedOut = true;
+        controller.abort();
+      }, this.#idleTimeoutMs);
+      // The watchdog must not keep the process alive on its own.
+      connectTimer.unref?.();
+
+      let response: Response;
+      try {
+        response = await fetch(`${endpoint.url}/api/event`, {
+          headers: { ...authHeaders(endpoint.password), accept: "text/event-stream", "cache-control": "no-cache" },
+          signal: controller.signal,
+        });
+      } catch (error) {
+        if (connectTimedOut) throw new Error(`event stream connect timed out after ${this.#idleTimeoutMs} ms`);
+        throw error;
+      } finally {
+        // The head arrived (or the attempt failed): reading is bounded per chunk
+        // by `withIdleDeadline()` from here on, so the connect deadline must
+        // never fire again.
+        clearTimeout(connectTimer);
+      }
+
+      if (!this.#isCurrentLoop(generation)) {
+        // A `stop()` (or a stop+start) retired this loop while the head was in
+        // flight: release the body instead of leaving an unread SSE connection.
+        await response.body?.cancel().catch(() => undefined);
+        return;
+      }
 
       if (!response.ok || !response.body) {
         this.#dropReason = "rejected";
@@ -219,7 +285,7 @@ export class EventHub {
       let buffer = "";
 
       try {
-        while (this.#running) {
+        while (this.#isCurrentLoop(generation)) {
           // A socket that is half-open after the upstream died never rejects
           // `read()`, so each read is bounded by the idle watchdog: on expiry the
           // stream fails and `#loop` reconnects instead of hanging forever.
@@ -237,18 +303,32 @@ export class EventHub {
             this.#handleFrame(frame);
             boundary = findBoundary(buffer);
           }
+
+          if (buffer.length > MAX_FRAME_BUFFER_BYTES) {
+            // No blank line in over a megabyte: the partial frame is unusable, and
+            // keeping it would grow without bound while every chunk rescans it.
+            // Drop it and start the next frame from a clean buffer.
+            this.#metrics.eventFramesDropped.inc({ reason: "malformed" });
+            this.#log.debug({ bytes: buffer.length }, "dropping oversized event frame");
+            buffer = "";
+            // Discard the bytes of a split UTF-8 code point that belong to the
+            // dropped frame, so they cannot prefix the next one.
+            decoder.decode();
+          }
         }
       } catch (error) {
         // Only the idle watchdog rejects here; a `stop()`-aborted read settles
         // through `reader.cancel()` below.
-        this.#dropReason = "idle";
+        if (this.#isCurrentLoop(generation)) this.#dropReason = "idle";
         throw error;
       } finally {
-        // Release the response body on every exit path; without this a stop() or a
-        // reconnect leaks one upstream SSE consumer.
+        // Release the response body on every exit path; without this a stop() or
+        // a reconnect leaks one upstream SSE consumer.
         await reader.cancel().catch(() => undefined);
       }
     } finally {
+      // Only the live attempt may drop the reference: a stale loop must not
+      // disarm the controller of the loop that replaced it.
       if (this.#controller === controller) this.#controller = undefined;
     }
   }

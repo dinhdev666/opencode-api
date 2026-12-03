@@ -135,7 +135,17 @@ async function main(): Promise<void> {
 
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.on(signal, () => {
-      void shutdown(signal);
+      // A failed shutdown has already closed the HTTP server and set
+      // `shuttingDown`, so any later signal is ignored: without an exit code the
+      // supervisor sees a process that is half-alive. Log it and leave with a
+      // failure code instead.
+      void shutdown(signal).catch((error: unknown) => {
+        log.error(
+          { err: error instanceof Error ? error.message : String(error), signal },
+          "shutdown failed; exiting",
+        );
+        process.exit(1);
+      });
     });
   }
 

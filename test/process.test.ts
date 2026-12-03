@@ -333,6 +333,35 @@ describe("UpstreamProcess", () => {
     expect(stderr.lines).toEqual(["line 6", "line 7", "line 8", "line 9"]);
   });
 
+  it("clamps an unterminated stderr line and keeps the ring working", () => {
+    // `docs/ARCHITECTURE.md` §4.3 promises only the last ≤ 50 stderr lines; the
+    // partial (unterminated) line is clamped to the last 8 KiB.
+    const PARTIAL_CAP = 8 * 1024;
+    const stderr = new StderrTail(3);
+
+    // 1 MiB with no newline used to be retained whole, and every later chunk
+    // cost O(partial) to concatenate and split.
+    stderr.push("x".repeat(1024 * 1024));
+    stderr.push("tail-marker\n");
+
+    expect(stderr.lines).toHaveLength(1);
+    // Under the old code this line was ~1 MiB long.
+    expect(stderr.lines[0]?.length).toBeLessThanOrEqual(PARTIAL_CAP);
+    // The tail of the over-long line is kept, not its head.
+    expect(stderr.lines[0]?.endsWith("tail-marker")).toBe(true);
+
+    // A chatty child cannot grow the partial buffer chunk by chunk either: 500
+    // further chunks without a newline still produce one bounded line.
+    for (let index = 0; index < 500; index += 1) stderr.push("y".repeat(1024));
+    stderr.push("\n");
+    expect(stderr.lines).toHaveLength(2);
+    expect(stderr.lines[1]?.length).toBeLessThanOrEqual(PARTIAL_CAP);
+
+    // The ring still works after the clamp.
+    for (let index = 0; index < 10; index += 1) stderr.push(`line ${index}\n`);
+    expect(stderr.lines).toEqual(["line 7", "line 8", "line 9"]);
+  });
+
   it("exposes the child's recent stderr through status()", async () => {
     const { process } = harness({ ready: false, stderr: "provider config invalid\ntoken missing\n" });
 

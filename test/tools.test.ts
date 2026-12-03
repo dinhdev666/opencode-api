@@ -185,6 +185,39 @@ describe("parseToolCallBody", () => {
     expect(parsed.calls.map((call) => call.name)).toEqual(["a", "b"]);
     expect(parsed.text).toBe("");
   });
+
+  it("keeps stripping a fence around a real payload", () => {
+    // The rewrite replaced two regexes with linear string walks; the wire shape
+    // for genuine envelopes (language tag, newline, surrounding blank lines)
+    // must not change.
+    expect(parseToolCallBody('```json\n{"name":"a","arguments":{"x":1}}\n```')[0]?.arguments).toBe('{"x":1}');
+    expect(parseToolCallBody('\n\n```\n{"name":"a","arguments":{}}\n```\n\n')[0]?.name).toBe("a");
+    const indented = parseToolCallBody('  ```JSON5  \n  {"name":"a","arguments":{}}  \n```  ');
+    expect(indented[0]?.name).toBe("a");
+    // No fence: the payload is parsed as before.
+    expect(parseToolCallBody('  {"name":"a","arguments":{}}  ')[0]?.name).toBe("a");
+  });
+
+  it("keeps a real envelope intact when the payload carries a long whitespace run", () => {
+    // Only a body that is *entirely* whitespace collapses to no calls; a long
+    // whitespace argument value must still be parsed and preserved.
+    const whitespace = " ".repeat(64 * 1024);
+    const calls = parseToolCallBody(`{"name":"a","arguments":{"text":"${whitespace}"}}`);
+    expect(calls.map((call) => call.name)).toEqual(["a"]);
+    expect(JSON.parse(calls[0]?.arguments ?? "null")).toEqual({ text: whitespace });
+  });
+
+  it("parses a 64 KiB whitespace body in linear time", () => {
+    // `.replace(/\s*```\s*$/, "")` re-tried the leading `\s*` at every offset, so
+    // this body cost about a second of blocked event loop per parse. A generous
+    // wall-clock bound is enough to tell linear from quadratic at this size (the
+    // old code took ~1 s, the linear walk takes well under a millisecond).
+    const body = " ".repeat(64 * 1024);
+    expect(parseToolCallBody(body)).toEqual([]);
+    const startedAt = performance.now();
+    expect(parseToolCallBody(body)).toEqual([]);
+    expect(performance.now() - startedAt).toBeLessThan(250);
+  });
 });
 
 describe("normaliseArguments", () => {

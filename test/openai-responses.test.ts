@@ -980,12 +980,15 @@ describe("POST /v1/responses (streaming)", () => {
       "response.output_item.added",
       "response.reasoning_summary_part.added",
       "response.reasoning_summary_text.delta",
-      "response.reasoning_summary_text.done",
-      "response.reasoning_summary_part.done",
+      // The summary closes once the turn's reasoning is final, not on each
+      // step-level `reasoning_end` (which upstream emits per step with a
+      // snapshot of that step alone).
       "response.output_item.added",
       "response.content_part.added",
       "response.output_text.delta",
       "response.output_text.delta",
+      "response.reasoning_summary_text.done",
+      "response.reasoning_summary_part.done",
       "response.output_item.done",
       "response.output_text.done",
       "response.content_part.done",
@@ -1428,6 +1431,123 @@ describe("POST /v1/responses (streaming)", () => {
     expect(frames(response.payload).filter((frame) => frame.json["type"] === "response.output_text.delta")).toHaveLength(
       pieces.length,
     );
+  });
+
+  it("reuses the announced output_index when the text item is opened first", async () => {
+    // A text-then-reasoning turn: the message item is announced first, so it owns
+    // index 0 and the reasoning item that follows owns index 1. The old code
+    // pinned reasoning to index 0 while the message index was recomputed at emit
+    // time, so both `.added` frames claimed index 0, the later frames reported the
+    // wrong index, and the terminal `output[]` came back reasoning-first.
+    const app = await makeApp({
+      script: (): CompletionEvent[] => {
+        const usage = { ...EMPTY_USAGE, inputTokens: 4, outputTokens: 6, reasoningTokens: 5, totalTokens: 15 };
+        return [
+          { kind: "start", sessionId: "ses_order", messageId: "msg_order", model: "opencode/deepseek-v4.1-flash-free", agent: "build", reusedSession: false, reasoningEnabled: true },
+          { kind: "text_delta", text: "Answer first.", ordinal: 0 },
+          { kind: "reasoning_delta", text: "thinking", ordinal: 0 },
+          { kind: "reasoning_delta", text: " harder", ordinal: 0 },
+          { kind: "reasoning_end", text: "thinking harder", ordinal: 0 },
+          { kind: "end", finishReason: "stop", usage, messageId: "msg_order" },
+        ];
+      },
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: {
+        model: "opencode/deepseek-v4.1-flash-free",
+        input: "Think.",
+        stream: true,
+        reasoning: { effort: "high" },
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const parsed = frames(response.payload);
+
+    const addedByItem = new Map<string, { index: number; id: string }>();
+    for (const frame of parsed) {
+      if (frame.json["type"] !== "response.output_item.added") continue;
+      const item = frame.json["item"] as ResponseItem;
+      const index = frame.json["output_index"] as number;
+      expect(addedByItem.has(item.type), `item type '${item.type}' was announced twice`).toBe(false);
+      addedByItem.set(item.type, { index, id: item.id });
+    }
+    expect(addedByItem.get("message")?.index).toBe(0);
+    expect(addedByItem.get("reasoning")?.index).toBe(1);
+
+    // Every later frame for an item reuses the index its announcement recorded.
+    const messageFrames = parsed.filter((frame) => frame.json["item_id"] === addedByItem.get("message")?.id);
+    expect(messageFrames.length).toBeGreaterThan(1);
+    expect(messageFrames.every((frame) => frame.json["output_index"] === 0)).toBe(true);
+
+    const reasoningFrames = parsed.filter(
+      (frame) =>
+        frame.json["type"] === "response.reasoning_summary_text.delta" ||
+        frame.json["type"] === "response.reasoning_summary_text.done",
+    );
+    expect(reasoningFrames.length).toBeGreaterThan(1);
+    expect(reasoningFrames.every((frame) => frame.json["output_index"] === 1)).toBe(true);
+
+    const final = parsed.at(-1)?.json["response"] as ResponsePayload;
+    // Announcement order, not the fixed reasoning/text/calls order the old
+    // terminal payload used, and the same full text the frames streamed.
+    expect(final.output.map((item) => item.type)).toEqual(["message", "reasoning"]);
+    expect(final.output[0]?.content?.[0]?.text).toBe("Answer first.");
+    expect(final.output[1]?.summary).toEqual([{ type: "summary_text", text: "thinking harder" }]);
+    expect(final.output_text).toBe("Answer first.");
+  });
+
+  it("adopts a step-level reasoning_end only when it is longer than the streamed deltas", async () => {
+    // A multi-step turn snapshots its reasoning per step. The short snapshot must
+    // not overwrite the longer text already streamed, and each summary_index must
+    // be closed exactly once.
+    const app = await makeApp({
+      script: (): CompletionEvent[] => {
+        const usage = { ...EMPTY_USAGE, inputTokens: 4, outputTokens: 6, reasoningTokens: 9, totalTokens: 19 };
+        return [
+          { kind: "start", sessionId: "ses_multi", messageId: "msg_multi", model: "opencode/deepseek-v4.1-flash-free", agent: "build", reusedSession: false, reasoningEnabled: true },
+          { kind: "reasoning_delta", text: "first step ", ordinal: 0 },
+          { kind: "reasoning_end", text: "first step", ordinal: 0 },
+          { kind: "reasoning_delta", text: "second step", ordinal: 1 },
+          { kind: "reasoning_end", text: "second step", ordinal: 1 },
+          { kind: "text_delta", text: "Done.", ordinal: 0 },
+          { kind: "end", finishReason: "stop", usage, messageId: "msg_multi" },
+        ];
+      },
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: {
+        model: "opencode/deepseek-v4.1-flash-free",
+        input: "Think in two steps.",
+        stream: true,
+        reasoning: { effort: "high" },
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const parsed = frames(response.payload);
+    const summaryDone = parsed.filter((frame) => frame.json["type"] === "response.reasoning_summary_text.done");
+    // One `.done` per `summary_index`: the first `reasoning_end` carried a
+    // truncated snapshot (`"first step"`, 10 chars, vs 11 streamed) and the old
+    // code still emitted a second `.done` for it.
+    expect(summaryDone).toHaveLength(1);
+    expect(summaryDone[0]?.json["summary_index"]).toBe(0);
+    // The concatenated deltas survive: the step snapshot never truncates them.
+    expect(summaryDone[0]?.json["text"]).toBe("first step second step");
+
+    const final = parsed.at(-1)?.json["response"] as ResponsePayload;
+    expect(final.output.find((item) => item.type === "reasoning")?.summary).toEqual([
+      { type: "summary_text", text: "first step second step" },
+    ]);
+    expect(final.output_text).toBe("Done.");
   });
 
   it("awaits writer drain under backpressure and still closes the stream", async () => {

@@ -258,7 +258,9 @@ export class SessionStore {
       createdAt: existing?.createdAt ?? Date.now(),
       lastUsedAt: Date.now(),
       busy: false,
-      reusedCount: existing?.reusedCount ?? 0,
+      // Reuse is the only signal that the sticky cache is working; without this
+      // `/admin/sessions` always reported `reusedCount: 0`.
+      reusedCount: existing ? existing.reusedCount + 1 : 0,
     };
 
     const others = candidates.filter((candidate) => candidate.sessionId !== sessionId);
@@ -598,8 +600,41 @@ export function deriveKey(input: AcquireInput): string {
     .slice(0, 32);
 }
 
+/**
+ * Memoised `JSON.stringify` of one message, keyed by object identity.
+ *
+ * A turn hashes the same conversation several times: `acquire()` for every
+ * matching candidate, `commit()` for the record and `deriveKey()` for the root
+ * message. Re-serialising the whole array each time copied every base64 media
+ * payload again, so each message object is serialised at most once and the
+ * strings are reused. Weak keys let a message be collected with its hashes.
+ *
+ * Messages are built per request and never mutated after they are hashed, which
+ * is what makes the cached string authoritative for the object's lifetime.
+ */
+const messageJson = new WeakMap<InternalMessage, string>();
+
+/**
+ * Serialise a message array exactly as `JSON.stringify(messages)` would.
+ *
+ * `JSON.stringify` of an array is `"[" + item,item + "]"` for every message
+ * shape this gateway builds, so joining the memoised per-message strings is
+ * byte-identical to stringifying the array. Persisted prefix hashes and session
+ * keys therefore stay compatible with hashes written by earlier versions.
+ */
+function serialiseMessages(messages: InternalMessage[]): string {
+  const parts = messages.map((message) => {
+    const cached = messageJson.get(message);
+    if (cached !== undefined) return cached;
+    const json = JSON.stringify(message);
+    messageJson.set(message, json);
+    return json;
+  });
+  return `[${parts.join(",")}]`;
+}
+
 export function hashMessages(messages: InternalMessage[]): string {
-  return createHash("sha256").update(JSON.stringify(messages)).digest("hex");
+  return createHash("sha256").update(serialiseMessages(messages)).digest("hex");
 }
 
 /** Stable hash of tool definitions, used to keep sessions tool-set specific. */

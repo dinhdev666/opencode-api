@@ -444,6 +444,118 @@ describe("EventHub", () => {
       3_000,
     );
   });
+
+  it("keeps a healthy stream connected past several idle-timeout periods", async () => {
+    const idleTimeoutMs = 500;
+    const item = await fixture((response) => {
+      response.write(frame({ id: "e0", type: "server.connected", data: {} }));
+      // A healthy upstream keeps the idle watchdog satisfied with heartbeats. The
+      // connect watchdog used to be an un-cancellable `AbortSignal.timeout()` that
+      // stayed attached to the response body, so it aborted this stream at the
+      // first deadline (45 s in production) and forced a reconnect under every
+      // in-flight turn.
+      const timer = setInterval(() => response.write(": heartbeat\n\n"), 50);
+      return () => clearInterval(timer);
+    }, { idleTimeoutMs });
+    active.push(item);
+
+    item.hub.start();
+    expect(await item.hub.ensureConnected(2_000)).toBe(true);
+
+    // Stay connected for three full idle periods: the body must never be aborted.
+    await delay(idleTimeoutMs * 3);
+
+    expect(item.connectionCount()).toBe(1);
+    expect(item.closedCount()).toBe(0);
+    expect(item.hub.connected).toBe(true);
+    expect(await gaugeValue(item.metrics, "opencode_api_event_stream_connected")).toBe(1);
+    expect(
+      await counterValue(item.metrics, "opencode_api_event_stream_reconnects_total", { reason: "idle" }),
+    ).toBe(0);
+  });
+
+  it("drops an unterminated frame past the buffer cap and stays connected", async () => {
+    const item = await fixture((response) => {
+      response.write(frame({ id: "e0", type: "server.connected", data: {} }));
+      // More than the 1 MiB assembly cap without a single blank line: the partial
+      // frame is unusable, so it must be dropped instead of retained, and the hub
+      // must keep consuming the stream.
+      response.write(": heartbeat\n".repeat(120_000));
+      // Terminate the partial line left in the buffer, then send a real frame.
+      response.write("\n");
+      response.write(frame({ id: "e1", type: "session.text.delta", data: { sessionID: "ses_1", delta: "ok" } }));
+      return () => undefined;
+    });
+    active.push(item);
+
+    const deltas: unknown[] = [];
+    item.hub.subscribe("ses_1", (event) => deltas.push((event.data as { delta?: unknown }).delta));
+    item.hub.start();
+
+    await waitFor(() => deltas.length === 1);
+    expect(deltas).toEqual(["ok"]);
+
+    // The oversized partial frame is counted as malformed, the buffer was reset
+    // (the frame above could only parse from a clean buffer), and the connection
+    // survived: no reconnect, no close.
+    expect(
+      await counterValue(item.metrics, "opencode_api_event_frames_dropped_total", { reason: "malformed" }),
+    ).toBeGreaterThanOrEqual(1);
+    expect(item.connectionCount()).toBe(1);
+    expect(item.closedCount()).toBe(0);
+    expect(item.hub.connected).toBe(true);
+  });
+
+  it("keeps one event loop after stop() followed by start()", async () => {
+    let live = 0;
+    let maxLive = 0;
+    const item = await fixture((response, connection) => {
+      live += 1;
+      maxLive = Math.max(maxLive, live);
+      let released = false;
+      response.on("close", () => {
+        if (released) return;
+        released = true;
+        live -= 1;
+      });
+
+      response.write(frame({ id: `e0-${connection}`, type: "server.connected", data: {} }));
+      if (connection === 1) {
+        // End the body: the loop drops into its reconnect delay, which is exactly
+        // where a stale loop used to wake up next to the loop a later `start()`
+        // had spawned, consuming a second upstream stream in parallel.
+        setImmediate(() => response.end());
+        return () => undefined;
+      }
+      response.write(frame({ id: "e1", type: "session.text.delta", data: { sessionID: "ses_1", delta: "once" } }));
+      return () => undefined;
+    });
+    active.push(item);
+
+    const deltas: unknown[] = [];
+    item.hub.subscribe("ses_1", (event) => deltas.push((event.data as { delta?: unknown }).delta));
+    item.hub.start();
+
+    expect(await item.hub.ensureConnected(2_000)).toBe(true);
+    // The first connection ended, so the loop is sleeping in its 250 ms backoff.
+    await waitFor(() => item.closedCount() === 1);
+
+    // Replace the loop while it is parked in that delay. Pre-fix the old loop woke
+    // up, observed `#running === true` again and reconnected beside the new one.
+    await item.hub.stop();
+    item.hub.start();
+
+    expect(await item.hub.ensureConnected(2_000)).toBe(true);
+    await waitFor(() => deltas.length >= 1);
+    // Past the stale loop's wake-up point.
+    await delay(600);
+
+    // Both loops used to read a stream and deliver the same frame, and both
+    // upstream connections were open at once.
+    expect(deltas).toEqual(["once"]);
+    expect(maxLive).toBe(1);
+    expect(item.connectionCount()).toBe(2);
+  });
 });
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {

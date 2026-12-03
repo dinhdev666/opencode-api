@@ -515,8 +515,10 @@ Every variable, with types, defaults and security notes:
   `opencode_api_`: `http_requests_total`, `http_request_duration_seconds`,
   `upstream_requests_total`, `upstream_request_duration_seconds`,
   `tokens_total`, `completions_total`, `active_streams`, `upstream_restarts_total`,
-  `session_cache_entries`, `event_stream_connected`, plus process defaults. Requires a key unless
-  `OPENCODE_METRICS_PUBLIC=true`.
+  `session_cache_entries`, `event_stream_connected`, `event_stream_reconnects_total`,
+  `event_frames_dropped_total`, `rate_limit_rejections_total`, plus process
+  defaults. Requires a key unless `OPENCODE_METRICS_PUBLIC=true`. `/metrics` is
+  never rate limited, so a local scraper cannot be throttled by its own traffic.
 * **`/admin/*`** — `/admin/status` (config, upstream binary and URL, catalog
   counts, session count), `/admin/config` (effective configuration with API keys
   and the upstream password redacted), `/admin/models/refresh`, `/admin/sessions`

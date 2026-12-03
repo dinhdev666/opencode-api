@@ -8,11 +8,17 @@
  * variable could be added to the code, or deleted from a document, with CI
  * still green.
  *
+ * The same idea is applied to the two other reference lists that had drifted
+ * once already: the `GET /` endpoint index in `docs/API.md` must name exactly
+ * the routes the server registers (P-14), and every metric series in
+ * `src/metrics/registry.ts` must be documented in `docs/API.md` (P-15).
+ *
  * The sources are read as text on purpose. Importing `src/config.ts` would
  * execute the module, and the guard must observe the call sites rather than a
- * loaded configuration.
+ * loaded configuration; the route and metric inventories are likewise read from
+ * their declaring modules.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -106,5 +112,108 @@ describe("environment-variable documentation", () => {
     expect(missing(ENV_EXAMPLE, CODE_VARIABLES)).toEqual([]);
     expect(missing(CONFIGURATION_DOC, CODE_VARIABLES)).toEqual([]);
     expect(missing(documentedVariables(configurationSummary(README_TEXT)), CODE_VARIABLES)).toEqual([]);
+  });
+});
+
+// ------------------------------------------------------------------- P-14 ---
+
+/** The `GET /` endpoint index in `docs/API.md`, as `METHOD /path` strings. */
+function documentedIndex(markdown: string): string[] {
+  const heading = markdown.indexOf("## Gateway root");
+  if (heading < 0) throw new Error("docs/API.md has no '## Gateway root' section");
+  const fence = markdown.indexOf("```json", heading);
+  const end = markdown.indexOf("```", fence + 7);
+  if (fence < 0 || end < 0) throw new Error("docs/API.md 'Gateway root' has no JSON block");
+  const body = markdown.slice(fence + 7, end);
+  const entries: string[] = [];
+  for (const match of body.matchAll(/"((?:GET|POST|DELETE|PUT|PATCH)\s+\/[^"]*)"/g)) {
+    const value = match[1];
+    if (value !== undefined) entries.push(value.replace(/\s+/g, " ").trim());
+  }
+  return entries;
+}
+
+/** Every route `src/` registers, as `METHOD /path` strings. */
+function registeredRoutes(): string[] {
+  const files: string[] = [];
+  const walk = (directory: string): void => {
+    for (const entry of readdirSync(path.join(repoRoot, directory), { withFileTypes: true })) {
+      const relative = `${directory}/${entry.name}`;
+      if (entry.isDirectory()) walk(relative);
+      else if (entry.name.endsWith(".ts")) files.push(relative);
+    }
+  };
+  walk("src");
+
+  const routes = new Set<string>();
+  // `app.get<{ Params: ... }>("...")` declares a generic before the path, so the
+  // typed registrations have to match too.
+  const pattern = /\bapp\.(get|post|delete|put|patch)(?:<[^>]*>)?\(\s*"([^"]+)"/g;
+  for (const file of files) {
+    for (const match of readFileSync(path.join(repoRoot, file), "utf8").matchAll(pattern)) {
+      const method = match[1];
+      const routePath = match[2];
+      if (method === undefined || routePath === undefined) continue;
+      // Fastify spells a parameter `:id`; the documented index spells it `{id}`.
+      routes.add(`${method.toUpperCase()} ${routePath.replace(/:([A-Za-z0-9_]+)/g, "{$1}")}`);
+    }
+  }
+  return [...routes].sort();
+}
+
+describe("the GET / endpoint index (docs/API.md)", () => {
+  it("parses an index out of the documentation", () => {
+    // A broken extraction must not turn the comparison below into a no-op.
+    expect(documentedIndex(read("docs/API.md")).length).toBeGreaterThanOrEqual(18);
+  });
+
+  it("lists exactly the routes src/ registers", () => {
+    expect([...documentedIndex(read("docs/API.md"))].sort()).toEqual(registeredRoutes());
+  });
+
+  it("spells every entry as 'METHOD /path' with one space", () => {
+    for (const entry of documentedIndex(read("docs/API.md"))) {
+      expect(entry, `the index entry "${entry}" is not canonical`).toMatch(/^[A-Z]+ \/\S*$/);
+    }
+  });
+});
+
+// ------------------------------------------------------------------- P-15 ---
+
+/**
+ * The application metric names declared in `src/metrics/registry.ts`.
+ *
+ * Every collector is declared as `` `${prefix}<name>` ``, so the literal after
+ * the prefix is the name `GET /metrics` exposes under `opencode_api_`.
+ */
+function metricNames(): string[] {
+  const names = new Set<string>();
+  const source = read("src/metrics/registry.ts");
+  for (const match of source.matchAll(/name:\s*`\$\{prefix\}([a-z0-9_]+)`/g)) {
+    const name = match[1];
+    if (name !== undefined) names.add(name);
+  }
+  return [...names].sort();
+}
+
+describe("the metric documentation (docs/API.md)", () => {
+  it("finds the metric names src/metrics/registry.ts declares", () => {
+    // A broken extraction must not turn the check below into a silent no-op.
+    expect(metricNames().length).toBeGreaterThanOrEqual(13);
+    for (const name of ["http_requests_total", "upstream_request_duration_seconds", "completions_total"]) {
+      expect(metricNames(), `${name} was not parsed out of src/metrics/registry.ts`).toContain(name);
+    }
+  });
+
+  it("mentions every metric series in docs/API.md", () => {
+    const documentation = read("docs/API.md");
+    const undocumented = metricNames().filter((name) => !documentation.includes(name));
+    expect(undocumented).toEqual([]);
+  });
+
+  it("mentions every metric series in README.md", () => {
+    const readme = read("README.md");
+    const undocumented = metricNames().filter((name) => !readme.includes(name));
+    expect(undocumented).toEqual([]);
   });
 });

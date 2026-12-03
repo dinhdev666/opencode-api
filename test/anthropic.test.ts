@@ -1339,6 +1339,247 @@ describe("disable_parallel_tool_use (A9)", () => {
   });
 });
 
+// -------------------------------------------------- streamed content blocks ---
+
+/** Canonical view of one streamed content block, keyed by its announced index. */
+interface StreamedBlock {
+  type: string;
+  content: unknown;
+}
+
+/**
+ * Rebuild the `content[]` a streaming client assembles from the SSE frames:
+ * block starts announce each index, deltas fill it, `content_block_stop` closes
+ * it. Tool input is normalised the same way `renderAnthropicMessage()` does, so
+ * it can be compared with the buffered payload verbatim.
+ */
+function streamedContentBlocks(frames: StreamFrame[]): Map<number, StreamedBlock> {
+  const blocks = new Map<number, StreamedBlock>();
+  const partialJson = new Map<number, string>();
+  for (const frame of frames) {
+    switch (frame.type) {
+      case "content_block_start": {
+        expect(frame.index, "every content_block_start must carry an index").toBeTypeOf("number");
+        const block = frame.content_block ?? {};
+        const view: StreamedBlock = { type: block.type ?? "", content: {} };
+        if (block.type === "thinking") view.content = "";
+        else if (block.type === "text") view.content = "";
+        else if (block.type === "tool_use") {
+          view.content = {};
+          partialJson.set(frame.index ?? 0, "");
+        }
+        blocks.set(frame.index ?? 0, view);
+        break;
+      }
+      case "content_block_delta": {
+        const index = frame.index ?? 0;
+        const view = blocks.get(index);
+        expect(view, `content_block_delta for index ${index} must follow its content_block_start`).toBeDefined();
+        if (view === undefined) break;
+        if (frame.delta?.type === "text_delta") view.content = `${String(view.content)}${frame.delta.text ?? ""}`;
+        else if (frame.delta?.type === "thinking_delta") {
+          view.content = `${String(view.content)}${frame.delta.thinking ?? ""}`;
+        } else if (frame.delta?.type === "input_json_delta" && view.type === "tool_use") {
+          partialJson.set(index, `${partialJson.get(index) ?? ""}${frame.delta.partial_json ?? ""}`);
+        }
+        break;
+      }
+      case "content_block_stop": {
+        const index = frame.index ?? 0;
+        const view = blocks.get(index);
+        if (view?.type === "tool_use") {
+          view.content = JSON.parse(partialJson.get(index) ?? "{}") as unknown;
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  return blocks;
+}
+
+function anthropicResponse(response: { body: string }): AnthropicResponseBody {
+  return JSON.parse(response.body) as AnthropicResponseBody;
+}
+
+/** One content block in the same shape for a buffered body and a stream. */
+interface ContentBlockView {
+  type: string;
+  content: unknown;
+}
+
+function bufferedBlockViews(body: AnthropicResponseBody): ContentBlockView[] {
+  return body.content.map((block) => ({
+    type: String(block["type"]),
+    content:
+      block["type"] === "thinking"
+        ? block["thinking"]
+        : block["type"] === "text"
+          ? block["text"]
+          : block["input"],
+  }));
+}
+
+function streamedBlockViews(blocks: Map<number, StreamedBlock>): ContentBlockView[] {
+  return [...blocks.entries()]
+    .sort(([left], [right]) => left - right)
+    .map(([, block]) => ({ type: block.type, content: block.content }));
+}
+
+describe("streamed content blocks (P-22, P-23)", () => {
+  it("keeps thinking before text when the provider emits its reasoning first", async () => {
+    // Upstream emits the thinking deltas before the answer. Both paths must
+    // announce the same blocks in the same order: `thinking` at index 0, `text`
+    // at index 1 (P-22). The indexes are fixed when a block is announced and
+    // never recomputed when a later block opens.
+    const events: CompletionEvent[] = [
+      { ...START, reasoningEnabled: true },
+      { kind: "reasoning_delta", text: "Let me think.", ordinal: 0 },
+      { kind: "reasoning_end", text: "Let me think.", ordinal: 0 },
+      { kind: "text_delta", text: "Answer ", ordinal: 0 },
+      { kind: "text_delta", text: "first.", ordinal: 0 },
+      { kind: "end", finishReason: "stop", usage: usage(4, 6), messageId: "msg_hardening" },
+    ];
+    const { app } = await serverWith({ script: () => events });
+    const payload = (stream: boolean) => ({
+      model: MODEL,
+      max_tokens: 64,
+      stream,
+      thinking: { type: "enabled", budget_tokens: 2_048 },
+      messages: [{ role: "user", content: "think first" }],
+    });
+
+    const streamed = await post(app, "/v1/messages", payload(true));
+    const buffered = await post(app, "/v1/messages", payload(false));
+    expect(streamed.statusCode).toBe(200);
+    expect(buffered.statusCode).toBe(200);
+
+    const frames = parseSse(streamed.body).map((frame) => JSON.parse(frame.data) as StreamFrame);
+    const blocks = streamedContentBlocks(frames);
+    const views = streamedBlockViews(blocks);
+    // Announced indexes are contiguous from 0 and never reused.
+    expect([...blocks.keys()].sort((left, right) => left - right)).toEqual([0, 1]);
+    expect(views.map((view) => view.type)).toEqual(["thinking", "text"]);
+
+    const bufferedBody = anthropicResponse(buffered);
+    expect(views).toEqual(bufferedBlockViews(bufferedBody));
+  });
+
+  it("streams text as it arrives instead of withholding it for block order", async () => {
+    // A text-only turn on a thinking-enabled request used to hold the text back
+    // until the turn ended (to know whether a `thinking` block would still
+    // arrive), which turned a streamed answer into one burst. Each delta must
+    // reach the client as its own frame.
+    const events: CompletionEvent[] = [
+      { ...START, reasoningEnabled: true },
+      { kind: "text_delta", text: "Answer ", ordinal: 0 },
+      { kind: "text_delta", text: "first.", ordinal: 0 },
+      { kind: "end", finishReason: "stop", usage: usage(4, 6), messageId: "msg_hardening" },
+    ];
+    const { app } = await serverWith({ script: () => events });
+    const streamed = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 64,
+      stream: true,
+      thinking: { type: "enabled", budget_tokens: 2_048 },
+      messages: [{ role: "user", content: "answer" }],
+    });
+    expect(streamed.statusCode).toBe(200);
+
+    const frames = parseSse(streamed.body).map((frame) => JSON.parse(frame.data) as StreamFrame);
+    const textDeltas = frames.filter(
+      (frame) => frame.type === "content_block_delta" && frame.delta?.type === "text_delta",
+    );
+    expect(textDeltas.map((frame) => frame.delta?.text)).toEqual(["Answer ", "first."]);
+  });
+
+  it("reports every tool call the buffered route carries after a stop-sequence match", async () => {
+    // The stop sequence truncates the visible *text* only: the buffered body
+    // still returns the tool call the model requested after it, so the stream
+    // must announce it too (P-23).
+    const events: CompletionEvent[] = [
+      START,
+      { kind: "text_delta", text: "hello END world", ordinal: 0 },
+      { kind: "tool_calls", calls: [{ id: "toolu_after_stop", name: "lookup", arguments: '{"q":"after"}' }] },
+      { kind: "usage", usage: usage(3, 6) },
+      { kind: "end", finishReason: "tool_calls", usage: usage(3, 6), messageId: "msg_hardening" },
+    ];
+    const { app } = await serverWith({ script: () => events });
+    const payload = (stream: boolean) => ({
+      model: MODEL,
+      max_tokens: 64,
+      stream,
+      stop_sequences: ["END"],
+      messages: [{ role: "user", content: "look it up" }],
+      tools: [{ name: "lookup", input_schema: { type: "object" } }],
+    });
+
+    const streamed = await post(app, "/v1/messages", payload(true));
+    const buffered = await post(app, "/v1/messages", payload(false));
+    expect(streamed.statusCode).toBe(200);
+    expect(buffered.statusCode).toBe(200);
+
+    const bufferedBody = anthropicResponse(buffered);
+    const bufferedViews = bufferedBlockViews(bufferedBody);
+    expect(bufferedViews).toEqual([
+      { type: "text", content: "hello " },
+      { type: "tool_use", content: { q: "after" } },
+    ]);
+
+    const frames = parseSse(streamed.body).map((frame) => JSON.parse(frame.data) as StreamFrame);
+    const blocks = streamedContentBlocks(frames);
+    // Announced indexes are contiguous from 0 and the block list matches the
+    // buffered `content[]` exactly.
+    expect([...blocks.keys()].sort((left, right) => left - right)).toEqual([0, 1]);
+    expect(streamedBlockViews(blocks)).toEqual(bufferedViews);
+
+    const messageDelta = frames.find((frame) => frame.type === "message_delta");
+    expect(messageDelta?.delta?.stop_reason).toBe("stop_sequence");
+    expect(messageDelta?.delta?.stop_sequence).toBe("END");
+  });
+});
+
+describe("stop-sequence scan cost (P-24)", () => {
+  it("streams a 64 KiB near-match in bounded time, with linear scanned work", async () => {
+    // `#heldSuffixLength()` walked every suffix length of the pending text and
+    // sliced at each step, so a tail that shared a long prefix with a stop
+    // sequence cost O(n^2): 64 KiB took ~5 s of blocked event loop. The hold
+    // rule is now O(1) per delta (the same one `StopSequenceFilter` in
+    // `src/adapter/openai/chat.ts` uses), so the scan must stay linear.
+    const sequence = "a".repeat(64 * 1024);
+    const nearMatch = `${"a".repeat(64 * 1024 - 1)}b`;
+    const events: CompletionEvent[] = [
+      START,
+      { kind: "text_delta", text: nearMatch, ordinal: 0 },
+      { kind: "usage", usage: usage(1, 1) },
+      { kind: "end", finishReason: "stop", usage: usage(1, 1), messageId: "msg_hardening" },
+    ];
+    const { app } = await serverWith({ script: () => events });
+
+    const started = performance.now();
+    const response = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 64,
+      stream: true,
+      stop_sequences: [sequence],
+      messages: [{ role: "user", content: "say a lot of a" }],
+    });
+    const elapsed = performance.now() - started;
+
+    expect(response.statusCode).toBe(200);
+    const frames = parseSse(response.body).map((frame) => JSON.parse(frame.data) as StreamFrame);
+    const visible = frames
+      .filter((frame) => frame.delta?.type === "text_delta")
+      .map((frame) => frame.delta?.text ?? "")
+      .join("");
+    // No match, so the held tail is released unchanged.
+    expect(visible).toBe(nearMatch);
+    // ~5 s before the fix; a quadratic implementation cannot pass this bound.
+    expect(elapsed).toBeLessThan(1_000);
+  });
+});
+
 describe("thinking.effort (A12)", () => {
   it("is no longer stripped from the thinking block", async () => {
     const capture: { request?: InternalRequest } = {};

@@ -241,6 +241,10 @@ async function streamCompletion(
   let finishReason: FinishReason = "stop";
   let failure: ApiError | undefined;
   let usage: Usage = { ...EMPTY_USAGE };
+  // Length of the visible text produced so far. It gates the "adopt a
+  // consolidated `text_end` only when it is longer" rule below, exactly like
+  // `collectCompletion()` and the other streamed surfaces.
+  let textLength = 0;
 
   // Headers are sent lazily so that a failure before the first event is still
   // reported with a proper HTTP status instead of a 200 SSE body.
@@ -268,6 +272,21 @@ async function streamCompletion(
 
         case "text_delta": {
           const text = stopFilter.push(event.text);
+          textLength += event.text.length;
+          if (text.length > 0) ensure().send(chunk(text, null));
+          break;
+        }
+
+        case "text_end": {
+          // The provider delivered the consolidated text instead of (or in
+          // addition to) deltas. Adopt it only when it is longer than what the
+          // deltas accumulated — the documented rule the buffered route and
+          // `/v1/responses` already apply — and emit only the suffix the stream
+          // has not produced yet.
+          if (event.text.length <= textLength) break;
+          const delta = event.text.slice(textLength);
+          textLength = event.text.length;
+          const text = stopFilter.push(delta);
           if (text.length > 0) ensure().send(chunk(text, null));
           break;
         }

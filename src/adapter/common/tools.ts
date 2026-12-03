@@ -275,12 +275,58 @@ export function parseAssistantText(text: string): ParsedAssistantText {
   return { text: forwarded + tail.text, calls: tail.calls };
 }
 
+/** Length of the ``` fence marker. */
+const FENCE = "```";
+
+/** Whitespace the old fence regexes' `\s*` matched around a fence. */
+function isFenceSpace(char: string): boolean {
+  return char === " " || char === "\t" || char === "\r" || char === "\n" || char === "\f" || char === "\v";
+}
+
+/** `[a-zA-Z0-9]*`, the optional language tag the old fence regexes allowed. */
+function isFenceLabel(char: string): boolean {
+  return (char >= "a" && char <= "z") || (char >= "A" && char <= "Z") || (char >= "0" && char <= "9");
+}
+
+/**
+ * Strip one optional leading code fence, linear in the length of `text`.
+ *
+ * The previous `^\s*```[a-zA-Z0-9]*\s*` regex re-tried the leading `\s*` at
+ * every offset, so a long whitespace run cost O(n²). This walk visits every
+ * character at most once: `trimStart()` removes the leading whitespace, and the
+ * optional language tag plus its trailing whitespace are consumed by one forward
+ * scan.
+ */
+function stripOpeningFence(text: string): string {
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith(FENCE)) return trimmed;
+  let index = FENCE.length;
+  while (index < trimmed.length && isFenceLabel(trimmed.charAt(index))) index += 1;
+  while (index < trimmed.length && isFenceSpace(trimmed.charAt(index))) index += 1;
+  return trimmed.slice(index);
+}
+
+/**
+ * Strip one optional trailing code fence, linear in the length of `text`.
+ *
+ * The previous `\s*```\s*$` regex re-tried the leading `\s*` at every offset: a
+ * body that is a long whitespace run (model output carried across the steps of
+ * a turn) cost about a second at 64 KiB. Here the trailing whitespace is
+ * consumed backwards from a single starting point instead.
+ */
+function stripTrailingFence(text: string): string {
+  let end = text.length;
+  while (end > 0 && isFenceSpace(text.charAt(end - 1))) end -= 1;
+  const withoutTrailingSpace = text.slice(0, end);
+  if (!withoutTrailingSpace.endsWith(FENCE)) return withoutTrailingSpace;
+  let after = withoutTrailingSpace.length - FENCE.length;
+  while (after > 0 && isFenceSpace(withoutTrailingSpace.charAt(after - 1))) after -= 1;
+  return withoutTrailingSpace.slice(0, after);
+}
+
 /** Parse the JSON payload found between the envelope markers. */
 export function parseToolCallBody(body: string): ToolCall[] {
-  const cleaned = body
-    .replace(/^\s*```[a-zA-Z0-9]*\s*/, "")
-    .replace(/\s*```\s*$/, "")
-    .trim();
+  const cleaned = stripTrailingFence(stripOpeningFence(body)).trim();
   if (cleaned === "") return [];
 
   const results: ToolCall[] = [];

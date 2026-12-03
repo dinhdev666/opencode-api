@@ -20,9 +20,24 @@ import { ApiError } from "./errors.js";
 
 const PUBLIC_PATHS = new Set(["/", "/health", "/ready", "/healthz"]);
 
-/** Path of a request URL, ignoring the query string. */
+/**
+ * Canonical path of a request URL: the query string is dropped, repeated
+ * separators are collapsed and a trailing slash is removed; `/` stays `/`.
+ *
+ * The router treats `/metrics/` and `//metrics` as distinct (unmatched) paths,
+ * so without canonicalisation an anonymous caller could tell whether `/metrics`
+ * is public from the status code of a differently spelled URL. Every
+ * public-path and `/metrics` comparison goes through this function instead.
+ */
+export function canonicalPath(url: string): string {
+  const raw = url.split("?")[0] ?? "";
+  const collapsed = raw.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
+  return collapsed === "" ? "/" : collapsed;
+}
+
+/** Path of a request URL, ignoring the query string and normalising spelling. */
 export function requestPath(request: FastifyRequest): string {
-  return request.url.split("?")[0] ?? "";
+  return canonicalPath(request.url);
 }
 
 /** True for the routes that never require a credential. */
@@ -104,7 +119,12 @@ function unauthorized(): ApiError {
   );
 }
 
-/** Fastify preHandler enforcing authentication. */
+/**
+ * Fastify `onRequest` hook enforcing authentication.
+ *
+ * It is registered as `onRequest` so an anonymous caller is rejected before
+ * Fastify buffers and parses the body (up to `bodyLimitBytes` per connection).
+ */
 export function requireApiKey(config: Config) {
   return async function authenticate(request: FastifyRequest, _reply: FastifyReply): Promise<void> {
     const path = requestPath(request);

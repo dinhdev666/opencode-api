@@ -993,6 +993,18 @@ interface StreamState {
   reasoningStarted: boolean;
   reasoningVisible: boolean;
   /**
+   * `output_index` recorded when the reasoning item was first announced.
+   *
+   * The index is a property of the announcement: recomputing it from the
+   * current state (for example "reasoning is always 0") makes a
+   * text-then-reasoning turn announce two items at index 0, emit the later
+   * frames under the wrong index and close the stream with an `output[]` that
+   * contradicts the frames the client already received.
+   */
+  reasoningIndex: number | undefined;
+  /** True once the summary part has been closed, so it is closed exactly once. */
+  reasoningClosed: boolean;
+  /**
    * Reasoning text accumulated as fragments and joined once when it is reported.
    * Appending to one string on every delta made a long turn quadratic.
    */
@@ -1000,6 +1012,8 @@ interface StreamState {
   reasoningLength: number;
   messageId: string;
   messageStarted: boolean;
+  /** `output_index` recorded when the message item was first announced. */
+  messageIndex: number | undefined;
   /** Visible text fragments; joined once in `finaliseStream` / failure paths. */
   textParts: string[];
   textLength: number;
@@ -1048,10 +1062,13 @@ async function streamResponse(
     reasoningId: newId("rs"),
     reasoningStarted: false,
     reasoningVisible: false,
+    reasoningIndex: undefined,
+    reasoningClosed: false,
     reasoningParts: [],
     reasoningLength: 0,
     messageId: newId("msg"),
     messageStarted: false,
+    messageIndex: undefined,
     textParts: [],
     textLength: 0,
     calls: [],
@@ -1125,13 +1142,20 @@ function failedStreamResponse(
   state: StreamState,
   error: { code: string; message: string },
 ): ResponseBody {
-  const output: ResponseOutputItem[] = [];
-  if (state.reasoningVisible && state.reasoningLength > 0) {
-    output.push(reasoningItem(state.reasoningId, streamReasoning(state), "completed"));
+  // Same ordering rule as `finaliseStream`: the recorded announcement index,
+  // not the order this function happens to rebuild the items in.
+  const announced: Array<{ index: number; item: ResponseOutputItem }> = [];
+  if (state.reasoningVisible && state.reasoningLength > 0 && state.reasoningIndex !== undefined) {
+    announced.push({
+      index: state.reasoningIndex,
+      item: reasoningItem(state.reasoningId, streamReasoning(state), "completed"),
+    });
   }
-  if (state.messageStarted || state.textLength > 0) {
-    output.push(messageItem(state.messageId, streamText(state), "completed"));
+  if ((state.messageStarted || state.textLength > 0) && state.messageIndex !== undefined) {
+    announced.push({ index: state.messageIndex, item: messageItem(state.messageId, streamText(state), "completed") });
   }
+  announced.sort((left, right) => left.index - right.index);
+  const output: ResponseOutputItem[] = announced.map((entry) => entry.item);
   for (const call of state.calls) output.push(functionCallItem(call, "completed"));
 
   return baseResponse(prepared, {
@@ -1226,20 +1250,25 @@ async function pipeEvents(
           state.reasoningVisible = true;
           if (!state.reasoningStarted) {
             state.reasoningStarted = true;
-            // Every output item is announced before its content, index 0 is the
-            // reasoning item: without this frame a client building `output[]`
-            // from the stream sees a `.done` for an index it never saw opened.
+            // The index is fixed here and reused by every later frame and by the
+            // terminal `output[]`; recomputing it would collide with the index of
+            // an item that was opened first.
+            const index = state.messageIndex === undefined ? 0 : state.messageIndex + 1;
+            state.reasoningIndex = index;
+            // Every output item is announced before its content: without this
+            // frame a client building `output[]` from the stream sees a `.done`
+            // for an index it never saw opened.
             emitFrame(writer, state, "response.output_item.added", (sequence) => ({
               type: "response.output_item.added",
               sequence_number: sequence,
-              output_index: reasoningOutputIndex(),
+              output_index: index,
               item: reasoningItem(state.reasoningId, "", "in_progress"),
             }));
             emitFrame(writer, state, "response.reasoning_summary_part.added", (sequence) => ({
               type: "response.reasoning_summary_part.added",
               sequence_number: sequence,
               item_id: state.reasoningId,
-              output_index: reasoningOutputIndex(),
+              output_index: index,
               summary_index: 0,
               part: { type: "summary_text", text: "" },
             }));
@@ -1250,7 +1279,7 @@ async function pipeEvents(
             type: "response.reasoning_summary_text.delta",
             sequence_number: sequence,
             item_id: state.reasoningId,
-            output_index: reasoningOutputIndex(),
+            output_index: state.reasoningIndex ?? 0,
             summary_index: 0,
             delta: event.text,
           }));
@@ -1258,7 +1287,12 @@ async function pipeEvents(
         }
 
         case "reasoning_end": {
-          if (event.text.length > 0) {
+          // Adopt the consolidated summary only when it is longer than what the
+          // deltas already produced, mirroring `text_end` and
+          // `collectCompletion()`. Upstream emits one `reasoning.ended` per step
+          // carrying that step's snapshot, so adopting unconditionally truncated
+          // the streamed reasoning to the last (shorter) step.
+          if (event.text.length > state.reasoningLength) {
             state.reasoningParts = [event.text];
             state.reasoningLength = event.text.length;
           }
@@ -1268,56 +1302,48 @@ async function pipeEvents(
             if (state.reasoningLength === 0) break;
             state.reasoningStarted = true;
             state.reasoningVisible = true;
+            const index = state.messageIndex === undefined ? 0 : state.messageIndex + 1;
+            state.reasoningIndex = index;
             emitFrame(writer, state, "response.output_item.added", (sequence) => ({
               type: "response.output_item.added",
               sequence_number: sequence,
-              output_index: reasoningOutputIndex(),
+              output_index: index,
               item: reasoningItem(state.reasoningId, "", "in_progress"),
             }));
             emitFrame(writer, state, "response.reasoning_summary_part.added", (sequence) => ({
               type: "response.reasoning_summary_part.added",
               sequence_number: sequence,
               item_id: state.reasoningId,
-              output_index: reasoningOutputIndex(),
+              output_index: index,
               summary_index: 0,
               part: { type: "summary_text", text: "" },
             }));
           }
-          if (!state.reasoningVisible) break;
-          const reasoningText = streamReasoning(state);
-          emitFrame(writer, state, "response.reasoning_summary_text.done", (sequence) => ({
-            type: "response.reasoning_summary_text.done",
-            sequence_number: sequence,
-            item_id: state.reasoningId,
-            output_index: reasoningOutputIndex(),
-            summary_index: 0,
-            text: reasoningText,
-          }));
-          emitFrame(writer, state, "response.reasoning_summary_part.done", (sequence) => ({
-            type: "response.reasoning_summary_part.done",
-            sequence_number: sequence,
-            item_id: state.reasoningId,
-            output_index: reasoningOutputIndex(),
-            summary_index: 0,
-            part: { type: "summary_text", text: reasoningText },
-          }));
+          // The summary is closed once, by `finaliseStream`, when the turn is
+          // over: closing it here would emit one `.done` per step for the same
+          // `summary_index` and report the text accumulated so far, not the final
+          // reasoning of the turn.
           break;
         }
 
         case "text_delta": {
           if (!state.messageStarted) {
             state.messageStarted = true;
+            // The index is fixed at the announcement and reused everywhere, so a
+            // reasoning item that arrives afterwards cannot steal index 0.
+            const index = state.reasoningIndex === undefined ? 0 : state.reasoningIndex + 1;
+            state.messageIndex = index;
             emitFrame(writer, state, "response.output_item.added", (sequence) => ({
               type: "response.output_item.added",
               sequence_number: sequence,
-              output_index: messageOutputIndex(state),
+              output_index: index,
               item: messageItem(state.messageId, "", "in_progress"),
             }));
             emitFrame(writer, state, "response.content_part.added", (sequence) => ({
               type: "response.content_part.added",
               sequence_number: sequence,
               item_id: state.messageId,
-              output_index: messageOutputIndex(state),
+              output_index: index,
               content_index: 0,
               part: { type: "output_text", text: "", annotations: [] },
             }));
@@ -1328,7 +1354,7 @@ async function pipeEvents(
             type: "response.output_text.delta",
             sequence_number: sequence,
             item_id: state.messageId,
-            output_index: messageOutputIndex(state),
+            output_index: state.messageIndex ?? 0,
             content_index: 0,
             delta: event.text,
           }));
@@ -1342,17 +1368,19 @@ async function pipeEvents(
           // final payload would carry `output_text` with an empty `output`.
           if (!state.messageStarted) {
             state.messageStarted = true;
+            const index = state.reasoningIndex === undefined ? 0 : state.reasoningIndex + 1;
+            state.messageIndex = index;
             emitFrame(writer, state, "response.output_item.added", (sequence) => ({
               type: "response.output_item.added",
               sequence_number: sequence,
-              output_index: messageOutputIndex(state),
+              output_index: index,
               item: messageItem(state.messageId, "", "in_progress"),
             }));
             emitFrame(writer, state, "response.content_part.added", (sequence) => ({
               type: "response.content_part.added",
               sequence_number: sequence,
               item_id: state.messageId,
-              output_index: messageOutputIndex(state),
+              output_index: index,
               content_index: 0,
               part: { type: "output_text", text: "", annotations: [] },
             }));
@@ -1401,11 +1429,10 @@ async function pipeEvents(
 
 /** Emit the closing frames plus `response.completed` / `response.incomplete` / `response.failed`. */
 function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamState): void {
-  let outputIndex = 0;
   // Items already announced through `response.output_item.done`; the closing
-  // `response.completed` payload must reuse these exact ids and shapes, not
-  // regenerate them, or clients cannot correlate the stream with the result.
-  const doneItems: ResponseOutputItem[] = [];
+  // `response.completed` payload must reuse these exact ids, shapes and indexes,
+  // not regenerate them, or clients cannot correlate the stream with the result.
+  const items: Array<{ index: number; item: ResponseOutputItem }> = [];
 
   const incompleteReasonForTurn = incompleteReason(state.finishReason);
   const failed = state.finishReason === "error";
@@ -1413,19 +1440,43 @@ function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamStat
   // An incomplete response has an incomplete message item, matching the real API.
   const messageStatus: MessageItem["status"] = incomplete ? "incomplete" : "completed";
 
-  if (state.reasoningVisible) {
-    const item = reasoningItem(state.reasoningId, streamReasoning(state), "completed");
+  if (state.reasoningVisible && state.reasoningIndex !== undefined) {
+    const outputIndex = state.reasoningIndex;
+    const reasoningText = streamReasoning(state);
+    // The summary is closed here rather than on every `reasoning_end`: upstream
+    // emits one end event per step, and closing per step emitted several `.done`
+    // frames for the same `summary_index`, each with a partial snapshot.
+    if (!state.reasoningClosed) {
+      state.reasoningClosed = true;
+      emitFrame(writer, state, "response.reasoning_summary_text.done", (sequence) => ({
+        type: "response.reasoning_summary_text.done",
+        sequence_number: sequence,
+        item_id: state.reasoningId,
+        output_index: outputIndex,
+        summary_index: 0,
+        text: reasoningText,
+      }));
+      emitFrame(writer, state, "response.reasoning_summary_part.done", (sequence) => ({
+        type: "response.reasoning_summary_part.done",
+        sequence_number: sequence,
+        item_id: state.reasoningId,
+        output_index: outputIndex,
+        summary_index: 0,
+        part: { type: "summary_text", text: reasoningText },
+      }));
+    }
+    const item = reasoningItem(state.reasoningId, reasoningText, "completed");
     emitFrame(writer, state, "response.output_item.done", (sequence) => ({
       type: "response.output_item.done",
       sequence_number: sequence,
       output_index: outputIndex,
       item,
     }));
-    doneItems.push(item);
-    outputIndex += 1;
+    items.push({ index: outputIndex, item });
   }
 
-  if (state.messageStarted) {
+  if (state.messageStarted && state.messageIndex !== undefined) {
+    const outputIndex = state.messageIndex;
     const text = streamText(state);
     emitFrame(writer, state, "response.output_text.done", (sequence) => ({
       type: "response.output_text.done",
@@ -1450,11 +1501,15 @@ function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamStat
       output_index: outputIndex,
       item,
     }));
-    doneItems.push(item);
-    outputIndex += 1;
+    items.push({ index: outputIndex, item });
   }
 
+  // Function calls are the only items still opened at finalisation time, so they
+  // continue the announcement order after whatever was emitted before.
+  let nextIndex = items.reduce((highest, entry) => Math.max(highest, entry.index + 1), 0);
   for (const call of state.calls) {
+    const outputIndex = nextIndex;
+    nextIndex += 1;
     const item = functionCallItem(call, "in_progress");
     emitFrame(writer, state, "response.output_item.added", (sequence) => ({
       type: "response.output_item.added",
@@ -1483,11 +1538,13 @@ function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamStat
       output_index: outputIndex,
       item: completedItem,
     }));
-    doneItems.push(completedItem);
-    outputIndex += 1;
+    items.push({ index: outputIndex, item: completedItem });
   }
 
-  const output: ResponseOutputItem[] = doneItems;
+  // The terminal `output[]` follows the indexes the stream announced, not the
+  // order this function happens to close the items in.
+  items.sort((left, right) => left.index - right.index);
+  const output: ResponseOutputItem[] = items.map((entry) => entry.item);
   const final = baseResponse(prepared, {
     id: state.id,
     createdAt: state.createdAt,
@@ -1512,14 +1569,4 @@ function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamStat
 
   const type = failed ? "response.failed" : incomplete ? "response.incomplete" : "response.completed";
   emitFrame(writer, state, type, (sequence) => ({ type, sequence_number: sequence, response: final }));
-}
-
-/** Reasoning always occupies output index 0 when it is visible. */
-function reasoningOutputIndex(): number {
-  return 0;
-}
-
-/** The message follows the reasoning item when one was emitted. */
-function messageOutputIndex(state: StreamState): number {
-  return state.reasoningVisible ? 1 : 0;
 }

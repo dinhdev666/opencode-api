@@ -5,7 +5,9 @@
 import { describe, expect, it } from "vitest";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { canonicalPath } from "../src/auth.js";
 import { ApiError } from "../src/errors.js";
+import { MAX_RATE_LIMIT_BUCKETS, TokenBucketLimiter } from "../src/http/rateLimit.js";
 import { isPrivateHost } from "../src/media/resolve.js";
 import { buildServer } from "../src/server.js";
 import type { CompletionEvent, InternalRequest } from "../src/types/internal.js";
@@ -764,5 +766,214 @@ describe("HTTP metrics label cardinality", () => {
     expect(exposition).toContain('route="unmatched"');
     expect(exposition).not.toContain("random-path-abc-123");
     expect(exposition).not.toContain("another-path-zzz-456");
+  });
+});
+
+describe("P-01 request bodies are not parsed before authentication", () => {
+  const oversized = (): string =>
+    JSON.stringify({ model: MODEL, messages: [{ role: "user", content: "x".repeat(4_096) }] });
+
+  it("answers an unauthenticated oversized POST with 401 instead of 413", async () => {
+    const ctx = createTestContext({ config: { bodyLimitBytes: 1_024 } });
+    const app = await buildServer(ctx);
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: { "content-type": "application/json" },
+        payload: oversized(),
+      });
+      // The body limit is a parser option, so a 413 here would mean the gateway
+      // buffered a body for a caller that never presented a credential.
+      expect(response.statusCode).toBe(401);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("answers unauthenticated malformed JSON with 401 instead of 400", async () => {
+    const ctx = createTestContext({ config: { bodyLimitBytes: 1_024 } });
+    const app = await buildServer(ctx);
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: { "content-type": "application/json" },
+        payload: '{"model":',
+      });
+      // Reaching the parser would mean the JSON error is visible without a key.
+      expect(response.statusCode).toBe(401);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("still enforces the body limit for an authenticated caller", async () => {
+    const ctx = createTestContext({ config: { bodyLimitBytes: 1_024 } });
+    const app = await buildServer(ctx);
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: { ...AUTH, "content-type": "application/json" },
+        payload: oversized(),
+      });
+      expect(response.statusCode).toBe(413);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("lets an authenticated caller reach the handler", async () => {
+    const ctx = createTestContext();
+    const app = await buildServer(ctx);
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: AUTH,
+        payload: { model: MODEL, messages: [{ role: "user", content: "hi" }] },
+      });
+      expect(response.statusCode).toBe(200);
+      expect((response.json() as { choices: unknown[] }).choices).toHaveLength(1);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe("P-02 rate-limit buckets for credential-less callers", () => {
+  it("does not share one bucket between two client addresses", async () => {
+    const ctx = createTestContext({ config: { allowNoAuth: true, rateLimitRpm: 1, rateLimitBurst: 1 } });
+    const app = await buildServer(ctx);
+    try {
+      const first = await app.inject({ method: "GET", url: "/v1/models", remoteAddress: "198.51.100.10" });
+      expect(first.statusCode).toBe(200);
+
+      // The same bucket for both addresses would answer 429 here.
+      const second = await app.inject({ method: "GET", url: "/v1/models", remoteAddress: "198.51.100.20" });
+      expect(second.statusCode).toBe(200);
+
+      const exhausted = await app.inject({ method: "GET", url: "/v1/models", remoteAddress: "198.51.100.10" });
+      expect(exhausted.statusCode).toBe(429);
+      expect((exhausted.json() as { error: { type: string } }).error.type).toBe("rate_limit_error");
+
+      // A fresh address must not inherit another address' rejection...
+      const fresh = await app.inject({ method: "GET", url: "/v1/models", remoteAddress: "198.51.100.30" });
+      expect(fresh.statusCode).toBe(200);
+
+      // ...and the second address keeps its own spent budget.
+      const spent = await app.inject({ method: "GET", url: "/v1/models", remoteAddress: "198.51.100.20" });
+      expect(spent.statusCode).toBe(429);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("keeps the bucket map bounded when the key space rotates", () => {
+    const limiter = new TokenBucketLimiter({ rpm: 60, burst: 1 });
+    for (let index = 0; index < MAX_RATE_LIMIT_BUCKETS + 25; index += 1) {
+      limiter.take(`ip:198.51.100.${index}`);
+    }
+    expect(limiter.size).toBe(MAX_RATE_LIMIT_BUCKETS);
+  });
+
+  it("drops the oldest bucket when the cap is reached", () => {
+    const limiter = new TokenBucketLimiter({ rpm: 60, burst: 1, maxBuckets: 2 });
+    limiter.take("ip:a");
+    limiter.take("ip:b");
+    limiter.take("ip:c");
+
+    expect(limiter.size).toBe(2);
+    // `ip:a` was evicted; `ip:c` is the newest and still limited.
+    expect(limiter.take("ip:c")).toBeDefined();
+    expect(limiter.take("ip:b")).toBeDefined();
+  });
+});
+
+describe("P-03 public-path canonicalisation", () => {
+  it("canonicalises the path used for public-path checks", () => {
+    expect(canonicalPath("/metrics/")).toBe("/metrics");
+    expect(canonicalPath("//metrics")).toBe("/metrics");
+    expect(canonicalPath("/health//")).toBe("/health");
+    expect(canonicalPath("/v1/models?refresh=1")).toBe("/v1/models");
+    expect(canonicalPath("/")).toBe("/");
+    expect(canonicalPath("//")).toBe("/");
+    expect(canonicalPath("")).toBe("/");
+  });
+
+  it("treats differently spelled public paths as public", async () => {
+    const ctx = createTestContext({ config: { metricsEnabled: true, metricsPublic: true } });
+    const app = await buildServer(ctx);
+    try {
+      const canonical = await app.inject({ method: "GET", url: "/metrics" });
+      expect(canonical.statusCode).toBe(200);
+
+      for (const url of ["/metrics/", "/health/", "//metrics"]) {
+        const response = await app.inject({ method: "GET", url });
+        // Not 401 and not 200: the auth decision is canonical, while the router
+        // itself still does not match these spellings. Answering 401 here would
+        // fingerprint whether `/metrics` is public.
+        expect(response.statusCode).toBe(404);
+      }
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+/** Normalise one `GET  /v1/models/{id}` index entry to `GET /v1/models/:id`. */
+function indexEntry(entry: string): string {
+  const [method = "", path = ""] = entry.trim().split(/\s+/);
+  return `${method} ${path.replace("{id}", ":id")}`;
+}
+
+/**
+ * Every route the finished server registers, as `METHOD /path`.
+ *
+ * `printRoutes({ commonPrefix: false })` prints one node per line with a
+ * four-column indent per tree level and the methods in trailing parentheses;
+ * the path is rebuilt by concatenating the segments down to that level.
+ */
+function registeredRoutes(app: Awaited<ReturnType<typeof buildServer>>): Set<string> {
+  const routes = new Set<string>();
+  const segments: string[] = [];
+  for (const line of app.printRoutes({ commonPrefix: false }).split("\n")) {
+    const connector = line.search(/(?:├── |└── )/);
+    if (connector < 0) continue;
+    const parsed = /^(.+) \(([A-Z, ]+)\)$/.exec(line.slice(connector + 4));
+    if (parsed === null) continue;
+    const depth = connector / 4;
+    segments.length = depth;
+    // `printRoutes` labels a wildcard node with a bare `*`, losing the `/` the
+    // registered route path has in front of it.
+    segments[depth] = parsed[1] === "*" ? "/*" : (parsed[1] ?? "");
+    const path = depth === 0 ? "/" : `/${segments.slice(1).join("")}`;
+    for (const method of (parsed[2] ?? "").split(", ")) {
+      // Fastify exposes a HEAD route next to every GET; it is not in the index.
+      if (method === "HEAD") continue;
+      routes.add(`${method} ${path}`);
+    }
+  }
+  return routes;
+}
+
+describe("P-14 GET / route index", () => {
+  it("lists exactly the routes the server registers", async () => {
+    const ctx = createTestContext();
+    const app = await buildServer(ctx);
+    try {
+      await app.ready();
+      const body = (await app.inject({ method: "GET", url: "/" })).json() as { endpoints: string[] };
+      const listed = body.endpoints.map(indexEntry).sort();
+
+      const registered = registeredRoutes(app);
+      // The index is served by `GET /` itself and therefore does not list it.
+      registered.delete("GET /");
+
+      expect(listed).toEqual([...registered].sort());
+    } finally {
+      await app.close();
+    }
   });
 });

@@ -31,3 +31,14 @@ updates:
     open-pull-requests-limit: 10
     commit-message:
       prefix: "ci(deps)"
+
+  # The base images pinned in Dockerfile (`node:22-bookworm-slim`, both stages),
+  # so a security release of the Node image arrives as a pull request instead of
+  # ageing silently.
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "build(deps)"

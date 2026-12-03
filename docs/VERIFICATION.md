@@ -126,7 +126,7 @@ leak with operational impact) / **minor** (incorrect behaviour in an edge case o
 
 ### Not reported (checked and found correct)
 
-* Auth: every non-public route is behind the global `preHandler`; `/health`, `/ready`, `/healthz` are the only public paths; `/metrics` is public only with `OPENCODE_METRICS_PUBLIC=true`; unknown paths return 404 through the (unauthenticated) not-found handler without exposing data; OPTIONS preflight returns 204 before auth and never touches data. A disallowed origin receives the same 204 without any `access-control-*` header, so the browser blocks the response and never sends the real request. An allowed origin additionally receives `access-control-allow-headers` covering the official OpenAI and Anthropic SDK headers and `access-control-expose-headers: x-request-id`.
+* Auth: every non-public route is behind the global `onRequest` hook (so an anonymous caller is rejected before Fastify buffers or parses the body); `/health`, `/ready`, `/healthz` are the only public paths; `/metrics` is public only with `OPENCODE_METRICS_PUBLIC=true`; unknown paths return 404 through the (unauthenticated) not-found handler without exposing data; OPTIONS preflight returns 204 before auth and never touches data. A disallowed origin receives the same 204 without any `access-control-*` header, so the browser blocks the response and never sends the real request. An allowed origin additionally receives `access-control-allow-headers` covering the official OpenAI and Anthropic SDK headers and `access-control-expose-headers: x-request-id`.
 * Constant-time comparison is used for keys (`timingSafeEqual` with a length guard).
 * Local paths: `realpath` is applied **before** the `allowedFileRoots` check, and only the OpenAI `document` part exposes a path field — symlink escape and traversal are correctly blocked. The file is now read through one handle (`fsp.open` with `O_NOFOLLOW` where the platform has it, then `fstat` and `read`), so a final-component swap after the check cannot redirect the read, and an unreadable or vanished file returns 400 `invalid_attachment` / `attachment_not_found` instead of a 500. Residual risks, not closed by `realpath` + `O_NOFOLLOW`: hard links created inside an allowed root, a swapped parent directory, and Windows reparse points (Node exposes no `openat2`/`RESOLVE_BENEATH`).
 * Attachment caps: `OPENCODE_MAX_ATTACHMENTS` and `OPENCODE_MAX_ATTACHMENT_BYTES` are enforced while media is resolved, not only when it is forwarded. One budget per request covers every message and every nested `tool_result` block, the count slot is claimed before the first `await`, downloads run in a bounded pool, and the first hard failure aborts the in-flight siblings instead of letting them run to the fetch timeout.
@@ -134,8 +134,8 @@ leak with operational impact) / **minor** (incorrect behaviour in an edge case o
 * SSE framing: `[DONE]` is emitted only by `/v1/chat/completions`; Anthropic block indexes are contiguous `0,1,2…` with matching `content_block_start/stop`; Responses `sequence_number` is strictly increasing and unique (verified: `[0..15]`, strictly increasing `true`); in-stream error frames were observed on all three surfaces.
 * `content: null` is emitted by the chat adapter exactly when a tool call exists and no text was produced; `finish_reason`/`stop_reason` mapping matches the documented tables (`length`→`max_tokens`, `content_filter`→`refusal`, bridged calls→`tool_calls`/`tool_use`).
 * `OPENCODE_AGENT_PERMISSIONS` / `OPENCODE_TOOL_BRIDGE_DENY_NATIVE_TOOLS` deny rules are merged correctly (`bash, webfetch, websearch, edit, write, patch, task, skill`).
-* Every environment variable in `src/config.ts` (46) appears in `.env.example` (46) and in `docs/CONFIGURATION.md` (46) — exact match, no extras either way.
-* No `TODO`/`FIXME`/`XXX`/stub markers anywhere in `src/`; no `any` annotations (three widening casts exist: `as never` twice in `src/upstream/completion.ts:229,433` and `as unknown as FastifyInstance` in `src/server.ts:34`, all narrowing-free and none of which was observed to hide a runtime defect); all sources, tests, comments and docs are English (CJK/Cyrillic scan: none).
+* Every environment variable in `src/config.ts` (49) appears in `.env.example` (49) and in `docs/CONFIGURATION.md` (49) — exact match, no extras either way.
+* No `TODO`/`FIXME`/`XXX`/stub markers anywhere in `src/`; no `any` annotations (three widening casts exist: `as never` twice in `src/upstream/completion.ts:382,685` and `as unknown as FastifyInstance` in `src/server.ts:65`, all narrowing-free and none of which was observed to hide a runtime defect); all sources, tests, comments and docs are English (CJK/Cyrillic scan: none).
 * Requirements 1–9 are all implemented; `src/` contains TypeScript only (`scripts/smoke.mjs` is an operator script, not a source module).
 
 ## 4. Docker review
@@ -257,3 +257,68 @@ is in the git history; the entries that touch the findings above are:
 * `stop` is now honoured on `/v1/chat/completions` and `/v1/completions`, and the
   generation knobs the gateway cannot apply are named in `x_opencode.unapplied`
   instead of being silently dropped (`docs/API.md`).
+
+### Addendum — remediation pass of 2026-12-03 (P-01 … P-25)
+
+Recorded so the counts and line references above are read against the current
+tree. **The revision these statements describe is the `87d10db` base plus the
+remediation changes carried by the accompanying commit on the review branch**
+(the pass was verified in the working tree before it was committed, and the
+branch carries the same `docs/API.md`, `docs/ARCHITECTURE.md` and `src/` state).
+
+What changed in the numbers this document quotes:
+
+* `src/config.ts` now reads **49** environment variables, all 49 documented in
+  `.env.example` and `docs/CONFIGURATION.md` (§3, second-to-last bullet).
+* the widening casts moved: `as never` is at `src/upstream/completion.ts:382,685`
+  and the Fastify cast at `src/server.ts:65` (both refreshed above).
+* `test/docs-consistency.test.ts` now enforces three lists that had already
+  drifted once: the environment variables (unchanged), the `GET /` endpoint index
+  in `docs/API.md` against the routes `src/` registers (19 entries, including
+  `GET /`, `GET /healthz`, `GET /v1/models/*` and the four `/admin/*` routes the
+  index had omitted), and every metric series declared in
+  `src/metrics/registry.ts` against `docs/API.md` and `README.md`.
+
+What the pass changed, beyond the pre-remediation findings above:
+
+* **Authentication and rate limiting run `onRequest`** (`src/server.ts`), before
+  Fastify buffers and parses the body; an unauthenticated caller can no longer
+  spend `bodyLimitBytes` per connection. The limiter buckets credential-less
+  callers by `request.ip` and its bucket map is bounded, the public-path check is
+  canonicalised, and the `GET /` index now matches the registered routes.
+* **The upstream event hub** clears its connect-phase watchdog once the response
+  head arrives, caps the frame-assembly buffer at 1 MiB, and stamps each loop
+  with a generation `stop()` retires, so a healthy stream is no longer aborted
+  every 45 s and a `stop()`/`start()` race cannot run two consumers.
+* **The model catalogue survives an empty refresh**, `completions_total` counts
+  pre-flight failures with a closed `error_code` label, a failed first turn
+  deletes the upstream session it created, `reusedCount` is incremented, the
+  partial stderr line is bounded, and each message is serialised once per turn.
+* **The streamed OpenAI surfaces adopt a consolidated `text_end`** like
+  `/v1/responses` and the buffered path already did; `/v1/responses` fixes its
+  `output_index` at announcement time and adopts a step-level `reasoning_end`
+  only when it is longer; `/v1/messages` keeps every tool call the buffered route
+  returns and its stop-sequence filter is O(1) instead of O(n²). The Anthropic
+  stream announces blocks in arrival order rather than withholding text until a
+  possible thinking block is known — withholding was prototyped and rejected
+  because it turned a text-only streamed answer into a single burst.
+* **`/v1/messages` stop-sequence scanning** and the tool-envelope fence parsing
+  are now linear (a 64 KiB near-match dropped from ~5 s to under 2 ms).
+
+What was re-verified for the pass:
+
+| Command | Result |
+| --- | --- |
+| `pnpm typecheck` | **PASS** — `$ tsc -p tsconfig.json --noEmit`, exit 0 |
+| `pnpm build` | **PASS** — `tsc -p tsconfig.build.json`, exit 0 |
+| `pnpm test` | **PASS** — 24 files, **542 passed**, 4 skipped |
+| `pnpm smoke:dist` | **PASS** — `dist/index.js answered /health with version 1.0.0` |
+| `pnpm exec vitest run test/docs-consistency.test.ts` | **PASS** — `Test Files 1 passed (1)`, `Tests 11 passed (11)` |
+| `docker build --tag opencode-api:ci .` | **PASS** — image built from the current tree |
+| `docker run --detach … -e OPENCODE_AUTOSTART=false -e OPENCODE_API_KEYS=… opencode-api:ci` + `GET /health` | **PASS** — `200 {"status":"ok",…,"upstream":{"ready":false,"source":null}}` after ~2 s, container still `running`; the same sequence is the new `Docker image` CI step |
+| `cp .env.example .env && docker compose config --quiet` | **PASS** — exit 0 after the `.dockerignore` change (temporary `.env` removed afterwards) |
+
+Still unresolved at the time of writing: none of the P-01 … P-25 items were left
+open; the P-14/P-15/P-16/P-17/P-19 documentation, Docker and CI items and the
+P-18 image smoke test are covered above, and the remaining source-level items are
+covered by the regression tests named in the proposals file.

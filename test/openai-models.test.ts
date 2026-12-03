@@ -111,8 +111,8 @@ describe("GET /v1/models", () => {
 });
 
 describe("ModelRegistry catalogue loading", () => {
-  function registry(client: Partial<OpencodeClient>): ModelRegistry {
-    const config = testConfig({ modelCacheTtlMs: 60_000 });
+  function registry(client: Partial<OpencodeClient>, overrides: Partial<ReturnType<typeof testConfig>> = {}): ModelRegistry {
+    const config = testConfig({ modelCacheTtlMs: 60_000, ...overrides });
     return new ModelRegistry(client as unknown as OpencodeClient, config, createLogger(config));
   }
 
@@ -155,6 +155,60 @@ describe("ModelRegistry catalogue loading", () => {
     const callsAfterFirst = calls;
     await reg.catalog();
     expect(calls).toBeGreaterThan(callsAfterFirst);
+  });
+
+  it("keeps the previous catalogue when a forced refresh returns no models", async () => {
+    const models = defaultModels();
+    let current: typeof models = models;
+    let calls = 0;
+    const reg = registry({
+      listModels: async () => {
+        calls += 1;
+        return current;
+      },
+      listProviders: async () => [],
+      listAgents: async () => [agent],
+    });
+
+    // Warm the cache with a good catalogue.
+    expect((await reg.catalog()).models).toHaveLength(models.length);
+    expect(reg.cached?.models).toHaveLength(models.length);
+
+    // A forced refresh (GET /v1/models?refresh=1, POST /admin/models/refresh)
+    // answers empty: the documented cold-start blip must not discard the good
+    // catalogue, but the caller still sees the real (empty) answer.
+    current = [];
+    const refreshed = await reg.catalog(true);
+    expect(refreshed.models).toHaveLength(0);
+    expect(calls).toBeGreaterThan(1);
+
+    expect(reg.cached?.models).toHaveLength(models.length);
+    const resolved = await reg.resolve("opencode/big-pickle");
+    expect(resolved.modelID).toBe("big-pickle");
+  });
+
+  it("keeps the previous catalogue when an expired refresh returns no models", async () => {
+    const models = defaultModels();
+    let current: typeof models = models;
+    const reg = registry(
+      {
+        listModels: async () => current,
+        listProviders: async () => [],
+        listAgents: async () => [agent],
+      },
+      { modelCacheTtlMs: 1 },
+    );
+
+    expect((await reg.catalog()).models).toHaveLength(models.length);
+
+    // Let the cached entry expire and answer empty. Before the fix the refresh
+    // stored `undefined`, so nothing was left for the next request to fall back
+    // on and every model call failed with `model_not_found`.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    current = [];
+    const refreshed = await reg.catalog(true);
+    expect(refreshed.models).toHaveLength(0);
+    expect(reg.cached?.models).toHaveLength(models.length);
   });
 
   it("still retries an empty agent list", async () => {

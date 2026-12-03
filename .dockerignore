@@ -6,3 +6,10 @@ workspace
 test
 .recon
 *.log
+
+# Never upload a real key file into the build context, and never let a future
+# `COPY . .` bake it into a layer. `.env.example` carries no secret and is the
+# file the docs tell operators to copy, so it stays.
+.env
+.env.*
+!.env.example
