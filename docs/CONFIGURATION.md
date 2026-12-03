@@ -26,6 +26,8 @@ variable. (Discovery and the spawned CLI read the variables listed in
 | `OPENCODE_MAX_BODY_BYTES` | integer ≥ 1024 | `67108864` (64 MiB) | Maximum request body size. | Raising it widens the memory-exhaustion surface; base64 media inflates bodies by ~33%. |
 | `OPENCODE_TRUST_PROXY` | boolean | `false` | Trust `x-forwarded-*` headers for the client address. | Enable only when a proxy you control terminates the connection; otherwise clients can spoof their address in logs and metrics. |
 | `OPENCODE_CORS_ORIGINS` | CSV list | *(empty)* | Allowed browser origins; `*` allows all. An allowed origin receives `access-control-allow-headers` covering this gateway's headers plus the ones the official OpenAI and Anthropic SDKs send (`openai-organization`, `openai-project`, `x-stainless-*`, `anthropic-dangerous-direct-browser-access`), and `access-control-expose-headers: x-request-id`. | `*` lets any web page call the gateway with a user's key. Prefer an explicit list. |
+| `OPENCODE_RATE_LIMIT_RPM` | integer ≥ 0 | `0` | Sustained requests per minute allowed per authenticated API key; `0` disables the limiter. `/admin/*` uses its own separate bucket. | Bounds how many paid upstream turns one key can trigger. A rejected request answers `429 rate_limit_error` (`code: rate_limit_exceeded`) with a `retry-after` header. |
+| `OPENCODE_RATE_LIMIT_BURST` | integer ≥ 0 | `0` | Token-bucket capacity per API key; `0` derives `max(1, ceil(rpm / 6))`. Ignored when `OPENCODE_RATE_LIMIT_RPM=0`. | A large burst allows that many concurrent turns per key before throttling starts. |
 
 ## Authentication
 
@@ -34,7 +36,8 @@ variable. (Discovery and the spawned CLI read the variables listed in
 | `OPENCODE_API_KEYS` | CSV list | `sk-dummy-123` | Keys accepted from callers. When unset, the built-in development key `sk-dummy-123` is used. When the published key is among the accepted keys — either because nothing was configured or because it is listed explicitly, as `.env.example` ships it — a warning is logged at startup and `GET /admin/config` reports `auth.usingDefaultApiKey: true`. When set but empty (`OPENCODE_API_KEYS=","`) the gateway refuses to start instead of silently accepting the public default. | The default key is public knowledge (it ships in `.env.example` and the README). Set your own secret before exposing the port; rotate by listing old and new keys together. |
 | `OPENCODE_API_KEY` | string | *(unset)* | Single-key alias appended to `OPENCODE_API_KEYS`. | Same as above; convenient for local use only. |
 | `OPENCODE_ALLOW_NO_AUTH` | boolean | `false` | Accept every caller, ignoring keys. | Full unauthenticated access to every model and to the OpenCode agent. Use only on a trusted loopback host. |
-| `OPENCODE_METRICS_PUBLIC` | boolean | `false` | Exempt `GET /metrics` from authentication. | Metrics expose model names, route traffic and token volumes. |
+| `OPENCODE_METRICS_PUBLIC` | boolean | `false` | Exempt `GET /metrics` from authentication. | Metrics expose model names, route traffic and token volumes, so this is only safe when `HOST` is a loopback address; otherwise set `OPENCODE_METRICS_TOKEN` instead of exposing the endpoint anonymously. |
+| `OPENCODE_METRICS_TOKEN` | string | *(unset)* | Dedicated scrape credential for `GET /metrics`, compared in constant time before the `OPENCODE_METRICS_PUBLIC` bypass. When set, `/metrics` requires it even if `OPENCODE_METRICS_PUBLIC=true`; a valid general API key is still accepted. | Lets a Prometheus scraper read metrics without handing it a general-purpose key. Prefer it over making the endpoint public. |
 
 Keys are presented as `Authorization: Bearer <key>`, `x-api-key: <key>`,
 `Authorization: Basic <base64(key:)>` (key as the username). Query-string keys (`?api_key=`) are deliberately **not** supported because request URLs end up in access logs.
@@ -84,17 +87,20 @@ existing custom key.
 
 | Variable | Type | Default | Description | Security implication |
 | --- | --- | --- | --- | --- |
-| `OPENCODE_ALLOW_LOCAL_FILES` | boolean | `false` | Allow attachments addressed by local file path. The file is read through one `O_NOFOLLOW` handle after the roots check, and an unreadable file answers 400 `invalid_attachment`. | Reading local files on behalf of a remote caller is a file-disclosure primitive. Keep it off unless callers are trusted, and make sure the allowed roots contain no untrusted writers (hard links inside a root and a swapped parent directory are not closed by `realpath`). |
+| `OPENCODE_ALLOW_LOCAL_FILES` | boolean | `false` | Allow attachments addressed by local file path. The file is read through one `O_NOFOLLOW` handle after the roots check, and an unreadable file answers 400 `invalid_attachment`. On Windows, where `O_NOFOLLOW` is `0`, a final component that `lstat` reports as a symlink or junction is refused, and the opened handle's `dev`/`ino` are compared with the pre-open `lstat` before any byte is read. | Reading local files on behalf of a remote caller is a file-disclosure primitive. Keep it off unless callers are trusted, and make sure the allowed roots contain no untrusted writers (hard links inside a root and a swapped parent directory are not closed by `realpath`). |
 | `OPENCODE_ALLOWED_FILE_ROOTS` | CSV list of paths | `OPENCODE_WORKDIR` | Roots a local path must resolve inside (after `realpath`). The read itself uses one `O_NOFOLLOW` handle, but hard links inside a root and a swapped parent directory are not closed. | Widen this only to directories that are safe to read, with no untrusted writers. |
 | `OPENCODE_ALLOW_REMOTE_MEDIA_URLS` | boolean | `true` | Fetch `http(s)://` media server-side and inline it as a data URI. | The gateway performs the request, so it can reach hosts the caller cannot. |
-| `OPENCODE_ALLOW_PRIVATE_MEDIA_URLS` | boolean | `true` | Allow remote media on private, loopback and link-local addresses. | **Set to `false` on any multi-user deployment.** Leaving it `true` is an SSRF primitive against the host network and cloud metadata endpoints. |
+| `OPENCODE_ALLOW_PRIVATE_MEDIA_URLS` | boolean | `false` | Allow remote media on private, loopback and link-local addresses. **Leave `false` on any deployment reachable from the network.** Setting it to `true` is an SSRF primitive against the host network and cloud metadata endpoints; when it is enabled while `HOST` is not a loopback address the gateway logs a startup error naming the exposure (it still starts). | The default closes SSRF against `127.0.0.1`-hosted services and cloud metadata endpoints. Enable it only when every URL source is trusted and the gateway is not reachable from an untrusted network. |
 | `OPENCODE_MAX_ATTACHMENT_BYTES` | integer ≥ 1 | `20971520` (20 MiB) | Maximum decoded size of one attachment and of all attachments combined in a request, enforced while media is resolved and again before it is forwarded. | Bounds memory per request. |
 | `OPENCODE_MAX_ATTACHMENTS` | integer ≥ 1 | `16` | Maximum attachments resolved and forwarded per request. Media beyond the cap is never fetched, and the prompt records what was dropped. | — |
 | `OPENCODE_MEDIA_FETCH_TIMEOUT_MS` | integer ≥ 100 | `15000` | Timeout for one remote media download. | — |
 
 Media accept only `data:` URIs, `http(s)://` URLs and (opt-in) local paths;
-uploads are always inlined for OpenCode as a `data:` URI. See the README section
-"Vision and media input".
+uploads are always inlined for OpenCode as a `data:` URI. A remote download that
+answers a non-`identity` `content-encoding` is rejected with
+`400 attachment_download_failed`: the byte caps bound the bytes as received, so a
+compressed body is never inlined and never labelled as media. See the README
+section "Vision and media input".
 
 ## Reasoning, tools and observability
 
@@ -155,5 +161,8 @@ OPENCODE_ALLOW_LOCAL_FILES=false
 OPENCODE_AGENT_PERMISSIONS=[{"action":"*","resource":"*","effect":"ask"}]
 OPENCODE_EXPOSE_NATIVE_TOOLS=false
 OPENCODE_METRICS_PUBLIC=false
+OPENCODE_METRICS_TOKEN=<random secret for the scraper>
+OPENCODE_RATE_LIMIT_RPM=60
+OPENCODE_RATE_LIMIT_BURST=10
 OPENCODE_CORS_ORIGINS=https://your-app.example
 ```

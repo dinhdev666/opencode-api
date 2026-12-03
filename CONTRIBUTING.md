@@ -33,7 +33,10 @@ cannot be merged.
 
 `pnpm test:integration` additionally needs a running gateway and consumes real
 upstream quota; it is skipped unless `OPENCODE_API_URL` and `OPENCODE_API_KEY` are
-set.
+set. `pnpm test:all` runs the unit suite and the integration suite in one
+`vitest run`; because the integration tests skip themselves when no gateway is
+configured, it refuses to start (exit 1, naming `OPENCODE_API_URL` and
+`OPENCODE_API_KEY`) instead of silently degrading to a unit-only run.
 
 ## Ground rules
 

@@ -147,9 +147,14 @@ interrupts the session and fails the turn with `503 event_stream_lost` instead o
 returning a silently truncated answer. A half-open socket
 never rejects `read()`, so every read is bounded by an idle watchdog (three
 documented heartbeats, overridable through `EventHubOptions.idleTimeoutMs` in
-tests); expiry fails the connection so the loop reconnects. `stop()` and every
-other exit cancel the response body reader, and `#controller` is cleared when a
-connection attempt returns.
+tests); the connection attempt itself is bounded by the same watchdog, so an
+upstream that accepts the socket and never writes a response head cannot park the
+hub indefinitely. Expiry fails the connection so the loop reconnects. `stop()` and
+every other exit cancel the response body reader and zero the
+`event_stream_connected` gauge, and `#controller` is cleared when a connection
+attempt returns. The reconnect delay is reset only after a connection has actually
+delivered `server.connected`, so an accept-then-close upstream backs off instead of
+being polled four times a second.
 
 ### 2.5 Free-tier limits
 
@@ -202,8 +207,12 @@ optional `messageId` (the upstream assistant message id when known) so streamed
 surfaces can use the same identifiers as the buffered aggregate.
 
 `InternalRequest.stop`, `maxTokens`, `temperature` and `topP` were write-only for
-a while. `stop` is now consumed by the Anthropic surface (see §6); the other three
-stay recorded-but-not-forwarded, and every reference doc says so per surface.
+a while. `stop` is now consumed by the Anthropic surface and by the OpenAI chat
+and completions adapters (see §6), which truncate the visible text at the first
+delimiter; `maxTokens`, `temperature` and `topP` stay recorded-but-not-forwarded
+on the Anthropic surface, while the OpenAI surfaces accept the generation knobs
+only for client compatibility and report them in `x_opencode.unapplied` so the
+caller can see they were not applied. Every reference doc says so per surface.
 
 ### 4.2 `src/errors.ts` (frozen)
 
@@ -219,12 +228,18 @@ fromUpstreamError(input): ApiError
 toApiError(value, fallbackMessage?): ApiError
 ```
 
+`fromUpstreamError()` preserves an upstream `404` as `not_found_error` (not as a
+caller-fault `400`), because the sticky-session replay path in `runCompletion()`
+must recognise a vanished session and retry on a fresh one; every other upstream
+4xx except `408`/`429` is still reported as `invalid_request_error`.
+
 ### 4.3 `src/upstream/*` (frozen)
 
 ```ts
-class UpstreamProcess { resolve(): Promise<UpstreamEndpoint>; status(); invalidate(reason); stop(); shutdown(); markStale(reason) }
+class UpstreamProcess { resolve(): Promise<UpstreamEndpoint>; status(): UpstreamStatus; invalidate(reason); stop(); shutdown(); markStale(reason) }
 class OpencodeClient  { request<T>(path, options): Promise<T>; listModels(); listProviders(); listAgents();
-                        createSession(payload); getSession(id); getMessages(id); prompt(id, text, files);
+                        createSession(payload, options?: { signal?: AbortSignal }); getSession(id); getMessages(id);
+                        prompt(id, text, files?, options?: { signal?: AbortSignal });
                         interrupt(id); deleteSession(id); generate(id, prompt, opts); ping() }
 class EventHub        { start(); stop(); ensureConnected(timeoutMs); subscribe(sessionId, listener); onReconnect(cb) }
 class ModelRegistry   { catalog(force?); list(); agents(); providers(); find(name); resolve(name);
@@ -246,9 +261,12 @@ permissions — even through an explicit `x-conversation-id`.
 
 `markStale(reason)` always drops the cached endpoint; when it was a spawned child
 it also kills and forgets the process, so the next `resolve()` spawns a
-replacement instead of retrying a dead URL. Catalogue calls (`listModels`,
-`listProviders`, `listAgents`) use a short dedicated timeout
-(`OpencodeClientOptions.catalogueTimeoutMs`, default 10 s) rather than the
+replacement instead of retrying a dead URL. A failed start is remembered: after a
+spawn or readiness failure `resolve()` fails fast with `503 upstream_unavailable`
+for a bounded, exponentially growing window (at most 30 s) instead of respawning
+once per incoming request, and the window resets after a successful start.
+Catalogue calls (`listModels`, `listProviders`, `listAgents`) use a short dedicated
+timeout (`OpencodeClientOptions.catalogueTimeoutMs`, default 10 s) rather than the
 600 s turn budget. `SessionStore.acquire({ fresh: true })` skips cached
 candidates while keeping the conversation key, so a stale-session replay caches
 its replacement where the next turn of that conversation will find it.
@@ -260,12 +278,33 @@ by the process-exit path (`src/http/shutdown.ts`): it awaits an in-flight start,
 SIGKILLs every child that never reached `#child`, and makes any later `resolve()`
 reject with `503 upstream_unavailable`.
 
+`UpstreamStatus` carries the usual endpoint/binary/last-error fields plus
+`stderrTail?: string[]` (the last ≤ 50 stderr lines of the supervised child,
+cleared on every spawn), which `GET /admin/status` returns unchanged. The child's
+stdout/stderr are otherwise inspected through a bounded tail only: once readiness
+has been published the pattern scan stops entirely, so a chatty long-lived server
+cannot grow the buffer or the per-chunk cost.
+
 `<dataDir>/sessions.json` is an envelope `{ version, fingerprint, records }` where
 `fingerprint` is `Config.instanceId`. A `ses_*` id only exists inside the upstream
 process that created it, so on load the store ignores records written by another
 gateway instance instead of replaying prompts against a dead session id. Because
 the default instance id contains the pid, an unpinned `OPENCODE_INSTANCE_ID`
 means a restart starts with an empty persisted cache.
+
+`collectCompletion()` adopts a consolidated `text_end` / `reasoning_end` payload
+only when it is **longer** than the text accumulated from deltas, so a provider
+that reports the whole answer in the terminal event (and sends no deltas) is not
+lost, while a step-level event that repeats a shorter fragment never truncates the
+answer. The streamed surfaces apply the same rule independently.
+
+`completions_total` records an outcome for every exit, including failures:
+`finish_reason` stays within the documented `FinishReason` values and a failure
+adds a bounded `error_code` label (the gateway's own `ApiError.code`), so a lost
+event stream is counted as `finish_reason="error", error_code="event_stream_lost"`
+rather than as its own finish reason. `upstream_restarts_total{reason}` is
+classified once per published server (`initial`, `stale`, `invalidated`,
+`restart`).
 
 ### 4.4 `src/adapter/common/*` (frozen)
 
@@ -282,9 +321,13 @@ parseAssistantText(text): {text, calls}, parseToolCallBody(body): ToolCall[],
 normaliseArguments(args): string, renderTranscript(messages): string,
 renderToolResult(message): string, class ToolCallFilter
 
+// `class ToolCallFilter` exposes `get scannedCharacters()`, a diagnostic counter
+// that pins the linear scan of a bridged tool-call envelope.
+
 // `createToolBridge` throws `ApiError.badRequest(..., { code: "invalid_request",
 // param: "tool_choice" })` when the choice requires a tool call but `tools` is
-// absent or empty, so the check runs once for every surface.
+// absent or empty, and when `tool_choice` names a function the request never
+// declared, so the check runs once for every surface.
 
 // usage.ts
 EMPTY_USAGE, toUsage(tokens), addUsage(a, b), estimateTokens(text), estimateConversationTokens(parts)
@@ -310,6 +353,8 @@ export function resolveAttachments(sources: readonly MediaSource[], config: Conf
 ): Promise<{ attachments: Attachment[]; omitted: OmittedAttachment[] }>;
 export function formatOmissionNote(omitted: readonly OmittedAttachment[], limits: MediaBudgetLimits): string;
 export function buildDataUri(attachment: Pick<Attachment, "data" | "mime">): string;
+export function isPrivateHost(host: string): boolean;
+export function isWithinRoots(candidate: string, roots: readonly string[]): boolean;
 
 // mime.ts
 export function kindFromMime(mime: string): AttachmentKind;
@@ -323,21 +368,37 @@ export function extensionToMime(extension: string): string | undefined;
 ```
 
 Rules: reject `http(s)` when `config.allowRemoteMediaUrls` is false; reject
-private/loopback hosts when `config.allowPrivateMediaUrls` is false; reject local
-paths when `config.allowLocalFiles` is false and when the resolved real path is
-outside `config.allowedFileRoots`; enforce `config.maxAttachmentBytes` while
-streaming the download (do not buffer unbounded) and again after reading a local
-file (the `stat` size can be stale). When private URLs are blocked the remote
-download is dialled with `node:http`/`node:https` and a `lookup` callback pinned
-to the validated address, so the guard and the connection cannot disagree (DNS
-rebinding); redirects are followed manually with per-hop re-validation.
+private/loopback hosts when `config.allowPrivateMediaUrls` is false (the shipped
+default, so the guard is active out of the box); reject local paths when
+`config.allowLocalFiles` is false and when the resolved real path is outside
+`config.allowedFileRoots`; enforce `config.maxAttachmentBytes` while streaming the
+download (do not buffer unbounded) and again after reading a local file (the
+`stat` size can be stale). When private URLs are blocked the remote download is
+dialled with `node:http`/`node:https` and a `lookup` callback pinned to the
+validated address, so the guard and the connection cannot disagree (DNS
+rebinding); redirects are followed manually with per-hop re-validation. The
+download requests `accept-encoding: identity` and rejects any other
+`content-encoding` with `400 attachment_download_failed`, because the byte caps
+bound the bytes as received and a compressed body would otherwise be inlined and
+labelled as media.
+
+`isPrivateHost()` normalises the address itself before classifying it: any IPv6
+spelling (full, compressed, IPv4-mapped, IPv4-compatible, dotted tail) is expanded
+first, then IPv4 is canonicalised, then loopback, RFC1918, link-local, unique-local,
+multicast, `0.0.0.0`, `100.64/10` and the cloud-metadata ranges are matched.
+`isWithinRoots()` compares resolved real paths, so a caller must `realpath` the
+candidate first. Both are exported for the media path and for tests; the media
+code never relies on `new URL()` having canonicalised the hostname.
 
 A local file is read through **one** handle: `realpath` → roots check →
 `fsp.open` with `O_NOFOLLOW` where the platform has it → `fstat` → `read`, so the
-bytes cannot come from a path that was swapped after the check. `ENOENT`/`ENOTDIR`
-map to 400 `attachment_not_found` and `EACCES`/`EPERM`/`ELOOP`/`EISDIR`/`EBUSY`
-to 400 `invalid_attachment`; hard links inside a root, a swapped parent directory
-and Windows reparse points remain outside the guarantee.
+bytes cannot come from a path that was swapped after the check. Windows exposes no
+`O_NOFOLLOW`, so there the final component is `lstat`-checked for a symlink or
+junction before the open and the opened handle's `dev`/`ino` are compared with the
+pre-open `lstat`, refusing the read on any mismatch. `ENOENT`/`ENOTDIR` map to 400
+`attachment_not_found` and `EACCES`/`EPERM`/`ELOOP`/`EISDIR`/`EBUSY` to 400
+`invalid_attachment`; hard links inside a root and a swapped parent directory
+remain outside the guarantee.
 
 Attachment caps are enforced **before** anything is fetched. Each request creates
 one `MediaBudget` (from `config.maxAttachments` and `config.maxAttachmentBytes`)
@@ -384,6 +445,14 @@ export function registerAnthropicMessageRoutes(app: FastifyInstance, ctx: AppCon
 export function registerAnthropicCountTokenRoutes(app: FastifyInstance, ctx: AppContext): void; // POST /v1/messages/count_tokens
 ```
 
+`src/adapter/openai/chat.ts` additionally exports the helpers the Responses
+adapter imports for the same behaviour: `MessageMediaDraft`, `resolveMessageMedia`
+(one request-wide `resolveAttachments()` call shared by chat and responses, so
+attachments of different messages download concurrently while the budget and the
+omission report keep their declaration-order semantics), and
+`StopSequenceFilter` / `truncateAtStopSequences` (the `stop` truncation used by
+both OpenAI paths).
+
 Shared helpers each adapter may use:
 
 * `ctx.completion.run(request, completionDeps(ctx), { signal })` → `AsyncGenerator<CompletionEvent>`
@@ -421,6 +490,12 @@ tests can substitute a scripted runner (`test/helpers/context.ts`).
   * pass the `createDisconnectSignal()` signal into `runCompletion` (`request.raw`
     `close` fires when the body has been read on Node >= 16, so it is not a
     disconnect signal),
+  * `await writer.drain()` after the frames of a turn so a slow reader applies
+    backpressure instead of growing an unbounded queue; `drain()` resolves on the
+    socket `drain` event or after `SseWriterOptions.drainTimeoutMs` (default
+    5000 ms) when the socket is not backed up, and `writer.closedSignal` is
+    aborted when the connection dies, so a dead reader stops the producer even
+    without `createDisconnectSignal()`,
   * always `close()` the writer,
   * increment `ctx.metrics.activeStreams` and decrement it in `finally`.
 * Tests live in `test/**/*.test.ts` and run with `vitest`. Unit tests must not
@@ -446,7 +521,28 @@ tests can substitute a scripted runner (`test/helpers/context.ts`).
   `stop_sequence` names the entry. Generation is not interrupted, so a sticky
   session shared with concurrent work is untouched and `usage` still counts the
   full upstream turn; a client that replays the truncated answer sends a different
-  prefix and therefore gets a fresh session.
+  prefix and therefore gets a fresh session. The OpenAI chat and completions
+  adapters honour `stop` the same way and keep their documented `finish_reason`.
+* Fields the gateway cannot honour are never silently ignored: the OpenAI surfaces
+  accept the generation knobs (`temperature`, `top_p`, `max_tokens`,
+  `max_completion_tokens`, `max_output_tokens`, `presence_penalty`,
+  `frequency_penalty`, `seed`, `logit_bias`) for client compatibility and list
+  them in `x_opencode.unapplied` on the final payload, and they reject every field
+  that would change the shape of the response (`logprobs`/`top_logprobs` when
+  requested, non-text `modalities`, `audio`, `prediction`, `store: true`,
+  `web_search_options`, legacy `functions`/`function_call`,
+  `previous_response_id`, non-empty `include`, `best_of`, `suffix`, and any
+  `detail` other than `"auto"`) with `400 unsupported_parameter` naming the field
+  in `param`.
+* `/v1/responses` reports a filtered turn as `status: "incomplete"` with
+  `incomplete_details.reason: "content_filter"`, keeps `created_at` constant for
+  the whole response, echoes `instructions`, announces the reasoning item with
+  `response.output_item.added` at `output_index: 0`, and reports `usage: null`
+  (rather than zeros) when a failed turn never produced a usage event.
+* Anthropic: a turn the upstream reports as failed is a `502 api_error` when
+  buffered and a terminal `error` event when streamed — never a normal
+  `message_delta`/`message_stop`; a cancelled turn keeps `stop_reason: "end_turn"`
+  and marks `x_opencode.interrupted: true`.
 * When a request declares client `tools`, the created session is given `deny`
   permission rules for OpenCode's built-in actions (`bash`, `webfetch`,
   `websearch`, `edit`, `write`, `patch`, `task`, `skill`), merged on top of
