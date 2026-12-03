@@ -1,0 +1,33 @@
+# Dependabot keeps the dependency pins current.
+#
+# `ci.yml` pins every action to the commit SHA of a release tag, so without this
+# file those pins would silently age. The commit prefixes mirror
+# `CONTRIBUTING.md`: Dependabot pull requests are linted by the "Commit messages"
+# job like any other, so `build(deps)` / `ci(deps)` are the valid spellings.
+version: 2
+updates:
+  # Runtime and dev dependencies from package.json / pnpm-lock.yaml.
+  - package-ecosystem: npm
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "build(deps)"
+    groups:
+      # Routine dev-tool bumps land as one pull request instead of one per
+      # package. Runtime dependencies keep individual pull requests because they
+      # change the shipped surface.
+      dev-dependencies:
+        dependency-type: development
+        update-types: ["minor", "patch"]
+
+  # The actions used by .github/workflows/ci.yml; Dependabot rewrites the SHA
+  # and refreshes the trailing `# vN` comment.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "ci(deps)"
