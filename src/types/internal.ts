@@ -119,8 +119,9 @@ export interface InternalRequest {
   /** OpenCode agent to run the turn with; defaults to the server configuration. */
   agent?: string;
   /**
-   * Extra client-side correlation data echoed back in logs. Never forwarded to
-   * the upstream model provider.
+   * Extra client-side correlation data carried on the internal request for
+   * future use. It is never logged and never forwarded to the upstream model
+   * provider; the surfaces that accept it document it as accepted-and-ignored.
    */
   metadata?: Record<string, unknown>;
 }

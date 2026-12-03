@@ -18,7 +18,12 @@ export interface ShutdownDeps {
   readonly log: Pick<Logger, "info" | "warn" | "error">;
   readonly events: { stop(): Promise<void> };
   readonly sessions: { stop(): void };
-  readonly upstream: { stop(): Promise<void> };
+  /**
+   * `shutdown()` is the terminal variant: it forbids any further upstream spawn.
+   * The process-exit path uses it when available and falls back to `stop()`,
+   * which stays non-terminal for the admin restart route.
+   */
+  readonly upstream: { stop(): Promise<void>; shutdown?(): Promise<void> };
 }
 
 /** The app surface `shutdown` needs; structurally satisfied by `FastifyInstance`. */
@@ -52,7 +57,7 @@ export async function shutdown(deps: ShutdownDeps, app: ShutdownApp, drainMs = D
   await stop("sessions", async () => {
     deps.sessions.stop();
   }, deps.log);
-  await stop("upstream", () => deps.upstream.stop(), deps.log);
+  await stop("upstream", () => deps.upstream.shutdown?.() ?? deps.upstream.stop(), deps.log);
 
   deps.log.info({ elapsedMs: Date.now() - startedAt }, "shutdown complete");
 }
