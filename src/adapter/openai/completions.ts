@@ -34,7 +34,6 @@ import {
   normaliseNullFields,
   openAiUsage,
   openCodeExtension,
-  rejectUnsupported,
   StopSequenceFilter,
   truncateAtStopSequences,
   unappliedParameters,
@@ -105,13 +104,6 @@ export function registerOpenAiCompletionRoutes(app: FastifyInstance, ctx: AppCon
         code: "unsupported_parameter",
         param: "echo",
       });
-    }
-
-    if (body.best_of !== undefined) {
-      rejectUnsupported("best_of", "the gateway produces exactly one completion per request");
-    }
-    if (body.suffix !== undefined) {
-      rejectUnsupported("suffix", "the OpenCode runtime cannot insert a suffix");
     }
 
     if (body.n !== undefined && body.n !== 1) {

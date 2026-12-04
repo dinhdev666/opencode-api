@@ -5,8 +5,9 @@
  * is retained) plus one bucket per client address for credential-less callers
  * (never the raw address either). The limiter runs as an `onRequest` hook beside
  * `requireApiKey`, `/admin/*` gets its own bucket so operator traffic cannot be
- * starved by completion traffic, and a third always-on bucket charges failed
- * authentication so credential guessing is never free.
+ * starved by completion traffic, and two always-on buckets charge failed
+ * authentication — one per client address, one global ceiling — so credential
+ * guessing is neither free nor invisible.
  *
  * The bucket map is bounded: an anonymous deployment cannot let a spoofed or
  * rotating client address grow it without limit.
@@ -140,6 +141,22 @@ const AUTH_RATE_LIMIT_MIN_RPM = 60;
 const AUTH_RATE_LIMIT_MIN_BURST = 10;
 
 /**
+ * Global failed-authentication ceiling.
+ *
+ * The per-address bucket is the primary control, but behind a reverse proxy with
+ * `OPENCODE_TRUST_PROXY=false` (the default) every caller resolves to the proxy
+ * address, so all callers share one bucket. This second, much higher bucket
+ * bounds the aggregate failed-auth work an attacker can trigger without letting a
+ * single address lock the deployment out: it is only reached after the shared
+ * per-address bucket has been drained many times over.
+ */
+const AUTH_GLOBAL_RATE_LIMIT_RPM = 6_000;
+const AUTH_GLOBAL_RATE_LIMIT_BURST = 600;
+
+/** Bucket identity of the global failed-authentication ceiling. */
+const AUTH_GLOBAL_BUCKET = bucketKey("auth", "global");
+
+/**
  * Identity a request is bucketed on.
  *
  * A configured API key gets its own bucket. Every other caller — that is, any
@@ -153,13 +170,29 @@ const AUTH_RATE_LIMIT_MIN_BURST = 10;
  * declared proxy, when this limiter must be a control rather than a courtesy.
  * Caller-supplied headers are never read directly.
  */
-function bucketIdentity(config: Config, request: FastifyRequest): string {
+function bucketIdentity(request: FastifyRequest, keySet: ReadonlySet<string>): string {
   const presented = extractApiKey(request);
-  if (presented !== undefined && config.apiKeys.includes(presented)) return `key:${presented}`;
+  if (presented !== undefined && keySet.has(presented)) return `key:${presented}`;
   return `ip:${request.ip.length > 0 ? request.ip : "unknown"}`;
 }
 
-/** Limiter triple wired into the request lifecycle. */
+/**
+ * A `Set` view of `Config.apiKeys` for the hot-path membership test.
+ *
+ * `Config` objects are immutable in practice and long-lived, so the set is built
+ * once per configuration instead of scanning the array on every request.
+ */
+const keySets = new WeakMap<Config, ReadonlySet<string>>();
+
+function configuredKeySet(config: Config): ReadonlySet<string> {
+  const memo = keySets.get(config);
+  if (memo !== undefined) return memo;
+  const set = new Set(config.apiKeys);
+  keySets.set(config, set);
+  return set;
+}
+
+/** Limiter set wired into the request lifecycle. */
 export interface RateLimiters {
   readonly api: TokenBucketLimiter;
   readonly admin: TokenBucketLimiter;
@@ -171,6 +204,14 @@ export interface RateLimiters {
    * that throttles nothing else.
    */
   readonly auth: TokenBucketLimiter;
+  /**
+   * Always-on global ceiling for failed authentication.
+   *
+   * Bounds the aggregate failed-auth work across every address, so a single
+   * shared per-address bucket (the reverse-proxy case) cannot be drained into a
+   * full lockout nor left unbounded.
+   */
+  readonly authGlobal: TokenBucketLimiter;
 }
 
 export function createRateLimiters(config: Config, now?: () => number): RateLimiters {
@@ -185,19 +226,41 @@ export function createRateLimiters(config: Config, now?: () => number): RateLimi
       burst: Math.max(derivedBurst(authRpm), AUTH_RATE_LIMIT_MIN_BURST),
       ...clock,
     }),
+    authGlobal: new TokenBucketLimiter({
+      rpm: Math.max(authRpm, AUTH_GLOBAL_RATE_LIMIT_RPM),
+      burst: Math.max(derivedBurst(AUTH_GLOBAL_RATE_LIMIT_RPM), AUTH_GLOBAL_RATE_LIMIT_BURST),
+      ...clock,
+    }),
   };
 }
 
 /**
- * Charge the failed-authentication bucket, calling it once per rejected request.
+ * Charge the failed-authentication buckets, calling it once per rejected request.
  *
  * Called only on the failure path, so a valid credential never spends this
  * budget, and it reuses the bounded bucket map (see `MAX_RATE_LIMIT_BUCKETS`)
  * so an attacker rotating source addresses cannot grow it without limit.
+ *
+ * Two buckets are charged: the per-address one, which is the control that keeps
+ * one noisy host from spending everyone else's budget, and a much higher global
+ * one, which bounds aggregate failed-auth work when every caller shares a single
+ * address (the default `OPENCODE_TRUST_PROXY=false` behind a proxy).
  */
 export function chargeFailedAuth(limiters: RateLimiters, request: FastifyRequest): void {
   const retryAfterMs = limiters.auth.take(authBucketKey(request));
-  if (retryAfterMs === undefined) return;
+  if (retryAfterMs === undefined) {
+    // The per-address budget is spent by this caller only; the global ceiling is
+    // what stops aggregate guessing, and it answers 429 for everyone once spent.
+    const globalRetryAfterMs = limiters.authGlobal.take(AUTH_GLOBAL_BUCKET);
+    if (globalRetryAfterMs === undefined) return;
+    const globalSeconds = Math.ceil(globalRetryAfterMs / 1000);
+    throw new ApiError(
+      429,
+      "rate_limit_error",
+      `Too many rejected authentication attempts across all addresses. Retry in ${globalSeconds}s.`,
+      { code: "rate_limit_exceeded", retryAfterMs: globalRetryAfterMs },
+    );
+  }
   throw new ApiError(
     429,
     "rate_limit_error",
@@ -209,23 +272,25 @@ export function chargeFailedAuth(limiters: RateLimiters, request: FastifyRequest
 /**
  * Build the rate-limiting `onRequest` hook.
  *
- * Health/metrics probes and preflight requests are exempt; `/admin/*` uses the
- * admin bucket. Authenticated callers are bucketed per configured key, every
- * other caller per client address (see `bucketIdentity`). A rejected request
- * answers `429 rate_limit_error` with the documented `retry-after` header
- * (Fastify's error handler derives it from `retryAfterMs`). A request that
- * fails authentication is charged separately, to `RateLimiters.auth`, before
- * the 401 is thrown — see `chargeFailedAuth`.
+ * Liveness probes and preflight requests are exempt; `/admin/*` uses the admin
+ * bucket, and `/metrics` is charged to the api bucket like any other route so an
+ * anonymous scrape loop cannot walk the whole registry for free. Authenticated
+ * callers are bucketed per configured key, every other caller per client address
+ * (see `bucketIdentity`). A rejected request answers `429 rate_limit_error` with
+ * the documented `retry-after` header (Fastify's error handler derives it from
+ * `retryAfterMs`). A request that fails authentication is charged separately, to
+ * `RateLimiters.auth`, before the 401 is thrown — see `chargeFailedAuth`.
  */
 export function requireRateLimit(config: Config, limiters: RateLimiters, onReject?: (scope: "api" | "admin") => void) {
+  const keySet = configuredKeySet(config);
   return async function rateLimit(request: FastifyRequest, _reply: FastifyReply): Promise<void> {
     if (!limiters.api.enabled) return;
     const path = requestPath(request);
-    if (isPublicPath(path) || path === "/metrics" || request.method === "OPTIONS") return;
+    if (isPublicPath(path) || request.method === "OPTIONS") return;
 
     const scope = path === "/admin" || path.startsWith("/admin/") ? "admin" : "api";
     const limiter = scope === "admin" ? limiters.admin : limiters.api;
-    const retryAfterMs = limiter.take(bucketKey(scope, bucketIdentity(config, request)));
+    const retryAfterMs = limiter.take(bucketKey(scope, bucketIdentity(request, keySet)));
     if (retryAfterMs === undefined) return;
 
     onReject?.(scope);

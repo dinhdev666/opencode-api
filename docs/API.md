@@ -235,7 +235,7 @@ data: {"error":{"message":"The upstream completion ended with an error.","type":
 | `403` | `invalid_request_error` | `permission_error` |
 | `404` | `invalid_request_error` | `model_not_found` |
 | `429` | `rate_limit_error` | `provider.free-limit`, `rate_limit_error`, `rate_limit_exceeded` (the gateway's own limiter; with `retry-after` header, in seconds; mid-stream the hint travels as `retry_after_ms` in the error frame instead) |
-| `499` | — | client disconnected before the response started |
+| `499` | `api_error` | `timeout_error` — client disconnected before the response started |
 | `501` | `invalid_request_error` | `not_implemented_error` |
 | `502` | `api_error` | `upstream_error`, `upstream_invalid_json` |
 | `503` | `api_error` | `overloaded_error`, `upstream_unavailable`, `upstream_unreachable`, `upstream_unauthorized` (the upstream answered `401`/`403`: check `OPENCODE_SERVER_PASSWORD`), `event_stream_unavailable`, `event_stream_lost` (a mid-turn event-stream reconnect; the answer would have been incomplete) |
@@ -958,9 +958,11 @@ When `OPENCODE_RATE_LIMIT_RPM` is non-zero every authenticated request is charge
 against a per-key token bucket (with a separate bucket for `/admin/*`). A
 rejected request answers `429` with `error.code: "rate_limit_exceeded"` and a
 `retry-after` header in seconds. Failed authentication has its own always-on
-bucket (at least 60 attempts per minute per client address) and also answers
-`429` once it is spent. `/health`, `/ready`, `/healthz`, `/metrics` and `/`
-are never rate limited.
+bucket (at least 60 attempts per minute per client address) plus a much higher
+global ceiling over every address, and also answers `429` once either is spent.
+`/health`, `/ready`, `/healthz` and `/` are never rate limited; `/metrics` is
+charged to the same bucket as any other route, so an anonymous scrape loop is
+throttled too.
 
 `OPENCODE_BODY_TIMEOUT_MS` bounds how long a caller may take to send the request
 body; a request that never finishes is disconnected. It does not apply to a

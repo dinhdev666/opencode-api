@@ -522,8 +522,9 @@ Every variable, with types, defaults and security notes:
   defaults. Requires a key unless `OPENCODE_METRICS_PUBLIC=true` is set **and** no
   `OPENCODE_METRICS_TOKEN` is configured: a configured token is always required,
   even when the endpoint is public, so a general API key is never handed to a
-  scraper. `/metrics` is
-  never rate limited, so a local scraper cannot be throttled by its own traffic.
+  scraper. `/metrics` is charged to the same rate-limit bucket as the API routes,
+  so an anonymous scraper cannot walk every collector without limit; only the
+  liveness probes and `OPTIONS` stay exempt.
 * **`/admin/*`** — `/admin/status` (config, upstream binary and URL, catalog
   counts, session count), `/admin/config` (effective configuration with API keys
   and the upstream password redacted), `/admin/models/refresh`, `/admin/sessions`

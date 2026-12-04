@@ -24,10 +24,10 @@ variable. (Discovery and the spawned CLI read the variables listed in
 | `HOST` | string | `127.0.0.1` | Interface the gateway binds. | Anything other than a loopback address exposes the API (and the OpenCode agent) to the network. Set `0.0.0.0` only inside a container or behind a proxy. |
 | `PORT` | integer 1–65535 | `20123` | TCP port to listen on. | — |
 | `OPENCODE_MAX_BODY_BYTES` | integer ≥ 1024 | `67108864` (64 MiB) | Maximum request body size. | Raising it widens the memory-exhaustion surface; base64 media inflates bodies by ~33%. |
-| `OPENCODE_TRUST_PROXY` | `true`-like, `false`-like, a positive hop count, or a CSV list of trusted IPs/CIDRs | `false` | Trust `x-forwarded-*` headers for the client address. `true`/`yes`/`on`/`enabled` trusts every hop; `false`/`no`/`off`/`disabled`/`0` trusts nothing; a positive integer is a hop count (`1` trusts the immediate peer only, `2` the last two, …) and is compiled into Fastify's function form; `10.0.0.0/8,127.0.0.1` trusts only those peers. An unrecognised value warns (without echoing it) and falls back to `false`. | Enable only when a proxy you control terminates the connection and overwrites the forwarded headers; otherwise clients can spoof their address in logs, metrics **and the per-address rate-limit bucket**, which makes the anonymous limiter ineffective. Prefer a hop count or a CIDR list over a bare `true`: with `true` the leftmost `x-forwarded-for` entry is trusted even when a client prepended one. |
+| `OPENCODE_TRUST_PROXY` | `true`-like, `false`-like, a positive hop count, or a CSV list of trusted IPs/CIDRs | `false` | Trust `x-forwarded-*` headers for the client address. `true`/`yes`/`on`/`enabled` trusts every hop; `false`/`no`/`off`/`disabled`/`0` trusts nothing; a positive integer is a hop count (`1` trusts the immediate peer only, `2` the last two, …) and is compiled into Fastify's function form; `10.0.0.0/8,127.0.0.1` trusts only those peers. An unrecognised value — including a CIDR with a `/0` prefix, which would trust every peer — warns (without echoing it) and falls back to `false`. | Enable only when a proxy you control terminates the connection and overwrites the forwarded headers; otherwise clients can spoof their address in logs, metrics **and the per-address rate-limit bucket**, which makes the anonymous limiter ineffective. Prefer a hop count or a CIDR list over a bare `true`: with `true` the leftmost `x-forwarded-for` entry is trusted even when a client prepended one. |
 | `OPENCODE_BODY_TIMEOUT_MS` | integer ≥ 1000 | `300000` (5 min) | Wall-clock budget for receiving one request body. A caller that opens a connection and never finishes sending is disconnected when it expires. Only body receipt is bounded; a `stream: true` response is never cut short by it. | Bounds how long a caller can hold a connection and its body buffers (`OPENCODE_MAX_BODY_BYTES` each) without completing a request. Lower it if your clients never upload large media. |
 | `OPENCODE_CORS_ORIGINS` | CSV list | *(empty)* | Allowed browser origins; `*` allows all. An allowed origin receives `access-control-allow-headers` covering this gateway's headers plus the ones the official OpenAI and Anthropic SDKs send (`openai-organization`, `openai-project`, `x-stainless-*`, `anthropic-dangerous-direct-browser-access`), and `access-control-expose-headers: x-request-id`. | `*` lets any web page call the gateway with a user's key. Prefer an explicit list. |
-| `OPENCODE_RATE_LIMIT_RPM` | integer ≥ 0 | `0` | Sustained requests per minute allowed per authenticated API key; `0` disables this limiter. `/admin/*` uses its own separate bucket. Failed authentication is throttled by a third bucket that is always active (at least 60 failed attempts per minute per client address), independently of this variable. | Bounds how many paid upstream turns one key can trigger. A rejected request answers `429 rate_limit_error` (`code: rate_limit_exceeded`) with a `retry-after` header. |
+| `OPENCODE_RATE_LIMIT_RPM` | integer ≥ 0 | `0` | Sustained requests per minute allowed per authenticated API key; `0` disables this limiter. `/admin/*` uses its own separate bucket, and `/metrics` is charged to the per-key bucket like any other route. Failed authentication is throttled by a bucket that is always active (at least 60 failed attempts per minute per client address) plus a much higher global ceiling over all addresses, independently of this variable. | Bounds how many paid upstream turns one key can trigger. A rejected request answers `429 rate_limit_error` (`code: rate_limit_exceeded`) with a `retry-after` header. |
 | `OPENCODE_RATE_LIMIT_BURST` | integer ≥ 0 | `0` | Token-bucket capacity per API key; `0` derives `max(1, ceil(rpm / 6))`. Ignored when `OPENCODE_RATE_LIMIT_RPM=0`. | A large burst allows that many concurrent turns per key before throttling starts. |
 
 ## Authentication
@@ -42,10 +42,19 @@ variable. (Discovery and the spawned CLI read the variables listed in
 | `OPENCODE_METRICS_TOKEN` | string | *(unset)* | Dedicated scrape credential for `GET /metrics`, compared in constant time before the `OPENCODE_METRICS_PUBLIC` bypass. When set, `/metrics` requires it even if `OPENCODE_METRICS_PUBLIC=true`; a valid general API key is still accepted. | Lets a Prometheus scraper read metrics without handing it a general-purpose key. Prefer it over making the endpoint public. |
 
 Keys are presented as `Authorization: Bearer <key>`, `x-api-key: <key>`,
-`Authorization: Basic <base64(key:)>` (key as the username). A bare value with no
-scheme (`Authorization: <key>`) is **not** accepted. Query-string keys (`?api_key=`) are deliberately **not** supported because request URLs end up in access logs.
+`Authorization: Basic <base64(key:)>` (key as the username, empty password). A
+bare value with no scheme (`Authorization: <key>`) is **not** accepted, and
+neither is a Basic value that carries a password or omits the colon. Query-string
+keys (`?api_key=`) are deliberately **not** supported because request URLs end up
+in access logs.
 Failed authentication is throttled per client address (at least 60 attempts per
-minute) and logged at `warn` without the presented value.
+minute) and by a much higher global ceiling over all addresses, and logged at
+`warn` without the presented value. Because the per-address bucket is keyed on
+`request.ip`, a deployment behind a reverse proxy with the default
+`OPENCODE_TRUST_PROXY=false` resolves every caller to the proxy address: set
+`OPENCODE_TRUST_PROXY` to a hop count or a CIDR list (see "HTTP server") so the
+bucket is per caller rather than shared, and so the global ceiling is not what
+answers `429` for legitimate clients.
 `GET /`, `GET /health`, `GET /ready` and `GET /healthz` are always public.
 
 `pnpm setup` writes `.env` (keeping `sk-dummy-123`); `pnpm setup -- --random` writes
@@ -112,23 +121,29 @@ section "Vision and media input".
 
 | Variable | Type | Default | Description | Security implication |
 | --- | --- | --- | --- | --- |
-| `OPENCODE_REASONING_DEFAULT` | `off` \| `on-request` \| `always` | `on-request` | Server-wide policy for thinking effort. Unrecognised values fall back to `on-request`. | `always` selects a thinking variant even when the caller did not ask, raising cost and latency. |
+| `OPENCODE_REASONING_DEFAULT` | `off` \| `on-request` \| `always` | `on-request` | Server-wide policy for thinking effort. Unrecognised values fall back to `on-request` and log a warning naming the variable. | `always` selects a thinking variant even when the caller did not ask, raising cost and latency. |
 | `OPENCODE_TOOL_BRIDGE_DENY_NATIVE_TOOLS` | boolean | `true` | When a request declares client tools, add `deny` permission rules for OpenCode's built-in actions (`bash`, `webfetch`, `websearch`, `edit`, `write`, `patch`, `task`, `skill`) so the model emits a bridged tool call instead of running its own tools. | **Keep `true`.** Setting it to `false` lets a request that declares any tool also drive the agent's shell, web and file tools. The deny rules are merged on top of `OPENCODE_AGENT_PERMISSIONS` for that session only. |
 | `OPENCODE_EXPOSE_NATIVE_TOOLS` | boolean | `false` | Stream native OpenCode tool activity as SSE events (see `OPENCODE_NATIVE_TOOL_EVENT`). | Native tool payloads can reveal file paths and command input/output from the agent's workspace. |
 | `OPENCODE_NATIVE_TOOL_EVENT` | string | `opencode.tool_call` | SSE event name used for native tool activity. | — |
 | `OPENCODE_REASONING_FIELD` | `reasoning_content` \| `both` | `reasoning_content` | `POST /v1/chat/completions` only: when `both`, the adapter emits an extra `reasoning` alias next to `reasoning_content` on messages and deltas. Read into `Config.reasoningField`. | — |
-| `OPENCODE_LOG_LEVEL` | string | `info` | Pino level: `fatal`, `error`, `warn`, `info`, `debug`, `trace`. | `debug`/`trace` add upstream request metadata, connection diagnostics and fragments of malformed upstream frames; no prompt text or credential is ever logged. |
+| `OPENCODE_LOG_LEVEL` | string | `info` | Pino level: `fatal`, `error`, `warn`, `info`, `debug`, `trace`. Unrecognised values fall back to `info` and log a warning naming the variable. | `debug`/`trace` add upstream request metadata, connection diagnostics and fragments of malformed upstream frames; no prompt text or credential is ever logged. |
 | `OPENCODE_LOG_PRETTY` | boolean | `true` when stdout is a TTY | Pretty-print logs instead of JSON lines. | Needs `pino-pretty`, which is a dev dependency; without it the gateway falls back to JSON instead of failing. |
 | `OPENCODE_METRICS_ENABLED` | boolean | `true` | Enable Prometheus collection; when false, `GET /metrics` answers `404`. | — |
 | `OPENCODE_INSTANCE_ID` | string | `opencode-api-<pid>` | Identifier for this gateway instance. Also the fingerprint of the persisted session cache (`OPENCODE_SESSION_PERSIST`). | Changing it invalidates the persisted session cache. |
 
 Boolean values accept `1/true/yes/on/enabled` and `0/false/no/off/disabled`
-(case-insensitive). Any other value falls back to the default.
+(case-insensitive). Any other value is unrecognised: the default is kept and a
+warning naming the variable is logged.
 
 Integer values must be a whole number: the entire value is parsed, so
 `OPENCODE_REQUEST_TIMEOUT_MS=10m` is **not** read as 10 seconds — it is treated as
 unrecognised, the default is kept and a warning naming the variable is logged.
 Out-of-range integers are clamped to the documented bounds.
+
+`OPENCODE_REASONING_DEFAULT` and `OPENCODE_LOG_LEVEL` are unrecognised in the same
+way: the default (`on-request`, `info`) is kept and a warning naming the variable
+is logged. The warning never echoes the value, because an operator can paste a
+secret into the wrong variable.
 
 ## Environment variables read by other libraries
 
@@ -161,7 +176,8 @@ logged when the published key is configured explicitly — including the
 `.env.example` default that `pnpm setup` copies — because in that case the port is
 just as unprotected.
 Every variable is otherwise clamped to its documented bounds, and an unrecognised
-boolean/integer falls back to the default.
+boolean, integer, reasoning default or log level falls back to the default with a
+warning naming the variable.
 
 ## Recommended hardening for a reachable deployment
 

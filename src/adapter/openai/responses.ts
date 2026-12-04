@@ -261,6 +261,11 @@ const responsesRequest = z
     web_search_options: z.unknown().optional(),
     functions: z.array(z.unknown()).optional(),
     function_call: z.union([z.string(), z.object({ name: z.string().min(1) }).passthrough()]).optional(),
+    // Accepted for schema compatibility only, and rejected rather than dropped:
+    // a caller that bounds the tool loop must not silently get an unbounded one.
+    max_tool_calls: z.number().optional(),
+    prompt_cache_key: z.string().optional(),
+    safety_identifier: z.string().optional(),
     // Generation knobs: accepted and recorded, then reported through
     // `x_opencode.unapplied` because the OpenCode agent loop owns them.
     presence_penalty: z.number().optional(),
@@ -476,6 +481,20 @@ function assertSupportedRequest(body: ResponsesRequest): void {
       "the gateway keeps no response state and cannot return encrypted reasoning content",
     );
   }
+  // Declared so `.strip()` cannot swallow them: a bound the gateway does not
+  // apply must be reported, not silently ignored.
+  if (body.max_tool_calls !== undefined) {
+    rejectUnsupported(
+      "max_tool_calls",
+      "the tool loop is bounded by the upstream agent step budget, not by the caller",
+    );
+  }
+  if (body.prompt_cache_key !== undefined) {
+    rejectUnsupported("prompt_cache_key", "the gateway keeps no prompt cache of its own");
+  }
+  if (body.safety_identifier !== undefined) {
+    rejectUnsupported("safety_identifier", "the gateway runs no provider-side safety screening");
+  }
 }
 
 /** Unix time in seconds, the unit OpenAI uses for `created_at` / `created`. */
@@ -584,7 +603,12 @@ async function prepare(
       maxCount: ctx.config.maxAttachments,
       maxBytes: ctx.config.maxAttachmentBytes,
     });
-    messages.push(...(await mapInputItems(body.input, ctx, signal, budget)));
+    // Appended one by one: `push(...array)` throws `RangeError` once the array
+    // grows past the engine's argument limit (~125 000 elements), which a body
+    // far below `bodyLimitBytes` can reach with minimal input items.
+    for (const message of await mapInputItems(body.input, ctx, signal, budget)) {
+      messages.push(message);
+    }
   }
 
   const tools: ToolDefinition[] = (body.tools ?? []).map((tool) => ({
@@ -1319,7 +1343,12 @@ async function pipeEvents(
   // report a pre-flight failure as an in-band `response.failed`.
   const iterator = events[Symbol.asyncIterator]();
   const first = await iterator.next();
-  if (!first.done && first.value.kind === "error") throw first.value.error;
+  if (!first.done && first.value.kind === "error") {
+    // The turn never started, so the session slot is still held: close the
+    // generator so its `finally` releases it before the 4xx/5xx leaves.
+    await closeIterator(iterator);
+    throw first.value.error;
+  }
 
   emitFrame(writer, state, "response.created", (sequence) => ({
     type: "response.created",
@@ -1538,6 +1567,12 @@ async function pipeEvents(
 
         case "error":
           sendFailure(writer, prepared, state, event.error);
+          // Close the orchestrator generator: its cleanup is a `finally`
+          // (`unsubscribe()` then `sessions.release(...)`), so returning without
+          // this leaves the sticky-session record `busy: true` until the
+          // generator happens to be collected. `for await` does this implicitly;
+          // the manual iterator below does not.
+          await closeIterator(iterator);
           return;
 
         default:
@@ -1550,10 +1585,25 @@ async function pipeEvents(
     }
   } catch (error) {
     sendFailure(writer, prepared, state, toApiError(error, "OpenCode completion failed."));
+    await closeIterator(iterator);
     return;
   }
 
   finaliseStream(writer, prepared, state);
+}
+
+/**
+ * Close the orchestrator generator, ignoring a failure raised by its cleanup.
+ *
+ * The turn is already being reported as failed, so an error from `return()`
+ * must not replace the frame the caller is about to read.
+ */
+async function closeIterator(iterator: AsyncGenerator<CompletionEvent>): Promise<void> {
+  try {
+    await iterator.return(undefined);
+  } catch {
+    /* the turn is already failed */
+  }
 }
 
 /** Emit the closing frames plus `response.completed` / `response.incomplete` / `response.failed`. */

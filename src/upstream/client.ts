@@ -124,6 +124,10 @@ export class OpencodeClient {
 
       if (response.status === 401) {
         outcome = "unauthorized";
+        // Release the body before throwing: undici keeps the socket until the
+        // body is consumed or cancelled, so every rejected call leaked one
+        // unread body and descriptor.
+        await response.body?.cancel().catch(() => undefined);
         this.#process.markStale("OpenCode rejected the gateway credentials.");
         throw ApiError.unavailable(
           "OpenCode rejected the gateway credentials. Restart the gateway or re-run `opencode serve`.",
@@ -140,7 +144,9 @@ export class OpencodeClient {
           type: parsed?._tag ?? `http_${response.status}`,
           message: parsed?.message ?? text.slice(0, 500) ?? response.statusText,
           status: response.status,
-          response: { body: text },
+          // Bounded to the same 500 characters as the message: the whole body
+          // used to be retained on the error for the rest of the request.
+          response: { body: text.slice(0, 500) },
           retryAfterMs: parsed?.retryAfterMs,
         });
       }

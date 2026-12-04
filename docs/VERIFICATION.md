@@ -79,7 +79,7 @@ FAIL  POST /v1/chat/completions (non-streaming)
 | Bad body, chat / responses | `400 invalid_request_error` with `param` | OK |
 | Bad body, `/v1/messages` | `400 {"type":"error","error":{"type":"invalid_request_error",...}}` | OK |
 | `POST /v1/messages` without key | `401` **Anthropic** shape | OK |
-| Auth transports | Bearer, `x-api-key`, `Basic base64(key:)`, `?api_key=` all `200` | OK |
+| Auth transports | Bearer, `x-api-key`, `Basic base64(key:)` all `200`; a query-string key is not a transport and answers `401` | OK |
 | `POST /v1/chat/completions` (real model) | `429` + `retry-after: 57508`, `code":"provider.free-limit"` | OK (expected quota) |
 | `POST /v1/messages` (real model) | `429` + `retry-after: 57507` | OK (expected quota) |
 | `POST /v1/responses` (real model) | `429` + `retry-after: 57507` | OK (expected quota) |

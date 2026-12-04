@@ -398,6 +398,9 @@ export async function resolveAttachments(
         // `drain()` walks indexes in order, so this array stays ordered.
         attachments.push(decision.attachment);
       } else {
+        // The slot claimed for this source is given back: nothing was retained
+        // for it, so a later source may still use it.
+        budget.releaseSlot();
         recordOmission(nextAdmit, "bytes");
       }
       nextAdmit += 1;
@@ -521,7 +524,12 @@ async function resolveSource(
   }
 
   if (source.dataUri) return resolveDataUri(source, config, field, limitBytes);
-  if (source.base64 !== undefined) return resolveBase64(source, config, field, limitBytes);
+  // An empty `file_data` (a blank form field a client serialises anyway) must not
+  // shadow a `file_url` sent beside it: the source list above already dropped the
+  // empty string, so the base64 branch is taken only for a payload that has bytes.
+  if (source.base64 !== undefined && source.base64.length > 0) {
+    return resolveBase64(source, config, field, limitBytes);
+  }
   if (source.url) return resolveUrl(source, config, field, limitBytes, signal);
   return resolveLocalFile(source, config, field, limitBytes);
 }
@@ -544,9 +552,12 @@ function resolveDataUri(source: MediaSource, config: Config, field: string, limi
   let buffer: Buffer;
   if (isBase64) {
     // Only the part after the comma is a base64 payload; the `data:` prefix is
-    // never counted against the encoded-length bound.
-    assertEncodedWithinLimit(payload, field, limitBytes);
-    buffer = decodeBase64(payload, field);
+    // never counted against the encoded-length bound. The line breaks of a
+    // MIME-wrapped payload carry no bytes, so they are stripped before the bound
+    // and the decode: the cap then measures the characters that actually decode.
+    const encoded = stripBase64Whitespace(payload);
+    assertEncodedWithinLimit(encoded, field, limitBytes);
+    buffer = decodeBase64(encoded, field);
   } else {
     try {
       buffer = Buffer.from(decodeURIComponent(payload), "utf8");
@@ -565,9 +576,13 @@ function resolveDataUri(source: MediaSource, config: Config, field: string, limi
 }
 
 function resolveBase64(source: MediaSource, config: Config, field: string, limitBytes: number): Attachment {
-  const payload = source.base64 ?? "";
+  // The whitespace of a MIME-wrapped payload is stripped before the encoded-length
+  // bound and the decode: a payload wrapped at 76 characters per line decodes to
+  // the same bytes but is ~2.6 % longer as it arrives, which used to push a
+  // payload within ~1.4 % of the cap over the bound.
+  const payload = stripBase64Whitespace(source.base64 ?? "");
   // Refuse an obviously oversized payload on its encoded length, before the
-  // decoded copy (and the whitespace-stripped copy) is allocated.
+  // decoded copy is allocated.
   assertEncodedWithinLimit(payload, field, limitBytes);
   const buffer = decodeBase64(payload, field);
   assertWithinBudget(buffer.byteLength, config, field, source.name, limitBytes);
@@ -1050,6 +1065,22 @@ async function resolveLocalFile(
       openedIdentity = { dev: linkStats.dev, ino: linkStats.ino };
     }
 
+    // The type is proven before the open, never after it: `open()` on a FIFO, a
+    // Unix socket or a device node blocks the libuv threadpool until a writer
+    // appears, and one never does for a socket or a device — while no timeout
+    // covers this path (`mediaFetchTimeoutMs` is remote-only), so four requests
+    // naming one FIFO stall every filesystem operation in the process.
+    // `realpath()` has already canonicalised the final component, so `stat()`
+    // reports the file the roots check admitted; a final component swapped for a
+    // symlink after this point is still refused by `O_NOFOLLOW` in the open below.
+    const resolvedStats = await fsp.stat(realPath);
+    if (!resolvedStats.isFile()) {
+      throw ApiError.badRequest(`Attachment path is not a regular file: ${requested}`, {
+        code: "invalid_attachment",
+        param: field,
+      });
+    }
+
     handle = await fsp.open(realPath, fsConstants.O_RDONLY | OPEN_NOFOLLOW);
     const stats = await handle.stat();
     if (openedIdentity !== undefined && (stats.dev !== openedIdentity.dev || stats.ino !== openedIdentity.ino)) {
@@ -1097,10 +1128,11 @@ async function resolveLocalFile(
  *
  * `ENOENT`/`ENOTDIR` keep the historical `attachment_not_found`; the errno
  * values a caller can trigger by making a file unreadable (`EACCES`, `EPERM`,
- * `ELOOP` from `O_NOFOLLOW`, `EISDIR`, a Windows lock's `EBUSY`) become
- * `invalid_attachment`. Anything else stays a 500 on purpose: an unexpected
- * errno is an operational problem, not a caller error, and must keep surfacing
- * in the logs.
+ * `ELOOP` from `O_NOFOLLOW`, `EISDIR`, a Windows lock's `EBUSY`) and the ones a
+ * non-regular final component produces (`ENXIO` for a Unix socket, `ENODEV` for a
+ * device) become `invalid_attachment`. Anything else stays a 500 on purpose: an
+ * unexpected errno is an operational problem, not a caller error, and must keep
+ * surfacing in the logs.
  */
 function localFileError(error: unknown, requested: string, field: string): ApiError {
   if (error instanceof ApiError) return error;
@@ -1112,7 +1144,15 @@ function localFileError(error: unknown, requested: string, field: string): ApiEr
       param: field,
     });
   }
-  if (code === "EACCES" || code === "EPERM" || code === "ELOOP" || code === "EISDIR" || code === "EBUSY") {
+  if (
+    code === "EACCES" ||
+    code === "EPERM" ||
+    code === "ELOOP" ||
+    code === "EISDIR" ||
+    code === "EBUSY" ||
+    code === "ENXIO" ||
+    code === "ENODEV"
+  ) {
     return ApiError.badRequest(`Attachment file is not readable: ${requested}`, {
       code: "invalid_attachment",
       param: field,
@@ -1122,14 +1162,25 @@ function localFileError(error: unknown, requested: string, field: string): ApiEr
 }
 
 /**
+ * Remove the whitespace a MIME-wrapped base64 payload carries.
+ *
+ * `Buffer.from(value, "base64")` ignores CR/LF, spaces and tabs, so stripping
+ * them changes nothing about the decoded bytes; it lets the encoded-length bound
+ * measure the payload instead of its line wrapping.
+ */
+function stripBase64Whitespace(payload: string): string {
+  return payload.replace(/\s+/g, "");
+}
+
+/**
  * Refuse a base64 payload that cannot decode to the byte limit, on its encoded
  * length alone.
  *
  * The bound is the exact 4-chars-per-3-bytes ceiling (`ceil(limit * 4 / 3)`) plus
  * the padding slack, so a payload that decodes to exactly `limitBytes` still
- * passes while a payload that could never fit is refused before any decoded (or
- * whitespace-stripped) copy is allocated. `+ 4` covers up to four bytes of
- * trailing padding/line ending.
+ * passes while a payload that could never fit is refused before any decoded copy
+ * is allocated. `+ 4` covers up to four bytes of trailing padding. The caller
+ * strips whitespace first, so the length measured here is the encoded payload.
  */
 function assertEncodedWithinLimit(payload: string, field: string, limitBytes: number): void {
   const maxEncoded = Math.ceil((limitBytes * 4) / 3) + 4;
@@ -1149,10 +1200,10 @@ function decodeBase64(payload: string, field: string): Buffer {
   if (payload.trim().length === 0) {
     throw ApiError.badRequest("Attachment payload is empty.", { code: "invalid_attachment", param: field });
   }
-  // The alphabet is validated on the payload as it arrived (whitespace is part
-  // of the grammar here, not stripped first), so no throw-away copy is built just
-  // to check it. The byte bound was applied to the raw encoded length before this
-  // function was entered.
+  // The alphabet is validated on the payload as it arrived (the pattern tolerates
+  // whitespace, so a caller that did not strip it is still checked as-is), so no
+  // throw-away copy is built just to check it. The byte bound was applied to the
+  // whitespace-stripped encoded length before this function was entered.
   if (!BASE64_ALPHABET.test(payload) || !BASE64_PADDING.test(payload)) {
     throw ApiError.badRequest("Attachment payload is not valid base64.", {
       code: "invalid_attachment",
