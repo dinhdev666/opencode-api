@@ -68,6 +68,14 @@ interface Prepared {
   key: string;
   /** Permission profile the upstream session was created under. */
   permissionProfile: string;
+  /**
+   * Fingerprint of the request's tool definitions.
+   *
+   * Computed once in `prepare()` for `sessions.acquire()` and carried here so
+   * `finalise()` does not sort and serialise the whole tool array a second time
+   * on the SSE-delivery path.
+   */
+  toolsHash: string;
 }
 
 /** Aggregated result of a non-streaming completion. */
@@ -403,6 +411,7 @@ async function prepare(
       promptFiles: files,
       key,
       permissionProfile,
+      toolsHash,
     };
   } catch (error) {
     // `acquire()` already reserved the record when it reused a session. Anything
@@ -638,11 +647,27 @@ async function* execute(
         }
 
         case "session.text.ended": {
-          const text = typeof data["text"] === "string" ? data["text"] : "";
+          const raw = typeof data["text"] === "string" ? data["text"] : "";
+          const ordinal = numberValue(data["ordinal"]);
+          // The consolidated step text is the *raw* upstream text, so on a
+          // bridged turn it still contains the `[[OPENCODE_TOOL_CALL]]` envelope
+          // that the deltas above were filtered for. Yielding it verbatim made
+          // every consumer's "adopt only when longer" rule fire (raw text =
+          // filtered text + envelope) and leaked the internal marker into
+          // `content` next to the parsed `tool_calls`. Filter it through the
+          // same turn-scoped bridge so both paths compare like with like.
+          const parsed = bridge.active ? bridge.parse(raw) : undefined;
+          // A step that delivered its text only through this frame never went
+          // through the filter, so its calls would be lost with the envelope.
+          // Deltas already drained theirs, hence the `bridgedToolCalls` guard.
+          if (parsed !== undefined && bridgedToolCalls === 0 && parsed.calls.length > 0) {
+            bridgedToolCalls += parsed.calls.length;
+            yield { kind: "tool_calls", calls: parsed.calls };
+          }
           yield {
             kind: "text_end",
-            text,
-            ordinal: numberValue(data["ordinal"]),
+            text: parsed === undefined ? raw : parsed.text,
+            ordinal,
             ...(messageId !== "" ? { messageId } : {}),
           };
           break;
@@ -819,7 +844,7 @@ async function* execute(
           agent: prepared.agent,
           variant: prepared.decision.variant,
           messages: prepared.request.messages,
-          toolsHash: hashTools(prepared.request.tools),
+          toolsHash: prepared.toolsHash,
           permissionProfile: prepared.permissionProfile,
         });
 

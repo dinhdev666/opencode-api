@@ -124,6 +124,10 @@ export class EventHub {
     this.#controller?.abort();
     this.#controller = undefined;
     this.#connected = false;
+    // The next start begins at the documented floor: an accumulated delay from
+    // a flapping upstream used to survive `stop()`, so the first turn after a
+    // restart waited it instead of 250 ms.
+    this.#reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
     // The gauge is zeroed here as well: `#loop`'s `finally` only observes the
     // transition while `#connected` is still true, and `stop()` clears it first,
     // so after a shutdown the exposition used to keep reporting 1.
@@ -190,7 +194,11 @@ export class EventHub {
       this.#recordDisconnect();
       await delay(this.#reconnectDelayMs);
       if (!this.#isCurrentLoop(generation)) return;
-      if (this.#reconnectDelayMs < MAX_RECONNECT_DELAY_MS) this.#reconnectDelayMs *= 2;
+      if (this.#reconnectDelayMs < MAX_RECONNECT_DELAY_MS) {
+        // Clamped: doubling only below the cap turned 4_000 into 8_000, above
+        // the documented `MAX_RECONNECT_DELAY_MS`.
+        this.#reconnectDelayMs = Math.min(this.#reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
+      }
     }
   }
 
@@ -271,6 +279,10 @@ export class EventHub {
 
       if (!response.ok || !response.body) {
         this.#dropReason = "rejected";
+        // Undici keeps the socket until the body is consumed or cancelled. An
+        // upstream that answers 401/500 to `/api/event` is reconnected to
+        // forever, so an unread body per attempt exhausted the descriptor table.
+        await response.body?.cancel().catch(() => undefined);
         throw new Error(`event stream rejected with status ${response.status}`);
       }
 

@@ -107,6 +107,21 @@ const STDERR_PARTIAL_LIMIT_CHARS = 8_192;
 /** First failure window; doubles per consecutive failure up to the cap. */
 const START_BACKOFF_BASE_MS = 1_000;
 const START_BACKOFF_MAX_MS = 30_000;
+/**
+ * How much of the previous chunk is carried across the log-file redaction
+ * boundary.
+ *
+ * `redactUpstreamSecret()` is a per-chunk regex, so a `server password` marker
+ * the child's pipe split across two writes was invisible at push time and the
+ * plaintext credential reached `<dataDir>/logs/opencode-<port>.log`, which has
+ * no read-time pass. The tail is carried across the boundary and written with
+ * the next chunk; `partialMarkerLength()` keeps the boundary from falling
+ * inside a marker.
+ */
+const LOG_REDACTION_CARRY_CHARS = 64;
+
+/** Markers the log redaction masks, lower-cased for the boundary check. */
+const LOG_MARKERS = ["server password", "authorization: basic"];
 
 /**
  * Number of readiness scans performed, exposed for tests.
@@ -194,6 +209,30 @@ export class StderrTail {
 /** Keep at most the last `limit` characters, without copying a short string. */
 function clampTail(value: string, limit: number): string {
   return value.length > limit ? value.slice(-limit) : value;
+}
+
+/**
+ * Length of the longest suffix of `text` that could still grow into a marker.
+ *
+ * The log-file copy is written with a carry across chunk boundaries, so the
+ * write boundary must never fall inside `server password` or
+ * `authorization: Basic` — otherwise the head of the marker reaches the disk
+ * and the tail is redacted on its own, which leaves the credential readable.
+ */
+function partialMarkerLength(text: string): number {
+  const lower = text.toLowerCase();
+  let longest = 0;
+  for (const marker of LOG_MARKERS) {
+    const limit = Math.min(marker.length, lower.length);
+    for (let size = limit; size > longest; size -= 1) {
+      if (lower.endsWith(marker.slice(0, size))) longest = size;
+    }
+    // A marker followed by whitespace is still incomplete: the value the regex
+    // consumes has not arrived yet.
+    const spaced = new RegExp(`${marker}\\s+$`).exec(lower);
+    if (spaced) longest = Math.max(longest, spaced[0].length);
+  }
+  return longest;
 }
 
 /**
@@ -351,6 +390,14 @@ export class UpstreamProcess {
   async stop(): Promise<void> {
     this.#stopping = true;
     this.#stopped = true;
+    // A deliberate stop is not a start failure. The accumulated bookkeeping
+    // would otherwise make the caller's own next `resolve()` (the admin
+    // restart path does exactly `stop()` then `resolve()`) fail with
+    // `retrying in N ms` for up to 30 s, although a configured or discovered
+    // server may be reachable. Cleared before the in-flight start is awaited:
+    // a start that this stop interrupts still counts as its own failure.
+    this.#startFailures = 0;
+    this.#startBackoffUntil = 0;
     // A `reprobe()` request is about the endpoint that is being dropped here.
     this.#reprobe = false;
     const child = this.#child;
@@ -446,6 +493,10 @@ export class UpstreamProcess {
     // `stop()` only knows `#child`: nothing else this instance started may
     // survive a terminal shutdown, in-process or at `process.exit()`.
     this.#killLiveChildren();
+    // Terminal means terminal: the instance has nothing left to terminate, so
+    // the process-exit registry must not retain it (with its config and logger)
+    // for the lifetime of the process.
+    UpstreamProcess.#liveInstances.delete(this);
   }
 
   /**
@@ -642,6 +693,10 @@ export class UpstreamProcess {
         headers: authHeaders(endpoint.password),
         signal: AbortSignal.timeout(timeoutMs),
       });
+      // The body is never read, so it must be cancelled on every path: undici
+      // keeps the socket until the body is consumed, and every `reprobe()` of a
+      // failing endpoint used to leak one unread body and descriptor.
+      await response.body?.cancel().catch(() => undefined);
       if (response.ok) return "ok";
       // OpenCode 2.x answers 400 to an unauthenticated probe, so 400 has always
       // counted as "something is listening" and must keep doing so. 401/403 mean
@@ -751,6 +806,33 @@ export class UpstreamProcess {
     });
 
     /**
+     * Append a chunk to the log file with the credential masked.
+     *
+     * The mask is a per-chunk regex, so the tail of the previous chunk is
+     * carried across the boundary: a `server password` marker the child's pipe
+     * split across two writes used to be written to disk in plaintext, and the
+     * file — unlike `status()` — has no read-time pass.
+     */
+    let redactionCarry = "";
+    const writeLog = (chunk: string): void => {
+      if (!logActive) return;
+      const pending = redactionCarry + chunk;
+      const boundary = Math.max(0, pending.length - LOG_REDACTION_CARRY_CHARS);
+      // Never write a partial marker: the boundary moves back over it.
+      const hold = partialMarkerLength(pending.slice(0, boundary));
+      const writeable = pending.slice(0, boundary - hold);
+      redactionCarry = pending.slice(writeable.length);
+      if (writeable.length > 0) logStream.write(redactUpstreamSecret(writeable));
+    };
+    /** Write the carried tail, so the file ends on a complete line. */
+    const flushLog = (): void => {
+      if (!logActive || redactionCarry.length === 0) return;
+      const tail = redactUpstreamSecret(redactionCarry);
+      redactionCarry = "";
+      logStream.write(tail);
+    };
+
+    /**
      * Outcome of each `finish()` call, oldest first.
      *
      * The `exit` handler must know whether *this* spawn produced the promise
@@ -818,11 +900,11 @@ export class UpstreamProcess {
         // The log file is the exposure path: the readiness scan below keeps the
         // raw chunk (it has to parse the password out of it), the copy on disk
         // must not contain it.
-        if (logActive) logStream.write(redactUpstreamSecret(chunk));
+        writeLog(chunk);
         if (!settled) inspect(chunk, stdout);
       });
       child.stderr.on("data", (chunk: string) => {
-        if (logActive) logStream.write(redactUpstreamSecret(chunk));
+        writeLog(chunk);
         // The stderr ring buffer is fed for the whole lifetime of the child, not
         // only while waiting for readiness: an operator needs the reason a
         // long-running server died, not just the reason a start failed.
@@ -832,8 +914,18 @@ export class UpstreamProcess {
         if (!settled) inspect(chunk, stderr);
       });
 
-      child.once("error", (error) => finish(error));
+      // A failed spawn emits `error` and `close`, never `exit`: without this the
+      // log descriptor stayed open and the dead child stayed in
+      // `#liveChildren`, where the exit hook would later `kill()` the stale
+      // handle for the lifetime of the process.
+      child.once("error", (error) => {
+        this.#liveChildren.delete(child);
+        flushLog();
+        logStream.end();
+        finish(error);
+      });
       child.once("exit", (code, signal) => {
+        flushLog();
         logStream.end();
         const wasHandedOff = outcomes.shift() ?? false;
         if (!settled) {

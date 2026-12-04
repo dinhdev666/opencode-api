@@ -516,6 +516,10 @@ export class SessionStore {
     } catch {
       /* no persisted state yet */
     }
+    // A file written under a higher cap (or a lowered
+    // `OPENCODE_SESSION_MAX_ENTRIES`) used to stay above the maximum until the
+    // next successful commit, so `session_entries` over-reported the cap.
+    this.#evictIfNeeded();
   }
 
   #scheduleSave(): void {
@@ -649,19 +653,20 @@ function restoreRecord(value: unknown, now: number, ttlMs: number): SessionRecor
  * under the same root but are disambiguated by the prefix check in `acquire`.
  */
 export function deriveKey(input: AcquireInput): string {
-  return createHash("sha256")
-    .update(
-      JSON.stringify({
-        model: input.model,
-        agent: input.agent,
-        variant: input.variant ?? null,
-        tools: input.toolsHash,
-        permissions: input.permissionProfile,
-        root: input.messages[0] ?? null,
-      }),
-    )
-    .digest("hex")
-    .slice(0, 32);
+  // The root message is embedded as *raw* JSON, exactly where
+  // `JSON.stringify({ …, root })` would have put it, so keys stay identical to
+  // the ones written by earlier versions while the message itself is serialised
+  // at most once (see `messageJson`).
+  const root = input.messages[0];
+  const rootJson = root === undefined ? "null" : serialiseMessage(root);
+  const head =
+    `{"model":${JSON.stringify(input.model)},` +
+    `"agent":${JSON.stringify(input.agent)},` +
+    `"variant":${JSON.stringify(input.variant ?? null)},` +
+    `"tools":${JSON.stringify(input.toolsHash)},` +
+    `"permissions":${JSON.stringify(input.permissionProfile)},` +
+    `"root":`;
+  return createHash("sha256").update(head + rootJson + "}").digest("hex").slice(0, 32);
 }
 
 /**
@@ -686,14 +691,16 @@ const messageJson = new WeakMap<InternalMessage, string>();
  * byte-identical to stringifying the array. Persisted prefix hashes and session
  * keys therefore stay compatible with hashes written by earlier versions.
  */
+function serialiseMessage(message: InternalMessage): string {
+  const cached = messageJson.get(message);
+  if (cached !== undefined) return cached;
+  const json = JSON.stringify(message);
+  messageJson.set(message, json);
+  return json;
+}
+
 function serialiseMessages(messages: InternalMessage[]): string {
-  const parts = messages.map((message) => {
-    const cached = messageJson.get(message);
-    if (cached !== undefined) return cached;
-    const json = JSON.stringify(message);
-    messageJson.set(message, json);
-    return json;
-  });
+  const parts = messages.map((message) => serialiseMessage(message));
   return `[${parts.join(",")}]`;
 }
 

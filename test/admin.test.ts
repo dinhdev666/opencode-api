@@ -180,10 +180,10 @@ describe("rate limiting", () => {
   });
 
   it("never touches the exempt paths, even with a drained bucket", async () => {
-    // `docs/API.md` and the README promise that `/`, `/health`, `/ready`,
-    // `/healthz` and `/metrics` are not rate limited. Drain the credential-less
-    // bucket first (burst 1, so the eleventh request is certainly over budget),
-    // then prove the probes still answer.
+    // `docs/API.md` and the README promise that `/`, `/health`, `/ready` and
+    // `/healthz` are not rate limited. Drain the credential-less bucket first
+    // (burst 1, so the eleventh request is certainly over budget), then prove
+    // the probes still answer.
     const ctx = createTestContext({
       config: { rateLimitRpm: 1, rateLimitBurst: 1, allowNoAuth: true, metricsEnabled: true, metricsPublic: true },
     });
@@ -199,10 +199,15 @@ describe("rate limiting", () => {
         if (index === 10) expect(throttled.statusCode).toBe(429);
       }
 
-      for (const url of ["/", "/health", "/healthz", "/metrics"]) {
+      for (const url of ["/", "/health", "/healthz"]) {
         const response = await app.inject({ method: "GET", url });
         expect(response.statusCode, `${url} must not be rate limited`).toBe(200);
       }
+
+      // `/metrics` is charged to the same bucket (H1): an anonymous scraper must
+      // not be able to walk every collector without limit.
+      const metrics = await app.inject({ method: "GET", url: "/metrics" });
+      expect(metrics.statusCode).toBe(429);
 
       // `/ready` may answer 503 when no catalogue is cached; what matters is
       // that the limiter never answers 429 for it.

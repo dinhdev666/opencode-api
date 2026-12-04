@@ -314,8 +314,58 @@ export interface ToInternalOptions {
   budget?: MediaBudget;
 }
 
+/**
+ * Optional top-level fields for which an explicit `null` means "unset".
+ *
+ * Anthropic SDKs and the proxies in front of them serialise an untouched option
+ * as `null`, and the real API accepts that; zod rejects `null` for a plain
+ * `.optional()`, so without this the same request that `/v1/chat/completions`
+ * accepts (the OpenAI surfaces strip these too, see `normaliseNullFields` in
+ * `src/adapter/openai/chat.ts`) was answered `400 invalid_request` here.
+ * Required fields (`model`, `messages`) and per-message `content` are
+ * deliberately absent: a `null` there is a genuine defect.
+ */
+const NULL_MEANS_UNSET_FIELDS: ReadonlySet<string> = new Set([
+  "max_tokens",
+  "system",
+  "stream",
+  "temperature",
+  "top_p",
+  "top_k",
+  "stop_sequences",
+  "metadata",
+  "tools",
+  "tool_choice",
+  "thinking",
+  "reasoning_effort",
+  "service_tier",
+  "container",
+  "mcp_servers",
+]);
+
+/**
+ * Drop explicit `null` values for the optional top-level request fields.
+ *
+ * Every other key (including unknown ones) is passed through untouched, so
+ * nothing else about validation changes. The original object is returned when
+ * there is nothing to strip.
+ */
+export function normaliseNullOptionals(body: unknown): unknown {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return body;
+  let changed = false;
+  const normalised: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(body)) {
+    if (value === null && NULL_MEANS_UNSET_FIELDS.has(key)) {
+      changed = true;
+      continue;
+    }
+    normalised[key] = value;
+  }
+  return changed ? normalised : body;
+}
+
 function parseOrThrow<S extends z.ZodType>(schema: S, body: unknown, label: string): z.output<S> {
-  const parsed = schema.safeParse(body);
+  const parsed = schema.safeParse(normaliseNullOptionals(body));
   if (parsed.success) return parsed.data;
   const issue = parsed.error.issues[0];
   const path = issue ? issue.path.map((segment) => String(segment)).join(".") : "";

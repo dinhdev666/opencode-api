@@ -36,7 +36,7 @@ function read(relativePath: string): string {
  * suffix is optional so the plain `env()` reads count too, and `\b` plus the
  * lowercase spelling keeps `warnInvalidEnv("...")` out of the set.
  */
-const ENV_READ = /\benv(?:Str|OptStr|Int|Bool|List)?\(\s*"([A-Z][A-Z0-9_]*)"/g;
+const ENV_READ = /\benv(?:Str|OptStr|Int|Bool|List|LogLevel)?\(\s*"([A-Z][A-Z0-9_]*)"/g;
 
 /** A token that reads as an environment-variable name in documentation. */
 const DOCUMENTED_NAME = /\b(?:OPENCODE_[A-Z0-9_]+|HOST|PORT)\b/g;
@@ -250,5 +250,36 @@ describe("the metric documentation (docs/API.md)", () => {
     const readme = read("README.md");
     const undocumented = metricNames().filter((name) => !readme.includes(name));
     expect(undocumented).toEqual([]);
+  });
+});
+
+describe("the documented fallbacks and error rows (D1-D3)", () => {
+  it("names the wire type of the 499 row", () => {
+    const row = read("docs/API.md")
+      .split(/\r?\n/)
+      .find((line) => line.startsWith("| `499`"));
+    expect(row, "docs/API.md has no 499 row").toBeDefined();
+    expect(row).toContain("`api_error`");
+    expect(row).toContain("`timeout_error`");
+  });
+
+  it("ships a deny-first OPENCODE_AGENT_PERMISSIONS example", () => {
+    const line = read(".env.example")
+      .split(/\r?\n/)
+      .find((entry) => entry.includes("OPENCODE_AGENT_PERMISSIONS="));
+    expect(line, ".env.example has no OPENCODE_AGENT_PERMISSIONS example").toBeDefined();
+    expect(line).not.toContain('"effect":"allow"');
+    expect(line).toContain('"effect":"deny"');
+  });
+
+  it("documents a warning for every unrecognised value class", () => {
+    const documentation = read("docs/CONFIGURATION.md");
+    for (const pattern of [
+      /Boolean values accept[\s\S]{0,400}?warning/,
+      /Integer values must be[\s\S]{0,400}?warning/,
+      /OPENCODE_REASONING_DEFAULT` and `OPENCODE_LOG_LEVEL`[\s\S]{0,400}?warning/,
+    ]) {
+      expect(documentation, String(pattern)).toMatch(pattern);
+    }
   });
 });

@@ -146,8 +146,8 @@ function envOptStr(name: string): string | undefined {
  * the console directly. The variable name is logged; the value is not, because
  * an operator can put secrets in the wrong variable.
  */
-function warnInvalidEnv(name: string, fallback?: number): void {
-  const suffix = fallback === undefined ? "" : `; using the default (${fallback})`;
+function warnInvalidEnv(name: string, fallback?: number | string | boolean): void {
+  const suffix = fallback === undefined ? "" : `; using the default (${String(fallback)})`;
   console.warn(`opencode-api: ignoring invalid value for ${name}${suffix}`);
 }
 
@@ -176,11 +176,19 @@ function envInt(name: string, fallback: number, min = Number.NEGATIVE_INFINITY, 
   return Math.min(max, Math.max(min, parsed));
 }
 
+/**
+ * Parse a boolean environment value.
+ *
+ * An unrecognised spelling warns (naming the variable, never the value) and
+ * falls back, so an operator who typo'd `fals` learns the value was ignored
+ * instead of believing it took effect.
+ */
 function envBool(name: string, fallback: boolean): boolean {
   const raw = env(name)?.toLowerCase();
   if (raw === undefined) return fallback;
   if (["1", "true", "yes", "on", "enabled"].includes(raw)) return true;
   if (["0", "false", "no", "off", "disabled"].includes(raw)) return false;
+  warnInvalidEnv(name, fallback);
   return fallback;
 }
 
@@ -202,6 +210,10 @@ function envList(name: string): string[] {
  * documented "warn and fall back to `false`". The check therefore runs here, with
  * `node:net`'s own address parser. A zone-qualified IPv6 literal is rejected
  * because `proxy-addr` does not understand the `%zone` suffix.
+ *
+ * A `/0` prefix is rejected as well: it matches every address of that family, so
+ * the leftmost `x-forwarded-for` entry of any peer becomes the client address and
+ * both the rate-limit bucket and every access-log line are caller-controlled.
  */
 function isTrustedProxyEntry(entry: string): boolean {
   if (entry.includes("%")) return false;
@@ -213,7 +225,9 @@ function isTrustedProxyEntry(entry: string): boolean {
   const prefix = parts[1];
   if (prefix === undefined) return true;
   if (!/^\d{1,3}$/.test(prefix)) return false;
-  return Number(prefix) <= (family === 4 ? 32 : 128);
+  const length = Number(prefix);
+  if (length <= 0) return false;
+  return length <= (family === 4 ? 32 : 128);
 }
 
 /**
@@ -261,6 +275,24 @@ function parseTrustProxy(): Config["trustProxy"] {
 
   warnInvalidEnv("OPENCODE_TRUST_PROXY", 0);
   return false;
+}
+
+/**
+ * The pino levels `OPENCODE_LOG_LEVEL` accepts.
+ *
+ * `src/logger.ts` hands the value straight to pino, which throws on anything
+ * outside this set — an internals stack trace instead of a configuration
+ * message. Validating here keeps the failure a warning and a fallback.
+ */
+const LOG_LEVELS: readonly string[] = ["trace", "debug", "info", "warn", "error", "fatal"];
+
+function envLogLevel(name: string, fallback: string): string {
+  const raw = env(name);
+  if (raw === undefined) return fallback;
+  const normalised = raw.toLowerCase();
+  if (LOG_LEVELS.includes(normalised)) return normalised;
+  warnInvalidEnv(name, fallback);
+  return fallback;
 }
 
 /** Resolve a possibly-relative path against the current working directory. */
@@ -460,15 +492,19 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     mediaFetchTimeoutMs: envInt("OPENCODE_MEDIA_FETCH_TIMEOUT_MS", 15_000, 100),
 
     reasoningDefault: (() => {
-      const raw = envStr("OPENCODE_REASONING_DEFAULT", "on-request").toLowerCase();
-      return raw === "off" || raw === "always" ? raw : "on-request";
+      const raw = env("OPENCODE_REASONING_DEFAULT");
+      if (raw === undefined) return "on-request";
+      const normalised = raw.toLowerCase();
+      if (normalised === "off" || normalised === "on-request" || normalised === "always") return normalised;
+      warnInvalidEnv("OPENCODE_REASONING_DEFAULT", "on-request");
+      return "on-request";
     })(),
     exposeNativeTools: envBool("OPENCODE_EXPOSE_NATIVE_TOOLS", false),
     toolBridgeDenyNativeTools: envBool("OPENCODE_TOOL_BRIDGE_DENY_NATIVE_TOOLS", true),
     nativeToolEventName: envStr("OPENCODE_NATIVE_TOOL_EVENT", "opencode.tool_call"),
     reasoningField: envStr("OPENCODE_REASONING_FIELD", "reasoning_content").toLowerCase() === "both" ? "both" : "reasoning_content",
 
-    logLevel: envStr("OPENCODE_LOG_LEVEL", "info"),
+    logLevel: envLogLevel("OPENCODE_LOG_LEVEL", "info"),
     logPretty: envBool("OPENCODE_LOG_PRETTY", process.stdout.isTTY === true),
     metricsEnabled: envBool("OPENCODE_METRICS_ENABLED", true),
     instanceId: envStr("OPENCODE_INSTANCE_ID", `opencode-api-${process.pid}`),

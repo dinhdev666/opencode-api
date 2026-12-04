@@ -312,6 +312,31 @@ describe("collectCompletion", () => {
     expect(result.finishReason).toBe("tool_calls");
   });
 
+  it("filters the tool envelope out of a consolidated text_end", async () => {
+    // A bridged turn whose text arrives only through `session.text.ended`: the
+    // consolidated text is the *raw* step text, so yielding it verbatim made
+    // every consumer's "adopt only when longer" rule fire and leaked the
+    // internal marker into `content` next to the parsed `tool_calls`.
+    const envelope = `${TOOL_CALL_OPEN}{"name":"get_weather","arguments":{"city":"Hanoi"}}${TOOL_CALL_CLOSE}`;
+    const turn = (): OpencodeEvent[] => [
+      event("session.step.started", { assistantMessageID: "msg_a1", agent: "build", model: { providerID: "opencode", id: "seaglass-alpha-free" }, started: 0 }),
+      event("session.text.ended", { assistantMessageID: "msg_a1", ordinal: 0, text: envelope }),
+      event("session.step.ended", { assistantMessageID: "msg_a1", finish: "stop", tokens: { input: 100, output: 5, reasoning: 0, cache: { read: 10, write: 0 } } }),
+      event("session.execution.succeeded", { assistantMessageID: "msg_a1" }),
+    ];
+    const options: Partial<InternalRequest> = { tools: [WEATHER], toolChoice: "auto" };
+
+    const collected = await collectCompletion(request(options), harness(() => turn()).deps);
+    expect(collected.text).toBe("");
+    expect(collected.calls).toHaveLength(1);
+
+    const streamed: string[] = [];
+    for await (const item of runCompletion(request(options), harness(() => turn()).deps)) {
+      if (item.kind === "text_end") streamed.push(item.text);
+    }
+    expect(streamed.join("")).not.toContain(TOOL_CALL_OPEN);
+  });
+
   it("forwards the tool protocol in the prompt", async () => {
     const { deps, promptCalls } = harness(() => simpleTurn("ok"));
     await collectCompletion(

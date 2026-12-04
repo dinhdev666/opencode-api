@@ -582,8 +582,13 @@ export async function resolveMessageMedia(
   const starts: number[] = [];
   for (const [index, draft] of drafts.entries()) {
     starts.push(allSources.length);
-    owners.push(...draft.sources.map(() => index));
-    allSources.push(...draft.sources);
+    // Appended one by one: `push(...array)` throws `RangeError` once the array
+    // grows past the engine's argument limit (~125 000 elements), which a body
+    // far below `bodyLimitBytes` can reach with minimal `image_url` parts.
+    for (const source of draft.sources) {
+      owners.push(index);
+      allSources.push(source);
+    }
   }
 
   const resolved =
@@ -958,6 +963,7 @@ async function streamChat(
   // end events together. It is the streamed twin of `CollectedCompletion.text`
   // and gates the documented "adopt only when longer" rule below.
   let textLength = 0;
+  let reasoningLength = 0;
 
   // Headers are sent lazily so that a failure before the first event is still
   // reported with a proper HTTP status instead of a 200 SSE body.
@@ -1014,8 +1020,26 @@ async function streamChat(
         }
 
         case "reasoning_delta": {
+          reasoningLength += event.text.length;
           const delta: Record<string, string> = { reasoning_content: event.text };
           if (ctx.config.reasoningField === "both") delta["reasoning"] = event.text;
+          ensure().send({ ...base, choices: [{ index: 0, delta, finish_reason: null }] });
+          break;
+        }
+
+        case "reasoning_end": {
+          // A provider may deliver the consolidated thinking summary instead of
+          // (or in addition to) deltas; the buffered route and the other two
+          // streamed surfaces adopt it only when it is longer than what the
+          // deltas produced (`docs/ARCHITECTURE.md` §4.3). Only the suffix the
+          // stream has not seen yet is emitted. Without this case a turn whose
+          // thinking arrives only through `session.reasoning.ended` streamed an
+          // empty `reasoning_content` while the buffered body carried it.
+          if (event.text.length <= reasoningLength) break;
+          const summary = event.text.slice(reasoningLength);
+          reasoningLength = event.text.length;
+          const delta: Record<string, string> = { reasoning_content: summary };
+          if (ctx.config.reasoningField === "both") delta["reasoning"] = summary;
           ensure().send({ ...base, choices: [{ index: 0, delta, finish_reason: null }] });
           break;
         }

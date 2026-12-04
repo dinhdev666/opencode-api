@@ -11,7 +11,7 @@ import { registerOpenAiModelRoutes } from "./adapter/openai/models.js";
 import { registerOpenAiResponsesRoutes } from "./adapter/openai/responses.js";
 import { registerAnthropicCountTokenRoutes } from "./adapter/anthropic/countTokens.js";
 import { registerAnthropicMessageRoutes } from "./adapter/anthropic/messages.js";
-import { requireApiKey } from "./auth.js";
+import { canonicalPath, requireApiKey } from "./auth.js";
 import type { AppContext } from "./context.js";
 import type { Config } from "./config.js";
 import { ApiError, toAnthropicError, toApiError, toOpenAiError } from "./errors.js";
@@ -22,8 +22,40 @@ import { registerHealthRoutes } from "./routes/health.js";
 import { registerMetricsRoutes } from "./routes/metrics.js";
 import { SERVICE_NAME, VERSION } from "./version.js";
 
+/**
+ * The two paths the Anthropic surface serves.
+ *
+ * Compared exactly, not by prefix: an unmatched `/v1/messagesfoo` must be
+ * answered with the OpenAI error shape, like every other unmatched route.
+ */
+const ANTHROPIC_SURFACE_PATHS: ReadonlySet<string> = new Set(["/v1/messages", "/v1/messages/count_tokens"]);
+
 function isAnthropicSurface(request: FastifyRequest): boolean {
-  return (request.url.split("?")[0] ?? "").startsWith("/v1/messages");
+  return ANTHROPIC_SURFACE_PATHS.has(canonicalPath(request.url));
+}
+
+/**
+ * Union of an existing `vary` value and `value`.
+ *
+ * The CORS hook must not drop a `vary` another hook or route already set:
+ * overwriting it would let a cache serve a cross-origin response to a caller that
+ * never sent `Origin`.
+ */
+export function appendVary(existing: string | number | string[] | undefined, value: string): string {
+  const current: string[] = [];
+  const append = (raw: string): void => {
+    for (const part of raw.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed.length === 0) continue;
+      if (current.some((entry) => entry.toLowerCase() === trimmed.toLowerCase())) continue;
+      current.push(trimmed);
+    }
+  };
+  if (Array.isArray(existing)) for (const entry of existing) append(String(entry));
+  else if (typeof existing === "string") append(existing);
+  else if (typeof existing === "number") append(String(existing));
+  append(value);
+  return current.join(", ");
 }
 
 /**
@@ -137,7 +169,8 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
       // `x-request-id` is set on every response; without this a browser cannot
       // read it, although the reference documents it as the correlation id.
       reply.header("access-control-expose-headers", "x-request-id");
-      reply.header("vary", "origin");
+      // Append, never overwrite: another hook may already have set `vary`.
+      reply.header("vary", appendVary(reply.getHeader("vary"), "origin"));
     }
     if (request.method === "OPTIONS") {
       // A disallowed origin still gets 204 without the CORS headers, so the
@@ -234,11 +267,10 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
       reply.header("retry-after", String(Math.ceil(apiError.retryAfterMs / 1000)));
     }
 
-    const status = apiError.status === 499 ? 499 : apiError.status;
     if (isAnthropicSurface(request)) {
-      return reply.status(status).send(toAnthropicError(apiError));
+      return reply.status(apiError.status).send(toAnthropicError(apiError));
     }
-    return reply.status(status).send(toOpenAiError(apiError));
+    return reply.status(apiError.status).send(toOpenAiError(apiError));
   });
 
   app.setNotFoundHandler((request, reply) => {

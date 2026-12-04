@@ -9,7 +9,13 @@
  * clients all work without configuration:
  *   - `Authorization: Bearer <key>`
  *   - `x-api-key: <key>`
- *   - `Authorization: Basic <base64(key:)>` (key as the username)
+ *   - `Authorization: Basic <base64(key:)>` (key as the username, empty password)
+ *
+ * The Basic form is exactly the documented one: a non-empty username and an
+ * empty password. `base64(<key>)` without the colon and `base64(user:password)`
+ * are not credentials this gateway accepts, so an intermediary that injects a
+ * foreign `Authorization: Basic` header cannot have its password compared
+ * against the gateway key list.
  *
  * A scheme-less `Authorization` value is rejected: it is not one of the three
  * documented transports, and accepting it reinterpreted any foreign scheme as a
@@ -21,7 +27,7 @@
  * Failed attempts are charged to an always-on limiter and audited at `warn`,
  * so credential guessing is neither free nor invisible.
  */
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { Config } from "./config.js";
 import { ApiError } from "./errors.js";
@@ -44,9 +50,21 @@ export function canonicalPath(url: string): string {
   return collapsed === "" ? "/" : collapsed;
 }
 
-/** Path of a request URL, ignoring the query string and normalising spelling. */
+/** Per-request memo of `requestPath`, keyed by the request object. */
+const requestPaths = new WeakMap<FastifyRequest, string>();
+
+/**
+ * Path of a request URL, ignoring the query string and normalising spelling.
+ *
+ * Memoised per request: both the authenticator and the rate limiter ask for it,
+ * and canonicalisation runs two regular-expression passes.
+ */
 export function requestPath(request: FastifyRequest): string {
-  return canonicalPath(request.url);
+  const memo = requestPaths.get(request);
+  if (memo !== undefined) return memo;
+  const path = canonicalPath(request.url);
+  requestPaths.set(request, path);
+  return path;
 }
 
 /** True for the routes that never require a credential. */
@@ -58,12 +76,29 @@ export function isPublicPath(path: string): boolean {
  * API key extraction.
  *
  * Keys are accepted as `Authorization: Bearer <key>`, `x-api-key: <key>` or
- * `Authorization: Basic base64(<key>:)`. Any other `Authorization` value —
- * including a bare key with no scheme — is rejected, so a foreign scheme is
- * never reinterpreted as a credential. Query-string keys are deliberately not
- * supported: request URLs are logged and end up in proxy access logs.
+ * `Authorization: Basic base64(<key>:)` — the key as the username with an empty
+ * password. Any other `Authorization` value — including a bare key with no
+ * scheme — is rejected, so a foreign scheme is never reinterpreted as a
+ * credential. Query-string keys are deliberately not supported: request URLs are
+ * logged and end up in proxy access logs.
+ *
+ * The result is memoised per request (see `presentedKeys`), because both the
+ * authenticator and the rate limiter need it and decoding Basic base64 twice per
+ * request is needless work.
  */
 export function extractApiKey(request: FastifyRequest): string | undefined {
+  const memo = presentedKeys.get(request);
+  if (memo !== undefined) return memo.value;
+
+  const value = readApiKey(request);
+  presentedKeys.set(request, { value });
+  return value;
+}
+
+/** Per-request memo of `extractApiKey`, keyed by the request object. */
+const presentedKeys = new WeakMap<FastifyRequest, { value: string | undefined }>();
+
+function readApiKey(request: FastifyRequest): string | undefined {
   const authorization = request.headers.authorization;
   if (typeof authorization === "string" && authorization.length > 0) {
     const [scheme, ...rest] = authorization.split(" ");
@@ -71,14 +106,15 @@ export function extractApiKey(request: FastifyRequest): string | undefined {
     const normalised = scheme?.toLowerCase();
     if (normalised === "bearer" && value) return value;
     if (normalised === "basic" && value) {
-      try {
-        const decoded = Buffer.from(value, "base64").toString("utf8");
-        const [user, pass] = decoded.split(":");
-        if (user && user.length > 0) return user;
-        if (pass && pass.length > 0) return pass;
-      } catch {
-        return undefined;
-      }
+      // `Buffer.from(value, "base64")` never throws: it skips what it cannot
+      // decode, so there is no error path to catch here.
+      const decoded = Buffer.from(value, "base64").toString("utf8");
+      const separator = decoded.indexOf(":");
+      // The documented form is `base64(<key>:)`: a non-empty username and an
+      // empty password. A colon-less value or a password is not a credential.
+      if (separator <= 0) return undefined;
+      if (separator !== decoded.length - 1) return undefined;
+      return decoded.slice(0, separator);
     }
   }
 
@@ -89,22 +125,32 @@ export function extractApiKey(request: FastifyRequest): string | undefined {
   return undefined;
 }
 
+/**
+ * Fixed-width digest of a credential.
+ *
+ * Comparing digests instead of the raw strings keeps `timingSafeEqual` on equal
+ * length inputs, so neither the key length nor the position of a matching key is
+ * observable through the comparison.
+ */
+function digest(value: string): Buffer {
+  return createHash("sha256").update(value, "utf8").digest();
+}
+
 function safeEqual(left: string, right: string): boolean {
-  const a = Buffer.from(left, "utf8");
-  const b = Buffer.from(right, "utf8");
-  if (a.length !== b.length) {
-    // Still perform a comparison to keep the timing profile flat.
-    timingSafeEqual(a, a);
-    return false;
-  }
-  return timingSafeEqual(a, b);
+  return timingSafeEqual(digest(left), digest(right));
 }
 
 export function isAuthorized(config: Config, presented: string | undefined): boolean {
   if (config.allowNoAuth) return true;
   if (config.apiKeys.length === 0) return false;
   if (!presented) return false;
-  return config.apiKeys.some((key) => safeEqual(key, presented));
+  // Every configured key is evaluated: `some` stops at the matching key, which
+  // leaks its position through the timing profile.
+  let matched = false;
+  for (const key of config.apiKeys) {
+    if (safeEqual(key, presented)) matched = true;
+  }
+  return matched;
 }
 
 /** True for `/admin` and every route below it. */
@@ -124,7 +170,12 @@ export function isAdminAuthorized(config: Config, presented: string | undefined)
   if (config.allowNoAuth) return true;
   if (config.adminApiKeys.length === 0) return isAuthorized(config, presented);
   if (!presented) return false;
-  return config.adminApiKeys.some((key) => safeEqual(key, presented));
+  // As in `isAuthorized`, every key is evaluated without short-circuiting.
+  let matched = false;
+  for (const key of config.adminApiKeys) {
+    if (safeEqual(key, presented)) matched = true;
+  }
+  return matched;
 }
 
 /**
