@@ -130,9 +130,11 @@ These were verified against `opencode serve` 2.3.2; re-read
 1. `pnpm typecheck` — clean.
 2. `pnpm build` — clean.
 3. `pnpm test` — green.
-4. Docs updated when a contract, env var or wire format changed.
-5. No secrets, no debug logging, no commented-out code, no scratch files
+4. `pnpm smoke:dist` — the emitted `dist/` boots and answers `/health`.
+5. `pnpm audit --prod` — no advisory in the shipped dependencies (the CI merge gate).
+6. Docs updated when a contract, env var or wire format changed.
+7. No secrets, no debug logging, no commented-out code, no scratch files
    (`.recon/`, `dist/`, `.opencode-api/` are ignored and should not be committed).
-6. Commit with a Conventional Commit message, as described in
+8. Commit with a Conventional Commit message, as described in
    `CONTRIBUTING.md` (for example `fix(sessions): release the slot after a timeout`);
    `pnpm lint:commits` checks it against `commitlint.config.mjs`.

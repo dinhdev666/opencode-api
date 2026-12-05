@@ -341,41 +341,45 @@ this one is correct.
 | --- | --- |
 | `pnpm typecheck` | **PASS** — `$ tsc -p tsconfig.json --noEmit`, exit 0 |
 | `pnpm build` | **PASS** — `tsc -p tsconfig.build.json`, exit 0, **78** files emitted into `dist/` (39 modules + 39 source maps) |
-| `pnpm test` | **PASS** — **30** files, **767 passed**, 2 skipped (769) |
+| `pnpm test` | **PASS** — **32** files, **789 passed**, 2 skipped (791) |
 | `pnpm exec vitest run test/docs-consistency.test.ts` | **PASS** — 1 file, **16** tests |
 | `pnpm smoke:dist` | **PASS** — `dist/index.js answered /health with version 1.0.0`, then a clean SIGTERM shutdown |
+| `pnpm audit --prod` | **PASS** — `No known vulnerabilities found` |
 
 Numbers quoted earlier in this document that have since changed:
 
-* `src/config.ts` now reads **51** environment variables (was 49), and all 51 are
-  listed in `.env.example`, `docs/CONFIGURATION.md` and `README.md`.
+* `src/config.ts` reads **51** environment variables, and all 51 are listed in
+  `.env.example`, `docs/CONFIGURATION.md` and `README.md`.
 * The `GET /` index in `docs/API.md` lists **19** entries; together with `GET /`
   itself that is exactly the **20** routes `src/` registers.
-* The unit suite is **30 files / 767 passed / 2 skipped**, up from 25 files and
-  657 passed; the guards in `test/docs-consistency.test.ts` are now 16.
+* The unit suite is **32 files / 789 passed / 2 skipped**, up from 25 files and
+  657 passed; `test/usage.test.ts` and `test/discovery.test.ts` are new, and the
+  integration file no longer reports a passing test that asserts nothing. The
+  guards in `test/docs-consistency.test.ts` are 16.
 
-This pass fixed, with a regression test for each (details in the commit and in
-`IMPROVEMENT_PROPOSALS.md` until that working file is removed):
+This pass fixed, with a regression test for each:
 
-* **High** — the admin credential tier was bypassable with a percent-encoded path
-  (`/%61dmin/config`): classification now uses the matched route, not `request.url`
-  (`test/auth-surface.test.ts`); OpenAI `prompt_tokens`/`input_tokens` now fold
-  the cache buckets in, so `cached_tokens` can no longer exceed the prompt
-  (`test/parity.test.ts`, `test/openai-chat.test.ts`, `test/openai-responses.test.ts`,
-  `test/regressions.test.ts`); a terminal event left in flight by a previous turn
-  can no longer finalise the next turn on a sticky session
-  (`test/completion.test.ts`).
-* **Medium** — media on a non-`user` message is rejected instead of downloaded
-  and dropped; a multi-element `/v1/completions` prompt is rejected instead of
-  silently joined; an empty or non-object 2xx upstream body is an
-  `upstream_invalid_json` failure instead of a `500`; a non-object SSE frame no
-  longer tears down the shared event stream; an abort during upstream resolution
-  now stops the request before it is issued; Anthropic `output_config` is mapped.
-* **Low / hardening** — `json_schema.strict` and invalid `reasoning_effort` are
-  rejected instead of silently ignored; `/v1/responses` echoes `text.format` and
-  rejects an empty `model`; `/v1/completions` accepts `top_p`; `service_tier` is
-  recorded and named in `x_opencode.unapplied`; the Anthropic thinking signature is
-  keyed on the gateway message id on both paths; SSE field values are CR/LF-safe;
-  `isPrivateHost()` handles zone ids, unmapped IPv6 literals and trailing-dot
-  names; `OPENCODE_REASONING_FIELD` warns on a typo; the docs-consistency guard
-  also pins the documented `service`/`version`.
+* **High** — `/v1/responses` closed its items in block order rather than
+  `output_index` order, so a text-then-reasoning turn emitted the
+  `response.output_item.done` frames as `1,1,1,0,0,0` while
+  `response.completed.response.output` was sorted by index
+  (`test/openai-responses.test.ts`).
+* **Medium** — `OPENCODE_BODY_TIMEOUT_MS` was armed in `preParsing`, which
+  Fastify never reaches for a request an `onRequest` hook rejected, so an
+  unauthenticated caller could dribble a body and hold a socket for free
+  (`test/admin.test.ts`); `OPENCODE_SERVER_URL` may no longer embed credentials,
+  which could never work and leaked the password into `/admin/config`,
+  `/admin/status` and every failure message (`test/config.test.ts`); the
+  Anthropic stream closed the blocks a failed turn had opened before sending its
+  terminal `error` frame (`test/anthropic.test.ts`); sticky-session prefix
+  verification joins and hashes the conversation once per turn instead of once
+  per cached candidate (`test/sessions.test.ts`).
+* **Low / hardening** — `OPENCODE_METRICS_PUBLIC` on a network-reachable host now
+  warns at startup (`test/startup.test.ts`); `Usage.totalTokens` counts reasoning
+  inside the output total (`test/usage.test.ts`); `StderrTail` keeps the complete
+  lines of a burst instead of clamping before splitting, and the log-file
+  redaction boundary scan is bounded and compiled once
+  (`test/process.test.ts`, `test/upstream-proposals.test.ts`); an
+  `UpstreamProcess` leaves the process-exit registry once it owns no child
+  (`test/process.test.ts`); the CLI and `service.json` discovery paths have unit
+  coverage at last (`test/discovery.test.ts`).

@@ -25,3 +25,10 @@ test
 .git-credentials
 coverage
 .vscode
+
+# Runtime state and scratch files `.gitignore` already covers; they must not be
+# uploaded into the build context either.
+.runtime
+.opencode-api
+.scratch-*
+.pnpm-store
