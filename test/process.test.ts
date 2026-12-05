@@ -443,6 +443,17 @@ describe("UpstreamProcess", () => {
     expect(UpstreamProcess.liveInstanceCount).toBe(before);
   });
 
+  it("keeps a real line when a burst ends with many blank lines", () => {
+    // The walk budget used to count segments, but `#append` drops empty ones, so
+    // a run of blank lines could exhaust it before reaching a line that was
+    // complete in the same chunk.
+    const stderr = new StderrTail(50);
+    stderr.push(`real line\n${"\n".repeat(51)}`);
+
+    expect(stderr.lines).toContain("real line");
+    expect(stderr.lines.every((line) => line.length > 0)).toBe(true);
+  });
+
   it("exposes the child's recent stderr through status()", async () => {
     const { process } = harness({ ready: false, stderr: "provider config invalid\ntoken missing\n" });
 

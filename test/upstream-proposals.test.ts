@@ -346,6 +346,27 @@ describe("U1 log-file redaction across a chunk boundary", () => {
     // Nothing before the marker is dropped by bounding the scan window.
     expect(written).toContain("x".repeat(1_000));
   });
+
+  it("masks a marker whose value follows a whitespace run", async () => {
+    // The boundary check only inspects a bounded suffix, which has to include the
+    // whitespace that introduces the value: a run between the marker and the
+    // credential must not fall outside the window.
+    const { process, config, dataDir } = harness({
+      readyMs: 100,
+      stderrChunks: [`server password${" ".repeat(20)}leaked-secret\n`],
+    });
+
+    await process.resolve();
+    // The child's exit flushes the carried tail and closes the log file.
+    await process.stop();
+
+    const logFile = path.join(dataDir, "logs", `opencode-${config.upstreamPort}.log`);
+    const written = await readFileEventually(logFile);
+    // The mask keeps the marker's own whitespace, so match it rather than the
+    // single-space spelling.
+    expect(written).toMatch(/server password\s+\[redacted\]/);
+    expect(written).not.toContain("leaked-secret");
+  });
 });
 
 // ------------------------------------------------------------------------ U2 ---

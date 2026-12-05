@@ -194,14 +194,18 @@ export class StderrTail {
     this.#partial = clampTail(pending.slice(lastTerminator + 1), STDERR_PARTIAL_LIMIT_CHARS);
 
     // `found` is newest-first; the ring is a ring, but `lines` is documented and
-    // tested in chronological order. Only `#limit + 1` terminators are walked:
-    // anything older could never reach the ring.
+    // tested in chronological order. Only non-empty lines count against the
+    // budget: `#append` drops empty segments, so counting them let a burst of
+    // blank lines consume the whole walk and lose a real line that was complete
+    // in the same chunk.
     const found: string[] = [];
     let terminator = lastTerminator;
-    while (found.length < this.#limit + 1) {
-      const previous = pending.lastIndexOf("\n", terminator - 1);
+    while (found.length < this.#limit) {
+      // `lastIndexOf` clamps a negative index to 0, so a leading newline would
+      // otherwise report the same position forever.
+      const previous = terminator <= 0 ? -1 : pending.lastIndexOf("\n", terminator - 1);
       const line = pending.slice(previous + 1, terminator).replace(/\r$/, "");
-      found.push(clampTail(line, STDERR_PARTIAL_LIMIT_CHARS));
+      if (line.length > 0) found.push(clampTail(line, STDERR_PARTIAL_LIMIT_CHARS));
       if (previous === -1) break;
       terminator = previous;
     }
@@ -236,21 +240,26 @@ function clampTail(value: string, limit: number): string {
   return value.length > limit ? value.slice(-limit) : value;
 }
 
-/**
- * Longest window of `text` that `partialMarkerLength()` has to inspect.
- *
- * A marker is a short literal, and the "marker + whitespace" alternative only
- * matches a suffix, so nothing beyond the longest marker plus a run of trailing
- * whitespace can change the answer. Bounding the window keeps a chatty long-lived
- * child from lower-casing and regex-scanning every chunk in full; scanning a
- * shorter window can only make the held tail *longer* (never a partial marker),
- * which is the safe direction.
- */
-const PARTIAL_MARKER_WINDOW = 96;
+/** Longest marker the boundary check has to recognise. */
+const LONGEST_LOG_MARKER = LOG_MARKERS.reduce((longest, marker) => Math.max(longest, marker.length), 0);
 
-/** Longer-window-safe suffix of `text`, for the boundary check. */
+/**
+ * The part of `text` that can still change the boundary decision.
+ *
+ * `partialMarkerLength()` only inspects a suffix: a partial marker (at most
+ * `LONGEST_LOG_MARKER` characters) or a complete marker followed by trailing
+ * whitespace, which the `marker\s+$` alternative matches. This returns exactly
+ * that suffix — the trailing whitespace run plus that many characters before it
+ * — so the decision is identical to scanning the whole string while a chatty
+ * long-lived child no longer has every chunk lower-cased and regex-scanned in
+ * full. Keeping the whole whitespace run matters: a truncated run would shrink
+ * `hold` below the match, and the boundary could then fall between a marker and
+ * the value it introduces.
+ */
 function markerWindow(text: string): string {
-  return text.length > PARTIAL_MARKER_WINDOW ? text.slice(-PARTIAL_MARKER_WINDOW) : text;
+  let start = text.length;
+  while (start > 0 && /\s/.test(text[start - 1] ?? "")) start -= 1;
+  return text.slice(Math.max(0, start - LONGEST_LOG_MARKER));
 }
 
 /**
@@ -886,12 +895,21 @@ export class UpstreamProcess {
       const pending = redactionCarry + chunk;
       const boundary = Math.max(0, pending.length - LOG_REDACTION_CARRY_CHARS);
       // Never write a partial marker: the boundary moves back over it. Only the
-      // window before the boundary can still grow into one, so the scan does not
+      // suffix before the boundary can still grow into one, so the scan does not
       // touch the whole chunk.
       const hold = partialMarkerLength(markerWindow(pending.slice(0, boundary)));
-      const writeable = pending.slice(0, boundary - hold);
-      redactionCarry = pending.slice(writeable.length);
+      // `slice(0, negative)` counts back from the end, which would write *past*
+      // this boundary when the marker starts before it; clamp so the whole
+      // marker and its introducer stay in the carry instead.
+      const cut = Math.max(0, boundary - hold);
+      const writeable = pending.slice(0, cut);
+      redactionCarry = pending.slice(cut);
       if (writeable.length > 0) logStream.write(redactUpstreamSecret(writeable));
+      // Residual risk, by design: if the child separates `server password` from
+      // its value by more than `LOG_REDACTION_CARRY_CHARS` characters of
+      // whitespace, the marker reaches the file in one write and the value in a
+      // later one, where the per-write mask no longer sees the marker. The CLI
+      // prints a single space; `status()` redacts on read regardless.
     };
     /** Write the carried tail, so the file ends on a complete line. */
     const flushLog = (): void => {
