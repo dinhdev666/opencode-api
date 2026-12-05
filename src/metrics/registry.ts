@@ -113,7 +113,7 @@ export function createMetrics(options: { enabled: boolean; prefix?: string } = {
 
   const eventFramesDropped = new Counter({
     name: `${prefix}event_frames_dropped_total`,
-    help: "Upstream event frames the hub could not deliver, by reason: no_session, no_subscriber or malformed.",
+    help: "Upstream event frames the hub could not deliver, by reason: no_session, no_subscriber, malformed or stale.",
     labelNames: ["reason"] as const,
     registers: [registry],
   });

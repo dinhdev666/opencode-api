@@ -184,6 +184,24 @@ const thinkingSchema = z.object({
   effort: z.string().optional(),
 });
 
+/**
+ * Anthropic `output_config`: the current shape of a thinking-effort request.
+ *
+ * `effort` is mapped through `reasoningFromEffort()` only when `thinking` is
+ * absent, so the older `thinking` spelling keeps winning exactly as before;
+ * `format` becomes the same `InternalRequest.responseFormat` the OpenAI
+ * surfaces use, which renders a JSON-output section into the prompt.
+ */
+const outputConfigSchema = z.object({
+  effort: z.string().optional(),
+  format: z
+    .object({
+      type: z.enum(["text", "json_object", "json_schema"]),
+      schema: z.record(z.string(), z.unknown()).optional(),
+    })
+    .optional(),
+});
+
 /** Request schema of `POST /v1/messages`. */
 const anthropicMessageBaseSchema = z.object({
   model: z.string().min(1),
@@ -202,6 +220,12 @@ const anthropicMessageBaseSchema = z.object({
   tools: z.array(toolSchema).optional(),
   tool_choice: toolChoiceSchema.optional(),
   thinking: thinkingSchema.optional(),
+  /**
+   * Current Anthropic spelling for a thinking-effort request. `effort` is
+   * mapped through `reasoningFromEffort()` when `thinking` is absent, and
+   * `format` (with an optional `schema`) becomes `InternalRequest.responseFormat`.
+   */
+  output_config: outputConfigSchema.optional(),
   /**
    * OpenAI-style convenience alias for `thinking`: `"low"`, `"high"`, `"max"`, …
    * It is mapped with `reasoningFromEffort()` and ignored when `thinking` is
@@ -337,6 +361,7 @@ const NULL_MEANS_UNSET_FIELDS: ReadonlySet<string> = new Set([
   "tools",
   "tool_choice",
   "thinking",
+  "output_config",
   "reasoning_effort",
   "service_tier",
   "container",
@@ -523,13 +548,34 @@ function mapToolChoice(choice: AnthropicRequestInput["tool_choice"]): InternalRe
 }
 
 /**
+ * Map `output_config.format` onto the internal JSON output request.
+ *
+ * `type: "text"` requests nothing, exactly like the OpenAI `text` format; a
+ * `json_schema` format carries the caller's schema, which the prompt builder
+ * renders into the `# Response format` section. The gateway cannot enforce it,
+ * which is why `docs/API.md` documents it as best-effort.
+ */
+function mapOutputFormat(
+  config: AnthropicRequestInput["output_config"],
+): InternalRequest["responseFormat"] {
+  const format = config?.format;
+  if (format === undefined || format.type === "text") return undefined;
+  if (format.type === "json_object") return { type: "json_object" };
+  return {
+    type: "json_schema",
+    ...(format.schema !== undefined ? { schema: format.schema } : {}),
+  };
+}
+
+/**
  * Normalise a validated Anthropic body into the internal request model.
  *
  * Media blocks are resolved through `resolveAttachment()`; `tool_use` blocks
  * become assistant `toolCalls`; `tool_result` blocks become `role: "tool"`
- * messages; `system` text becomes a leading `system` message. Fields the
- * gateway cannot honour (`top_k`, `service_tier`, `container`, `mcp_servers`)
- * are accepted and ignored.
+ * messages; `system` text becomes a leading `system` message; `output_config`
+ * contributes the thinking effort (when `thinking` is absent) and the JSON
+ * output format. Fields the gateway cannot honour (`top_k`, `service_tier`,
+ * `container`, `mcp_servers`) are accepted and ignored.
  */
 export async function toInternalRequest(
   body: AnthropicRequestInput,
@@ -687,7 +733,13 @@ export async function toInternalRequest(
     return definition;
   });
 
-  const reasoning = reasoningFromThinking(body.thinking) ?? reasoningFromEffort(body.reasoning_effort);
+  // Precedence is unchanged: the documented `thinking` object wins, then the
+  // current `output_config.effort` spelling, then the non-standard top-level
+  // `reasoning_effort` convenience alias.
+  const reasoning =
+    reasoningFromThinking(body.thinking) ??
+    reasoningFromEffort(body.output_config?.effort) ??
+    reasoningFromEffort(body.reasoning_effort);
 
   const request: InternalRequest = {
     surface: ANTHROPIC_MESSAGES_SURFACE,
@@ -701,6 +753,8 @@ export async function toInternalRequest(
   if (options.conversationKey !== undefined) request.conversationKey = options.conversationKey;
   if (options.agent !== undefined) request.agent = options.agent;
   if (reasoning !== undefined) request.reasoning = reasoning;
+  const responseFormat = mapOutputFormat(body.output_config);
+  if (responseFormat !== undefined) request.responseFormat = responseFormat;
   if (body.temperature !== undefined) request.temperature = body.temperature;
   if (body.top_p !== undefined) request.topP = body.top_p;
   if (body.max_tokens !== undefined) request.maxTokens = body.max_tokens;
@@ -788,20 +842,21 @@ function newMessageId(): string {
   return `msg_${randomBytes(12).toString("hex")}`;
 }
 
-/** Deterministic base64 signature for the gateway-generated thinking block. */
+/**
+ * Deterministic base64 signature for the gateway-generated thinking block.
+ *
+ * The subject is the **gateway** message id, on both paths. The upstream
+ * assistant message id is not usable as a shared subject: the streamed path has
+ * to close the thinking block (`signature_delta` + `content_block_stop`) as soon
+ * as the first text or tool block starts, and `runCompletion()` yields `start`
+ * with an empty `messageId` before the upstream has reported one, so at that
+ * point the id may still be unknown while the buffered aggregate always has it.
+ * Signing with the upstream id therefore made the two paths disagree (P11); the
+ * gateway id exists before the turn starts in both paths and is a property of
+ * the response, not of the upstream, so it is the one subject both can agree on.
+ */
 function thinkingSignature(id: string): string {
   return Buffer.from(`opencode-api:${id}`).toString("base64");
-}
-
-/**
- * Subject of the gateway thinking signature.
- *
- * The upstream assistant message id is preferred so the streamed and buffered
- * paths agree for the same turn; the gateway message id is the fallback when the
- * upstream did not report one.
- */
-function thinkingSignatureSubject(assistantMessageId: string, messageId: string): string {
-  return assistantMessageId.length > 0 ? assistantMessageId : messageId;
 }
 
 function usagePayload(usage: Usage): AnthropicUsagePayload {
@@ -988,7 +1043,7 @@ export function renderAnthropicMessage(
     content.push({
       type: "thinking",
       thinking: collected.reasoning,
-      signature: thinkingSignature(thinkingSignatureSubject(collected.messageId, id)),
+      signature: thinkingSignature(id),
     });
   }
   if (collected.text.length > 0) {
@@ -1057,7 +1112,6 @@ async function streamAnthropicMessage(
   try {
     const id = newMessageId();
     let model = request.model;
-    let assistantMessageId = "";
     /** Next content-block index; blocks are announced in arrival order. */
     let index = 0;
     let openIndex = -1;
@@ -1092,7 +1146,7 @@ async function streamAnthropicMessage(
             index: openIndex,
             delta: {
               type: "signature_delta",
-              signature: thinkingSignature(thinkingSignatureSubject(assistantMessageId, id)),
+              signature: thinkingSignature(id),
             },
           },
           "content_block_delta",
@@ -1171,7 +1225,6 @@ async function streamAnthropicMessage(
         switch (event.kind) {
           case "start": {
             model = event.model.length > 0 ? event.model : model;
-            assistantMessageId = event.messageId;
             reasoningEnabled = reasoningEnabled || event.reasoningEnabled;
             send(
               {
@@ -1207,12 +1260,7 @@ async function streamAnthropicMessage(
           }
           case "reasoning_end": {
             // Step-scoped: a step ending does not end the turn, so the thinking
-            // block stays open until another kind starts or the turn ends. It
-            // carries the upstream assistant id when it is known, so adopt it
-            // before a later block change closes the thinking block.
-            if (event.messageId !== undefined && event.messageId.length > 0) {
-              assistantMessageId = event.messageId;
-            }
+            // block stays open until another kind starts or the turn ends.
             // The provider may deliver the consolidated summary instead of (or
             // in addition to) deltas; adopt it only when it is longer, exactly
             // like `collectCompletion()` and the buffered route.
@@ -1230,12 +1278,7 @@ async function streamAnthropicMessage(
           }
           case "text_end": {
             // Step-scoped: a step ending does not end the turn, so the text block
-            // stays open until another kind starts or the turn ends. Adopt the
-            // upstream assistant id as soon as the event reports it, so the
-            // thinking signature subject matches the buffered path.
-            if (event.messageId !== undefined && event.messageId.length > 0) {
-              assistantMessageId = event.messageId;
-            }
+            // stays open until another kind starts or the turn ends.
             // A consolidated `text_end` is adopted only when it is longer than
             // what the deltas produced; only its unseen suffix is streamed.
             if (event.text.length <= textLength) break;
@@ -1258,9 +1301,6 @@ async function streamAnthropicMessage(
           case "end": {
             finishReason = event.finishReason;
             usage = event.usage;
-            // A turn that surfaced no upstream id in `start` may report it here;
-            // keep the thinking signature subject aligned with the buffered path.
-            if (event.messageId.length > 0) assistantMessageId = event.messageId;
             break;
           }
           case "error": {

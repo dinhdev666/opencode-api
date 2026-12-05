@@ -113,6 +113,14 @@ export interface InternalRequest {
   temperature?: number;
   topP?: number;
   maxTokens?: number;
+  /**
+   * OpenAI `service_tier` (`"auto"` / `"default"` / `"flex"` / …).
+   *
+   * Recorded so the OpenAI surfaces can report it through
+   * `x_opencode.unapplied`: the OpenCode agent loop selects the upstream tier,
+   * so the gateway cannot honour the caller's choice.
+   */
+  serviceTier?: string;
   stop?: string[];
   /** Explicit conversation key (`x-conversation-id` header). */
   conversationKey?: string;

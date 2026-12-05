@@ -17,7 +17,7 @@
  */
 import { createHash } from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
-import { extractApiKey, isPublicPath, requestPath } from "../auth.js";
+import { classifyPath, extractApiKey, isPublicPath } from "../auth.js";
 import type { Config } from "../config.js";
 import { ApiError } from "../errors.js";
 
@@ -285,7 +285,9 @@ export function requireRateLimit(config: Config, limiters: RateLimiters, onRejec
   const keySet = configuredKeySet(config);
   return async function rateLimit(request: FastifyRequest, _reply: FastifyReply): Promise<void> {
     if (!limiters.api.enabled) return;
-    const path = requestPath(request);
+    // The matched route, so an encoded spelling of an admin path is charged to
+    // the admin bucket exactly like the plain one (see `classifyPath`).
+    const path = classifyPath(request);
     if (isPublicPath(path) || request.method === "OPTIONS") return;
 
     const scope = path === "/admin" || path.startsWith("/admin/") ? "admin" : "api";

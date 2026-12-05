@@ -443,6 +443,17 @@ const STREAM_GAP_GRACE_MS = 5_000;
  */
 export const MAX_QUEUED_EVENTS = 10_000;
 
+/**
+ * Lowest value that can plausibly be an epoch-millisecond stamp.
+ *
+ * The envelope's `created` is optional and its unit is not part of the frozen
+ * contract, so it is only used for ordering when it is recognisably epoch
+ * milliseconds. A seconds-based or duration-like value must never be compared
+ * against `Date.now()`, or every frame of a turn would look like it predates the
+ * turn and be dropped.
+ */
+const EPOCH_MS_FLOOR = 1_000_000_000_000;
+
 async function* execute(
   prepared: Prepared,
   deps: CompletionDeps,
@@ -514,6 +525,12 @@ async function* execute(
       reasoningEnabled: prepared.decision.reasoningEnabled,
       ...(prepared.decision.note ? { note: prepared.decision.note } : {}),
     };
+
+    // The turn boundary: every event the upstream creates after this instant
+    // belongs to this turn. The subscription above was opened before the prompt,
+    // so a leftover frame from the previous turn on the same sticky session can
+    // already be sitting in the queue (see the staleness check in the loop).
+    const turnFloor = Date.now();
 
     await client.prompt(sessionId, prepared.promptText, prepared.promptFiles, {
       ...(options.signal ? { signal: options.signal } : {}),
@@ -605,6 +622,28 @@ async function* execute(
       const event = next;
       const data = event.data as Record<string, unknown>;
       const eventMessageId = typeof data["assistantMessageID"] === "string" ? data["assistantMessageID"] : undefined;
+
+      // A frame the upstream created before this turn's prompt belongs to an
+      // earlier turn of the same session. This is reachable: the subscription
+      // opens before `prompt()`, and a turn this gateway interrupted keeps its
+      // record committed for reuse while its terminal frames are still in flight.
+      // Accepting one would finalise this turn with no output — an empty answer
+      // reported as a normal `stop`, exactly the silent truncation the grace
+      // window below exists to prevent.
+      //
+      // Ordering uses the envelope stamp only, never the assistant message id: a
+      // single agent turn spans one assistant message per step, so an id change
+      // is normal and cannot scope a turn. `created` is likewise only used when
+      // it is recognisably epoch milliseconds (see `EPOCH_MS_FLOOR`), which
+      // assumes the upstream shares this process's clock — true for the spawned
+      // child this gateway supervises, and for any host running NTP.
+      const stale =
+        typeof event.created === "number" && event.created >= EPOCH_MS_FLOOR && event.created < turnFloor;
+      if (stale) {
+        metrics.eventFramesDropped.inc({ reason: "stale" });
+        log.debug({ sessionId, type: event.type }, "dropping an event frame from an earlier turn");
+        continue;
+      }
       if (eventMessageId && messageId === "") messageId = eventMessageId;
 
       switch (event.type) {

@@ -695,7 +695,12 @@ async function resolveUrl(
         const headerMime = normaliseMimeType(headerValue(response.headers["content-type"]) ?? "");
         const name = source.name ?? deriveName(current, headerMime);
         const mime = sniffOrDeclare(buffer, headerMime ?? source.mime, name);
-        return toAttachment(buffer, mime, name, field, current.toString());
+        // `origin` follows the same policy as `describeUrl()`: host plus
+        // pathname only. `URL.toString()` would keep a `user:password@` userinfo
+        // component (which the request never sends, so recording it would leak a
+        // secret the download never used) and the query string (a signed URL's
+        // credential), and the attachment travels on into prompts and logs.
+        return toAttachment(buffer, mime, name, field, describeUrl(current));
       }
 
       if (hop === MAX_REDIRECTS) {
@@ -1375,6 +1380,13 @@ const MIME_SAMPLE_EXTENSIONS: Record<string, string> = {
 export function isPrivateHost(hostname: string): boolean {
   let host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
 
+  // A zone identifier (`fe80::1%eth0`, and the `%25eth0` spelling a WHATWG URL
+  // may still carry) selects a local interface: strip it *before* anything
+  // classifies the address, because `net.isIP()` and every parser below reject
+  // the `%zone` suffix and used to call a link-local address public.
+  const zone = host.indexOf("%");
+  if (zone !== -1) host = host.slice(0, zone);
+
   // IPv4-mapped IPv6, in either the dotted form (`::ffff:127.0.0.1`) or the
   // normalised hex form WHATWG URL produces (`::ffff:7f00:1`).
   const mapped = embeddedIpv4(host);
@@ -1414,6 +1426,8 @@ function embeddedIpv4(host: string): string | undefined {
  * fully written `0:0:0:0:0:ffff:7f00:1`, a compressed `::ffff:7f00:1` and a
  * dotted tail (`::ffff:127.0.0.1`). Normalising here is what makes
  * `isPrivateHost()` correct for input that has not been through `new URL()`.
+ * A `%zone` suffix is stripped by the caller first: it is interface metadata,
+ * not part of the literal, and no parser below accepts it.
  */
 function expandIpv6(host: string): number[] | undefined {
   let value = host;
@@ -1452,8 +1466,13 @@ function expandIpv6(host: string): number[] | undefined {
 
 function isPrivateHostname(host: string): boolean {
   if (host === "") return false;
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
-  if (host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".home.arpa")) return true;
+  // A trailing dot is the absolute form of a DNS name (`localhost.`); it names
+  // the same host, so exactly one is removed before the name table is consulted.
+  // Without this an attacker-supplied absolute name slipped past every
+  // name-based rule here and was only caught by the later address check.
+  const name = host.endsWith(".") ? host.slice(0, -1) : host;
+  if (name === "localhost" || name.endsWith(".localhost")) return true;
+  if (name.endsWith(".local") || name.endsWith(".internal") || name.endsWith(".home.arpa")) return true;
   const octets = parseIpv4(host);
   return octets !== undefined && isPrivateIpv4(octets);
 }
@@ -1481,7 +1500,10 @@ function isPrivateIpv4(octets: readonly [number, number, number, number]): boole
 }
 
 function isPrivateIpv6(host: string): boolean {
-  if (net.isIP(host) !== 6) return false;
+  // Anything with a colon that is not an address `net` accepts is meaningless
+  // as a hostname (more than one colon cannot be a port suffix either), so it is
+  // classified private rather than allowed through unclassified.
+  if (net.isIP(host) !== 6) return true;
   if (host === "::" || host === "::1") return true;
   // Unique-local fc00::/7 and link-local fe80::/10.
   if (host.startsWith("fc") || host.startsWith("fd")) return true;
@@ -1492,6 +1514,16 @@ function isPrivateIpv6(host: string): boolean {
   // Transition mechanisms that can carry another address family: NAT64
   // (64:ff9b::/96) and 6to4 (2002::/16).
   if (host.startsWith("64:ff9b:") || host.startsWith("2002:")) return true;
+  // The last 32 bits of a literal that is not caught above can still be an
+  // IPv4 address (an IPv4-mapped or IPv4-compatible form the prefix checks do
+  // not cover): classify it through the IPv4 rules instead of trusting the
+  // outer spelling. `embeddedIpv4()` only returns a value when the whole
+  // literal is such a form, so a plain `2001:db8::1` stays public.
+  const embedded = embeddedIpv4(host);
+  if (embedded !== undefined) {
+    const octets = parseIpv4(embedded);
+    if (octets !== undefined) return isPrivateIpv4(octets);
+  }
   return false;
 }
 

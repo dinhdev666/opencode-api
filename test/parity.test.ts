@@ -213,9 +213,12 @@ const CHAT: SurfaceCase = {
   expectsToolCalls: true,
   expectedFinishReason: "tool_calls",
   expectedUsage: {
-    prompt_tokens: 21,
+    // `prompt_tokens` folds in the cache buckets (P4): the upstream's `input`
+    // bucket is the non-cached part only, so 21 + 3 (cache read) + 1 (cache
+    // write) is the whole prompt. `cached_tokens` stays the read subset.
+    prompt_tokens: 25,
     completion_tokens: 13,
-    total_tokens: 34,
+    total_tokens: 38,
     completion_tokens_details: { reasoning_tokens: 4 },
     prompt_tokens_details: { cached_tokens: 3 },
   },
@@ -307,9 +310,10 @@ const RESPONSES: SurfaceCase = {
   expectsToolCalls: true,
   expectedFinishReason: "completed",
   expectedUsage: {
-    input_tokens: 21,
+    // Same cache-inclusive prompt accounting as the chat surface (P4).
+    input_tokens: 25,
     output_tokens: 13,
-    total_tokens: 34,
+    total_tokens: 38,
     input_tokens_details: { cached_tokens: 3 },
     output_tokens_details: { reasoning_tokens: 4 },
   },
@@ -357,9 +361,11 @@ const COMPLETIONS: SurfaceCase = {
   expectsToolCalls: false,
   expectedFinishReason: "tool_calls",
   expectedUsage: {
-    prompt_tokens: 21,
+    // The legacy surface shares `openAiUsage()`, so the cache buckets are part
+    // of `prompt_tokens` here too (P4).
+    prompt_tokens: 25,
     completion_tokens: 13,
-    total_tokens: 34,
+    total_tokens: 38,
     completion_tokens_details: { reasoning_tokens: 4 },
     prompt_tokens_details: { cached_tokens: 3 },
   },
@@ -436,7 +442,11 @@ function anthropicTurn(
       type: block.type,
       text: block.text,
       thinking: block.thinking,
-      signature: block.signature,
+      // The signature is derived from the gateway message id, which is random
+      // per response (P11), so only its shape is comparable across two HTTP
+      // requests. The streamed and buffered signatures of one turn are already
+      // asserted equal inside `test/anthropic.test.ts`.
+      signature: block.signature === "" ? "" : "<signature>",
       toolId: block.toolId,
       toolName: block.toolName,
       input: block.input,

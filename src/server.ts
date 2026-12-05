@@ -11,7 +11,7 @@ import { registerOpenAiModelRoutes } from "./adapter/openai/models.js";
 import { registerOpenAiResponsesRoutes } from "./adapter/openai/responses.js";
 import { registerAnthropicCountTokenRoutes } from "./adapter/anthropic/countTokens.js";
 import { registerAnthropicMessageRoutes } from "./adapter/anthropic/messages.js";
-import { canonicalPath, requireApiKey } from "./auth.js";
+import { classifyPath, requireApiKey } from "./auth.js";
 import type { AppContext } from "./context.js";
 import type { Config } from "./config.js";
 import { ApiError, toAnthropicError, toApiError, toOpenAiError } from "./errors.js";
@@ -31,7 +31,9 @@ import { SERVICE_NAME, VERSION } from "./version.js";
 const ANTHROPIC_SURFACE_PATHS: ReadonlySet<string> = new Set(["/v1/messages", "/v1/messages/count_tokens"]);
 
 function isAnthropicSurface(request: FastifyRequest): boolean {
-  return ANTHROPIC_SURFACE_PATHS.has(canonicalPath(request.url));
+  // `classifyPath` prefers the matched route, so an encoded spelling of
+  // `/v1/messages` gets the Anthropic error envelope the dispatcher will use.
+  return ANTHROPIC_SURFACE_PATHS.has(classifyPath(request));
 }
 
 /**

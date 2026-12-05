@@ -569,3 +569,56 @@ describe("logger redaction (A4)", () => {
     }
   });
 });
+// --------------------------------------------------------------------- P3a ---
+
+describe("P3a: OPENCODE_REASONING_FIELD is validated like the other enums", () => {
+  it("accepts both documented values, case-insensitively", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    setEnv("OPENCODE_REASONING_FIELD", "both");
+    expect(config().reasoningField).toBe("both");
+    setEnv("OPENCODE_REASONING_FIELD", "BOTH");
+    expect(config().reasoningField).toBe("both");
+    setEnv("OPENCODE_REASONING_FIELD", "reasoning_content");
+    expect(config().reasoningField).toBe("reasoning_content");
+
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("warns and falls back to reasoning_content for a typo instead of swallowing it", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    setEnv("OPENCODE_REASONING_FIELD", "boht");
+
+    expect(config().reasoningField).toBe("reasoning_content");
+    expect(warn).toHaveBeenCalledTimes(1);
+    const message = String(warn.mock.calls[0]?.[0]);
+    expect(message).toContain("OPENCODE_REASONING_FIELD");
+    // The existing warning style names the variable and the default it used.
+    expect(message).toContain("reasoning_content");
+    // The value is never echoed: an operator can paste a secret into any variable.
+    expect(message).not.toContain("boht");
+  });
+
+  it("keeps the documented default when the variable is unset", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    setEnv("OPENCODE_REASONING_FIELD", undefined);
+
+    expect(config().reasoningField).toBe("reasoning_content");
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("still validates OPENCODE_REASONING_DEFAULT through the same helper", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    for (const value of ["off", "on-request", "always"]) {
+      setEnv("OPENCODE_REASONING_DEFAULT", value);
+      expect(config().reasoningDefault, value).toBe(value);
+    }
+    expect(warn).not.toHaveBeenCalled();
+
+    setEnv("OPENCODE_REASONING_DEFAULT", "alway");
+    expect(config().reasoningDefault).toBe("on-request");
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).toContain("OPENCODE_REASONING_DEFAULT");
+  });
+});

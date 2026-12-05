@@ -105,6 +105,72 @@ describe("response_format", () => {
     });
     expect(captured[2]?.responseFormat).toBeUndefined();
   });
+
+  it("rejects json_schema.strict: true instead of silently dropping it", async () => {
+    // P7: `strict: true` promises server-enforced conformance the gateway cannot
+    // provide (the schema is rendered into the prompt), so it is a 400 naming the
+    // field — the same policy `logprobs` follows. `strict: false` keeps working.
+    const app = await buildServer(createTestContext());
+    const rejected = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Hi" }],
+        response_format: {
+          type: "json_schema",
+          json_schema: { name: "answer", schema: { type: "object" }, strict: true },
+        },
+      },
+    });
+
+    expect(rejected.statusCode).toBe(400);
+    const error = (rejected.json() as { error: { code: string; param: string | null } }).error;
+    expect(error.code).toBe("unsupported_parameter");
+    expect(error.param).toBe("response_format.json_schema.strict");
+
+    const accepted = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Hi" }],
+        response_format: {
+          type: "json_schema",
+          json_schema: { name: "answer", schema: { type: "object" }, strict: false },
+        },
+      },
+    });
+    expect(accepted.statusCode).toBe(200);
+  });
+
+  it("rejects an unmapped reasoning_effort instead of coercing it to medium", async () => {
+    // P8: `reasoning_effort: "banana"` used to reach the orchestrator as
+    // `{enabled: true, effort: "banana"}`, which `resolveVariant()` bucketed to
+    // `medium`, silently turning thinking on. Aliases keep working.
+    const app = await buildServer(createTestContext());
+    const rejected = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], reasoning_effort: "banana" },
+    });
+
+    expect(rejected.statusCode).toBe(400);
+    const error = (rejected.json() as { error: { code: string; param: string | null } }).error;
+    expect(error.code).toBe("invalid_request");
+    expect(error.param).toBe("reasoning_effort");
+
+    const accepted = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], reasoning_effort: "x-high" },
+    });
+    expect(accepted.statusCode).toBe(200);
+  });
 });
 
 describe("POST /v1/chat/completions (non-streaming)", () => {
@@ -170,8 +236,10 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
     expect(response.statusCode).toBe(200);
     const body = response.json() as ChatBody;
     expect(body.choices[0]?.message.content).toBe("Hello world");
-    // Nothing unapplied was supplied, so the key stays absent.
-    expect(body.x_opencode["unapplied"]).toBeUndefined();
+    // `service_tier` is the one field among these that is accepted but cannot be
+    // applied (OpenCode picks the upstream tier), so it is named in
+    // `x_opencode.unapplied` instead of being echoed as honoured (P9).
+    expect(body.x_opencode["unapplied"]).toEqual(["service_tier"]);
     await app.close();
   });
 
@@ -288,6 +356,52 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
     expect(body.error.code).toBe("unsupported_parameter");
     expect(body.error.param).toBe("messages");
     expect(body.error.message).toContain("detail");
+    await app.close();
+  });
+
+  it("rejects media content parts on a role that cannot carry them", async () => {
+    // P5: the orchestrator forwards attachments for user turns only, so media on
+    // a `tool` / `system` / `developer` / `assistant` message used to be
+    // downloaded, charged to the request budget and then dropped as an empty
+    // message. The rejection happens before any fetch, so a `data:` URI is used
+    // here only to keep the fixture offline — the point is the role.
+    const app = await buildServer(createTestContext());
+    const media = [{ type: "image_url", image_url: { url: `data:image/png;base64,${PNG_BASE64}` } }];
+    const cases: Array<{ role: string; extra: Record<string, unknown> }> = [
+      { role: "tool", extra: { tool_call_id: "call_1" } },
+      { role: "system", extra: {} },
+      { role: "developer", extra: {} },
+      { role: "assistant", extra: {} },
+    ];
+
+    for (const { role, extra } of cases) {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: AUTH,
+        payload: {
+          model: MODEL,
+          messages: [
+            { role: "user", content: "look" },
+            { role, content: media, ...extra },
+          ],
+        },
+      });
+      expect(response.statusCode, `${role} must be rejected`).toBe(400);
+      const body = response.json() as { error: { code: string; param: string | null } };
+      expect(body.error.code, `${role} must be invalid_request`).toBe("invalid_request");
+      expect(body.error.param, `${role} must name the messages field`).toBe("messages");
+    }
+
+    // The same media on a `user` turn still works: text-only fixtures need no
+    // network because the attachment is inline.
+    const accepted = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: media }] },
+    });
+    expect(accepted.statusCode).toBe(200);
     await app.close();
   });
 
@@ -740,8 +854,11 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
       const attachments = captured[0]?.messages[0]?.attachments ?? [];
       expect(attachments).toHaveLength(2);
       // Declaration order is preserved even though both downloads run at once.
-      expect(attachments[0]?.origin).toBe(`${fixture.origin}/first.png`);
-      expect(attachments[1]?.origin).toBe(`${fixture.origin}/second.png`);
+      // `Attachment.origin` is `host + pathname` only (P16), so the scheme is
+      // deliberately absent from the recorded value.
+      const fixtureHost = new URL(fixture.origin).host;
+      expect(attachments[0]?.origin).toBe(`${fixtureHost}/first.png`);
+      expect(attachments[1]?.origin).toBe(`${fixtureHost}/second.png`);
 
       // Serial resolution would cost at least 2 x 80 ms; concurrent resolution
       // costs max(latency), so anything well under the serial sum proves the overlap.
@@ -779,9 +896,11 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
 
       expect(response.statusCode).toBe(200);
       const attachments = captured[0]?.messages.flatMap((message) => message.attachments ?? []) ?? [];
+      // `Attachment.origin` is `host + pathname` only (P16).
+      const fixtureHost = new URL(fixture.origin).host;
       expect(attachments.map((attachment) => attachment.origin)).toEqual([
-        `${fixture.origin}/first.png`,
-        `${fixture.origin}/second.png`,
+        `${fixtureHost}/first.png`,
+        `${fixtureHost}/second.png`,
       ]);
       // Resolving message by message serialises the pools: two fixture delays.
       expect(elapsed).toBeLessThan(DELAY_MS * 2 - 40);
@@ -1080,6 +1199,76 @@ describe("usage accounting", () => {
     });
     expect((usage["prompt_tokens"] as number) + (usage["completion_tokens"] as number)).toBe(usage["total_tokens"]);
     expect(parseSse(response.body).at(-1)?.data).toBe("[DONE]");
+
+    await app.close();
+  });
+
+  it("counts the cache buckets inside prompt_tokens so cached_tokens stays a subset", async () => {
+    // P4 regression. The upstream reports `input` as the non-cached bucket only
+    // and carries the cache hits in `cache.read` / `cache.write`, so with
+    // `prompt_tokens = inputTokens` the payload claimed 100 cached tokens out of
+    // 5 prompt tokens and `total_tokens` ignored the cached prompt entirely.
+    const cacheUsage: Usage = {
+      ...EMPTY_USAGE,
+      inputTokens: 5,
+      cacheReadTokens: 100,
+      cacheWriteTokens: 7,
+      outputTokens: 2,
+      totalTokens: 114,
+    };
+    const script = (request: InternalRequest): CompletionEvent[] => [
+      {
+        kind: "start",
+        sessionId: "ses_cache",
+        messageId: "msg_cache",
+        model: request.model,
+        agent: "build",
+        reusedSession: false,
+        reasoningEnabled: false,
+      },
+      { kind: "text_delta", text: "Cached", ordinal: 0 },
+      { kind: "usage", usage: cacheUsage },
+      { kind: "end", finishReason: "stop", usage: cacheUsage, messageId: "msg_cache" },
+    ];
+    const app = await buildServer(createTestContext({ script }));
+
+    const buffered = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }] },
+    });
+    expect(buffered.statusCode).toBe(200);
+    const usage = (buffered.json() as ChatBody).usage;
+    expect(usage).toEqual({
+      prompt_tokens: 112,
+      completion_tokens: 2,
+      total_tokens: 114,
+      completion_tokens_details: { reasoning_tokens: 0 },
+      prompt_tokens_details: { cached_tokens: 100 },
+    });
+    expect((usage["prompt_tokens_details"] as { cached_tokens: number }).cached_tokens).toBeLessThanOrEqual(
+      usage["prompt_tokens"] as number,
+    );
+    expect((usage["prompt_tokens"] as number) + (usage["completion_tokens"] as number)).toBe(
+      usage["total_tokens"],
+    );
+
+    const streamed = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Hi" }],
+        stream: true,
+        stream_options: { include_usage: true },
+      },
+    });
+    const streamedUsage = parseSseJson<Chunk>(streamed.payload)
+      .map((frame) => frame.json)
+      .find((chunk) => chunk.usage !== undefined)?.usage ?? {};
+    expect(streamedUsage).toEqual(usage);
 
     await app.close();
   });

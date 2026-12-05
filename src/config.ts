@@ -295,6 +295,26 @@ function envLogLevel(name: string, fallback: string): string {
   return fallback;
 }
 
+/**
+ * Parse a closed-set environment value.
+ *
+ * A typo in an enum used to fold silently into the fallback —
+ * `OPENCODE_REASONING_FIELD=boht` produced `reasoning_content` with nothing in
+ * the log — so the operator could not tell the setting had been ignored.
+ * Matching is case-insensitive, like `envLogLevel()`, and an unrecognised value
+ * warns through `warnInvalidEnv()` (the variable name, never the value) before
+ * the fallback is returned.
+ */
+function envEnum<T extends string>(name: string, allowed: readonly T[], fallback: T): T {
+  const raw = env(name);
+  if (raw === undefined) return fallback;
+  const normalised = raw.toLowerCase();
+  const match = allowed.find((value) => value.toLowerCase() === normalised);
+  if (match !== undefined) return match;
+  warnInvalidEnv(name, fallback);
+  return fallback;
+}
+
 /** Resolve a possibly-relative path against the current working directory. */
 export function resolvePath(value: string): string {
   const expanded = value.startsWith("~") ? path.join(os.homedir(), value.slice(1)) : value;
@@ -378,6 +398,15 @@ function parseAliases(): Record<string, string> | undefined {
   // mutate the prototype of the returned map.
   return Object.fromEntries(entries);
 }
+
+/**
+ * The closed sets the reasoning environment variables accept.
+ *
+ * Kept next to `LOG_LEVELS` because all three are validated before `Config`
+ * takes their value; anything outside the set warns and falls back.
+ */
+const REASONING_DEFAULTS: readonly Config["reasoningDefault"][] = ["off", "on-request", "always"];
+const REASONING_FIELDS: readonly Config["reasoningField"][] = ["reasoning_content", "both"];
 
 let cached: Config | undefined;
 export function loadConfig(overrides: Partial<Config> = {}): Config {
@@ -491,18 +520,13 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     maxAttachments: envInt("OPENCODE_MAX_ATTACHMENTS", 16, 1),
     mediaFetchTimeoutMs: envInt("OPENCODE_MEDIA_FETCH_TIMEOUT_MS", 15_000, 100),
 
-    reasoningDefault: (() => {
-      const raw = env("OPENCODE_REASONING_DEFAULT");
-      if (raw === undefined) return "on-request";
-      const normalised = raw.toLowerCase();
-      if (normalised === "off" || normalised === "on-request" || normalised === "always") return normalised;
-      warnInvalidEnv("OPENCODE_REASONING_DEFAULT", "on-request");
-      return "on-request";
-    })(),
+    reasoningDefault: ((): Config["reasoningDefault"] =>
+      envEnum("OPENCODE_REASONING_DEFAULT", REASONING_DEFAULTS, "on-request"))(),
     exposeNativeTools: envBool("OPENCODE_EXPOSE_NATIVE_TOOLS", false),
     toolBridgeDenyNativeTools: envBool("OPENCODE_TOOL_BRIDGE_DENY_NATIVE_TOOLS", true),
     nativeToolEventName: envStr("OPENCODE_NATIVE_TOOL_EVENT", "opencode.tool_call"),
-    reasoningField: envStr("OPENCODE_REASONING_FIELD", "reasoning_content").toLowerCase() === "both" ? "both" : "reasoning_content",
+    reasoningField: ((): Config["reasoningField"] =>
+      envEnum("OPENCODE_REASONING_FIELD", REASONING_FIELDS, "reasoning_content"))(),
 
     logLevel: envLogLevel("OPENCODE_LOG_LEVEL", "info"),
     logPretty: envBool("OPENCODE_LOG_PRETTY", process.stdout.isTTY === true),

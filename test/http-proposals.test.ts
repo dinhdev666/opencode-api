@@ -9,12 +9,14 @@
  * spy, because the property under test is not visible on the wire.
  */
 import { readFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
 import os from "node:os";
-import type { FastifyRequest } from "fastify";
+import type { FastifyReply, FastifyRequest } from "fastify";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { extractApiKey, isAuthorized, requestPath } from "../src/auth.js";
 import { loadConfig, resetConfigCache, type Config } from "../src/config.js";
 import { chargeFailedAuth, createRateLimiters } from "../src/http/rateLimit.js";
+import { SseWriter } from "../src/http/sse.js";
 import { appendVary, buildServer } from "../src/server.js";
 import { createTestContext } from "./helpers/context.js";
 
@@ -400,5 +402,83 @@ describe("D1-D3 the documentation matches the code", () => {
     ]) {
       expect(documentation, String(pattern)).toMatch(pattern);
     }
+  });
+});
+// --------------------------------------------------------------------- P3b ---
+
+/** Minimal `ServerResponse` double: records every frame the writer emits. */
+class RecordingRaw extends EventEmitter {
+  readonly written: string[] = [];
+  ended = false;
+
+  write(chunk: string): boolean {
+    this.written.push(chunk);
+    return true;
+  }
+
+  writeHead(..._args: unknown[]): void {
+    /* no-op */
+  }
+
+  flushHeaders(): void {
+    /* no-op */
+  }
+
+  end(): void {
+    this.ended = true;
+  }
+
+  destroy(): void {
+    /* no-op */
+  }
+}
+
+/** Frames emitted by one `send()` call on a fresh writer. */
+function framesFrom(data: string | object, event?: string): string[] {
+  const raw = new RecordingRaw();
+  const reply = {
+    raw,
+    getHeaders: () => ({}),
+    hijack: () => undefined,
+  } as unknown as FastifyReply;
+  const writer = new SseWriter(reply, { heartbeatMs: 0 });
+  writer.open();
+  writer.send(data, event);
+  writer.close();
+  return raw.written;
+}
+
+describe("P3b: SseWriter.send() cannot be used to inject SSE framing", () => {
+  it("splits a lone CR into its own data line", () => {
+    // SSE ends a line at a lone CR as well as at LF: emitting it verbatim let a
+    // payload open a field of its own inside the frame.
+    expect(framesFrom("a\rb")).toEqual(["data: a\ndata: b\n\n"]);
+  });
+
+  it("normalises CRLF into two data lines without emitting a bare CR", () => {
+    const frames = framesFrom("a\r\nb");
+    expect(frames).toEqual(["data: a\ndata: b\n\n"]);
+    expect(frames.join("")).not.toContain("\r\n");
+  });
+
+  it("keeps a line terminator in the event name inside the event field", () => {
+    // An `event` value with a newline used to end the `event:` line and inject a
+    // `data:` frame the client would parse as a second event.
+    const frames = framesFrom("payload", "message\r\ndata: injected");
+    const frame = frames.join("");
+    expect(frame.split("\n").filter((line) => line.startsWith("event:"))).toHaveLength(1);
+    expect(frame).not.toContain("\r");
+    expect(frame).toContain("event: message  data: injected\n");
+    expect(frame).toContain("data: payload\n");
+  });
+
+  it("keeps a normal multi-line data payload frame-identical to before", () => {
+    // The documented contract: a payload split on `\n` becomes one `data:` line
+    // per line, and an object payload is JSON-serialised on a single line.
+    expect(framesFrom("first\nsecond\nthird", "message")).toEqual([
+      "event: message\ndata: first\ndata: second\ndata: third\n\n",
+    ]);
+    expect(framesFrom({ ok: true })).toEqual(['data: {"ok":true}\n\n']);
+    expect(framesFrom("", "message")).toEqual(["event: message\ndata: \n\n"]);
   });
 });

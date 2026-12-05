@@ -194,6 +194,64 @@ describe("EventHub", () => {
     expect(received[0]?.type).toBe("session.text.delta");
   });
 
+  it("drops a non-object JSON frame without tearing down the stream", async () => {
+    const item = await fixture((response) => {
+      response.write(frame({ id: "e0", type: "server.connected", data: {} }));
+      // `data: null` is valid JSON but not a frame. It used to make `parsed.type`
+      // throw inside `#handleFrame`; the TypeError escaped into the read loop,
+      // tore the shared stream down and — because the valid frame shares this
+      // chunk — the frame after it was lost as well, so every in-flight
+      // completion saw a gap.
+      response.write(
+        `data: null\n\n${frame({ id: "e1", type: "session.text.delta", data: { sessionID: "ses_1", delta: "ok" } })}`,
+      );
+      return () => undefined;
+    });
+    active.push(item);
+
+    const deltas: unknown[] = [];
+    item.hub.subscribe("ses_1", (event) => deltas.push((event.data as { delta?: unknown }).delta));
+    item.hub.start();
+
+    await waitFor(() => deltas.length === 1);
+    // Let a reconnect (and any duplicate delivery) land before asserting.
+    await delay(80);
+
+    expect(deltas).toEqual(["ok"]);
+    expect(
+      await counterValue(item.metrics, "opencode_api_event_frames_dropped_total", { reason: "malformed" }),
+    ).toBe(1);
+    // The stream must survive: no reconnect at all, and none labelled "idle".
+    expect(item.connectionCount()).toBe(1);
+    expect(item.closedCount()).toBe(0);
+    expect(item.hub.connected).toBe(true);
+    expect(
+      await counterValue(item.metrics, "opencode_api_event_stream_reconnects_total", { reason: "idle" }),
+    ).toBe(0);
+  });
+
+  it("labels a failed read as ended instead of idle", async () => {
+    const item = await fixture((response) => {
+      response.write(frame({ id: "e0", type: "server.connected", data: {} }));
+      // Destroy the socket: a transport failure, not a missed heartbeat. The read
+      // loop used to set `#dropReason = "idle"` for every rejection, so this
+      // reconnect was counted as if the upstream had gone silent.
+      const timer = setTimeout(() => response.socket?.destroy(), 100);
+      return () => clearTimeout(timer);
+    });
+    active.push(item);
+
+    item.hub.start();
+    expect(await item.hub.ensureConnected(2_000)).toBe(true);
+
+    await waitForAsync(
+      async () =>
+        (await counterValue(item.metrics, "opencode_api_event_stream_reconnects_total", { reason: "ended" })) >= 1,
+      3_000,
+    );
+    expect(await counterValue(item.metrics, "opencode_api_event_stream_reconnects_total", { reason: "idle" })).toBe(0);
+  });
+
   it("releases every concurrent ensureConnected waiter", async () => {
     const item = await fixture((response) => {
       const timer = setTimeout(() => response.write(frame({ id: "e0", type: "server.connected", data: {} })), 120);

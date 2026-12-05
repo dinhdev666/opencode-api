@@ -16,6 +16,7 @@ import { loadConfig, resetConfigCache, type Config } from "../src/config.js";
 import { ApiError } from "../src/errors.js";
 import {
   createMediaBudget,
+  isPrivateHost,
   resolveAttachment,
   resolveAttachments,
   setMediaLogger,
@@ -61,7 +62,9 @@ function config(overrides: Partial<Config> = {}): Config {
 /** Serve one PNG on loopback and return its base URL. */
 async function servePng(): Promise<string> {
   const server = http.createServer((request, response) => {
-    if (request.url === "/a.png") {
+    // Routed on the path only: a test may add a query string, which the URL
+    // parser keeps in `request.url`.
+    if (new URL(request.url ?? "/", "http://127.0.0.1").pathname === "/a.png") {
       response.writeHead(200, { "content-type": "image/png", "content-length": String(PNG_BUFFER.byteLength) });
       response.end(PNG_BUFFER);
       return;
@@ -269,6 +272,115 @@ describe("M6: ENXIO and ENODEV map to the 400 path", () => {
       expect(error.message).not.toContain(code);
     } finally {
       openSpy.mockRestore();
+    }
+  });
+});
+
+describe("P15: the private-host guard normalises a zone suffix, an unparsed literal and an absolute name", () => {
+  it("strips an IPv6 zone identifier before classifying", () => {
+    // `net.isIP()` rejects `%zone`, so those literals used to fall through as
+    // public even though the address they qualify is loopback or link-local.
+    expect(isPrivateHost("::ffff:127.0.0.1%en0")).toBe(true);
+    expect(isPrivateHost("fe80::1%eth0")).toBe(true);
+    // The `%25` spelling a caller may hand over undecoded is the same suffix.
+    expect(isPrivateHost("::ffff:127.0.0.1%25en0")).toBe(true);
+    expect(isPrivateHost("[fe80::1%eth0]")).toBe(true);
+    // A zone selects an interface, never a different host: a public literal
+    // stays public with or without one.
+    expect(isPrivateHost("2001:db8::1%en0")).toBe(false);
+  });
+
+  it("classifies a colon-containing host that net.isIP rejects as private", () => {
+    // A hostname cannot contain a colon; one that does and is not an address is
+    // unclassifiable, so it is refused rather than allowed through.
+    expect(isPrivateHost("127.0.0.1:8080")).toBe(true);
+    expect(isPrivateHost("::ffff:127.0.0.1:80")).toBe(true);
+    expect(isPrivateHost("evil:host")).toBe(true);
+  });
+
+  it("classifies the embedded last 32 bits of an IPv6 literal", () => {
+    // An IPv4-compatible form (`::7f00:1`) and a fully written mapped form carry
+    // a private IPv4 address the 16-bit prefix checks alone did not catch.
+    expect(isPrivateHost("::7f00:1")).toBe(true);
+    expect(isPrivateHost("::a00:1")).toBe(true);
+    expect(isPrivateHost("::ffff:a9fe:a9fe")).toBe(true);
+    expect(isPrivateHost("0:0:0:0:0:ffff:a9fe:a9fe")).toBe(true);
+    // A public IPv4 address stays public in the same encodings.
+    expect(isPrivateHost("::ffff:808:808")).toBe(false);
+    expect(isPrivateHost("::808:808")).toBe(false);
+  });
+
+  it("strips exactly one trailing dot before the name lookup", () => {
+    expect(isPrivateHost("localhost.")).toBe(true);
+    expect(isPrivateHost("metadata.google.internal.")).toBe(true);
+    expect(isPrivateHost("api.local.")).toBe(true);
+    // A public name stays public in its absolute form too.
+    expect(isPrivateHost("api.openai.com.")).toBe(false);
+    // Only one dot is removed: `..` is not a name.
+    expect(isPrivateHost("..")).toBe(false);
+  });
+
+  it("keeps every previously public control case public", () => {
+    for (const host of ["8.8.8.8", "93.184.216.34", "api.openai.com", "2001:0db8:0:0:0:0:0:1", "0:0:0:0:0:ffff:808:808"]) {
+      expect(isPrivateHost(host), host).toBe(false);
+    }
+    for (const host of ["localhost", "127.0.0.1", "10.1.2.3", "::1", "fd00::1", "169.254.169.254"]) {
+      expect(isPrivateHost(host), host).toBe(true);
+    }
+  });
+});
+
+describe("P16: a remote attachment origin drops credentials and the query string", () => {
+  it("stores host plus pathname only", async () => {
+    const base = await servePng();
+    const authority = new URL(base).host;
+
+    const attachment = await resolveAttachment(
+      // A credential in the userinfo and a signed token in the query: neither is
+      // sent by `requestMedia()`, so neither may be retained.
+      { url: `http://user:sekret@${authority}/a.png?token=s3cret#frag` },
+      config({ allowRemoteMediaUrls: true, allowPrivateMediaUrls: true }),
+    );
+
+    expect(attachment.origin).toBe(`${authority}/a.png`);
+    expect(attachment.origin).not.toContain("sekret");
+    expect(attachment.origin).not.toContain("user:");
+    expect(attachment.origin).not.toContain("token");
+  });
+
+  it("keeps the reader-visible origin policy through /v1/chat/completions", async () => {
+    const base = await servePng();
+    const authority = new URL(base).host;
+    const captured: InternalRequest[] = [];
+    const ctx = createTestContext({
+      config: { allowRemoteMediaUrls: true, allowPrivateMediaUrls: true },
+      onRun: (request) => captured.push(request),
+    });
+    const app = await buildServer(ctx);
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: AUTH,
+        payload: {
+          model: "opencode/deepseek-v4.1-flash-free",
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "describe" },
+                { type: "image_url", image_url: { url: `${base}/a.png?token=s3cret` } },
+              ],
+            },
+          ],
+        },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(captured[0]?.messages[0]?.attachments?.[0]?.origin).toBe(`${authority}/a.png`);
+    } finally {
+      await app.close();
     }
   });
 });

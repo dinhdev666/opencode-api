@@ -142,6 +142,18 @@ Event types the gateway consumes:
 `finish` is one of `stop | length | tool-calls | content-filter | error | unknown`.
 `tokens` is `{ input, output, reasoning, cache: { read, write } }`.
 
+The stream is per **session**, not per turn, so a completion scopes the frames it
+consumes: the subscription opens before the prompt is issued, and a turn this
+gateway interrupted keeps its record committed for reuse while its terminal
+frames are still in flight. `execute()` records the instant it is about to issue
+the prompt and drops any frame whose envelope `created` predates it (counted as
+`event_frames_dropped_total{reason="stale"}`), because accepting one finalised a
+fresh turn with no output — an empty answer reported as a normal `stop`.
+`created` is only used for ordering when it is recognisably epoch milliseconds
+(`EPOCH_MS_FLOOR`), so a seconds-based or duration-like value can never drop a
+turn's frames; an assistant message id cannot scope a turn at all, since one
+agent turn spans one assistant message per step.
+
 The stream is documented as volatile: a slow consumer overflows and fails it, and
 events during a disconnect are lost. `EventHub` reconnects with backoff and
 notifies subscribers through `onReconnect`. In-flight completions do **not**
@@ -220,6 +232,9 @@ removed; `Surface` gained the `openai.completions` member for the legacy
 completions endpoint. `CompletionEvent` `text_end` and `reasoning_end` gained an
 optional `messageId` (the upstream assistant message id when known) so streamed
 surfaces can use the same identifiers as the buffered aggregate.
+`InternalRequest.serviceTier?: string` is the latest additive field: the OpenAI
+surfaces accept `service_tier` for client compatibility, record it there and name
+it in `x_opencode.unapplied`, because no OpenCode equivalent exists.
 
 `InternalRequest.stop`, `maxTokens`, `temperature` and `topP` were write-only for
 a while. `stop` is now consumed by the Anthropic surface and by the OpenAI chat
@@ -494,10 +509,16 @@ embedded in the upstream `data:` URI only when it matches the RFC 6838
 `application/octet-stream`. A value carrying a comma would otherwise turn the
 payload into a non-base64 body the receiver never decodes.
 
-`isPrivateHost()` normalises the address itself before classifying it: any IPv6
+`isPrivateHost()` normalises the address itself before classifying it: an IPv6
+zone identifier (`%en0`, `%25en0`) is stripped, any IPv6
 spelling (full, compressed, IPv4-mapped, IPv4-compatible, dotted tail) is expanded
 first, then IPv4 is canonicalised, then loopback, RFC1918, link-local, unique-local,
-multicast, `0.0.0.0`, `100.64/10` and the cloud-metadata ranges are matched.
+multicast, `0.0.0.0`, `100.64/10` and the cloud-metadata ranges are matched. A
+colon-containing host that `net.isIP` rejects, and an otherwise unrecognised IPv6
+literal whose last 32 bits decode to a private IPv4, are treated as private; a
+single trailing dot is stripped before the hostname table is consulted, so
+`localhost.` is loopback. A remote attachment stores `${host}${pathname}` in
+`origin` — never a credential or a query string.
 `isWithinRoots()` compares resolved real paths, so a caller must `realpath` the
 candidate first. Both are exported for the media path and for tests; the media
 code never relies on `new URL()` having canonicalised the hostname.
@@ -598,6 +619,13 @@ tests can substitute a scripted runner (`test/helpers/context.ts`).
 * All code, comments, JSDoc, log messages, error messages, tests and docs are in **English**.
 * Validation uses `zod` (`z.object({...}).safeParse(body)`), and on failure throw
   `ApiError.badRequest(message, { code: "invalid_request", param })`.
+* Route classification — public paths, `/admin/*` versus `/metrics`, the
+  rate-limit bucket and the Anthropic error envelope — goes through
+  `classifyPath()` (`src/auth.ts`), which prefers the matched route pattern over
+  `request.url`. The router matches on the percent-decoded path while the raw URL
+  keeps the caller's bytes, so comparing `request.url` against a route literal
+  let `/%61dmin/config` reach an admin route as a general request; never classify
+  on the raw URL again.
 * Never call `fetch` to the OpenCode server directly; use `ctx.client`.
 * Never call the model provider directly; use `runCompletion`/`collectCompletion`.
 * Streaming handlers must:
@@ -631,11 +659,16 @@ tests can substitute a scripted runner (`test/helpers/context.ts`).
   `OPENCODE_REASONING_FIELD=both` (read from `Config.reasoningField`).
 * Anthropic: `/v1/messages` accepts `thinking: { type, budget_tokens }` — the
   documented Anthropic shape — and additionally tolerates a non-standard
-  `thinking.effort` / top-level `reasoning_effort` as a convenience. Reasoning
-  becomes a `thinking` content block with a deterministic `signature`; the
-  streamed form emits the same signature as `signature_delta` before the block
-  stops, using the upstream assistant message id carried by `reasoning_end` /
-  `text_end`, so streamed and buffered signatures agree.
+  `thinking.effort` / top-level `reasoning_effort` / `output_config.effort` as a
+  convenience (`output_config.format` maps onto `InternalRequest.responseFormat`
+  when `text(format)` is absent; `thinking` wins over `output_config.effort`).
+  Reasoning becomes a `thinking` content block with a deterministic `signature`
+  keyed on the **gateway** message id: the streamed form emits it as
+  `signature_delta` before the block stops and the buffered form signs with the
+  same value, while the upstream assistant id is not available when the streamed
+  block closes (it only arrives with `reasoning_end` / `text_end`). Keying on the
+  upstream id made the two paths disagree, because the buffered aggregate always
+  has it and the streamed path usually does not.
 * Anthropic `stop_sequences` is honoured by an adapter-local filter over assistant
   text only, shared by both paths (`truncateAtStopSequence`): the visible text is
   truncated at the first match, `stop_reason` becomes `stop_sequence` and
@@ -646,15 +679,24 @@ tests can substitute a scripted runner (`test/helpers/context.ts`).
   adapters honour `stop` the same way and keep their documented `finish_reason`.
 * Fields the gateway cannot honour are never silently ignored: the OpenAI surfaces
   accept the generation knobs (`temperature`, `top_p`, `max_tokens`,
-  `max_completion_tokens`, `max_output_tokens`, `presence_penalty`,
-  `frequency_penalty`, `seed`, `logit_bias`) for client compatibility and list
-  them in `x_opencode.unapplied` on the final payload, and they reject every field
-  that would change the shape of the response (`logprobs`/`top_logprobs` when
-  requested, non-text `modalities`, `audio`, `prediction`, `store: true`,
-  `web_search_options`, legacy `functions`/`function_call`,
-  `previous_response_id`, non-empty `include`, `best_of`, `suffix`, and any
-  `detail` other than `"auto"`) with `400 unsupported_parameter` naming the field
-  in `param`.
+  `max_completion_tokens`, `max_output_tokens`, `service_tier`,
+  `presence_penalty`, `frequency_penalty`, `seed`, `logit_bias`) for client
+  compatibility and list them in `x_opencode.unapplied` on the final payload, and
+  they reject every field that would change the shape of the response
+  (`logprobs`/`top_logprobs` when requested, non-text `modalities`, `audio`,
+  `prediction`, `store: true`, `web_search_options`, legacy
+  `functions`/`function_call`, `previous_response_id`, non-empty `include`,
+  `best_of`, `suffix`, `json_schema`/`text.format` with `strict: true`, media parts
+  on a role that cannot carry them, and any `detail` other than `"auto"`) with
+  `400 unsupported_parameter` naming the field in `param`. An invalid
+  `reasoning_effort` is `400 invalid_request` (`param: "reasoning_effort"`) rather
+  than a silent fold into `medium`.
+* Token accounting is per surface: the upstream reports cached input separately
+  (`input` is the non-cached count), so the OpenAI `prompt_tokens` /
+  `input_tokens` fold `cache_read` and `cache_write` into the prompt and expose
+  them as the `cached_tokens` subset, while `/v1/messages` keeps Anthropic's
+  convention where `input_tokens` excludes them. Thinking tokens are a subset of
+  the completion/output count on every surface.
 * `/v1/responses` reports a filtered turn as `status: "incomplete"` with
   `incomplete_details.reason: "content_filter"`, keeps `created_at` constant for
   the whole response, echoes `instructions`, announces the reasoning item with
@@ -694,15 +736,18 @@ tests can substitute a scripted runner (`test/helpers/context.ts`).
 * JSON output is bridged through the prompt, exactly like tool calling:
   `response_format` (chat) and `text.format` (responses) become a
   `# Response format` prompt section (`InternalRequest.responseFormat`). Nothing
-  validates the reply server-side.
+  validates the reply server-side, so `strict: true` is rejected rather than
+  accepted-and-ignored, and `/v1/responses` echoes the effective `text.format`
+  (`{"type":"text"}` by default) on the response object.
 * Client disconnects are detected from the response connection
   (`src/http/disconnect.ts`); an in-flight turn is interrupted, the sticky slot
   is released and a pending media download is aborted.
 * `POST /v1/completions` maps a legacy `prompt` (a string, or a single-element
-  array with `n: 1`) onto one user turn and re-frames the same normalised events
+  array) onto one user turn and re-frames the same normalised events
   as `text_completion` objects or `text_completion` SSE chunks; `echo: true` is
   rejected with `400 unsupported_parameter` because the prompt is not replayed
-  verbatim by the agent.
+  verbatim by the agent, and so is a `prompt` array with more than one element —
+  silently joining them returned a completion that matched none of the prompts.
 * `parallel_tool_calls: false` on the OpenAI surfaces reaches the tool bridge and
   caps the model at one bridged call per turn; the default wording is unchanged.
 * `/v1/responses` reports `status: "failed"` with an `error` object when the turn

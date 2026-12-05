@@ -73,6 +73,24 @@ export function isPublicPath(path: string): boolean {
 }
 
 /**
+ * Path a request is classified by: what the router will actually dispatch.
+ *
+ * `request.url` keeps the bytes the caller sent, while Fastify's router matches
+ * on the percent-decoded path. Classifying on the raw URL let `/%61dmin/config`
+ * be authenticated as a general route (and charged to the api rate-limit bucket)
+ * while the dispatcher still ran `GET /admin/config`, so a general key reached
+ * every admin route. `request.routeOptions.url` is the matched route pattern and
+ * is populated before the `onRequest` hooks run, so it cannot disagree with the
+ * dispatcher; a request that matched no route (a 404 on its way to the
+ * not-found handler) falls back to the canonical raw path.
+ */
+export function classifyPath(request: FastifyRequest): string {
+  const route = request.routeOptions?.url;
+  if (typeof route === "string" && route.length > 0) return route;
+  return requestPath(request);
+}
+
+/**
  * API key extraction.
  *
  * Keys are accepted as `Authorization: Bearer <key>`, `x-api-key: <key>` or
@@ -222,7 +240,8 @@ function authRejection(limiters: RateLimiters, request: FastifyRequest, message?
  */
 export function requireApiKey(config: Config, limiters: RateLimiters) {
   return async function authenticate(request: FastifyRequest, _reply: FastifyReply): Promise<void> {
-    const path = requestPath(request);
+    // The matched route, not the raw URL: see `classifyPath`.
+    const path = classifyPath(request);
     if (isPublicPath(path)) return;
 
     const presented = extractApiKey(request);

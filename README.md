@@ -330,7 +330,9 @@ model actually offers.
 * OpenAI chat: `reasoning_effort` (or `reasoning.effort`) — `none`, `minimal`,
   `low`, `medium`, `high`, `xhigh`, `max`. Common aliases are accepted
   (`off`/`disabled` → `none`, `min`/`lowest` → `minimal`,
-  `default`/`normal`/`mid` → `medium`, `maximum`/`highest` → `max`).
+  `default`/`normal`/`mid` → `medium`, `maximum`/`highest` → `max`). A value
+  outside that set is rejected with `400 invalid_request` rather than silently
+  treated as `medium`.
 * OpenAI Responses: `reasoning.effort`.
 * Anthropic: `thinking: {type:"enabled", budget_tokens: N}` (bucketed:
   `<2k`→minimal, `<6k`→low, `<16k`→medium, `<40k`→high, `<80k`→xhigh, else max)
@@ -436,13 +438,16 @@ JSON output is bridged through the prompt for the same reason function calling i
 | --- | --- | --- |
 | `/v1/chat/completions` | `response_format` | `{"type":"json_object"}`, `{"type":"json_schema","json_schema":{name,schema}}` |
 | `/v1/responses` | `text.format` | `{"type":"json_object"}`, `{"type":"json_schema",name,schema}` |
+| `/v1/messages` | `output_config.format` | `{"type":"json_object"}`, `{"type":"json_schema",schema?}` |
 
 `{"type":"text"}` and an absent field leave the prompt unchanged. The gateway
 adds a `# Response format` prompt section asking for a single valid JSON value
 and, for a schema, for a value that validates against it. This is a model
 contract, not a server-enforced one: nothing validates the reply, so a model that
 ignores the instruction can still answer in prose. Validate the result on the
-client when it matters.
+client when it matters. For the same reason `strict: true` — which promises
+server-enforced conformance — is rejected with `400 unsupported_parameter`
+instead of accepted and ignored.
 
 ## Model naming
 
