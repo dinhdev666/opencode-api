@@ -229,8 +229,10 @@ describe.skipIf(!enabled)("live gateway", () => {
   });
 });
 
-describe.skipIf(enabled)("live gateway (skipped)", () => {
-  it("explains how to enable the integration suite", () => {
-    expect(true).toBe(true);
-  });
+// Without `OPENCODE_API_URL`/`OPENCODE_API_KEY` the whole file is skipped.
+// `pnpm test:all` refuses to start in that case instead of reporting a green
+// suite, so this file deliberately reports skipped rather than passing a test
+// that asserts nothing.
+describe.skipIf(enabled)("live gateway", () => {
+  it.skip("needs OPENCODE_API_URL and OPENCODE_API_KEY", () => undefined);
 });
