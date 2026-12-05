@@ -319,7 +319,20 @@ describe("POST /v1/messages", () => {
   });
 
   it("resolves the media blocks of one message concurrently, keeping declaration order", async () => {
-    const fixture = createServer((_request, response) => {
+    // The fixture stays open for 60 ms per request and records how many it was
+    // answering at once: overlap is asserted on that counter, never on elapsed
+    // wall-clock time, because a shared CI runner adds tens of milliseconds to a
+    // whole request and a margin below that flakes (it did, on Windows).
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    const requests: string[] = [];
+    const fixture = createServer((request, response) => {
+      inFlight += 1;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      requests.push(request.url ?? "");
+      response.once("close", () => {
+        inFlight -= 1;
+      });
       setTimeout(() => {
         response.writeHead(200, { "content-type": "image/png" });
         response.end(Buffer.from(PNG_1X1, "base64"));
@@ -340,7 +353,6 @@ describe("POST /v1/messages", () => {
       },
     });
     try {
-      const started = performance.now();
       const response = await post(app, "/v1/messages", {
         model: MODEL,
         max_tokens: 64,
@@ -354,15 +366,16 @@ describe("POST /v1/messages", () => {
           },
         ],
       });
-      const elapsed = performance.now() - started;
 
       expect(response.statusCode).toBe(200);
       const origins = capture.request?.messages[0]?.attachments?.map((attachment) => attachment.origin);
       // `Attachment.origin` stores `host + pathname` only, so a remote URL can
       // never leak its scheme, userinfo or query string (P16).
       expect(origins).toEqual([`127.0.0.1:${address.port}/first.png`, `127.0.0.1:${address.port}/second.png`]);
-      // Serial resolution would need at least 120 ms for two 60 ms responses.
-      expect(elapsed).toBeLessThan(110);
+      // Both downloads were open at once, in declaration order. A serial resolver
+      // would never exceed one in-flight request.
+      expect(maxConcurrent).toBe(2);
+      expect(requests).toEqual(["/first.png", "/second.png"]);
     } finally {
       fixture.closeAllConnections();
       await new Promise<void>((resolve) => fixture.close(() => resolve()));
