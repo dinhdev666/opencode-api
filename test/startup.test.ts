@@ -35,6 +35,16 @@ describe("defaultKeyExposureError", () => {
     }
   });
 
+  it("does not refuse the expanded or IPv4-mapped spellings of loopback", () => {
+    // A string set used to know only `::1` and `[::1]`, so these three valid
+    // loopback spellings were treated as network-reachable and the guard
+    // refused a bind no other machine can reach.
+    for (const host of ["0:0:0:0:0:0:0:1", "[0:0:0:0:0:0:0:1]", "::ffff:7f00:1"]) {
+      expect(isLoopbackHost(host)).toBe(true);
+      expect(defaultKeyExposureError({ ...EXPOSED, host })).toBeUndefined();
+    }
+  });
+
   it("allows an exposed bind with a real key", () => {
     expect(defaultKeyExposureError({ ...EXPOSED, usingDefaultApiKey: false })).toBeUndefined();
   });
@@ -57,6 +67,36 @@ describe("isLoopbackHost", () => {
     expect(isLoopbackHost("0.0.0.0")).toBe(false);
     expect(isLoopbackHost("192.168.1.10")).toBe(false);
     expect(isLoopbackHost("127.0.0.1.evil.example")).toBe(false);
+  });
+
+  it("classifies every loopback spelling and stays fail-closed otherwise (I-06)", () => {
+    for (const host of [
+      "127.0.0.1",
+      "127.9.9.9",
+      "::1",
+      "[::1]",
+      "0:0:0:0:0:0:0:1",
+      "[0:0:0:0:0:0:0:1]",
+      "::ffff:127.0.0.1",
+      "::ffff:7f00:1",
+      "localhost",
+      "LOCALHOST",
+    ]) {
+      expect(isLoopbackHost(host), host).toBe(true);
+    }
+    for (const host of [
+      "0.0.0.0",
+      "::",
+      "8.8.8.8",
+      "2001:db8::1",
+      "::ffff:8.8.8.8",
+      "127.1",
+      "127.0.0.1.evil.example",
+      "gateway.example.com",
+      "",
+    ]) {
+      expect(isLoopbackHost(host), host).toBe(false);
+    }
   });
 });
 
