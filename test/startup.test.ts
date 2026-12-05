@@ -12,6 +12,7 @@ import {
   defaultApiKeyNote,
   defaultKeyExposureError,
   isLoopbackHost,
+  metricsPublicWarning,
   privateMediaUrlWarning,
 } from "../src/startup.js";
 
@@ -68,6 +69,24 @@ describe("existing notes stay unchanged in shape", () => {
     expect(privateMediaUrlWarning({ host: "127.0.0.1", allowPrivateMediaUrls: true })).toBeUndefined();
     expect(privateMediaUrlWarning({ host: "0.0.0.0", allowPrivateMediaUrls: false })).toBeUndefined();
     expect(privateMediaUrlWarning({ host: "0.0.0.0", allowPrivateMediaUrls: true })).toContain("SSRF");
+  });
+});
+
+describe("metricsPublicWarning", () => {
+  const EXPOSED_METRICS = { host: "0.0.0.0", metricsEnabled: true, metricsPublic: true };
+
+  it("warns when /metrics is anonymous on a reachable host", () => {
+    const message = metricsPublicWarning(EXPOSED_METRICS);
+    expect(message).toBeDefined();
+    expect(message).toContain("HOST=0.0.0.0");
+    expect(message).toContain("OPENCODE_METRICS_TOKEN");
+  });
+
+  it("stays silent on a loopback bind, with a token, or when metrics are off", () => {
+    expect(metricsPublicWarning({ ...EXPOSED_METRICS, host: "127.0.0.1" })).toBeUndefined();
+    expect(metricsPublicWarning({ ...EXPOSED_METRICS, metricsToken: "scrape-secret" })).toBeUndefined();
+    expect(metricsPublicWarning({ ...EXPOSED_METRICS, metricsEnabled: false })).toBeUndefined();
+    expect(metricsPublicWarning({ ...EXPOSED_METRICS, metricsPublic: false })).toBeUndefined();
   });
 });
 

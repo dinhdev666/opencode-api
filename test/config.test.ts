@@ -237,6 +237,28 @@ describe("explicitly empty key configuration", () => {
   });
 });
 
+describe("OPENCODE_SERVER_URL", () => {
+  it("accepts a credential-free URL and passes it through unchanged", () => {
+    setEnv("OPENCODE_SERVER_URL", "http://10.0.0.5:20124");
+    expect(config().upstreamUrl).toBe("http://10.0.0.5:20124");
+  });
+
+  it("refuses a URL that embeds credentials, without echoing them", () => {
+    // Node rejects a request whose URL carries userinfo, so such a deployment
+    // could never reach its upstream — while the password travelled into every
+    // caller-visible failure message and into /admin/config and /admin/status.
+    setEnv("OPENCODE_SERVER_URL", "http://opencode:supersecret@10.0.0.5:20124");
+    let thrown: Error | undefined;
+    try {
+      config();
+    } catch (error) {
+      thrown = error as Error;
+    }
+    expect(thrown?.message).toMatch(/OPENCODE_SERVER_URL/);
+    expect(thrown?.message).not.toContain("supersecret");
+  });
+});
+
 describe(".env.example", () => {
   const EXPECTED_ACTIVE = new Map<string, string>([
     ["OPENCODE_API_KEYS", DEFAULT_API_KEY],

@@ -10,7 +10,7 @@
  * the always-on failed-authentication limiter and the paths the request
  * limiter must never touch.
  */
-import { request as httpRequest } from "node:http";
+import { Agent, request as httpRequest } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import pino, { type DestinationStream } from "pino";
 import { describe, expect, it, vi } from "vitest";
@@ -402,12 +402,15 @@ interface SlowBody {
 }
 
 /**
- * Send an authenticated chunked body that never finishes.
+ * Send a chunked body that never finishes.
  *
  * The body keeps growing, so the socket is never idle: an idle socket timer
  * cannot catch this, which is exactly why the body deadline is wall-clock.
+ *
+ * `headers` defaults to the authenticated set; `gapMs` widens the interval
+ * between chunks for a test that must outlive several configured deadlines.
  */
-function sendUnterminatedBody(port: number): SlowBody {
+function sendUnterminatedBody(port: number, headers: Record<string, string> = AUTH, gapMs = 10): SlowBody {
   let ready: (socket: Socket) => void = () => undefined;
   const socket = new Promise<Socket>((resolve) => {
     ready = resolve;
@@ -428,7 +431,7 @@ function sendUnterminatedBody(port: number): SlowBody {
         port,
         method: "POST",
         path: "/v1/chat/completions",
-        headers: { ...AUTH, "content-type": "application/json", "transfer-encoding": "chunked" },
+        headers: { ...headers, "content-type": "application/json", "transfer-encoding": "chunked" },
       },
       (response) => {
         // A response means the body was accepted, which this test never expects.
@@ -443,7 +446,7 @@ function sendUnterminatedBody(port: number): SlowBody {
     });
     const ticker = setInterval(() => {
       request.write('10\r\n{"model":"x"}\r\n');
-    }, 10);
+    }, gapMs);
   });
 
   return { closed, socket };
@@ -464,6 +467,71 @@ describe("OPENCODE_BODY_TIMEOUT_MS bounds body receipt (SEC-14)", () => {
       expect(outcome).toBe("closed");
     } finally {
       (await body.socket).destroy();
+      await app.close();
+    }
+  });
+
+  it("also bounds a body the authenticator already rejected", async () => {
+    // The 401 is sent from an `onRequest` hook, so Fastify never reaches
+    // `preParsing`: a deadline armed there would never be installed and the
+    // unauthenticated dribbler would hold the socket for free.
+    const ctx = createTestContext({ config: { bodyTimeoutMs: 300 } });
+    const app = await buildServer(ctx);
+    await app.listen({ host: "127.0.0.1", port: 0 });
+    const address = app.server.address() as AddressInfo;
+    const body = sendUnterminatedBody(address.port, {});
+    try {
+      const outcome = await Promise.race([
+        body.closed.then(() => "closed" as const),
+        new Promise<"still-open">((resolve) => setTimeout(() => resolve("still-open"), 1500)),
+      ]);
+      expect(outcome).toBe("closed");
+    } finally {
+      (await body.socket).destroy();
+      await app.close();
+    }
+  });
+
+  it("leaves a keep-alive connection usable after the body was received", async () => {
+    // The control for the fix above: a request whose body did arrive must disarm
+    // the deadline, or a second request on the same connection — and a long
+    // `stream: true` response — would be destroyed after `bodyTimeoutMs`.
+    const ctx = createTestContext({ config: { bodyTimeoutMs: 200 } });
+    const app = await buildServer(ctx);
+    await app.listen({ host: "127.0.0.1", port: 0 });
+    const address = app.server.address() as AddressInfo;
+
+    const responses: number[] = [];
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    const call = (): Promise<number> =>
+      new Promise<number>((resolve, reject) => {
+        const request = httpRequest(
+          {
+            host: "127.0.0.1",
+            port: address.port,
+            method: "POST",
+            path: "/v1/models",
+            agent,
+            headers: { ...AUTH, "content-type": "application/json", "content-length": "2" },
+          },
+          (response) => {
+            response.resume();
+            response.on("end", () => resolve(response.statusCode ?? 0));
+          },
+        );
+        request.on("error", reject);
+        request.end("{}");
+      });
+
+    try {
+      responses.push(await call());
+      // Well past the configured deadline: a stale timer would have destroyed
+      // the pooled socket by now.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      responses.push(await call());
+      expect(responses).toEqual([404, 404]);
+    } finally {
+      agent.destroy();
       await app.close();
     }
   });

@@ -22,7 +22,7 @@ import { ModelRegistry } from "./upstream/models.js";
 import { UpstreamProcess } from "./upstream/process.js";
 import { SessionStore } from "./upstream/sessions.js";
 import { SERVICE_NAME, VERSION } from "./version.js";
-import { defaultApiKeyNote, defaultKeyExposureError, privateMediaUrlWarning } from "./startup.js";
+import { defaultApiKeyNote, defaultKeyExposureError, metricsPublicWarning, privateMediaUrlWarning } from "./startup.js";
 
 /** Directory holding this file: `<root>/dist` when built, `<root>/src` under tsx. */
 const moduleDir = path.dirname(fileURLToPath(import.meta.url));
@@ -79,6 +79,14 @@ async function main(): Promise<void> {
     // documented Docker flow binds HOST=0.0.0.0 deliberately.
     log.error({ host: config.host, allowPrivateMediaUrls: true }, "remote media may target private addresses");
     process.stderr.write(`\n${privateMediaWarning}\n\n`);
+  }
+
+  const metricsWarning = metricsPublicWarning(config);
+  if (metricsWarning !== undefined) {
+    // Same class as the note above: an operator choice with a security
+    // consequence, reported loudly and never fatal.
+    log.error({ host: config.host, metricsPublic: true }, "the metrics endpoint is anonymous on a reachable host");
+    process.stderr.write(`\n${metricsWarning}\n\n`);
   }
 
   const metrics = createMetrics({ enabled: config.metricsEnabled });

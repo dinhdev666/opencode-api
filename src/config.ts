@@ -315,6 +315,40 @@ function envEnum<T extends string>(name: string, allowed: readonly T[], fallback
   return fallback;
 }
 
+/**
+ * Validate `OPENCODE_SERVER_URL`.
+ *
+ * A URL carrying `user:password@` is rejected outright. It cannot work: the
+ * upstream client builds its requests with `new URL(...)` and `fetch()`, and
+ * Node refuses a request whose URL still carries credentials, so every
+ * completion would answer `503` while the password travels into the
+ * caller-visible failure message and into `GET /admin/config` and
+ * `GET /admin/status` (both reachable by any accepted key unless
+ * `OPENCODE_ADMIN_API_KEYS` is configured). Failing at startup names the
+ * variable and never echoes the value.
+ */
+function parseUpstreamUrl(): string | undefined {
+  const raw = envOptStr("OPENCODE_SERVER_URL");
+  if (raw === undefined) return undefined;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    // An unparseable value is left to the resolution path, which reports it as
+    // "not reachable" without echoing it; only credential-carrying values are
+    // fatal here.
+    return raw;
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error(
+      "OPENCODE_SERVER_URL must not embed credentials: Node refuses a request whose URL carries userinfo, " +
+        "so the upstream could never be reached. Set OPENCODE_SERVER_PASSWORD instead.",
+    );
+  }
+  return raw;
+}
+
 /** Resolve a possibly-relative path against the current working directory. */
 export function resolvePath(value: string): string {
   const expanded = value.startsWith("~") ? path.join(os.homedir(), value.slice(1)) : value;
@@ -475,7 +509,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     rateLimitBurst: envInt("OPENCODE_RATE_LIMIT_BURST", 0, 0),
     corsOrigins: Object.freeze(envList("OPENCODE_CORS_ORIGINS")),
 
-    upstreamUrl: envOptStr("OPENCODE_SERVER_URL"),
+    upstreamUrl: parseUpstreamUrl(),
     upstreamPassword: envOptStr("OPENCODE_SERVER_PASSWORD"),
     upstreamAutostart: envBool("OPENCODE_AUTOSTART", true),
     upstreamBin: envOptStr("OPENCODE_BIN"),
