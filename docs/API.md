@@ -457,6 +457,13 @@ data: {"type":"response.completed","sequence_number":8,"response":{"id":"resp_..
   `response.function_call_arguments.delta` carrying the whole argument string,
   `response.function_call_arguments.done`, then `response.output_item.done` with
   status `completed`.
+* Every `response.output_item.done` frame is emitted in ascending `output_index`
+  order, and the sequence of their `item.id` values equals
+  `response.completed.response.output` exactly. A turn that produces text before
+  its reasoning therefore announces the message at `output_index: 0` and the
+  reasoning item at `output_index: 1`, and closes them in that order too: a
+  client that assembles `output[]` from the `.done` frames sees the same array as
+  one that reads the terminal object.
 * A length-limited turn ends with `event: response.incomplete` instead of
   `response.completed`. So does a turn the provider filtered: the response object
   then reports `status: "incomplete"` with

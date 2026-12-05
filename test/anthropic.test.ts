@@ -1411,6 +1411,21 @@ describe("failed and cancelled turns (A6)", () => {
     const payload = JSON.parse(frames.at(-1)?.data ?? "{}") as AnthropicErrorBody;
     expect(payload.type).toBe("error");
     expect(payload.error.type).toBe("api_error");
+
+    // The text the step already delivered stays real content, and every block
+    // the turn opened has to be closed: returning early left the block dangling,
+    // so an SDK that assembles the message on `content_block_stop` never
+    // finished it.
+    const frameEvents = frames.map((frame) => frame.event);
+    expect(frameEvents.filter((event) => event?.startsWith("content_block") === true)).toEqual([
+      "content_block_start",
+      "content_block_delta",
+      "content_block_stop",
+    ]);
+    const closing = frames.find((frame) => frame.event === "content_block_stop");
+    expect(JSON.parse(closing?.data ?? "{}")).toMatchObject({ type: "content_block_stop", index: 0 });
+    expect(frameEvents).not.toContain("message_delta");
+    expect(frameEvents).not.toContain("message_stop");
   });
 
   it("keeps `cancelled` as end_turn but flags it as interrupted on both paths", async () => {

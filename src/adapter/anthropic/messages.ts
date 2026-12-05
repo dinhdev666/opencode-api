@@ -1326,6 +1326,12 @@ async function streamAnthropicMessage(
     // status is already committed, so the failure travels as an `error` event
     // instead of a synthetic `end_turn` the caller would read as success.
     if (finishReason === "error") {
+      // Whatever the step already delivered is still real content, and clients
+      // accumulate `content_block_stop` to assemble the message. Returning
+      // before this left every block opened during the turn dangling, so a
+      // failure after a text delta produced a stream the SDK could not close.
+      sendText(stopFilter.flush());
+      closeOpen();
       send(
         anthropicErrorFrame(
           new ApiError(502, "upstream_error", "The OpenCode turn failed before it could complete.", {
