@@ -6,7 +6,14 @@ import type { OpencodeTokenUsage } from "../../types/opencode.js";
 
 export { EMPTY_USAGE };
 
-/** Convert upstream token accounting into the normalised shape. */
+/**
+ * Convert upstream token accounting into the normalised shape.
+ *
+ * `reasoningTokens` is a *subset* of `outputTokens` — every surface derives its
+ * wire total as `prompt + completion` with the thinking tokens counted inside
+ * `completion` (`docs/API.md` §Usage) — so `totalTokens` must not add it a second
+ * time.
+ */
 export function toUsage(tokens: OpencodeTokenUsage | undefined): Usage {
   if (!tokens) return { ...EMPTY_USAGE };
   const inputTokens = numberOrZero(tokens.input);
@@ -20,7 +27,7 @@ export function toUsage(tokens: OpencodeTokenUsage | undefined): Usage {
     reasoningTokens,
     cacheReadTokens,
     cacheWriteTokens,
-    totalTokens: inputTokens + outputTokens + reasoningTokens,
+    totalTokens: inputTokens + outputTokens,
   };
 }
 

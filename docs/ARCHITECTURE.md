@@ -435,6 +435,9 @@ renderToolResult(message): string, class ToolCallFilter(allowedNames?: Iterable<
 // declared, so the check runs once for every surface.
 
 // usage.ts
+// `Usage.totalTokens` is `inputTokens + outputTokens`: `reasoningTokens` is a
+// subset of `outputTokens`, which is why every surface derives its wire
+// `total_tokens` (and Anthropic `output_tokens`) the same way.
 EMPTY_USAGE, toUsage(tokens), addUsage(a, b), estimateTokens(text), estimateConversationTokens(parts)
 ```
 
