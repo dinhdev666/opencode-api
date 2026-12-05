@@ -13,7 +13,7 @@
  * keeps two clients that opened with the same prompt from evicting each other;
  * the prefix check picks the right candidate.
  */
-import { createHash } from "node:crypto";
+import { createHash, type Hash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Config } from "../config.js";
@@ -36,6 +36,18 @@ const UNKNOWN_PERMISSION_PROFILE = "unknown";
 
 /** Sentinel for a record whose tool fingerprint is unknown. Never matches a request. */
 const UNKNOWN_TOOLS_HASH = "unknown";
+
+/**
+ * Characters fed into prefix/whole-conversation digests, exposed for tests.
+ *
+ * `acquire()` used to join and hash one candidate's prefix at a time, so a
+ * conversation under the full `MAX_CANDIDATES_PER_ROOT` records was serialised
+ * once per candidate. Counting the characters proves the single ascending pass
+ * hashes each delivered message a bounded number of times instead.
+ */
+export const sessionHashStats = {
+  serialisedCharacters: 0,
+};
 
 export interface SessionRecord {
   key: string;
@@ -197,6 +209,48 @@ export class SessionStore {
     let sawToolChange = false;
     let sawShrink = false;
 
+    /**
+     * Prefix hash per delivered count, computed in one ascending pass.
+     *
+     * A conversation can hold up to `MAX_CANDIDATES_PER_ROOT` records, so hashing
+     * each candidate's prefix separately joined and re-serialised the whole
+     * delivered transcript once per candidate — with media attachments that is
+     * megabytes of avoidable copying per turn. The candidates' prefixes are
+     * nested, so the digest up to each length is taken from a single hash stream
+     * fed one message at a time (`Hash#copy()` advances nothing).
+     */
+    const verifiedPrefixHashes = new Map<number, string>();
+    const deliveredCounts = [
+      ...new Set(
+        candidates
+          .filter(
+            (record) =>
+              !record.busy &&
+              record.model === input.model &&
+              record.agent === input.agent &&
+              record.variant === input.variant &&
+              record.permissionProfile === input.permissionProfile &&
+              record.toolsHash === input.toolsHash &&
+              record.deliveredCount <= messages.length,
+          )
+          .map((record) => record.deliveredCount),
+      ),
+    ].sort((left, right) => left - right);
+    if (deliveredCounts.length > 0) {
+      const hash = createHash("sha256");
+      try {
+        hash.update("[");
+        let serialised = 0;
+        for (const count of deliveredCounts) {
+          serialised = hashFeedRange(hash, messages, serialised, count);
+          verifiedPrefixHashes.set(count, hash.copy().update("]").digest("hex"));
+        }
+      } finally {
+        // `createHash` holds an OpenSSL context; release it on every exit.
+        hash.destroy();
+      }
+    }
+
     for (const record of candidates) {
       if (record.busy) {
         sawBusy = true;
@@ -222,8 +276,7 @@ export class SessionStore {
         sawShrink = true;
         continue;
       }
-      const prefix = messages.slice(0, record.deliveredCount);
-      if (hashMessages(prefix) !== record.prefixHash) continue;
+      if (verifiedPrefixHashes.get(record.deliveredCount) !== record.prefixHash) continue;
 
       let pending = messages.slice(record.deliveredCount);
       // The client echoes back the assistant turn the upstream session already
@@ -699,13 +752,55 @@ function serialiseMessage(message: InternalMessage): string {
   return json;
 }
 
-function serialiseMessages(messages: InternalMessage[]): string {
-  const parts = messages.map((message) => serialiseMessage(message));
-  return `[${parts.join(",")}]`;
+/**
+ * Feed `messages[from, to)` into `hash` as `JSON.stringify` would spell them.
+ *
+ * Shared by `hashMessages()` and the single ascending pass in `acquire()`, so both
+ * produce the same byte stream; the returned index lets the caller continue the
+ * same stream at the next prefix length. Every message fed is counted in
+ * `sessionHashStats`, which is what proves the prefixes are hashed in one pass.
+ */
+function hashFeedRange(hash: Hash, messages: InternalMessage[], from: number, to: number): number {
+  let index = from;
+  while (index < to) {
+    const message = messages[index];
+    // `noUncheckedIndexedAccess` cannot see that the caller bounds `to` by the
+    // array length; a hole is impossible in an array built by `slice`/`map`, so
+    // skipping it cannot change the digest.
+    if (message !== undefined) {
+      const part = serialiseMessage(message);
+      sessionHashStats.serialisedCharacters += part.length;
+      hash.update(index === 0 ? part : `,${part}`);
+    }
+    index += 1;
+  }
+  return index;
 }
 
+/**
+ * Hash the conversation exactly as `JSON.stringify(messages)` would.
+ *
+ * `JSON.stringify` of an array is `"[" + item,item + "]"` for every message
+ * shape this gateway builds, so the stream is assembled from the memoised
+ * per-message strings and is byte-identical to stringifying the array. Persisted
+ * prefix hashes and session keys therefore stay compatible with hashes written by
+ * earlier versions.
+ *
+ * The bytes are fed incrementally rather than joined first: `acquire()` hashes
+ * one prefix per cached candidate, and joining a conversation that carries
+ * base64 media copied megabytes it then threw away.
+ */
 export function hashMessages(messages: InternalMessage[]): string {
-  return createHash("sha256").update(serialiseMessages(messages)).digest("hex");
+  const hash = createHash("sha256");
+  try {
+    hash.update("[");
+    hashFeedRange(hash, messages, 0, messages.length);
+    hash.update("]");
+    return hash.digest("hex");
+  } finally {
+    // `createHash` holds an OpenSSL context; release it on every exit.
+    hash.destroy();
+  }
 }
 
 /** Stable hash of tool definitions, used to keep sessions tool-set specific. */
