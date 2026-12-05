@@ -75,7 +75,8 @@ ignores the mode).
 | `OPENCODE_SERVER_ARGS` | CSV list | *(empty)* | Extra arguments appended to `opencode serve --hostname ... --port ...`. | Passing `--standalone` breaks startup (rejected by opencode 2.x). |
 | `OPENCODE_START_TIMEOUT_MS` | integer ≥ 1000 | `30000` | Time allowed for the private server to report readiness. | — |
 | `OPENCODE_REQUEST_TIMEOUT_MS` | integer ≥ 1000 | `600000` | Wall-clock budget for one upstream turn; on expiry the session is interrupted. | — |
-| `OPENCODE_FIRST_TOKEN_TIMEOUT_MS` | integer ≥ 1000 | `180000` | Budget for the first text/reasoning delta of a turn. | — |
+| `OPENCODE_FIRST_TOKEN_TIMEOUT_MS` | integer ≥ 1000 | `180000` | Budget for the first text/reasoning delta of a turn. It is re-armed by every upstream liveness frame — text and reasoning deltas, a step start and native tool activity — so a turn that is actively running tools is not killed for "producing no output". | — |
+| `OPENCODE_UPSTREAM_LOG_MAX_BYTES` | integer ≥ 0 | `33554432` (32 MiB) | Cap on `<OPENCODE_DATA_DIR>/logs/opencode-<port>.log`. The file is truncated and reopened once the cap would be crossed, so the most recent output is kept instead of growing the file without bound; `0` disables the cap. | The file holds the supervised server's stdout/stderr with the upstream password and any `Authorization` header redacted; a bound keeps a chatty server from filling the disk. |
 
 ## Agent and workspace
 
@@ -91,7 +92,7 @@ ignores the mode).
 | Variable | Type | Default | Description | Security implication |
 | --- | --- | --- | --- | --- |
 | `OPENCODE_DATA_DIR` | path | `./.opencode-api` | Gateway state directory: upstream logs, optional session file. | Contains upstream log output and is treated as sensitive; the supervised server's password is redacted before it is written to `<OPENCODE_DATA_DIR>/logs/opencode-<port>.log` and before it can appear in an error message or in `GET /admin/status`. Keep the directory private anyway. |
-| `OPENCODE_SESSION_CACHE` | boolean | `true` | Reuse the OpenCode session that already holds the conversation prefix. | Reuse is strictly prefix-checked; a mismatch replays the conversation on a fresh session. Disable for fully stateless routing. |
+| `OPENCODE_SESSION_CACHE` | boolean | `true` | Reuse the OpenCode session that already holds the conversation prefix. | Reuse is strictly prefix-checked; a mismatch replays the conversation on a fresh session. Disable for fully stateless routing: nothing is recorded, `OPENCODE_SESSION_PERSIST` writes no file, and the session created for a turn is deleted as soon as the turn ends. |
 | `OPENCODE_SESSION_TTL_MS` | integer ≥ 1000 | `1800000` (30 min) | Idle lifetime of a cached session. | Longer lifetimes keep session state in memory longer. |
 | `OPENCODE_SESSION_MAX` | integer ≥ 1 | `500` | Maximum cached sessions (least recently used are evicted). | — |
 | `OPENCODE_SESSION_PERSIST` | boolean | `false` | Persist the session cache to `<OPENCODE_DATA_DIR>/sessions.json`. | The file records session ids, message prefixes and the `OPENCODE_INSTANCE_ID` of the writer. A `ses_*` id is only valid inside the upstream server that created it, so a file written by another instance is ignored on load; because the default instance id contains the gateway pid, a restart starts with an empty cache. Pin `OPENCODE_INSTANCE_ID` to keep the cache across restarts — only correct for a long-lived upstream (`OPENCODE_SERVER_URL`). Keep the data directory private. |
@@ -126,7 +127,7 @@ section "Vision and media input".
 | `OPENCODE_EXPOSE_NATIVE_TOOLS` | boolean | `false` | Stream native OpenCode tool activity as SSE events (see `OPENCODE_NATIVE_TOOL_EVENT`). | Native tool payloads can reveal file paths and command input/output from the agent's workspace. |
 | `OPENCODE_NATIVE_TOOL_EVENT` | string | `opencode.tool_call` | SSE event name used for native tool activity. | — |
 | `OPENCODE_REASONING_FIELD` | `reasoning_content` \| `both` | `reasoning_content` | `POST /v1/chat/completions` only: when `both`, the adapter emits an extra `reasoning` alias next to `reasoning_content` on messages and deltas. Read into `Config.reasoningField`. | — |
-| `OPENCODE_LOG_LEVEL` | string | `info` | Pino level: `fatal`, `error`, `warn`, `info`, `debug`, `trace`. Unrecognised values fall back to `info` and log a warning naming the variable. | `debug`/`trace` add upstream request metadata, connection diagnostics and fragments of malformed upstream frames; no prompt text or credential is ever logged. |
+| `OPENCODE_LOG_LEVEL` | string | `info` | Pino level: `silent`, `fatal`, `error`, `warn`, `info`, `debug`, `trace` (`silent` disables all output; `scripts/smoke-dist.mjs` uses it). Unrecognised values fall back to `info` and log a warning naming the variable. | `debug`/`trace` add upstream request metadata, connection diagnostics and fragments of malformed upstream frames; no prompt text or credential is ever logged. |
 | `OPENCODE_LOG_PRETTY` | boolean | `true` when stdout is a TTY | Pretty-print logs instead of JSON lines. | Needs `pino-pretty`, which is a dev dependency; without it the gateway falls back to JSON instead of failing. |
 | `OPENCODE_METRICS_ENABLED` | boolean | `true` | Enable Prometheus collection; when false, `GET /metrics` answers `404`. | — |
 | `OPENCODE_INSTANCE_ID` | string | `opencode-api-<pid>` | Identifier for this gateway instance. Also the fingerprint of the persisted session cache (`OPENCODE_SESSION_PERSIST`). | Changing it invalidates the persisted session cache. |

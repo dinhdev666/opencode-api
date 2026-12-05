@@ -449,6 +449,11 @@ export class UpstreamProcess {
     if (this.#starting) return this.#starting;
     this.#starting = this.#resolveInternal().finally(() => {
       this.#starting = undefined;
+      // A failed spawn emits `error` and no `exit`, and its handler runs while
+      // this promise is still in flight, so that release attempt is refused.
+      // Re-checking here is what drops a dead instance from the process-exit
+      // registry instead of retaining its config, logger and tail forever.
+      this.#releaseExitHookIfIdle();
     });
     return this.#starting;
   }
@@ -873,13 +878,67 @@ export class UpstreamProcess {
     // destroyed and later writes are skipped; `#stderrTail` keeps feeding so
     // diagnostics survive a broken log file.
     let logActive = true;
-    const logStream = fs.createWriteStream(path.join(logDir, `opencode-${port}.log`), { flags: "a" });
-    logStream.on("error", (error: Error) => {
-      if (!logActive) return;
-      logActive = false;
-      this.#log.warn({ err: error.message, port }, "could not write the OpenCode server log file");
-      logStream.destroy();
-    });
+    const logPath = path.join(logDir, `opencode-${port}.log`);
+    /**
+     * Open the child's log file, keeping the last write failure sticky.
+     *
+     * The stream opens asynchronously and is replaced on rotation, so the
+     * `'error'` handler is installed per stream.
+     */
+    const openLogStream = (flags: "a" | "w"): fs.WriteStream => {
+      const stream = fs.createWriteStream(logPath, { flags });
+      stream.on("error", (error: Error) => {
+        if (!logActive) return;
+        logActive = false;
+        this.#log.warn({ err: error.message, port }, "could not write the OpenCode server log file");
+        stream.destroy();
+      });
+      return stream;
+    };
+    let logStream = openLogStream("a");
+    /**
+     * Bytes already in the current file; reset by every rotation.
+     *
+     * Seeded from the file that survived an earlier gateway run, so the cap
+     * bounds the file itself rather than "what this process appended": the port
+     * names are reused, and without the seed every restart could add another cap
+     * worth of output to a file that is already full.
+     */
+    let logBytes = 0;
+    try {
+      logBytes = fs.statSync(logPath).size;
+    } catch {
+      /* the file does not exist yet */
+    }
+
+    /**
+     * Truncate the log file once it outgrows `OPENCODE_UPSTREAM_LOG_MAX_BYTES`.
+     *
+     * The child appends for its whole lifetime and the same ten port names are
+     * reused across gateway restarts, so an unbounded file grows forever. The
+     * replaced stream is destroyed rather than ended: its buffered tail belongs
+     * to the file being discarded, and a late flush would only append it again
+     * (the old descriptor was opened with `O_APPEND`).
+     */
+    const rotateLog = (): void => {
+      const previous = logStream;
+      logStream = openLogStream("w");
+      logBytes = 0;
+      previous.destroy();
+    };
+
+    /** Append already-redacted text, rotating first when it would cross the cap. */
+    const writeLogText = (text: string): void => {
+      if (!logActive || text.length === 0) return;
+      const payload = redactUpstreamSecret(text);
+      const size = Buffer.byteLength(payload);
+      const cap = this.#config.upstreamLogMaxBytes;
+      // A single chunk larger than the cap is still written whole; the next one
+      // rotates, so the file stays bounded by the cap plus one chunk.
+      if (cap > 0 && logBytes > 0 && logBytes + size > cap) rotateLog();
+      logStream.write(payload);
+      logBytes += size;
+    };
 
     /**
      * Append a chunk to the log file with the credential masked.
@@ -904,7 +963,7 @@ export class UpstreamProcess {
       const cut = Math.max(0, boundary - hold);
       const writeable = pending.slice(0, cut);
       redactionCarry = pending.slice(cut);
-      if (writeable.length > 0) logStream.write(redactUpstreamSecret(writeable));
+      if (writeable.length > 0) writeLogText(writeable);
       // Residual risk, by design: if the child separates `server password` from
       // its value by more than `LOG_REDACTION_CARRY_CHARS` characters of
       // whitespace, the marker reaches the file in one write and the value in a
@@ -914,9 +973,9 @@ export class UpstreamProcess {
     /** Write the carried tail, so the file ends on a complete line. */
     const flushLog = (): void => {
       if (!logActive || redactionCarry.length === 0) return;
-      const tail = redactUpstreamSecret(redactionCarry);
+      const tail = redactionCarry;
       redactionCarry = "";
-      logStream.write(tail);
+      writeLogText(tail);
     };
 
     /**

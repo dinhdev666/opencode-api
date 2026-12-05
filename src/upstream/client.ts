@@ -257,7 +257,7 @@ export class OpencodeClient {
       operation: "session.create",
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     });
-    return response.data;
+    return requireData(response);
   }
 
   async getSession(sessionId: string): Promise<OpencodeSessionInfo> {
@@ -293,7 +293,7 @@ export class OpencodeClient {
         ...(options.signal === undefined ? {} : { signal: options.signal }),
       },
     );
-    return response.data;
+    return requireData(response);
   }
 
   async interrupt(sessionId: string): Promise<void> {
@@ -306,7 +306,12 @@ export class OpencodeClient {
   }
 
   async deleteSession(sessionId: string): Promise<void> {
-    await this.request<unknown>(`/api/session/${encodeURIComponent(sessionId)}`, {
+    // No `requireData()`: this method never dereferences the payload — the
+    // documented contract is only that the upstream accepted the DELETE — and
+    // the exact success shape of `/api/session/{id}` with `DELETE` is not part of
+    // the verified protocol surface (a plain JSON object satisfies `request()`),
+    // so demanding a `data` field could fail a delete that actually succeeded.
+    await this.request<OpencodeEnvelope<unknown>>(`/api/session/${encodeURIComponent(sessionId)}`, {
       method: "DELETE",
       operation: "session.delete",
       timeoutMs: 15_000,
@@ -363,6 +368,24 @@ function safeParse<T>(text: string): T | undefined {
  */
 function isJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Read the `{ data: object }` field of a 2xx envelope.
+ *
+ * `request()` only proves that the body is a JSON object, so `{}` and
+ * `{"data":null}` still pass it; every caller of this helper dereferences
+ * `data`, which used to escape as a bare `TypeError` — an HTTP 500 outside the
+ * `ApiError` taxonomy — instead of the upstream failure it is.
+ */
+function requireData<T extends object>(response: { data?: unknown }): T {
+  const data = response.data;
+  if (typeof data !== "object" || data === null || Array.isArray(data)) {
+    throw ApiError.unavailable("OpenCode returned a malformed JSON response.", {
+      code: "upstream_invalid_json",
+    });
+  }
+  return data as T;
 }
 
 function duration(metrics: Metrics, operation: string, startedAt: bigint): void {

@@ -66,6 +66,13 @@ export interface Config {
   readonly upstreamStartTimeoutMs: number;
   readonly upstreamRequestTimeoutMs: number;
   readonly upstreamFirstTokenTimeoutMs: number;
+  /**
+   * Cap, in bytes, on `<dataDir>/logs/opencode-<port>.log`; `0` keeps the file
+   * unbounded. The file is appended to for the whole life of the supervised
+   * child (and across restarts, which reuse the same port names), so without a
+   * bound continuous traffic grows it without limit.
+   */
+  readonly upstreamLogMaxBytes: number;
 
   /** Directory handed to OpenCode as the session location. */
   readonly workdir: string;
@@ -283,8 +290,12 @@ function parseTrustProxy(): Config["trustProxy"] {
  * `src/logger.ts` hands the value straight to pino, which throws on anything
  * outside this set — an internals stack trace instead of a configuration
  * message. Validating here keeps the failure a warning and a fallback.
+ *
+ * `silent` is included because pino supports it (`pino.levels.values.silent`)
+ * and `scripts/smoke-dist.mjs` uses it to keep the smoke output readable; the
+ * closed set must not be narrower than what the logger can actually take.
  */
-const LOG_LEVELS: readonly string[] = ["trace", "debug", "info", "warn", "error", "fatal"];
+const LOG_LEVELS: readonly string[] = ["trace", "debug", "info", "warn", "error", "fatal", "silent"];
 
 function envLogLevel(name: string, fallback: string): string {
   const raw = env(name);
@@ -519,6 +530,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     upstreamStartTimeoutMs: envInt("OPENCODE_START_TIMEOUT_MS", 30_000, 1000),
     upstreamRequestTimeoutMs: envInt("OPENCODE_REQUEST_TIMEOUT_MS", 600_000, 1000),
     upstreamFirstTokenTimeoutMs: envInt("OPENCODE_FIRST_TOKEN_TIMEOUT_MS", 180_000, 1000),
+    upstreamLogMaxBytes: envInt("OPENCODE_UPSTREAM_LOG_MAX_BYTES", 32 * 1024 * 1024, 0),
 
     workdir,
     agent: envStr("OPENCODE_AGENT", "build"),
