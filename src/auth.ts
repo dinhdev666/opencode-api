@@ -158,17 +158,49 @@ function safeEqual(left: string, right: string): boolean {
   return timingSafeEqual(digest(left), digest(right));
 }
 
+/**
+ * Digests of the configured keys, memoised per `Config`.
+ *
+ * `loadConfig()` freezes the key arrays and a `Config` is long-lived, so the N
+ * configured digests are built once per configuration instead of once per
+ * request. `WeakMap` keeps a replaced configuration collectable, the idiom
+ * already used by `requestPaths` and by `keySets` in `http/rateLimit.ts`.
+ */
+const apiKeyDigests = new WeakMap<Config, readonly Buffer[]>();
+const adminKeyDigests = new WeakMap<Config, readonly Buffer[]>();
+
+function configuredDigests(
+  cache: WeakMap<Config, readonly Buffer[]>,
+  config: Config,
+  keys: readonly string[],
+): readonly Buffer[] {
+  const memo = cache.get(config);
+  if (memo !== undefined) return memo;
+  const digests = keys.map((key) => digest(key));
+  cache.set(config, digests);
+  return digests;
+}
+
+/**
+ * Compare a presented digest against every configured digest.
+ *
+ * Every entry is evaluated, over equal-width SHA-256 digests: a short-circuiting
+ * `some`/`find` would stop at the matching key and leak its position through the
+ * timing profile. The presented value is digested once, before this loop.
+ */
+function matchesAnyDigest(candidate: Buffer, expected: readonly Buffer[]): boolean {
+  let matched = false;
+  for (const configured of expected) {
+    if (timingSafeEqual(configured, candidate)) matched = true;
+  }
+  return matched;
+}
+
 export function isAuthorized(config: Config, presented: string | undefined): boolean {
   if (config.allowNoAuth) return true;
   if (config.apiKeys.length === 0) return false;
   if (!presented) return false;
-  // Every configured key is evaluated: `some` stops at the matching key, which
-  // leaks its position through the timing profile.
-  let matched = false;
-  for (const key of config.apiKeys) {
-    if (safeEqual(key, presented)) matched = true;
-  }
-  return matched;
+  return matchesAnyDigest(digest(presented), configuredDigests(apiKeyDigests, config, config.apiKeys));
 }
 
 /** True for `/admin` and every route below it. */
@@ -188,12 +220,9 @@ export function isAdminAuthorized(config: Config, presented: string | undefined)
   if (config.allowNoAuth) return true;
   if (config.adminApiKeys.length === 0) return isAuthorized(config, presented);
   if (!presented) return false;
-  // As in `isAuthorized`, every key is evaluated without short-circuiting.
-  let matched = false;
-  for (const key of config.adminApiKeys) {
-    if (safeEqual(key, presented)) matched = true;
-  }
-  return matched;
+  // As in `isAuthorized`, every key is evaluated without short-circuiting and the
+  // configured digests come from the per-Config memo.
+  return matchesAnyDigest(digest(presented), configuredDigests(adminKeyDigests, config, config.adminApiKeys));
 }
 
 /**
