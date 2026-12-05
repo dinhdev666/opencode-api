@@ -12,7 +12,8 @@ listen address is `http://127.0.0.1:20123`.
 | `POST` | `/v1/messages/count_tokens` | Anthropic token counting |
 | `POST` | `/v1/embeddings` | OpenAI Embeddings (always `501`) |
 | `GET` | `/v1/models` | OpenAI Models |
-| `GET` | `/v1/models/{id}` | OpenAI Models (also accepts `provider/model` unencoded) |
+| `GET` | `/v1/models/{id}` | OpenAI Models, by bare id or alias |
+| `GET` | `/v1/models/*` | OpenAI Models, by `provider/model` (the slash is a path separator, so this form needs the wildcard route) |
 
 Everything else (`/health`, `/ready`, `/healthz`, `/metrics`, `/admin/*`, `/`) is
 operational; it is summarised at the end of this document and in the README.
@@ -906,12 +907,15 @@ curl "http://127.0.0.1:20123/v1/models" -H "Authorization: Bearer $OPENCODE_API_
 curl "http://127.0.0.1:20123/v1/models?refresh=true" -H "Authorization: Bearer $OPENCODE_API_KEY"
 ```
 
-## 8. `GET /v1/models/{id}`
+## 8. `GET /v1/models/{id}` and `GET /v1/models/*`
 
 Returns one entry in exactly the same shape as a member of the list.
 
 The id may be `provider/model`, a bare model id, an alias, or a `model#variant`
-reference. Because model ids contain `/`, both forms work without escaping:
+reference. Because model ids contain `/`, the two spellings are registered as
+separate routes: `{id}` serves a bare id or an alias, and the wildcard `*` serves
+the canonical `provider/model` form, which would otherwise be split into two path
+segments. Both work without escaping:
 
 ```bash
 curl http://127.0.0.1:20123/v1/models/opencode/deepseek-v4.1-flash-free \
