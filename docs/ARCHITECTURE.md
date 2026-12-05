@@ -318,6 +318,16 @@ timeout (`OpencodeClientOptions.catalogueTimeoutMs`, default 10 s) rather than t
 candidates while keeping the conversation key, so a stale-session replay caches
 its replacement where the next turn of that conversation will find it.
 
+A 2xx body must be a JSON object (checked once in `request()`). The two methods
+whose callers dereference the documented `{ data: … }` envelope — `createSession()`
+and `prompt()` — additionally reject a body whose `data` is missing, `null` or not
+an object with `503 upstream_invalid_json`, so a truncated or proxied answer is
+reported as an upstream failure instead of escaping as a bare `TypeError` (HTTP
+500) outside the `ApiError` taxonomy. `deleteSession()` is deliberately exempt: it
+never reads the payload, and the success shape of `DELETE /api/session/{id}` is
+not part of the verified protocol surface, so demanding a `data` field there could
+fail a delete that actually succeeded.
+
 `execute()`'s `finally` settles the sticky record on every exit. When the turn did
 not complete it releases the record; a session that was **created for that turn**
 (`!prepared.reused`) has no record yet, so the release finds nothing and the
@@ -326,6 +336,33 @@ turn for the life of `opencode serve`. In that case the same `finally` also issu
 a best-effort `deleteSession()`, so a first turn that fails (429, timeout,
 disconnect, `event_stream_lost`) leaves no orphan. Reused sessions keep being
 deleted by the session-store eviction hook.
+
+With `OPENCODE_SESSION_CACHE=false` the turn is genuinely stateless: a completed
+turn neither commits nor persists a record (the store stays empty, no
+`sessions.json` is written) and the session created for it is deleted best-effort
+instead, because nothing would ever reuse it and no eviction hook exists to
+release it. `acquire()` never hands out a candidate in that mode, so the delete
+can never race a reuse.
+
+The caller's abort signal reaches **every** upstream call of a turn, including
+the very first `createSession()`. It used to be threaded only into the
+stale-session replay, so a client that disconnected while the initial session was
+being created kept the handler (and the upstream call) alive for the full
+`OPENCODE_REQUEST_TIMEOUT_MS` and then created-and-deleted a session for a caller
+that was already gone.
+
+The first-token watchdog bounds a **silent** upstream, not an unproductive one:
+`OPENCODE_FIRST_TOKEN_TIMEOUT_MS` is re-armed by every liveness frame — a text or
+reasoning delta, a `session.step.started` and each `session.tool.*` event — so a
+turn whose agent is running a long native command is not killed with "produced no
+output". `sawText` still disables the watchdog once real output exists, and a turn
+that emits `session.step.started` and then goes silent is still bounded.
+
+`session.execution.interrupted`, and `session.idle` with
+`outcome: "interrupted"`, end the turn with `finishReason: "cancelled"` instead of
+a normal `stop`; `finalise()`'s `bridgedToolCalls > 0` precedence still wins, and
+the Anthropic surface renders `cancelled` as `end_turn` plus
+`x_opencode.interrupted: true`.
 
 `stop()` is deliberately **non-terminal**: `POST /admin/upstream/restart` and the
 retry paths call `stop()`/`invalidate()` and then `resolve()` again, and
@@ -359,7 +396,12 @@ failure message, to the ring-buffer push and, authoritatively, to
 password has to be parsed out of it — and the log stream carries an `'error'`
 handler, so a full disk or an unwritable log directory degrades to one warning and
 a disabled log file instead of an uncaught exception that kills every in-flight
-turn.
+turn. The file itself is bounded: its size is measured on open (so a file left by
+an earlier run counts) and it is truncated and reopened once appending a chunk
+would cross `OPENCODE_UPSTREAM_LOG_MAX_BYTES` (default 32 MiB, `0` disables the
+cap), which keeps a chatty long-lived server from filling the disk. A single chunk
+larger than the cap is still written whole, so the file is bounded by the cap plus
+one chunk.
 
 `<dataDir>/sessions.json` is an envelope `{ version, fingerprint, records }` where
 `fingerprint` is `Config.instanceId`. A `ses_*` id only exists inside the upstream
@@ -440,6 +482,19 @@ renderToolResult(message): string, class ToolCallFilter(allowedNames?: Iterable<
 // reasoning`; the wire `total_tokens` is wider, because each surface folds
 // `cache_read`/`cache_write` into its prompt (or keeps the Anthropic split).
 EMPTY_USAGE, toUsage(tokens), addUsage(a, b), estimateTokens(text), estimateConversationTokens(parts)
+
+// stop.ts
+// Caller-supplied stop delimiters, shared by `/v1/chat/completions`,
+// `/v1/completions` and `/v1/messages`. Each streaming stop filter re-scans its
+// held lookahead window for every declared sequence on every delta, so the
+// field is bounded: `MAX_STOP_SEQUENCES` (16), `MAX_STOP_SEQUENCE_LENGTH` (256)
+// and `MAX_STOP_SEQUENCE_BYTES` (1024, combined). `normaliseStopSequences()`
+// accepts the string and array spellings, drops empty entries (their historical
+// meaning) and throws `400 invalid_request` naming `param` past a cap, so an
+// unbounded delimiter list can no longer block the event loop for seconds per
+// request.
+MAX_STOP_SEQUENCES, MAX_STOP_SEQUENCE_LENGTH, MAX_STOP_SEQUENCE_BYTES,
+normaliseStopSequences(value, param): string[]
 ```
 
 ### 4.5 `src/media/*` (owned by the media workstream)
@@ -765,3 +820,34 @@ tests can substitute a scripted runner (`test/helpers/context.ts`).
   authenticated.
 * `GET /admin/config` returns the effective configuration with the API keys and
   the upstream password redacted (`apiKeyCount`, `passwordConfigured`).
+* Every completion surface rejects a request that normalises to **no** message
+  content with `400 invalid_request`: `/v1/messages` names `messages`
+  ("At least one message must carry text, media or a tool result"), the OpenAI
+  chat surface names `messages` and `/v1/responses` names `input`. A message/input
+  item that carries no text, no attachment and no tool call (or tool-call id) is
+  dropped first, so `content: ""`, `content: []` and an `item_reference`-only
+  `input` can no longer reach the orchestrator and be answered 200 from the
+  literal `"Continue."` fallback. The check runs after media resolution, so a
+  media-only message whose attachment was omitted still carries the omission note
+  and is kept.
+* The Anthropic streamed form closes whatever content block it opened before it
+  writes a terminal `error` frame — both the in-band `kind: "error"` event and an
+  exception thrown by the event iterator — mirroring the `finishReason: "error"`
+  path. The `error` frame carries no partial message, so returning before the
+  `content_block_stop` left the client with a block it could never close; any
+  text withheld by the stop-sequence lookahead is flushed first.
+* `/v1/responses` applies the already-pulled `start` event to the stream state
+  **before** `response.created` / `response.in_progress`, so both head frames and
+  the `response.completed` object carry the same `x_opencode.session_id`,
+  `agent`, `variant` and `reused_session`. The pre-flight `error` guard stays
+  first, so a turn that fails before its first real event still commits no SSE
+  head and the client sees the HTTP status. The `start` application is
+  idempotent, because the loop applies the same event when it reaches it.
+* Anthropic block order: the buffered `content` array is always ordered
+  `thinking` → `text` → `tool_use`, while the **streamed** form announces each
+  block at the index that is free when its first delta arrives. For the usual
+  reasoning-then-text turn the two agree; a turn that emits text and only later
+  reasoning streams `[text, thinking]`. The streamed order is the deliberate
+  latency trade-off documented in `docs/VERIFICATION.md`; clients that assemble
+  `content[]` from a stream must not assume the buffered order. `docs/API.md`
+  states this per surface.

@@ -383,3 +383,75 @@ This pass fixed, with a regression test for each:
   `UpstreamProcess` leaves the process-exit registry once it owns no child
   (`test/process.test.ts`); the CLI and `service.json` discovery paths have unit
   coverage at last (`test/discovery.test.ts`).
+
+### Addendum — second audit-and-fix pass of 2026-12-05
+
+A second independent audit was run against `1f09d7b` (four read-only workstreams: security,
+upstream layer, surface adapters, infrastructure + documentation drift). Every candidate was
+re-verified against the code and the existing tests before being accepted; the accepted set, the
+reasoning and the two re-scoped items are summarised below. This addendum is the authoritative **current** state and supersedes the numbers above.
+
+| Command | Result |
+| --- | --- |
+| `pnpm typecheck` | **PASS** — `$ tsc -p tsconfig.json --noEmit`, exit 0 |
+| `pnpm build` | **PASS** — `tsc -p tsconfig.build.json`, exit 0, **80** files emitted into `dist/` (40 modules + 40 source maps) |
+| `pnpm test` | **PASS** — **37** files, **861 passed**, 2 skipped (863) |
+| `pnpm exec vitest run test/docs-consistency.test.ts` | **PASS** — 1 file, **16** tests |
+| `pnpm smoke:dist` | **PASS** — `dist/index.js answered /health with version 1.0.0`, then `the gateway shut down cleanly after SIGTERM` (the exit status is now checked) |
+| `pnpm audit --prod` | **PASS** — `No known vulnerabilities found` |
+
+Numbers quoted earlier in this document that have since changed:
+
+* `src/config.ts` reads **52** environment variables, and all 52 are listed in
+  `.env.example`, `docs/CONFIGURATION.md` and `README.md`.
+* The unit suite is **37 files / 861 passed / 2 skipped**, up from 32 files and 792 passed.
+  `test/anthropic-streaming.test.ts`, `test/http-guards.test.ts`, `test/openai-validation.test.ts`,
+  `test/setup-scripts.test.ts` and `test/upstream-invariants.test.ts` are new.
+* `src/` has **40** modules (the new `src/adapter/common/stop.ts`), emitting **80** files.
+* The `GET /` index in `docs/API.md` still lists **19** entries; with `GET /` itself that is
+  exactly the **20** routes `src/` registers.
+
+This pass fixed, with a regression test for each (the pre-fix failure of every new test was
+verified before the fix was applied):
+
+* **High** — `session.execution.interrupted` (and `session.idle {outcome:"interrupted"}`) ended a
+  turn as a normal `stop`, so an interrupted answer was returned as complete and counted as a
+  success although `FinishReason` has a `cancelled` member and the Anthropic surface already keys
+  `x_opencode.interrupted` on it (`test/upstream-invariants.test.ts`); an unbounded caller-supplied
+  `stop`/`stop_sequences` list made the streamed stop filters quadratic per delta (measured ~6 s of
+  blocked event loop for a 1.3 MB body), now capped at 16 entries / 256 characters each / 1024
+  characters in total with `400 invalid_request`
+  (`test/openai-validation.test.ts`, `test/anthropic-streaming.test.ts`); `pnpm setup` could not see
+  an `export OPENCODE_API_KEYS=…`, `OPENCODE_API_KEYS: …` or `OPENCODE_API_KEY=…` assignment, so it
+  appended a duplicate that `dotenv` resolved last-wins — silently replacing the operator's secret
+  with the published `sk-dummy-123` (`test/setup-scripts.test.ts`).
+* **Medium** — the first `prepare()` dropped the caller's abort signal, so a disconnect during
+  session creation parked the handler for the full request budget; a completed turn committed (and,
+  with `OPENCODE_SESSION_PERSIST=true`, wrote to disk) a session record even with
+  `OPENCODE_SESSION_CACHE=false`, where nothing would ever reuse it — the cache-disabled path now
+  records nothing and deletes the session it created; the first-token watchdog ignored
+  `session.step.started` and every `session.tool.*` frame, so a tool-only turn was killed with a
+  false "produced no output"; the Anthropic stream left the open content block dangling when a
+  mid-stream `error` event arrived after a delta; a chat/Responses request whose messages all
+  normalised to nothing ran a billed turn on the literal `"Continue."` and answered `200`, now
+  `400 invalid_request` naming `messages`/`input`.
+* **Low / hardening** — a spawn `error` kept the `UpstreamProcess` in the process-exit registry; a
+  2xx body without a usable `data` field escaped as a bare `TypeError` (HTTP 500) from
+  `createSession`/`prompt`; the supervised child's log file grew without bound (now rotated at
+  `OPENCODE_UPSTREAM_LOG_MAX_BYTES`, default 32 MiB, measured across restarts);
+  `/v1/responses` emitted `response.created`/`response.in_progress` with an unresolved `x_opencode`
+  although the `start` event was already in hand; the Anthropic surface bypassed the bounded media
+  download pool; `isLoopbackHost()` missed the expanded and IPv4-mapped spellings of loopback;
+  `pnpm smoke:dist` could not see a failed shutdown and `pnpm smoke` never bounded a body that
+  stalled after the headers; the CI checkouts kept the repository token while dependency build
+  scripts ran; a throttled authentication failure was logged at `debug`, so a guessing flood went
+  unaudited; `isAuthorized()` re-hashed the presented credential once per configured key; the
+  buffered-request socket bound installed a callback that could never run; a non-base64 `data:` URI
+  was decoded before the size cap; and the RFC 2765 IPv4-translated prefix `::ffff:0:a.b.c.d` was
+  classified public.
+* **Documentation** — the README's `/metrics` paragraph claimed two guarantees the code does not
+  provide; the Anthropic streamed block order (arrival order) is now documented next to the
+  buffered `thinking` → `text` → `tool_use` order; the `stop`/`stop_sequences` caps, the
+  empty-content rule, the `error`-frame block closing and the `/v1/responses` head-frame
+  `x_opencode` values are in `docs/API.md`; every changed contract is in
+  `docs/ARCHITECTURE.md`.
