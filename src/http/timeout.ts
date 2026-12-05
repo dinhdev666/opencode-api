@@ -73,7 +73,9 @@ export function clearBodyDeadline(request: FastifyRequest): void {
  * request the authenticator rejected still has its response `close` while the
  * client is dribbling the body, and that is exactly the connection this bound
  * exists to reclaim; a request whose `IncomingMessage` is already `complete` has
- * a deadline that is irrelevant from here on either way.
+ * a deadline that is irrelevant from here on either way. Because the connection
+ * survives such a rejection (Node dumps the unread remainder), the timer checks
+ * completeness again before destroying the socket.
  *
  * The timer is `unref`'d, so a pending deadline never keeps the process alive.
  */
@@ -89,6 +91,11 @@ export function armBodyDeadline(
 
   const timer = setTimer(() => {
     bodyDeadlines.delete(request);
+    // The body may have finished after this deadline was kept alive for a
+    // rejected request's dribble: Node dumps the unread remainder and keeps the
+    // connection, so the same socket can be serving a healthy long response by
+    // the time the timer fires. Destroying it then would cut that response off.
+    if (request.raw.complete !== false) return;
     const socket = request.raw.socket;
     // A stalled body is a protocol violation; the client gets a reset socket
     // rather than a response, exactly as with `requestTimeout`.

@@ -538,10 +538,10 @@ describe("OPENCODE_BODY_TIMEOUT_MS bounds body receipt (SEC-14)", () => {
 });
 
 describe("the body deadline never outlives body receipt (SEC-14)", () => {
-  it("destroys the socket once the wall-clock deadline expires", async () => {
+  it("destroys the socket once the wall-clock deadline expires mid-body", async () => {
     const destroy = vi.fn();
     const request = {
-      raw: { socket: { destroy } },
+      raw: { socket: { destroy }, complete: false },
     } as unknown as Parameters<typeof armBodyDeadline>[0];
     const reply = { raw: { once: () => undefined } } as unknown as Parameters<typeof armBodyDeadline>[1];
 
@@ -552,10 +552,25 @@ describe("the body deadline never outlives body receipt (SEC-14)", () => {
     expect(destroy).toHaveBeenCalledTimes(1);
   });
 
+  it("spares a socket whose body finished while the deadline was still armed", async () => {
+    // A rejected request can keep its connection: Node dumps the unread
+    // remainder and reuses the socket, which may be streaming a long response
+    // when the timer fires. The completeness of the body decides, at fire time.
+    const destroy = vi.fn();
+    const request = {
+      raw: { socket: { destroy }, complete: true },
+    } as unknown as Parameters<typeof armBodyDeadline>[0];
+    const reply = { raw: { once: () => undefined } } as unknown as Parameters<typeof armBodyDeadline>[1];
+
+    armBodyDeadline(request, reply, { bodyTimeoutMs: 20 });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(destroy).not.toHaveBeenCalled();
+  });
+
   it("is inert once cleared, which is what the preHandler hook does", async () => {
     const destroy = vi.fn();
     const request = {
-      raw: { socket: { destroy } },
+      raw: { socket: { destroy }, complete: false },
     } as unknown as Parameters<typeof armBodyDeadline>[0];
     const reply = { raw: { once: () => undefined } } as unknown as Parameters<typeof armBodyDeadline>[1];
 
