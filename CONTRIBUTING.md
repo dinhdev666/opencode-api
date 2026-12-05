@@ -22,6 +22,8 @@ Run the same checks CI would run before opening a pull request:
 pnpm typecheck
 pnpm build
 pnpm test
+pnpm smoke:dist     # boots the emitted dist/ and probes /health
+pnpm audit --prod   # the merge gate for shipped dependencies
 pnpm lint:commits   # lints your latest local commit message
 ```
 
@@ -191,6 +193,8 @@ Avoid:
 - [ ] `pnpm typecheck` passes.
 - [ ] `pnpm build` passes.
 - [ ] `pnpm test` passes.
+- [ ] `pnpm smoke:dist` passes (it needs `pnpm build` first).
+- [ ] `pnpm audit --prod` reports no advisory in the shipped dependencies.
 - [ ] New behaviour is covered by a test.
 - [ ] `docs/ARCHITECTURE.md` and the relevant reference doc are updated if a
       contract, an environment variable or a wire format changed.

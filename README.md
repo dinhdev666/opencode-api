@@ -187,7 +187,8 @@ When nothing is found the request fails with:
 | `POST` | `/v1/messages/count_tokens` | Anthropic token-count estimate for a Messages body. |
 | `POST` | `/v1/embeddings` | Always `501` — OpenCode exposes no embedding model. |
 | `GET` | `/v1/models` | List models, with gateway extensions: `name`, `context_length`, `max_output_tokens`, `capabilities`, `reasoning`, `status`, `enabled`. |
-| `GET` | `/v1/models/{id}` | One model by `provider/model` or bare id. |
+| `GET` | `/v1/models/{id}` | One model by bare id (`GET /v1/models/big-pickle`). |
+| `GET` | `/v1/models/*` | One model by `provider/model`, for ids that contain a slash (`GET /v1/models/opencode/big-pickle`). |
 | `GET` | `/health` | Liveness plus upstream readiness snapshot (public). |
 | `GET` | `/ready` | Readiness from cached state: `200` only when an upstream server is resolved and a model catalog is already cached (public, never calls upstream). |
 | `GET` | `/healthz` | Minimal liveness alias (public). |
@@ -655,6 +656,7 @@ writable by UID 1000. CI builds the image on every pull request
 | `pnpm dev` | Start with `tsx watch` and reload on change. |
 | `pnpm clean` | Remove `dist/`. |
 | `pnpm build` | Remove `dist/` first, then type-check and emit `src/` into it with `tsc -p tsconfig.build.json`, so a removed or renamed source cannot leave stale output behind. |
+| `pnpm start` | Run the built `dist/index.js` (run `pnpm build` first). |
 | `pnpm typecheck` | `tsc -p tsconfig.json --noEmit`. |
 | `pnpm test` | Unit tests (excludes `test/integration/**`). |
 | `pnpm test:watch` | The same unit suite in watch mode. |
@@ -697,10 +699,13 @@ opencode-api/                 # package name; the project is "OpenCode API"
 │   ├── context.ts           # shared application context
 │   ├── errors.ts            # error taxonomy and wire shapes
 │   ├── index.ts             # entry point
-│   └── server.ts            # Fastify assembly
+│   ├── logger.ts            # pino logger and secret redaction
+│   ├── server.ts            # Fastify assembly
+│   ├── startup.ts           # operator-facing startup guards and notes
+│   └── version.ts           # service name and version
 ├── test/                    # vitest unit and integration tests
 ├── docs/                    # API.md, CONFIGURATION.md, ARCHITECTURE.md, VERIFICATION.md
-├── scripts/                 # smoke.mjs, init-env.mjs
+├── scripts/                 # env setup, clean, smoke, smoke:dist, test:all
 ├── AGENTS.md                # instructions for AI coding agents
 ├── CONTRIBUTING.md          # workflow + commit message convention
 ├── LICENSE                  # MIT

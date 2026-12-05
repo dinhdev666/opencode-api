@@ -222,7 +222,7 @@ completion work.
 ### 4.1 `src/types/internal.ts` (frozen)
 
 `Surface`, `Attachment`, `AttachmentKind`, `ToolDefinition`, `ToolCall`,
-`InternalMessage`, `ReasoningRequest`, `ResponseFormat`,
+`MessageRole`, `InternalMessage`, `ReasoningRequest`, `ResponseFormat`,
 `InternalRequest`, `Usage`, `FinishReason`, `NativeToolActivity`,
 `CompletionEvent`.
 
@@ -484,6 +484,8 @@ export function isVideo(mime: string): boolean;
 export function isPdf(mime: string): boolean;
 export function isTextual(mime: string): boolean;
 export function extensionToMime(extension: string): string | undefined;
+export function mimeFromFileName(fileName: string): string | undefined;
+export function normalise(mime: string): string;
 ```
 
 Rules: reject `http(s)` when `config.allowRemoteMediaUrls` is false; reject
@@ -572,7 +574,7 @@ export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppCont
 export function registerOpenAiCompletionRoutes(app: FastifyInstance, ctx: AppContext): void; // POST /v1/completions
 
 // src/adapter/openai/models.ts
-export function registerOpenAiModelRoutes(app: FastifyInstance, ctx: AppContext): void; // GET /v1/models, /v1/models/:id
+export function registerOpenAiModelRoutes(app: FastifyInstance, ctx: AppContext): void; // GET /v1/models, /v1/models/:id, /v1/models/*
 
 // src/adapter/openai/embeddings.ts
 export function registerOpenAiEmbeddingRoutes(app: FastifyInstance, ctx: AppContext): void; // POST /v1/embeddings
