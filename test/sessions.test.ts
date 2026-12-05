@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createLogger } from "../src/logger.js";
 import { createMetrics } from "../src/metrics/registry.js";
-import { SessionStore, deriveKey, hashMessages, hashTools } from "../src/upstream/sessions.js";
+import { SessionStore, deriveKey, hashMessages, hashTools, sessionHashStats } from "../src/upstream/sessions.js";
 import type { InternalMessage, ToolDefinition } from "../src/types/internal.js";
 import { testConfig } from "./helpers/context.js";
 
@@ -788,5 +788,38 @@ describe("message serialisation", () => {
     expect(hashMessages([messages[0] as InternalMessage])).toBe(
       createHash("sha256").update(JSON.stringify([messages[0]])).digest("hex"),
     );
+  });
+
+  it("verifies every candidate prefix from a single hashing pass", () => {
+    // The bug: `acquire()` joined and re-hashed one candidate's prefix at a time,
+    // so a conversation under the full `MAX_CANDIDATES_PER_ROOT` records was
+    // re-serialised once per candidate. With base64 media that is megabytes of
+    // avoidable copying per turn on the request path.
+    const sessions = store();
+    const conversation: InternalMessage[] = Array.from({ length: 12 }, (_, index) => ({
+      role: index % 2 === 0 ? "user" : "assistant",
+      text: `turn ${index}`,
+    }));
+    const first = sessions.acquire({ ...BASE_INPUT, messages: [conversation[0] as InternalMessage] });
+    for (const [index, count] of [2, 4, 6, 8].entries()) {
+      sessions.commit(first.key, `ses_${index}`, {
+        ...BASE_INPUT,
+        messages: conversation.slice(0, count),
+      });
+    }
+
+    // Only what a caller would really hash: the prefix append cost is already
+    // pinned by the memoisation test above.
+    sessionHashStats.serialisedCharacters = 0;
+    const result = sessions.acquire({ ...BASE_INPUT, messages: conversation });
+    // The longest delivered prefix is 8 messages; the shorter candidates reuse
+    // digests taken from the same stream instead of re-serialising 2+4+6+8.
+    const hashed = conversation
+      .slice(0, 8)
+      .reduce((total, message) => total + JSON.stringify(message).length, 0);
+
+    expect(result.reused).toBe(true);
+    expect(result.sessionId).toBe("ses_3");
+    expect(sessionHashStats.serialisedCharacters).toBe(hashed);
   });
 });

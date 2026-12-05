@@ -411,6 +411,38 @@ describe("UpstreamProcess", () => {
     expect(stderr.lines).toEqual(["line 7", "line 8", "line 9"]);
   });
 
+  it("keeps the complete lines of one large chunk instead of dropping them", () => {
+    // Clamping before splitting discarded every complete line a burst carried,
+    // so a crash dump larger than the partial cap reached `/admin/status` as a
+    // single truncated blob.
+    const stderr = new StderrTail(50);
+    const burst = Array.from({ length: 100 }, (_, index) => `burst line ${index}`).join("\n");
+    stderr.push(`${burst}\n${"z".repeat(1024 * 1024)}`);
+
+    expect(stderr.lines.length).toBeGreaterThan(10);
+    expect(stderr.lines).toContain("burst line 99");
+    // The unterminated tail is still clamped rather than retained whole.
+    expect(stderr.lines.every((line) => line.length <= 8 * 1024)).toBe(true);
+  });
+
+  it("drops the instance from the exit-hook registry once its child is gone", async () => {
+    // The registry exists so a process that builds many gateways installs exactly
+    // one exit listener; an instance with no live child has nothing left to kill
+    // and must not be retained (it holds the config, logger, metrics and tail).
+    const before = UpstreamProcess.liveInstanceCount;
+    const { process } = harness();
+
+    await process.resolve();
+    expect(UpstreamProcess.liveInstanceCount).toBeGreaterThan(before);
+
+    await process.stop();
+    // The child's `exit` event is what releases the instance.
+    for (let attempt = 0; attempt < 50 && UpstreamProcess.liveInstanceCount !== before; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(UpstreamProcess.liveInstanceCount).toBe(before);
+  });
+
   it("exposes the child's recent stderr through status()", async () => {
     const { process } = harness({ ready: false, stderr: "provider config invalid\ntoken missing\n" });
 

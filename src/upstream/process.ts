@@ -178,12 +178,37 @@ export class StderrTail {
   }
 
   push(chunk: string): void {
-    // Clamp before splitting so the buffer never grows past the cap, and each
-    // splice below stays O(partial) instead of O(total bytes ever written).
-    this.#partial = clampTail(this.#partial + chunk, STDERR_PARTIAL_LIMIT_CHARS);
-    const parts = this.#partial.split("\n");
-    this.#partial = parts.pop() ?? "";
-    for (const part of parts) this.#append(part.replace(/\r$/, ""));
+    const pending = this.#partial + chunk;
+    // Only the newest lines matter (the ring keeps `#limit`), so walk back from
+    // the end and split just that suffix: clamping the whole chunk to 8 KiB
+    // before splitting used to discard every complete line a burst carried, so
+    // `/admin/status` showed a truncated blob instead of the last 50 lines.
+    const lastTerminator = pending.lastIndexOf("\n");
+    if (lastTerminator === -1) {
+      // No complete line in this chunk: everything is still the partial tail.
+      this.#partial = clampTail(pending, STDERR_PARTIAL_LIMIT_CHARS);
+      return;
+    }
+
+    // Whatever follows the final terminator has no newline yet: the partial tail.
+    this.#partial = clampTail(pending.slice(lastTerminator + 1), STDERR_PARTIAL_LIMIT_CHARS);
+
+    // `found` is newest-first; the ring is a ring, but `lines` is documented and
+    // tested in chronological order. Only `#limit + 1` terminators are walked:
+    // anything older could never reach the ring.
+    const found: string[] = [];
+    let terminator = lastTerminator;
+    while (found.length < this.#limit + 1) {
+      const previous = pending.lastIndexOf("\n", terminator - 1);
+      const line = pending.slice(previous + 1, terminator).replace(/\r$/, "");
+      found.push(clampTail(line, STDERR_PARTIAL_LIMIT_CHARS));
+      if (previous === -1) break;
+      terminator = previous;
+    }
+    for (let index = found.length - 1; index >= 0; index -= 1) {
+      const line = found[index];
+      if (line !== undefined) this.#append(line);
+    }
   }
 
   get lines(): string[] {
@@ -212,12 +237,40 @@ function clampTail(value: string, limit: number): string {
 }
 
 /**
+ * Longest window of `text` that `partialMarkerLength()` has to inspect.
+ *
+ * A marker is a short literal, and the "marker + whitespace" alternative only
+ * matches a suffix, so nothing beyond the longest marker plus a run of trailing
+ * whitespace can change the answer. Bounding the window keeps a chatty long-lived
+ * child from lower-casing and regex-scanning every chunk in full; scanning a
+ * shorter window can only make the held tail *longer* (never a partial marker),
+ * which is the safe direction.
+ */
+const PARTIAL_MARKER_WINDOW = 96;
+
+/** Longer-window-safe suffix of `text`, for the boundary check. */
+function markerWindow(text: string): string {
+  return text.length > PARTIAL_MARKER_WINDOW ? text.slice(-PARTIAL_MARKER_WINDOW) : text;
+}
+
+/**
+ * `marker\s+$` alternatives, compiled once.
+ *
+ * The boundary check runs for every chunk of the child's output, so building a
+ * fresh `RegExp` per marker per chunk was pure overhead.
+ */
+const PARTIAL_MARKER_PATTERNS: readonly RegExp[] = LOG_MARKERS.map((marker) => new RegExp(`${marker}\\s+$`));
+
+/**
  * Length of the longest suffix of `text` that could still grow into a marker.
  *
  * The log-file copy is written with a carry across chunk boundaries, so the
  * write boundary must never fall inside `server password` or
  * `authorization: Basic` — otherwise the head of the marker reaches the disk
  * and the tail is redacted on its own, which leaves the credential readable.
+ *
+ * Only a suffix can matter, so callers pass a bounded window (`markerWindow`);
+ * the "marker followed by whitespace" alternative is likewise anchored at the end.
  */
 function partialMarkerLength(text: string): number {
   const lower = text.toLowerCase();
@@ -227,9 +280,11 @@ function partialMarkerLength(text: string): number {
     for (let size = limit; size > longest; size -= 1) {
       if (lower.endsWith(marker.slice(0, size))) longest = size;
     }
-    // A marker followed by whitespace is still incomplete: the value the regex
-    // consumes has not arrived yet.
-    const spaced = new RegExp(`${marker}\\s+$`).exec(lower);
+  }
+  // A marker followed by whitespace is still incomplete: the value the regex
+  // consumes has not arrived yet.
+  for (const pattern of PARTIAL_MARKER_PATTERNS) {
+    const spaced = pattern.exec(lower);
     if (spaced) longest = Math.max(longest, spaced[0].length);
   }
   return longest;
@@ -264,6 +319,18 @@ export class UpstreamProcess {
    */
   static readonly #liveInstances = new Set<UpstreamProcess>();
   static #exitHookInstalled = false;
+
+  /**
+   * Number of instances the process-exit hook still holds, exposed for tests.
+   *
+   * An instance is dropped once it has no live child and no start in flight, so a
+   * host that builds and disposes gateways with the deliberately non-terminal
+   * `stop()` does not retain each one (config, logger, metrics, stderr tail) for
+   * the lifetime of the process. It is installed again on the next spawn.
+   */
+  static get liveInstanceCount(): number {
+    return UpstreamProcess.#liveInstances.size;
+  }
 
   readonly #config: Config;
   readonly #log: Logger;
@@ -818,8 +885,10 @@ export class UpstreamProcess {
       if (!logActive) return;
       const pending = redactionCarry + chunk;
       const boundary = Math.max(0, pending.length - LOG_REDACTION_CARRY_CHARS);
-      // Never write a partial marker: the boundary moves back over it.
-      const hold = partialMarkerLength(pending.slice(0, boundary));
+      // Never write a partial marker: the boundary moves back over it. Only the
+      // window before the boundary can still grow into one, so the scan does not
+      // touch the whole chunk.
+      const hold = partialMarkerLength(markerWindow(pending.slice(0, boundary)));
       const writeable = pending.slice(0, boundary - hold);
       redactionCarry = pending.slice(writeable.length);
       if (writeable.length > 0) logStream.write(redactUpstreamSecret(writeable));
@@ -923,6 +992,7 @@ export class UpstreamProcess {
         flushLog();
         logStream.end();
         finish(error);
+        this.#releaseExitHookIfIdle();
       });
       child.once("exit", (code, signal) => {
         flushLog();
@@ -935,9 +1005,11 @@ export class UpstreamProcess {
                 `stderr: ${redactUpstreamSecret(stderr.text.trim().slice(-500))}`,
             ),
           );
+          this.#releaseExitHookIfIdle();
           return;
         }
         if (wasHandedOff) this.#onChildExit(child, code, signal);
+        this.#releaseExitHookIfIdle();
       });
     });
   }
@@ -958,6 +1030,22 @@ export class UpstreamProcess {
     process.once("exit", () => {
       for (const instance of UpstreamProcess.#liveInstances) instance.#killLiveChildren();
     });
+  }
+
+  /**
+   * Drop this instance from the exit-hook registry once it owns no child.
+   *
+   * The hook exists to SIGKILL a live child at process exit, so an instance with
+   * nothing left to kill has no reason to be retained. Without this, every
+   * instance a long-lived host builds and disposes with `stop()` (which is
+   * deliberately non-terminal) stayed in the static set forever, holding its
+   * config, logger, metrics and stderr tail.
+   *
+   * Idempotent, and `#installExitHook()` re-adds the instance on the next spawn.
+   */
+  #releaseExitHookIfIdle(): void {
+    if (this.#liveChildren.size > 0 || this.#starting !== undefined) return;
+    UpstreamProcess.#liveInstances.delete(this);
   }
 
   /** SIGKILL every child this instance spawned that is still alive, except `skip`. */

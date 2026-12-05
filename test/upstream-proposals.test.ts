@@ -325,6 +325,27 @@ describe("U1 log-file redaction across a chunk boundary", () => {
     expect(written).toContain("server password [redacted]");
     expect(written).not.toContain("super-secret");
   });
+
+  it("still masks a marker inside a chunk far larger than the carry window", async () => {
+    // The boundary scan is given a bounded suffix window, so the decision must
+    // not depend on how much output precedes the boundary. A regression here
+    // writes the credential to the log file in plaintext.
+    const filler = "x".repeat(32 * 1024);
+    const { process, config, dataDir } = harness({
+      readyMs: 100,
+      stderrChunks: [`${filler}server password leaked-secret\n${filler}`],
+    });
+
+    await process.resolve();
+    await process.stop();
+
+    const logFile = path.join(dataDir, "logs", `opencode-${config.upstreamPort}.log`);
+    const written = await readFileEventually(logFile);
+    expect(written).toContain("server password [redacted]");
+    expect(written).not.toContain("leaked-secret");
+    // Nothing before the marker is dropped by bounding the scan window.
+    expect(written).toContain("x".repeat(1_000));
+  });
 });
 
 // ------------------------------------------------------------------------ U2 ---
