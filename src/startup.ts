@@ -4,6 +4,7 @@
  * Kept free of side effects so a unit test can assert what an operator is told
  * without booting the gateway or loading `.env`.
  */
+import { BlockList, isIP } from "node:net";
 import path from "node:path";
 import { DEFAULT_API_KEY } from "./config.js";
 
@@ -28,15 +29,40 @@ export function defaultApiKeyNote(projectRoot: string): string {
   );
 }
 
-/** Hosts that only accept connections from the same machine. */
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"]);
+/** The only host *name* that is loopback; every other accepted form is a literal. */
+const LOOPBACK_HOSTNAME = "localhost";
+
+/**
+ * The loopback address space, checked with `node:net`'s `BlockList` so every
+ * valid spelling of the same address classifies identically.
+ *
+ * A string set used to be enough for `127.0.0.1`/`::1` plus one IPv4-mapped
+ * form, so the RFC 5952 expanded literal `0:0:0:0:0:0:0:1` and the mapped
+ * hexadecimal form `::ffff:7f00:1` were reported as network-reachable: the
+ * fail-closed guard refused a loopback bind, and the SSRF/metrics warnings
+ * fired on an interface no other machine can reach.
+ *
+ * `127.0.0.0/8` covers the whole IPv4 loopback block; `::1` the IPv6 one; and
+ * `::ffff:127.0.0.0/104` the IPv4-mapped range. `BlockList` compares parsed
+ * addresses, never strings, and every form outside these ranges stays
+ * non-loopback (fail-closed).
+ */
+const LOOPBACK_ADDRESSES = new BlockList();
+LOOPBACK_ADDRESSES.addSubnet("127.0.0.0", 8, "ipv4");
+LOOPBACK_ADDRESSES.addAddress("::1", "ipv6");
+LOOPBACK_ADDRESSES.addSubnet("::ffff:127.0.0.0", 104, "ipv6");
 
 /** True when `host` binds the loopback interface only. */
 export function isLoopbackHost(host: string): boolean {
+  // A bracketed IPv6 literal (`[::1]`) is the URL form; the brackets are not
+  // part of the address.
   const normalised = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (LOOPBACK_HOSTS.has(normalised)) return true;
-  // The whole 127.0.0.0/8 block is loopback, not just 127.0.0.1.
-  return /^127(?:\.\d{1,3}){3}$/.test(normalised);
+  if (normalised === LOOPBACK_HOSTNAME) return true;
+  const family = isIP(normalised);
+  if (family === 4) return LOOPBACK_ADDRESSES.check(normalised, "ipv4");
+  if (family === 6) return LOOPBACK_ADDRESSES.check(normalised, "ipv6");
+  // A malformed literal (`127.1`, a DNS name) is not loopback by accident.
+  return false;
 }
 
 /**
