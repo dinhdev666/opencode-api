@@ -119,12 +119,21 @@ async function rejectingUpstream(): Promise<FakeUpstream> {
 }
 
 /** A client over a scripted `UpstreamProcess` that records lifecycle calls. */
-function stubUpstream(url: string, upstreamRequestTimeoutMs = 5_000): FakeUpstream {
+function stubUpstream(
+  url: string,
+  upstreamRequestTimeoutMs = 5_000,
+  options: { resolveDelayMs?: number } = {},
+): FakeUpstream {
   const config = testConfig({ upstreamRequestTimeoutMs });
   const stale: string[] = [];
   const reprobe: string[] = [];
   const upstream = {
-    resolve: async () => ({ url, password: undefined, source: "env" as const }),
+    resolve: async () => {
+      // A cold start (spawn + readiness) or a re-probe can take seconds; the
+      // delay models a caller that disconnects while `resolve()` is still busy.
+      if (options.resolveDelayMs !== undefined) await delay(options.resolveDelayMs);
+      return { url, password: undefined, source: "env" as const };
+    },
     markStale: (reason: string) => {
       stale.push(reason);
     },
@@ -132,14 +141,60 @@ function stubUpstream(url: string, upstreamRequestTimeoutMs = 5_000): FakeUpstre
       reprobe.push(reason);
     },
   } as unknown as UpstreamProcess;
+  // The client and the fixture share one registry: `metricValues()` reads this
+  // instance, so a second one would observe nothing the client recorded.
+  const metrics = createMetrics({ enabled: false });
   return {
     url,
-    client: new OpencodeClient(upstream, config, createLogger(config), createMetrics({ enabled: false })),
-    metrics: createMetrics({ enabled: false }),
+    client: new OpencodeClient(upstream, config, createLogger(config), metrics),
+    metrics,
     stale,
     reprobe,
     close: async () => undefined,
   };
+}
+
+/** A real HTTP listener that answers every request with the same `200` body. */
+async function respondingUpstream(body: string): Promise<FakeUpstream> {
+  const server = http.createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(body);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const item = stubUpstream(`http://127.0.0.1:${port}`, 5_000);
+  item.close = async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  };
+  open.push(item);
+  return item;
+}
+
+/** A real HTTP listener that answers `200 {"data":{"id":"ses_1"}}` and counts requests. */
+async function countingUpstream(options: { resolveDelayMs?: number } = {}): Promise<{
+  item: FakeUpstream;
+  requests: () => number;
+}> {
+  let requests = 0;
+  const server = http.createServer((_request, response) => {
+    requests += 1;
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end('{"data":{"id":"ses_1"}}');
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const item = stubUpstream(`http://127.0.0.1:${port}`, 5_000, options);
+  item.close = async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  };
+  open.push(item);
+  return { item, requests: () => requests };
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 describe("OpencodeClient", () => {
@@ -228,6 +283,79 @@ describe("OpencodeClient", () => {
     const requests = await metricValues(upstream, "opencode_api_upstream_requests_total");
     expect(requests.map((value) => value.labels?.["outcome"])).toEqual(["aborted", "aborted"]);
     expect(requests.map((value) => value.labels?.["operation"])).toEqual(["session.create", "session.prompt"]);
+  });
+
+  it("rejects a 2xx body that is empty or not a JSON object", async () => {
+    for (const body of ["", "null"]) {
+      const upstream = await respondingUpstream(body);
+      const expected = {
+        status: 503,
+        kind: "overloaded_error",
+        code: "upstream_invalid_json",
+        upstreamStatus: 200,
+      };
+
+      // Pre-fix an empty body returned `undefined` and a literal `null` passed
+      // `safeParse`, so both reached `response.data` as a bare `TypeError` —
+      // outside the ApiError taxonomy, i.e. HTTP 500 for `/ready`,
+      // `/v1/models` and every `ModelRegistry.resolve()`.
+      await expect(upstream.client.listModels()).rejects.toMatchObject(expected);
+      await expect(
+        upstream.client.createSession({ model: { providerID: "opencode", id: "m" }, agent: "build" }),
+      ).rejects.toMatchObject(expected);
+
+      // Both cases are the same invalid-JSON outcome as a syntax error.
+      const requests = await metricValues(upstream, "opencode_api_upstream_requests_total");
+      expect(requests.map((value) => value.labels?.["outcome"])).toEqual(["invalid_json", "invalid_json"]);
+    }
+  });
+
+  it("does not issue the upstream call when the caller aborts during resolve()", async () => {
+    // `resolve()` (cold start + readiness) is bounded by 30 s, so it is exactly
+    // where a client disconnect is most likely and was least visible.
+    const { item, requests } = await countingUpstream({ resolveDelayMs: 50 });
+    const controller = new AbortController();
+    const creating = item.client.createSession(
+      { model: { providerID: "opencode", id: "m" }, agent: "build" },
+      { signal: controller.signal },
+    );
+    setTimeout(() => controller.abort(), 10);
+
+    // Pre-fix the signal was only observed after `resolve()`, so the request ran
+    // against a live upstream the caller had already abandoned — for `prompt()`
+    // that is a real, billed turn nobody is left to read.
+    await expect(creating).rejects.toMatchObject({
+      status: 499,
+      kind: "timeout_error",
+      message: "Client closed the request.",
+    });
+    expect(requests()).toBe(0);
+
+    const values = await metricValues(item, "opencode_api_upstream_requests_total");
+    expect(values).toHaveLength(1);
+    expect(values[0]?.value).toBe(1);
+    expect(values[0]?.labels?.["operation"]).toBe("session.create");
+    expect(values[0]?.labels?.["outcome"]).toBe("aborted");
+  });
+
+  it("does not issue the upstream call for a signal aborted before the call", async () => {
+    const { item, requests } = await countingUpstream();
+    const controller = new AbortController();
+    controller.abort();
+
+    // An already-aborted signal never emits another "abort" event, so a listener
+    // attached after the fact used to miss it entirely and the call proceeded.
+    await expect(
+      item.client.createSession(
+        { model: { providerID: "opencode", id: "m" }, agent: "build" },
+        { signal: controller.signal },
+      ),
+    ).rejects.toMatchObject({ status: 499, kind: "timeout_error", message: "Client closed the request." });
+    expect(requests()).toBe(0);
+
+    const values = await metricValues(item, "opencode_api_upstream_requests_total");
+    expect(values).toHaveLength(1);
+    expect(values[0]?.labels?.["outcome"]).toBe("aborted");
   });
 });
 

@@ -102,6 +102,7 @@ interface ResponsePayload {
   tools: Array<Record<string, unknown>>;
   temperature: number | null;
   top_p: number | null;
+  text: { type: string; name?: string; schema?: Record<string, unknown> };
   max_output_tokens: number | null;
   reasoning: { effort: string | null; summary: string | null };
   incomplete_details: { reason: string } | null;
@@ -238,6 +239,125 @@ describe("POST /v1/responses (non-streaming)", () => {
 
     expect(captured[0]?.responseFormat).toEqual({ type: "json_object" });
     expect(captured[1]?.responseFormat).toEqual({ type: "json_schema", name: "answer", schema: { type: "object" } });
+  });
+
+  it("echoes text.format on the payload, defaulting to text, on both paths", async () => {
+    // P9: every other request field was echoed, but `text` was omitted, so a
+    // caller could not tell whether its `text.format` had been read.
+    const app = await makeApp();
+    const payload = (text?: Record<string, unknown>, stream = false): Record<string, unknown> => ({
+      model: "opencode/deepseek-v4.1-flash-free",
+      input: "hi",
+      stream,
+      ...(text !== undefined ? { text } : {}),
+    });
+
+    const defaulted = await app.inject({ method: "POST", url: "/v1/responses", headers: AUTH, payload: payload() });
+    expect((defaulted.json() as ResponsePayload).text).toEqual({ type: "text" });
+
+    const jsonObject = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: payload({ format: { type: "json_object" } }),
+    });
+    expect((jsonObject.json() as ResponsePayload).text).toEqual({ type: "json_object" });
+
+    const jsonSchema = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: payload({ format: { type: "json_schema", name: "answer", schema: { type: "object" } } }),
+    });
+    expect((jsonSchema.json() as ResponsePayload).text).toEqual({
+      type: "json_schema",
+      name: "answer",
+      schema: { type: "object" },
+    });
+
+    const plainText = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: payload({ format: { type: "text" } }),
+    });
+    expect((plainText.json() as ResponsePayload).text).toEqual({ type: "text" });
+
+    // The streamed response object carries the same echo.
+    const streamed = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: payload({ format: { type: "json_object" } }, true),
+    });
+    const streamedBody = frames(streamed.payload).at(-1)?.json["response"] as ResponsePayload;
+    expect(streamedBody.text).toEqual({ type: "json_object" });
+  });
+
+  it("records service_tier and names it in x_opencode.unapplied", async () => {
+    // P9: the field was accepted and neither echoed nor listed, so a caller that
+    // asked for a tier had no way to see it was not applied.
+    let captured: InternalRequest | undefined;
+    const app = await makeApp({ onRun: (request) => (captured = request) });
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "hi", service_tier: "flex" },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(captured?.serviceTier).toBe("flex");
+    expect((response.json() as ResponsePayload).x_opencode.unapplied).toEqual(["service_tier"]);
+  });
+
+  it("counts the cache buckets inside input_tokens", async () => {
+    // P4: `input_tokens` must include `cache.read` / `cache.write`, otherwise
+    // `input_tokens_details.cached_tokens` can exceed `input_tokens`.
+    const cacheUsage: Usage = {
+      ...EMPTY_USAGE,
+      inputTokens: 5,
+      cacheReadTokens: 100,
+      cacheWriteTokens: 7,
+      outputTokens: 2,
+      totalTokens: 114,
+    };
+    const app = await makeApp({
+      script: (request): CompletionEvent[] => [
+        {
+          kind: "start",
+          sessionId: "ses_cache",
+          messageId: "msg_cache",
+          model: request.model,
+          agent: "build",
+          reusedSession: false,
+          reasoningEnabled: false,
+        },
+        { kind: "text_delta", text: "Cached", ordinal: 0 },
+        { kind: "usage", usage: cacheUsage },
+        { kind: "end", finishReason: "stop", usage: cacheUsage, messageId: "msg_cache" },
+      ],
+    });
+
+    for (const stream of [false, true]) {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/responses",
+        headers: AUTH,
+        payload: { model: "opencode/deepseek-v4.1-flash-free", input: "hi", stream },
+      });
+      const body = stream
+        ? (frames(response.payload).at(-1)?.json["response"] as ResponsePayload)
+        : (response.json() as ResponsePayload);
+      expect(body.usage).toEqual({
+        input_tokens: 112,
+        output_tokens: 2,
+        total_tokens: 114,
+        input_tokens_details: { cached_tokens: 100 },
+        output_tokens_details: { reasoning_tokens: 0 },
+      });
+      expect(body.usage?.input_tokens_details.cached_tokens).toBeLessThanOrEqual(body.usage?.input_tokens ?? 0);
+    }
   });
 
   it("rejects an input_file that only carries a file_id", async () => {
@@ -1767,9 +1887,11 @@ describe("POST /v1/responses (media concurrency)", () => {
 
     expect(response.statusCode).toBe(200);
     const attachments = captured?.messages.at(-1)?.attachments ?? [];
+    // `Attachment.origin` stores `host + pathname` only (P16).
+    const mediaHost = new URL(baseUrl).host;
     expect(attachments.map((attachment) => attachment.origin)).toEqual([
-      `${baseUrl}/first.png`,
-      `${baseUrl}/second.png`,
+      `${mediaHost}/first.png`,
+      `${mediaHost}/second.png`,
     ]);
     expect(attachments.every((attachment) => attachment.mime === "image/png")).toBe(true);
     // Serial resolution would need at least two full fixture delays.
@@ -1801,9 +1923,11 @@ describe("POST /v1/responses (media concurrency)", () => {
 
     expect(response.statusCode).toBe(200);
     const attachments = captured?.messages.flatMap((message) => message.attachments ?? []) ?? [];
+    // `Attachment.origin` stores `host + pathname` only (P16).
+    const mediaHost = new URL(baseUrl).host;
     expect(attachments.map((attachment) => attachment.origin)).toEqual([
-      `${baseUrl}/first.png`,
-      `${baseUrl}/second.png`,
+      `${mediaHost}/first.png`,
+      `${mediaHost}/second.png`,
     ]);
     // Resolving item by item would serialise two pools and cost two delays.
     expect(elapsed).toBeLessThan(MEDIA_DELAY_MS * 2 - 10);
@@ -1980,5 +2104,106 @@ describe("POST /v1/responses (input validation)", () => {
       { name: "lookup" },
       { name: "lookup" },
     ]);
+  });
+
+  it("rejects an empty model with 400 instead of resolving it and answering 404", async () => {
+    // P9: `model: ""` used to pass `z.string()` and reach `ModelRegistry.resolve()`,
+    // which reported `404 model_not_found`. It is a malformed body, not an
+    // unknown model, and the chat surface already answered 400.
+    const app = await makeApp();
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "", input: "hi" },
+    });
+
+    expect(response.statusCode).toBe(400);
+    const body = response.json() as { error: { code: string; param: string | null } };
+    expect(body.error.code).toBe("invalid_request");
+    expect(body.error.param).toBe("model");
+  });
+
+  it("rejects media content parts on a non-user input message", async () => {
+    // P5: only a `user` message and `function_call_output` may carry media; the
+    // other roles used to keep it, pay the download and lose it.
+    const app = await makeApp({ config: { allowPrivateMediaUrls: true } });
+    for (const role of ["assistant", "system", "developer"] as const) {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/responses",
+        headers: AUTH,
+        payload: {
+          model: "opencode/deepseek-v4.1-flash-free",
+          input: [
+            { role: "user", content: "look" },
+            { role, content: [{ type: "input_image", image_url: PNG_DATA_URI }] },
+          ],
+        },
+      });
+      expect(response.statusCode, `${role} must be rejected`).toBe(400);
+      const body = response.json() as { error: { code: string; param: string | null } };
+      expect(body.error.code, `${role} must be invalid_request`).toBe("invalid_request");
+      expect(body.error.param, `${role} must name the input field`).toBe("input");
+    }
+
+    // The same part on a `user` message is still resolved into an attachment.
+    let captured: InternalRequest | undefined;
+    const acceptedApp = await makeApp({ config: { allowPrivateMediaUrls: true }, onRun: (request) => (captured = request) });
+    const accepted = await acceptedApp.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: {
+        model: "opencode/deepseek-v4.1-flash-free",
+        input: [{ role: "user", content: [{ type: "input_image", image_url: PNG_DATA_URI }] }],
+      },
+    });
+    expect(accepted.statusCode).toBe(200);
+    expect(captured?.messages.at(-1)?.attachments).toHaveLength(1);
+  });
+
+  it("rejects text.format.strict: true instead of silently dropping it", async () => {
+    // P7, same policy as the chat `response_format.json_schema.strict`.
+    const app = await makeApp();
+    const rejected = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: {
+        model: "opencode/deepseek-v4.1-flash-free",
+        input: "hi",
+        text: { format: { type: "json_schema", name: "answer", schema: { type: "object" }, strict: true } },
+      },
+    });
+
+    expect(rejected.statusCode).toBe(400);
+    const error = (rejected.json() as { error: { code: string; param: string | null } }).error;
+    expect(error.code).toBe("unsupported_parameter");
+    expect(error.param).toBe("text.format.strict");
+  });
+
+  it("rejects an unmapped reasoning.effort instead of coercing it to medium", async () => {
+    // P8: the value used to reach the orchestrator and be bucketed to `medium`.
+    const app = await makeApp();
+    const rejected = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "hi", reasoning: { effort: "banana" } },
+    });
+
+    expect(rejected.statusCode).toBe(400);
+    const error = (rejected.json() as { error: { code: string; param: string | null } }).error;
+    expect(error.code).toBe("invalid_request");
+    expect(error.param).toBe("reasoning_effort");
+
+    const accepted = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "hi", reasoning: { effort: "x-high" } },
+    });
+    expect(accepted.statusCode).toBe(200);
   });
 });

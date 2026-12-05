@@ -145,6 +145,9 @@ way: the default (`on-request`, `info`) is kept and a warning naming the variabl
 is logged. The warning never echoes the value, because an operator can paste a
 secret into the wrong variable.
 
+`OPENCODE_REASONING_FIELD` follows the same rule: an unrecognised value falls back
+to `reasoning_content` and logs the same warning naming the variable.
+
 ## Environment variables read by other libraries
 
 `dotenv` loads `.env` from the project root and then the working directory. The

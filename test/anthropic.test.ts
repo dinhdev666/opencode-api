@@ -358,7 +358,9 @@ describe("POST /v1/messages", () => {
 
       expect(response.statusCode).toBe(200);
       const origins = capture.request?.messages[0]?.attachments?.map((attachment) => attachment.origin);
-      expect(origins).toEqual([`${base}/first.png`, `${base}/second.png`]);
+      // `Attachment.origin` stores `host + pathname` only, so a remote URL can
+      // never leak its scheme, userinfo or query string (P16).
+      expect(origins).toEqual([`127.0.0.1:${address.port}/first.png`, `127.0.0.1:${address.port}/second.png`]);
       // Serial resolution would need at least 120 ms for two 60 ms responses.
       expect(elapsed).toBeLessThan(110);
     } finally {
@@ -401,6 +403,84 @@ describe("POST /v1/messages", () => {
     expect(body.stop_reason).toBe("tool_use");
   });
 
+  it("maps output_config onto the internal reasoning and response format", async () => {
+    // P10: `output_config` is the current Anthropic spelling for a
+    // thinking-effort request plus a structured-output format. It used to be
+    // silently ignored (no schema entry), so a caller got neither.
+    const captures: InternalRequest[] = [];
+    const { app } = await serverWith({ onRun: (request) => captures.push(request) });
+    const send = async (output_config: unknown): Promise<number> => {
+      const response = await post(app, "/v1/messages", {
+        model: MODEL,
+        max_tokens: 64,
+        messages: [{ role: "user", content: "Answer" }],
+        output_config,
+      });
+      return response.statusCode;
+    };
+
+    expect(
+      await send({ effort: "high", format: { type: "json_schema", schema: { type: "object", properties: {} } } }),
+    ).toBe(200);
+    expect(captures[0]?.reasoning).toEqual({ enabled: true, effort: "high" });
+    expect(captures[0]?.responseFormat).toEqual({
+      type: "json_schema",
+      schema: { type: "object", properties: {} },
+    });
+
+    // `json_object` bridges to the same internal shape the OpenAI surfaces use.
+    expect(await send({ format: { type: "json_object" } })).toBe(200);
+    expect(captures[1]?.reasoning).toBeUndefined();
+    expect(captures[1]?.responseFormat).toEqual({ type: "json_object" });
+
+    // `type: "text"` requests no format; an empty object requests neither.
+    expect(await send({ format: { type: "text" } })).toBe(200);
+    expect(captures[2]?.responseFormat).toBeUndefined();
+    expect(await send({})).toBe(200);
+    expect(captures[3]?.reasoning).toBeUndefined();
+    expect(captures[3]?.responseFormat).toBeUndefined();
+
+    // Effort aliases keep working (the same table `reasoning_effort` uses).
+    expect(await send({ effort: "extra-high" })).toBe(200);
+    expect(captures[4]?.reasoning).toEqual({ enabled: true, effort: "xhigh" });
+  });
+
+  it("lets the documented thinking object win over output_config", async () => {
+    // P10: `output_config.effort` is only consulted when `thinking` is absent,
+    // so an existing caller that sends both keeps its previous behaviour.
+    const captures: InternalRequest[] = [];
+    const { app } = await serverWith({ onRun: (request) => captures.push(request) });
+
+    const response = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 64,
+      messages: [{ role: "user", content: "Answer" }],
+      thinking: { type: "enabled", budget_tokens: 30_000 },
+      output_config: { effort: "low", format: { type: "json_object" } },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(captures[0]?.reasoning).toEqual({ enabled: true, budgetTokens: 30_000 });
+    // The non-reasoning half of `output_config` is still applied.
+    expect(captures[0]?.responseFormat).toEqual({ type: "json_object" });
+  });
+
+  it("treats output_config: null as unset", async () => {
+    const captures: InternalRequest[] = [];
+    const { app } = await serverWith({ onRun: (request) => captures.push(request) });
+
+    const response = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 64,
+      messages: [{ role: "user", content: "Answer" }],
+      output_config: null,
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(captures[0]?.reasoning).toBeUndefined();
+    expect(captures[0]?.responseFormat).toBeUndefined();
+  });
+
   it("emits a thinking block with a deterministic signature when thinking is enabled", async () => {
     const events: CompletionEvent[] = [
       {
@@ -432,12 +512,17 @@ describe("POST /v1/messages", () => {
     expect(body.content[0]?.["thinking"]).toBe("Weighing the options.");
     const signature = body.content[0]?.["signature"];
     expect(typeof signature).toBe("string");
-    // The signature subject is the upstream assistant message id of the turn.
-    expect(Buffer.from(String(signature), "base64").toString("utf8")).toBe("opencode-api:msg_think");
+    // The signature subject is the gateway message id of the response: the
+    // streamed path has to sign before the upstream id is known, so both paths
+    // key on the one id they both already have (P11). Pinned to the response id
+    // so a signature that stopped being derived from it cannot pass.
+    expect(Buffer.from(String(signature), "base64").toString("utf8")).toBe(
+      `opencode-api:${body.id}`,
+    );
     expect(body.content[1]).toEqual({ type: "text", text: "Answer." });
   });
 
-  it("streams a signature_delta before the thinking block stop, matching the buffered signature", async () => {
+  it("streams a signature_delta before the thinking block stop", async () => {
     const events: CompletionEvent[] = [
       {
         kind: "start",
@@ -477,11 +562,20 @@ describe("POST /v1/messages", () => {
     expect(signatureAt).toBeGreaterThan(-1);
     expect(thinkingStopAt).toBeGreaterThan(signatureAt);
 
+    // The signature is derived from the gateway message id of its own response
+    // (P11). It cannot equal the buffered response's signature: that is a
+    // different HTTP request with its own `msg_…` id, which is exactly why the
+    // subject is the gateway id rather than the upstream one.
     const bufferedBody = JSON.parse(buffered.body) as AnthropicResponseBody;
     const bufferedSignature = bufferedBody.content[0]?.["signature"];
     expect(typeof bufferedSignature).toBe("string");
-    expect(payloads[signatureAt]?.delta?.signature).toBe(bufferedSignature);
-    expect(Buffer.from(String(bufferedSignature), "base64").toString("utf8")).toBe("opencode-api:msg_sig");
+    expect(Buffer.from(String(bufferedSignature), "base64").toString("utf8")).toBe(
+      `opencode-api:${bufferedBody.id}`,
+    );
+    const streamedId = payloads.find((frame) => frame.type === "message_start")?.message?.id;
+    expect(Buffer.from(String(payloads[signatureAt]?.delta?.signature), "base64").toString("utf8")).toBe(
+      `opencode-api:${streamedId}`,
+    );
 
     // Anthropic's streaming reference opens the thinking block with an empty
     // `signature` field and delivers the real value in the signature_delta; the
@@ -538,7 +632,13 @@ describe("POST /v1/messages", () => {
     expect(textDeltas.map((frame) => frame.index)).toEqual([1, 1]);
   });
 
-  it("uses the assistant id reported by the end event for the thinking signature", async () => {
+  it("keys the thinking signature on the gateway message id when the upstream id arrives late", async () => {
+    // P11 regression. `start` carries no upstream assistant id and the id only
+    // arrives on the step-scoped `reasoning_end`: the streamed path closes the
+    // thinking block (signature_delta + content_block_stop) at that point in
+    // real turns before the id is known, so it used to sign with the gateway id
+    // while the buffered path signed with the upstream id — the two paths
+    // disagreed for the same turn. Both now use the gateway message id.
     const events: CompletionEvent[] = [
       {
         kind: "start",
@@ -554,24 +654,39 @@ describe("POST /v1/messages", () => {
       { kind: "end", finishReason: "stop", usage: usage(4, 1), messageId: "msg_late" },
     ];
     const { app } = await serverWith({ script: () => events });
-
-    const streamed = await post(app, "/v1/messages", {
+    const payload = (stream: boolean) => ({
       model: MODEL,
       max_tokens: 64,
-      stream: true,
+      stream,
       thinking: { type: "enabled", budget_tokens: 2_048 },
       messages: [{ role: "user", content: "Think only" }],
     });
+
+    const streamed = await post(app, "/v1/messages", payload(true));
+    const buffered = await post(app, "/v1/messages", payload(false));
     const payloads = parseSse(streamed.body).map((frame) => JSON.parse(frame.data) as StreamFrame);
     const signature = payloads.find((frame) => frame.delta?.type === "signature_delta")?.delta?.signature;
+    const streamedId = payloads.find((frame) => frame.type === "message_start")?.message?.id;
 
-    expect(Buffer.from(String(signature), "base64").toString("utf8")).toBe("opencode-api:msg_late");
+    const bufferedBody = JSON.parse(buffered.body) as AnthropicResponseBody;
+    const bufferedSignature = bufferedBody.content[0]?.["signature"];
+    expect(typeof streamedId).toBe("string");
+    expect(typeof bufferedSignature).toBe("string");
+    // Both signatures are derived from the id of their own response…
+    expect(Buffer.from(String(signature), "base64").toString("utf8")).toBe(`opencode-api:${streamedId}`);
+    expect(Buffer.from(String(bufferedSignature), "base64").toString("utf8")).toBe(
+      `opencode-api:${bufferedBody.id}`,
+    );
+    // …and neither uses the upstream id, which the streamed path cannot know
+    // when it has to close the thinking block.
+    expect(Buffer.from(String(signature), "base64").toString("utf8")).not.toContain("msg_late");
   });
 
-  it("matches the buffered signature when the assistant id only arrives on step events", async () => {
+  it("signs with the gateway id when the assistant id only arrives on step events", async () => {
     // The real orchestrator yields `start` before the upstream id is known and
-    // reports it on the step-scoped end events; both adapters must key the
-    // thinking signature on the same subject in that case.
+    // reports it on the step-scoped end events; the thinking block closes before
+    // that on the streamed path, so both adapters key the signature on the
+    // gateway message id they both already hold (P11).
     const events: CompletionEvent[] = [
       {
         kind: "start",
@@ -611,8 +726,16 @@ describe("POST /v1/messages", () => {
     const bufferedBody = JSON.parse(buffered.body) as AnthropicResponseBody;
     const bufferedSignature = bufferedBody.content[0]?.["signature"];
     expect(typeof bufferedSignature).toBe("string");
-    expect(Buffer.from(String(bufferedSignature), "base64").toString("utf8")).toBe("opencode-api:msg_step_sig");
-    expect(payloads[signatureAt]?.delta?.signature).toBe(bufferedSignature);
+    expect(Buffer.from(String(bufferedSignature), "base64").toString("utf8")).toBe(
+      `opencode-api:${bufferedBody.id}`,
+    );
+    // Each path signs with the gateway id of its own response (P11), so the two
+    // signatures are equal in form and never keyed on the upstream id that only
+    // one of the two paths can know at signing time.
+    const streamedId = payloads.find((frame) => frame.type === "message_start")?.message?.id;
+    expect(Buffer.from(String(payloads[signatureAt]?.delta?.signature), "base64").toString("utf8")).toBe(
+      `opencode-api:${streamedId}`,
+    );
   });
 
   it("maps a length finish reason to max_tokens", async () => {

@@ -115,6 +115,30 @@ describe("POST /v1/completions (non-streaming)", () => {
     await app.close();
   });
 
+  it("accepts top_p and service_tier, records them and names them in x_opencode.unapplied", async () => {
+    // P9: this was the only surface that silently dropped `top_p` (no schema
+    // entry, so zod stripped it), and `service_tier` was accepted without any
+    // diagnostic. Both are now recorded and listed like the chat surface does.
+    const captured: InternalRequest[] = [];
+    const ctx = createTestContext({ script: textScript, onRun: (request) => captured.push(request) });
+    const app = await buildCompletionServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "Say hello", top_p: 0.9, temperature: 0.2, service_tier: "flex" },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as CompletionBody;
+    expect(captured[0]?.topP).toBe(0.9);
+    expect(captured[0]?.temperature).toBe(0.2);
+    expect(captured[0]?.serviceTier).toBe("flex");
+    expect(body.x_opencode["unapplied"]).toEqual(["temperature", "top_p", "service_tier"]);
+    await app.close();
+  });
+
   it("rejects every field that changes the response shape with 400 unsupported_parameter", async () => {
     const ctx = createTestContext({ script: textScript });
     const app = await buildCompletionServer(ctx);
@@ -197,7 +221,10 @@ describe("POST /v1/completions (non-streaming)", () => {
     await app.close();
   });
 
-  it("joins an array prompt into one user turn with n: 1", async () => {
+  it("accepts a one-element array prompt with the default n and never merges prompts", async () => {
+    // P6. A one-element array is the spec-valid way to name a single prompt, so
+    // it is accepted with the default `n`; the single element is unwrapped, not
+    // joined, so `index: 0` keeps mapping to that prompt.
     const captured: InternalRequest[] = [];
     const ctx = createTestContext({ onRun: (request) => captured.push(request) });
 
@@ -207,11 +234,11 @@ describe("POST /v1/completions (non-streaming)", () => {
       method: "POST",
       url: "/v1/completions",
       headers: AUTH,
-      payload: { model: MODEL, prompt: ["first", "second"], n: 1 },
+      payload: { model: MODEL, prompt: ["first"] },
     });
 
     expect(response.statusCode).toBe(200);
-    expect(captured[0]?.messages).toEqual([{ role: "user", text: "first\nsecond" }]);
+    expect(captured[0]?.messages).toEqual([{ role: "user", text: "first" }]);
     await app.close();
   });
 
@@ -231,10 +258,12 @@ describe("POST /v1/completions (non-streaming)", () => {
     await app.close();
   });
 
-  it("rejects an array prompt without n: 1", async () => {
+  it("rejects an array prompt with more than one element", async () => {
     const ctx = createTestContext();
     const app = await buildCompletionServer(ctx);
 
+    // Omitted `n` means the default of 1: the array itself is the problem, not
+    // the missing `n`, and the field named is `prompt`.
     const missingN = await app.inject({
       method: "POST",
       url: "/v1/completions",
@@ -242,7 +271,21 @@ describe("POST /v1/completions (non-streaming)", () => {
       payload: { model: MODEL, prompt: ["a", "b"] },
     });
     expect(missingN.statusCode).toBe(400);
-    expect((missingN.json() as { error: { param: string } }).error.param).toBe("prompt");
+    const missingNError = (missingN.json() as { error: { code: string; param: string } }).error;
+    expect(missingNError.param).toBe("prompt");
+    expect(missingNError.code).toBe("unsupported_parameter");
+
+    // Explicit `n: 1` does not make a multi-element array legal.
+    const explicitN = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: ["a", "b"], n: 1 },
+    });
+    expect(explicitN.statusCode).toBe(400);
+    expect((explicitN.json() as { error: { code: string; param: string } }).error.code).toBe(
+      "unsupported_parameter",
+    );
 
     const nIsTwo = await app.inject({
       method: "POST",

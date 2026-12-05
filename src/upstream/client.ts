@@ -104,13 +104,27 @@ export class OpencodeClient {
       timedOut = true;
       controller.abort(new Error("upstream timeout"));
     }, timeoutMs);
-    const onAbort = (): void => controller.abort(options.signal?.reason);
-    options.signal?.addEventListener("abort", onAbort, { once: true });
+    // `AbortSignal.any()` instead of a listener on `options.signal`: a caller
+    // signal that aborted while `resolve()` was pending never emits another
+    // "abort" event, so a listener attached after the fact would miss it, while
+    // the composed signal is already aborted when `fetch()` observes it. It also
+    // covers the synchronous window between the check below and `fetch()`.
+    const signal =
+      options.signal === undefined ? controller.signal : AbortSignal.any([controller.signal, options.signal]);
 
     const startedAt = process.hrtime.bigint();
     let outcome = "success";
 
     try {
+      // A caller that disconnected while `resolve()` was still cold-starting or
+      // re-probing the child must not reach the upstream at all: `prompt()` would
+      // otherwise run a real, billed turn nobody is left to read. This is checked
+      // before `fetch()`, so the request is never issued.
+      if (options.signal?.aborted === true) {
+        outcome = "aborted";
+        throw new ApiError(499, "timeout_error", "Client closed the request.");
+      }
+
       const response = await fetch(url, {
         method,
         headers: {
@@ -119,7 +133,7 @@ export class OpencodeClient {
           accept: "application/json",
         },
         body: options.body === undefined ? undefined : JSON.stringify(options.body),
-        signal: controller.signal,
+        signal,
       });
 
       if (response.status === 401) {
@@ -151,9 +165,15 @@ export class OpencodeClient {
         });
       }
 
-      if (text.length === 0) return undefined as T;
-      const parsed = safeParse<T>(text);
-      if (parsed === undefined) {
+      const parsed: unknown = safeParse<unknown>(text);
+
+      // A 2xx body must be the `{ data: ... }` envelope every caller dereferences.
+      // An empty body used to return `undefined`, and `JSON.parse` also accepts a
+      // literal `null`, a bare string/number and an array, so all of them reached
+      // `response.data` as a bare `TypeError` — an HTTP 500 outside the ApiError
+      // taxonomy — instead of an upstream failure. A syntax error already took
+      // this branch and keeps its outcome.
+      if (text.length === 0 || parsed === undefined || !isJsonObject(parsed)) {
         outcome = "invalid_json";
         throw ApiError.unavailable("OpenCode returned a malformed JSON response.", {
           code: "upstream_invalid_json",
@@ -161,7 +181,7 @@ export class OpencodeClient {
           upstreamBody: text.slice(0, 500),
         });
       }
-      return parsed;
+      return parsed as T;
     } catch (error) {
       if (error instanceof ApiError) {
         this.#metrics.upstreamRequests.inc({ operation: options.operation, outcome });
@@ -194,7 +214,6 @@ export class OpencodeClient {
       });
     } finally {
       clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbort);
       // Observed exactly once for every outcome: success, HTTP error, timeout,
       // network error and abort.
       duration(this.#metrics, options.operation, startedAt);
@@ -334,6 +353,16 @@ function safeParse<T>(text: string): T | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Whether a parsed 2xx body can carry the `{ data: ... }` envelope callers read.
+ *
+ * `JSON.parse` accepts `null`, a bare string/number and an array, none of which
+ * has a `data` field; dereferencing them used to escape as a bare `TypeError`.
+ */
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function duration(metrics: Metrics, operation: string, startedAt: bigint): void {

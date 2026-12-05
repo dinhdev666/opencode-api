@@ -23,6 +23,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { buildServer } from "../src/server.js";
+import { SERVICE_NAME, VERSION } from "../src/version.js";
 import { createTestContext } from "./helpers/context.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -36,7 +37,7 @@ function read(relativePath: string): string {
  * suffix is optional so the plain `env()` reads count too, and `\b` plus the
  * lowercase spelling keeps `warnInvalidEnv("...")` out of the set.
  */
-const ENV_READ = /\benv(?:Str|OptStr|Int|Bool|List|LogLevel)?\(\s*"([A-Z][A-Z0-9_]*)"/g;
+const ENV_READ = /\benv(?:Str|OptStr|Int|Bool|List|LogLevel|Enum)?\(\s*"([A-Z][A-Z0-9_]*)"/g;
 
 /** A token that reads as an environment-variable name in documentation. */
 const DOCUMENTED_NAME = /\b(?:OPENCODE_[A-Z0-9_]+|HOST|PORT)\b/g;
@@ -209,6 +210,32 @@ describe("the GET / endpoint index (docs/API.md)", () => {
   it("spells every entry as 'METHOD /path' with one space", () => {
     for (const entry of documentedIndex(read("docs/API.md"))) {
       expect(entry, `the index entry "${entry}" is not canonical`).toMatch(/^[A-Z]+ \/\S*$/);
+    }
+  });
+
+  it("documents the service name and version the gateway actually reports", async () => {
+    // The example block is the machine-readable identity of the deployment, so
+    // its `service`/`version` must match both the live body and the compiled-in
+    // constants: comparing only `endpoints` let a version bump leave the
+    // documented example stale with a green suite.
+    const documented = JSON.parse(documentedIndexBlock(read("docs/API.md"))) as {
+      service?: unknown;
+      version?: unknown;
+    };
+    const ctx = createTestContext();
+    const app = await buildServer(ctx);
+    try {
+      await app.ready();
+      const live = (await app.inject({ method: "GET", url: "/" })).json() as {
+        service: string;
+        version: string;
+      };
+      expect(documented.service).toBe(live.service);
+      expect(documented.version).toBe(live.version);
+      expect(live.service).toBe(SERVICE_NAME);
+      expect(live.version).toBe(VERSION);
+    } finally {
+      await app.close();
     }
   });
 });

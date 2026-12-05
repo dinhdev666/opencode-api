@@ -2,6 +2,7 @@
  * Mapping between OpenAI `reasoning_effort` / Anthropic `thinking.budget_tokens`
  * and the thinking-effort variants OpenCode exposes per model.
  */
+import { ApiError } from "../../errors.js";
 import type { ReasoningRequest } from "../../types/internal.js";
 
 /** Ordered thinking-effort ladder, weakest first. */
@@ -223,12 +224,27 @@ export function resolveVariant(input: ResolveVariantInput): VariantDecision {
   };
 }
 
-/** Build a normalised reasoning request from an OpenAI `reasoning_effort` value. */
+/**
+ * Build a normalised reasoning request from an OpenAI `reasoning_effort` value.
+ *
+ * A non-empty value `normaliseEffort()` does not know is rejected with
+ * `400 invalid_request` naming `reasoning_effort`: the previous behaviour
+ * returned `{ enabled: true, effort: "banana" }`, which `resolveVariant()`
+ * silently bucketed to `medium`, so a typo quietly turned thinking on. Every
+ * other adapter field is validated the same way (see `assertHonouredParameters`).
+ * An empty value still means "unset", exactly as before.
+ */
 export function reasoningFromEffort(effort: string | undefined | null): ReasoningRequest | undefined {
-  if (effort === undefined || effort === null || effort === "") return undefined;
+  if (effort === undefined || effort === null || effort.trim() === "") return undefined;
   const normalised = normaliseEffort(effort);
+  if (normalised === undefined) {
+    throw ApiError.badRequest(
+      `\`reasoning_effort\` must be one of ${EFFORT_ORDER.join(", ")} (received \`${effort}\`).`,
+      { code: "invalid_request", param: "reasoning_effort" },
+    );
+  }
   if (normalised === "none") return { enabled: false, effort: "none", disabled: true };
-  return { enabled: true, effort: normalised ?? effort.toLowerCase() };
+  return { enabled: true, effort: normalised };
 }
 
 /** Build a normalised reasoning request from an Anthropic `thinking` object. */

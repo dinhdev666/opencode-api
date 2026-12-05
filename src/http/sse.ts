@@ -96,13 +96,31 @@ export class SseWriter {
     raw.on("error", () => this.#handleClose());
   }
 
-  /** Write a `data:` frame, optionally with a named event. */
+  /**
+   * Write a `data:` frame, optionally with a named event.
+   *
+   * CR and LF terminate an SSE field, so a caller-supplied value carrying either
+   * could otherwise inject a frame of its own (a bogus `event:` line, a second
+   * `data:` payload, a `retry:`) into the stream the client parses. Both fields
+   * are therefore normalised instead of emitted verbatim:
+   *
+   * - one or more `\r\n` / `\r` / `\n` line terminators in `data` split it into
+   *   multiple `data:` lines, exactly like a lone `\n` already did. SSE strips
+   *   one optional space after the colon, so a payload is reproduced line for
+   *   line and joining the lines with `\n` restores it;
+   * - a line terminator in `event` would create a second field, so it becomes a
+   *   single space: the frame keeps one `event:` line and the name stays
+   *   readable instead of silently truncating the event for the client.
+   *
+   * These are pure frame-construction rules: every wire byte a current call site
+   * produces (no CR/LF in the event, payload split on `\n`) is unchanged.
+   */
   send(data: string | object, event?: string): void {
     if (this.#closed) return;
     const payload = typeof data === "string" ? data : JSON.stringify(data);
     let frame = "";
-    if (event) frame += `event: ${event}\n`;
-    for (const line of payload.split("\n")) frame += `data: ${line}\n`;
+    if (event) frame += `event: ${sanitiseEventName(event)}\n`;
+    for (const line of splitSseLines(payload)) frame += `data: ${line}\n`;
     frame += "\n";
     this.#write(frame);
   }
@@ -224,4 +242,27 @@ export class SseWriter {
     if (!this.#closedController.signal.aborted) this.#closedController.abort();
     this.#options.onClose?.();
   }
+}
+
+/**
+ * Split a `data` payload into the lines one SSE frame carries.
+ *
+ * SSE ends a line at CRLF, a lone CR or a lone LF, so all three are terminators
+ * here; splitting on `\n` alone let a payload with a lone CR smuggle framing
+ * into the stream. Splitting (rather than rejecting) keeps a multi-line payload
+ * byte-identical to the historical `\n`-only behaviour.
+ */
+function splitSseLines(payload: string): string[] {
+  return payload.split(/\r\n|\r|\n/);
+}
+
+/**
+ * Remove the line terminators that would end the `event:` field early.
+ *
+ * A replacement rather than a rejection: `event` is often operator-configured
+ * (`OPENCODE_NATIVE_TOOL_EVENT`), and throwing would fail a live stream over a
+ * configuration typo. A space keeps the name on one line and readable.
+ */
+function sanitiseEventName(event: string): string {
+  return event.replace(/[\r\n]/g, " ");
 }

@@ -1512,3 +1512,119 @@ describe("tool_choice that requires a tool", () => {
     expect(createSessionCalls).toHaveLength(1);
   });
 });
+
+/**
+ * Turn scoping (proposal P2).
+ *
+ * The per-session subscription opens before `prompt()`, and a turn this gateway
+ * interrupted keeps its record committed for reuse while its terminal frames are
+ * still in flight. A frame from the previous turn must therefore not be able to
+ * end the next one: without the scope check it finalised the new turn with no
+ * output and reported an empty answer as a normal `stop`.
+ */
+describe("turn-scoped event handling", () => {
+  /** An envelope the upstream created at `createdAt` (epoch milliseconds). */
+  function stamped(type: string, createdAt: number, data: Record<string, unknown> = {}): OpencodeEvent {
+    return { id: `evt_${type}_${createdAt}`, type, created: createdAt, data: { sessionID: "ses_test", ...data } };
+  }
+
+  /** A stamp no turn running now can have produced. */
+  const BEFORE_THIS_TURN = 1_700_000_000_000;
+
+  it("ignores a terminal frame the previous turn left in flight", async () => {
+    const { deps, sessions, promptCalls } = harness((_sessionId, call) =>
+      call === 0
+        ? simpleTurn("First")
+        : [
+            stamped("session.idle", BEFORE_THIS_TURN, { outcome: "success" }),
+            ...simpleTurn("Second"),
+          ],
+    );
+
+    const first = await collectCompletion(request(), deps);
+    expect(first.text).toBe("First");
+    expect(sessions.size()).toBe(1);
+
+    const second = await collectCompletion(request(), deps);
+    expect(promptCalls[1]?.sessionId).toBe("ses_test");
+    expect(second.text).toBe("Second");
+    expect(second.finishReason).toBe("stop");
+  });
+
+  it("keeps every step of a multi-step turn, whose assistant message id changes", async () => {
+    // One agent turn spans one assistant message per step, so an id change is
+    // normal: scoping a turn by `data.assistantMessageID` would drop the later
+    // steps of every tool-using turn.
+    const { deps } = harness((_sessionId, call) =>
+      call === 0
+        ? simpleTurn("First")
+        : [
+            event("session.step.started", {
+              assistantMessageID: "msg_s1",
+              agent: "build",
+              model: { providerID: "opencode", id: "seaglass-alpha-free" },
+              started: 0,
+            }),
+            event("session.step.ended", { assistantMessageID: "msg_s1", finish: "tool-calls" }),
+            event("session.step.started", {
+              assistantMessageID: "msg_s2",
+              agent: "build",
+              model: { providerID: "opencode", id: "seaglass-alpha-free" },
+              started: 0,
+            }),
+            event("session.text.delta", { assistantMessageID: "msg_s2", ordinal: 0, delta: "Second" }),
+            event("session.step.ended", { assistantMessageID: "msg_s2", finish: "stop" }),
+            event("session.execution.succeeded", { assistantMessageID: "msg_s2" }),
+          ],
+    );
+
+    await collectCompletion(request(), deps);
+    const second = await collectCompletion(request(), deps);
+    expect(second.text).toBe("Second");
+    expect(second.finishReason).toBe("stop");
+  });
+
+  it("counts a dropped pre-turn frame as stale", async () => {
+    const { deps, metrics } = harness((_sessionId, call) =>
+      call === 0
+        ? simpleTurn("First")
+        : [stamped("session.execution.succeeded", BEFORE_THIS_TURN), ...simpleTurn("Second")],
+    );
+
+    await collectCompletion(request(), deps);
+    await collectCompletion(request(), deps);
+
+    const series = await metricSeries(metrics, "opencode_api_event_frames_dropped_total");
+    expect(series.some((entry) => matches(entry.labels, { reason: "stale" }) && entry.value >= 1)).toBe(true);
+  });
+
+  it("never treats a seconds-based stamp as a pre-turn stamp", async () => {
+    // `created` is optional and unverified: a seconds-based value is smaller than
+    // every epoch-millisecond turn floor, so using it for ordering would drop
+    // every frame of the turn. Only recognisable epoch-millisecond stamps order.
+    const { deps } = harness((_sessionId, call) =>
+      call === 0
+        ? simpleTurn("First")
+        : [
+            stamped("session.step.started", 1_700_000_000, {
+              assistantMessageID: "msg_b1",
+              agent: "build",
+              model: { providerID: "opencode", id: "seaglass-alpha-free" },
+              started: 0,
+            }),
+            stamped("session.text.delta", 1_700_000_000, {
+              assistantMessageID: "msg_b1",
+              ordinal: 0,
+              delta: "Second",
+            }),
+            event("session.step.ended", { assistantMessageID: "msg_b1", finish: "stop" }),
+            event("session.execution.succeeded", { assistantMessageID: "msg_b1" }),
+          ],
+    );
+
+    await collectCompletion(request(), deps);
+    const second = await collectCompletion(request(), deps);
+    expect(second.text).toBe("Second");
+    expect(second.finishReason).toBe("stop");
+  });
+});

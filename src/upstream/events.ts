@@ -329,9 +329,13 @@ export class EventHub {
           }
         }
       } catch (error) {
-        // Only the idle watchdog rejects here; a `stop()`-aborted read settles
-        // through `reader.cancel()` below.
-        if (this.#isCurrentLoop(generation)) this.#dropReason = "idle";
+        // Only the idle watchdog may be reported as "idle". A read can also reject
+        // because the transport failed, and mislabelling that a missed heartbeat
+        // hid the real trigger in the reconnect metric; anything else is the
+        // stream ending, which still reconnects through `#loop`.
+        if (this.#isCurrentLoop(generation)) {
+          this.#dropReason = error instanceof IdleReadTimeoutError ? "idle" : "ended";
+        }
         throw error;
       } finally {
         // Release the response body on every exit path; without this a stop() or
@@ -369,15 +373,28 @@ export class EventHub {
 
     if (dataLines.length === 0) return;
 
-    let parsed: OpencodeEvent;
+    let value: unknown;
     try {
-      parsed = JSON.parse(dataLines.join("\n")) as OpencodeEvent;
+      value = JSON.parse(dataLines.join("\n"));
     } catch {
       this.#metrics.eventFramesDropped.inc({ reason: "malformed" });
       this.#log.debug({ frame: frame.slice(0, 200) }, "ignoring malformed event frame");
       return;
     }
 
+    // `JSON.parse` succeeds for `null`, a bare string/number and an array. Those
+    // used to reach `parsed.type` below: on `null` the property read threw a
+    // TypeError that escaped `#handleFrame` into the read loop, tore down the
+    // shared stream (failing every in-flight completion with
+    // `event_stream_lost`), dropped every frame queued behind it and was not
+    // counted as malformed. Only a JSON object can be a frame.
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      this.#metrics.eventFramesDropped.inc({ reason: "malformed" });
+      this.#log.debug({ frame: frame.slice(0, 200) }, "ignoring malformed event frame");
+      return;
+    }
+
+    const parsed = value as OpencodeEvent;
     if (!parsed.type && eventName) parsed.type = eventName;
     if (!parsed.type) return;
 
@@ -431,11 +448,24 @@ function delay(ms: number): Promise<void> {
   });
 }
 
+/**
+ * Rejection raised by the idle watchdog alone.
+ *
+ * The read loop classifies the reconnect reason from the rejection type: every
+ * rejection used to be reported as `"idle"`, which hid a transport failure behind
+ * a missed heartbeat. A plain `Error` is indistinguishable from anything else
+ * `read()` can reject with.
+ */
+class IdleReadTimeoutError extends Error {}
+
 /** Reject when `read` has not settled within `idleTimeoutMs`. */
 async function withIdleDeadline<T>(read: Promise<T>, idleTimeoutMs: number): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error(`event stream idle for ${idleTimeoutMs} ms`)), idleTimeoutMs);
+    timer = setTimeout(
+      () => reject(new IdleReadTimeoutError(`event stream idle for ${idleTimeoutMs} ms`)),
+      idleTimeoutMs,
+    );
   });
   // The watchdog can win the race while the read is still pending; `cancel()`
   // settles it later, so make sure that cannot become an unhandled rejection.

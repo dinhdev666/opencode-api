@@ -34,8 +34,10 @@
  *     resend a previous response's `output` verbatim, but provider-side thinking
  *     state cannot be replayed.
  *   - `service_tier` and `user` are accepted for API compatibility and have no
- *     effect on the completion. `text.format` is not in this list: it is rendered
- *     into the prompt like the chat `response_format` (see "JSON output mode").
+ *     effect on the completion; `service_tier` is recorded and listed in
+ *     `x_opencode.unapplied` like the other generation knobs. `text.format` is
+ *     rendered into the prompt like the chat `response_format` (see "JSON
+ *     output mode") and echoed back as `text: { format: … }`.
  */
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -45,6 +47,7 @@ import { normaliseArguments } from "../common/tools.js";
 import { EMPTY_USAGE } from "../common/usage.js";
 import {
   assertHonouredParameters,
+  assertMediaRole,
   rejectUnsupported,
   resolveMessageMedia,
   unappliedParameters,
@@ -230,7 +233,9 @@ const toolChoice = z.union([
 
 const responsesRequest = z
   .object({
-    model: z.string(),
+    // `.min(1)` matches the chat surface: an empty model used to reach
+    // `ModelRegistry.resolve()` and answer 404 instead of 400.
+    model: z.string().min(1),
     // The real API requires at least one input item: an empty array used to run
     // the upstream turn with an empty prompt and answer 200.
     input: z.union([z.string().trim().min(1), z.array(inputItem).min(1)]),
@@ -384,6 +389,20 @@ interface ResponseUsage {
   output_tokens_details: { reasoning_tokens: number };
 }
 
+/**
+ * The `text.format` object echoed back on every response payload.
+ *
+ * The real API echoes the format the caller asked for and defaults it to
+ * `{ type: "text" }`; the gateway used to omit the field entirely, so a caller
+ * could not tell whether its `text.format` had been read (see P9). `strict` is
+ * deliberately absent: it is rejected before a response exists.
+ */
+interface TextFormatEcho {
+  type: "text" | "json_object" | "json_schema";
+  name?: string;
+  schema?: Record<string, unknown>;
+}
+
 interface ResponseBody {
   id: string;
   object: "response";
@@ -398,6 +417,7 @@ interface ResponseBody {
   tools: Array<Record<string, unknown>>;
   temperature: number | null;
   top_p: number | null;
+  text: TextFormatEcho;
   reasoning: { effort: string | null; summary: string | null };
   metadata: Record<string, unknown>;
   incomplete_details: { reason: string } | null;
@@ -428,6 +448,8 @@ interface ResponseEcho {
   parallelToolCalls: boolean;
   truncation: string;
   store: boolean;
+  /** `text.format` the caller sent, echoed back like the real API does. */
+  text: TextFormatEcho;
   reasoningEffort: string | null;
   reasoningSummary: string | null;
   /** `instructions` the caller sent, echoed back like the real API does. */
@@ -497,6 +519,30 @@ function assertSupportedRequest(body: ResponsesRequest): void {
   }
 }
 
+/**
+ * Reject media content parts on an input message role that cannot carry them,
+ * before the model is resolved and before any byte is fetched.
+ *
+ * P5: media is legal on a `user` input message and inside a
+ * `function_call_output` (which re-homes it onto a synthetic user turn); an
+ * `assistant` / `system` / `developer` message used to keep its media, have it
+ * downloaded and budget-charged, and then lose it, because the orchestrator
+ * forwards user-turn attachments only. The rejection mirrors the chat surface.
+ */
+function assertInputMediaRoles(input: ResponsesRequest["input"]): void {
+  if (typeof input === "string") return;
+  for (const item of input) {
+    if (item.type === "function_call" || item.type === "function_call_output" || item.type === "item_reference") {
+      // `function_call_output` handles its own media (see `mapInputItems`).
+      continue;
+    }
+    if (typeof item.role !== "string" || !Array.isArray(item.content)) continue;
+    const role = item.role as InternalMessage["role"];
+    const parts = item.content as ContentPart[];
+    assertMediaRole(role, parts.filter(isMediaPart).length, "input");
+  }
+}
+
 /** Unix time in seconds, the unit OpenAI uses for `created_at` / `created`. */
 function unixSeconds(): number {
   return Math.floor(Date.now() / 1000);
@@ -528,6 +574,7 @@ export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppCont
 
     const body = parsed.data;
     assertSupportedRequest(body);
+    assertInputMediaRoles(body.input);
     // The response is created here: `created_at` is a property of the response,
     // not of the frame or of the moment the turn happens to finish.
     const createdAt = unixSeconds();
@@ -639,6 +686,7 @@ async function prepare(
     ...(body.temperature !== undefined ? { temperature: body.temperature } : {}),
     ...(body.top_p !== undefined ? { topP: body.top_p } : {}),
     ...(body.max_output_tokens !== undefined ? { maxTokens: body.max_output_tokens } : {}),
+    ...(body.service_tier !== undefined ? { serviceTier: body.service_tier } : {}),
     ...(body.parallel_tool_calls !== undefined ? { parallelToolCalls: body.parallel_tool_calls } : {}),
     ...(conversationKey !== undefined ? { conversationKey } : {}),
     ...(agent !== undefined ? { agent } : {}),
@@ -661,6 +709,7 @@ async function prepare(
     parallelToolCalls: body.parallel_tool_calls !== false,
     truncation: body.truncation ?? "disabled",
     store: body.store === true,
+    text: echoTextFormat(body.text?.format),
     reasoningEffort: reasoning?.effort ?? null,
     reasoningSummary: body.reasoning?.summary ?? null,
     instructions: body.instructions ?? null,
@@ -753,6 +802,13 @@ async function mapInputItems(
  *
  * Validation stays here (a `file_id` reference is rejected before any fetch
  * starts); the actual resolution happens once for the whole request.
+ *
+ * Media is only legal on a `user` input message or inside a
+ * `function_call_output` (which re-homes it onto a synthetic user turn, see
+ * `mapInputItems`). Media on an `assistant` / `system` / `developer` message
+ * would be downloaded, billed against the request budget and then dropped,
+ * because the orchestrator forwards user-turn attachments only, so it is
+ * rejected with the same `400 invalid_request` the chat surface returns.
  */
 function messageDraft(
   role: "user" | "assistant" | "system" | "developer",
@@ -809,13 +865,15 @@ function messageDraft(
     }
   }
 
+  assertMediaRole(role, media.length);
+
   return { message: { role, text: text.join("\n") }, sources: media };
 }
 
 /** A content part that carries media rather than text. */
 type MediaContentPart = Extract<ContentPart, { type: "input_image" | "input_file" | "input_audio" | "video_url" }>;
 
-/** Narrow a `function_call_output.output` entry to the parts the media pool can resolve. */
+/** Narrow a content part to the media-carrying subset the media pool can resolve. */
 function isMediaPart(part: ContentPart): part is MediaContentPart {
   return (
     part.type === "input_image" || part.type === "input_file" || part.type === "input_audio" || part.type === "video_url"
@@ -907,11 +965,31 @@ function contentToText(value: string | ContentPart[] | undefined): string {
 function mapResponseFormat(format: z.infer<typeof textFormat> | undefined): ResponseFormat | undefined {
   if (format === undefined || format.type === "text") return undefined;
   if (format.type === "json_object") return { type: "json_object" };
+  // `strict: true` promises server-enforced schema conformance the gateway
+  // cannot provide: the schema is rendered into the prompt, exactly like the
+  // chat `response_format`. Rejected rather than silently dropped, following
+  // the `logprobs` policy.
+  if (format.strict === true) {
+    rejectUnsupported("text.format.strict", "the gateway cannot enforce a JSON schema");
+  }
   return {
     type: "json_schema",
     ...(format.name !== undefined ? { name: format.name } : {}),
     ...(format.schema !== undefined ? { schema: format.schema } : {}),
   };
+}
+
+/** Render the validated `text.format` back into the wire shape of the response. */
+function echoTextFormat(format: z.infer<typeof textFormat> | undefined): TextFormatEcho {
+  if (format === undefined) return { type: "text" };
+  if (format.type === "json_schema") {
+    return {
+      type: "json_schema",
+      ...(format.name !== undefined ? { name: format.name } : {}),
+      ...(format.schema !== undefined ? { schema: format.schema } : {}),
+    };
+  }
+  return { type: format.type };
 }
 
 /** The name of a named-function `tool_choice`, whichever SDK spelling it used. */
@@ -958,11 +1036,18 @@ function toResponseUsage(usage: Usage): ResponseUsage {
   // format, so `output_tokens` folds them in while
   // `output_tokens_details.reasoning_tokens` keeps exposing the subset. That
   // makes `input_tokens + output_tokens === total_tokens` for every turn.
+  //
+  // `input_tokens` is the whole prompt: the upstream reports `input` as the
+  // non-cached bucket and carries the cache hits in `cache.read` / `cache.write`,
+  // so summing all three is what keeps
+  // `input_tokens_details.cached_tokens` a subset of `input_tokens` and
+  // `total_tokens` honest (P4). The Anthropic surface is deliberately different.
+  const inputTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
   const outputTokens = usage.outputTokens + usage.reasoningTokens;
   return {
-    input_tokens: usage.inputTokens,
+    input_tokens: inputTokens,
     output_tokens: outputTokens,
-    total_tokens: usage.inputTokens + outputTokens,
+    total_tokens: inputTokens + outputTokens,
     input_tokens_details: { cached_tokens: usage.cacheReadTokens },
     output_tokens_details: { reasoning_tokens: usage.reasoningTokens },
   };
@@ -1073,6 +1158,7 @@ function baseResponse(prepared: Prepared, state: ResponseState): ResponseBody {
     tools: prepared.echo.tools,
     temperature: prepared.echo.temperature,
     top_p: prepared.echo.topP,
+    text: prepared.echo.text,
     reasoning: { effort: prepared.echo.reasoningEffort, summary: prepared.echo.reasoningSummary },
     metadata: prepared.echo.metadata,
     incomplete_details: incompleteReasonForTurn !== null ? { reason: incompleteReasonForTurn } : null,

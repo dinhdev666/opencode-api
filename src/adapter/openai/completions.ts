@@ -7,9 +7,9 @@
  * single user turn and served by `ctx.completion`, exactly like the chat
  * surface; this module only translates wire formats.
  *
- * Only one completion per request is supported (`n` must be `1`), and `echo`
- * is rejected because the upstream prompt is rewritten before it reaches the
- * model.
+ * Only one completion per request is supported (`n` must be `1`, and an array
+ * `prompt` may hold exactly one element), and `echo` is rejected because the
+ * upstream prompt is rewritten before it reaches the model.
  */
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply } from "fastify";
@@ -55,6 +55,11 @@ const completionRequestSchema = z.object({
   // reported through `x_opencode.unapplied` (see `chat.ts`).
   max_tokens: z.number().optional(),
   temperature: z.number().optional(),
+  // Declared like the other OpenAI surfaces: without a schema entry zod
+  // stripped `top_p`, so the only silent generation-knob drop left in the
+  // gateway was on this surface.
+  top_p: z.number().optional(),
+  service_tier: z.string().optional(),
   stop: z.union([z.string(), z.array(z.string())]).optional(),
   user: z.string().optional(),
   // Generation knobs: accepted and recorded, reported through
@@ -113,12 +118,16 @@ export function registerOpenAiCompletionRoutes(app: FastifyInstance, ctx: AppCon
       });
     }
 
-    // An array `prompt` is only supported for a single completion.
-    if (Array.isArray(body.prompt) && body.n !== 1) {
-      throw ApiError.badRequest("An array `prompt` requires `n: 1`.", {
-        code: "invalid_request",
-        param: "prompt",
-      });
+    // An array `prompt` is only accepted when it holds exactly one element: the
+    // gateway produces one completion per request (`n` must be 1), so a longer
+    // array has no `index` a caller could map back to its own prompt. It used to
+    // be joined with "\n" into one merged turn, which answered 200 while
+    // returning something the caller never asked for.
+    if (Array.isArray(body.prompt) && body.prompt.length > 1) {
+      throw ApiError.badRequest(
+        "An array `prompt` must contain exactly one element: this gateway produces one completion per request.",
+        { code: "unsupported_parameter", param: "prompt" },
+      );
     }
 
     // Resolve before running so an unknown/disabled model fails with an HTTP
@@ -159,7 +168,10 @@ export function registerOpenAiCompletionRoutes(app: FastifyInstance, ctx: AppCon
 // ------------------------------------------------------- request translation ---
 
 function buildRequest(body: CompletionRequest, resolved: ResolvedModel): InternalRequest {
-  const text = Array.isArray(body.prompt) ? body.prompt.join("\n") : body.prompt;
+  // The route already rejected an array with more than one element, so this
+  // only unwraps a one-element array — it never merges prompts.
+  const prompt = body.prompt;
+  const text = Array.isArray(prompt) ? (prompt[0] ?? "") : prompt;
   const messages: InternalMessage[] = [{ role: "user", text }];
 
   const internal: InternalRequest = {
@@ -175,7 +187,9 @@ function buildRequest(body: CompletionRequest, resolved: ResolvedModel): Interna
   // sampling parameters and the generation budget; `x_opencode.unapplied` names
   // every such field the caller supplied.
   if (typeof body.temperature === "number") internal.temperature = body.temperature;
+  if (typeof body.top_p === "number") internal.topP = body.top_p;
   if (typeof body.max_tokens === "number") internal.maxTokens = body.max_tokens;
+  if (typeof body.service_tier === "string") internal.serviceTier = body.service_tier;
 
   const stop = normaliseStop(body.stop);
   if (stop !== undefined && stop.length > 0) internal.stop = stop;

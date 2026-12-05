@@ -268,10 +268,13 @@ describe("OpenAI responses surface (scripted)", () => {
     expect(call?.["arguments"]).toBe('{"city":"Hanoi"}');
     expect(call?.["call_id"]).toBe("call_1");
     const usage = body["usage"] as Record<string, unknown>;
-    expect(usage["input_tokens"]).toBe(10);
+    // `input_tokens` is the whole prompt, and the cache buckets are a subset of
+    // it (`input_tokens_details.cached_tokens`) rather than additional to it.
+    expect(usage["input_tokens"]).toBe(12);
+    expect((usage["input_tokens_details"] as Record<string, unknown>)["cached_tokens"]).toBe(2);
     // OpenAI semantics: reasoning tokens are a subset of output tokens.
     expect(usage["output_tokens"]).toBe(8);
-    expect(usage["total_tokens"]).toBe(18);
+    expect(usage["total_tokens"]).toBe(20);
     await app.close();
   });
 

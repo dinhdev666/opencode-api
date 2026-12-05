@@ -291,6 +291,9 @@ export function isTextOnlyModalities(modalities: readonly string[]): boolean {
  * OpenCode's agent loop owns the sampling parameters and the generation budget,
  * so these values never reach the model; they are echoed back through
  * `x_opencode.unapplied` instead of being silently dropped or rejected.
+ * `service_tier` has no OpenCode equivalent either, and it is listed here for
+ * the same reason: a caller that asks for a tier must be able to see that the
+ * gateway did not select one.
  */
 const UNAPPLIED_ORDER = [
   "temperature",
@@ -302,6 +305,7 @@ const UNAPPLIED_ORDER = [
   "max_tokens",
   "max_completion_tokens",
   "max_output_tokens",
+  "service_tier",
 ] as const;
 
 /**
@@ -387,6 +391,30 @@ function assertImageDetail(detail: string | undefined): void {
   });
 }
 
+/**
+ * Reject media content parts on a role that cannot carry them.
+ *
+ * OpenAI chat messages only forward attachments for `role: "user"`; a `tool`
+ * message's `content` is text-only, and `system` / `developer` / `assistant`
+ * turns have no attachment slot either. The Responses adapter applies the same
+ * rule to non-user input messages (see `messageDraft()` in `responses.ts`).
+ *
+ * `param` names the request field the caller has to change: `messages` on the
+ * chat surface, `input` on the Responses surface, matching the `file_id` and
+ * `detail` rejections of each.
+ */
+export function assertMediaRole(
+  role: InternalMessage["role"],
+  mediaCount: number,
+  param: string = "messages",
+): void {
+  if (mediaCount === 0 || role === "user") return;
+  throw ApiError.badRequest(
+    `Media content parts are only supported on \`user\` messages (received a \`${role}\` message).`,
+    { code: "invalid_request", param },
+  );
+}
+
 /** `docs/API.md` requires a non-empty `tool_call_id` on every `role: "tool"` message. */
 function assertToolCallIds(messages: ChatMessage[]): void {
   const invalid = messages.some((message) => message.role === "tool" && !hasText(message.tool_call_id));
@@ -403,6 +431,38 @@ function hasText(value: string | undefined): boolean {
   return value !== undefined && value.length > 0;
 }
 
+/**
+ * True when a content part carries media rather than text.
+ *
+ * The role rule below is what matters here; `mediaPartCount()` is the only
+ * consumer and the Responses adapter applies the same rule to its own part
+ * vocabulary through `assertMediaRole()`.
+ */
+function isMediaPart(part: ChatContentPart): boolean {
+  return part.type !== "text";
+}
+
+/** Count the media content parts of one message body. */
+function mediaPartCount(content: ChatMessage["content"]): number {
+  if (content === undefined || content === null || typeof content === "string") return 0;
+  return content.filter(isMediaPart).length;
+}
+
+/**
+ * Reject media on a role that cannot carry it, before the model is resolved.
+ *
+ * P5: the only consumer of attachments upstream is the user turn, so media on a
+ * `tool` / `system` / `developer` / `assistant` message used to be downloaded,
+ * charged to the request's media budget and then silently dropped as an empty
+ * message. The rejection is a `400 invalid_request` naming `messages`, matching
+ * the existing `file_id` / `detail` rejections.
+ */
+function assertMediaRoles(messages: ChatMessage[]): void {
+  for (const message of messages) {
+    assertMediaRole(message.role, mediaPartCount(message.content));
+  }
+}
+
 // ----------------------------------------------------------------- routes ---
 
 export function registerOpenAiChatRoutes(app: FastifyInstance, ctx: AppContext): void {
@@ -410,6 +470,9 @@ export function registerOpenAiChatRoutes(app: FastifyInstance, ctx: AppContext):
     const body = parseChatRequest(request.body);
     assertToolCallIds(body.messages);
     assertHonouredParameters(body);
+    // Media stays legal on `user` only; a `tool` message's `content` is
+    // text-only and the other roles have no attachment slot at all.
+    assertMediaRoles(body.messages);
     // Generation knobs stay accepted: they are recorded on the internal request
     // and echoed back as `x_opencode.unapplied`.
     const unapplied = unappliedParameters(body);
@@ -495,6 +558,7 @@ async function buildRequest(
   // the caller which of them the turn could not apply.
   if (typeof body.temperature === "number") internal.temperature = body.temperature;
   if (typeof body.top_p === "number") internal.topP = body.top_p;
+  if (typeof body.service_tier === "string") internal.serviceTier = body.service_tier;
 
   const maxTokens = body.max_completion_tokens ?? body.max_tokens;
   if (typeof maxTokens === "number") internal.maxTokens = maxTokens;
@@ -524,7 +588,8 @@ export interface MessageMediaDraft {
 /**
  * Build a message without resolving its media.
  *
- * Validation of the media parts happens here, so an invalid part is reported
+ * Validation of the media parts happens here (and in `assertMediaRoles()`, which
+ * the route runs before the model is resolved), so an invalid part is reported
  * before any download starts.
  */
 function toInternalMessageDraft(message: ChatMessage): MessageMediaDraft {
@@ -660,11 +725,21 @@ function toToolCalls(calls: ChatMessage["tool_calls"]): ToolCall[] {
   }));
 }
 
-/** Map OpenAI `response_format` onto the internal JSON output request. */
+/**
+ * Map OpenAI `response_format` onto the internal JSON output request.
+ *
+ * `json_schema.strict: true` promises server-enforced conformance the gateway
+ * cannot provide — the schema is rendered into the prompt like any other
+ * (see `docs/ARCHITECTURE.md` §6) — so it is rejected instead of silently
+ * dropped, exactly like `logprobs`.
+ */
 function toResponseFormat(format: ChatRequest["response_format"]): ResponseFormat | undefined {
   if (format === undefined || format.type === "text") return undefined;
   if (format.type === "json_object") return { type: "json_object" };
   const spec = format.json_schema;
+  if (spec?.strict === true) {
+    rejectUnsupported("response_format.json_schema.strict", "the gateway cannot enforce a JSON schema");
+  }
   return {
     type: "json_schema",
     ...(spec?.name !== undefined ? { name: spec.name } : {}),
@@ -843,10 +918,18 @@ export function openCodeExtension(
  * `total = prompt + completion` always holds; `usage.totalTokens` is ignored
  * because it is the same sum and cannot disagree.
  *
+ * `prompt_tokens` is the **whole** prompt the provider charged for: the
+ * upstream reports `input` as the non-cached bucket only and carries the cache
+ * hits in `cache.read` / `cache.write`, so summing all three is the only way
+ * `prompt_tokens_details.cached_tokens` can stay a subset of `prompt_tokens`
+ * (it used to exceed it) and `total_tokens` can count the cached prompt at all.
+ * `/v1/messages` is deliberately different: Anthropic's `input_tokens` excludes
+ * the cache buckets.
+ *
  * Shared with the legacy completions surface (`completions.ts`).
  */
 export function openAiUsage(usage: Usage): Record<string, unknown> {
-  const prompt = usage.inputTokens;
+  const prompt = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
   const completion = usage.outputTokens + usage.reasoningTokens;
   return {
     prompt_tokens: prompt,

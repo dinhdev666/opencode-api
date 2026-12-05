@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ApiError } from "../src/errors.js";
 import {
   EFFORT_ORDER,
   budgetFromEffort,
@@ -214,8 +215,11 @@ describe("reasoning effort helpers", () => {
 
   it("builds reasoning requests from OpenAI and Anthropic inputs", () => {
     expect(reasoningFromEffort("high")).toEqual({ enabled: true, effort: "high" });
+    // Every spelling in the alias table normalises to the same internal value.
+    expect(reasoningFromEffort("EXTRA-HIGH")).toEqual({ enabled: true, effort: "xhigh" });
     expect(reasoningFromEffort("none")).toMatchObject({ enabled: false, disabled: true });
     expect(reasoningFromEffort(undefined)).toBeUndefined();
+    expect(reasoningFromEffort("")).toBeUndefined();
     expect(reasoningFromThinking({ type: "enabled", budget_tokens: 4_000 })).toEqual({
       enabled: true,
       budgetTokens: 4_000,
@@ -223,5 +227,25 @@ describe("reasoning effort helpers", () => {
     expect(reasoningFromThinking({ type: "disabled" })).toMatchObject({ enabled: false, disabled: true });
     expect(reasoningFromThinking({ type: "enabled" })).toMatchObject({ enabled: true, effort: "medium" });
     expect(reasoningFromThinking(undefined)).toBeUndefined();
+  });
+
+  it("rejects a non-empty effort the alias table does not know", () => {
+    // P8: the value used to be passed through, and `resolveVariant()` bucketed
+    // it to `medium`, so `reasoning_effort: "banana"` silently enabled
+    // thinking. It is now a 400 naming the field, exactly like the other
+    // validated adapter fields.
+    expect(() => reasoningFromEffort("banana")).toThrowError(ApiError);
+    try {
+      reasoningFromEffort("  Banana  ");
+      expect.unreachable("an unmapped effort must be rejected");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ApiError);
+      const apiError = error as ApiError;
+      expect(apiError.status).toBe(400);
+      expect(apiError.code).toBe("invalid_request");
+      expect(apiError.param).toBe("reasoning_effort");
+    }
+    // Whitespace-only is still "unset", not an invalid value.
+    expect(reasoningFromEffort("   ")).toBeUndefined();
   });
 });

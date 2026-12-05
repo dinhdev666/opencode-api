@@ -437,7 +437,8 @@ describe("resolveAttachment", () => {
         config({ allowRemoteMediaUrls: true, allowPrivateMediaUrls: true }),
       );
       expect(attachment.mime).toBe("image/png");
-      expect(attachment.origin).toBe(`${baseUrl}/image.png`);
+      // `origin` is host plus pathname only (P16); the scheme is not retained.
+      expect(attachment.origin).toBe(`${new URL(baseUrl).host}/image.png`);
       expect(attachment.size).toBe(PNG_BUFFER.byteLength);
     });
 
@@ -642,7 +643,7 @@ describe("resolveAttachment", () => {
 
       expect(attachment.mime).toBe("image/png");
       expect(attachment.size).toBe(PNG_BUFFER.byteLength);
-      expect(attachment.origin).toBe(`http://media.example.test:${port}/image.png`);
+      expect(attachment.origin).toBe(`media.example.test:${port}/image.png`);
       expect(lookup).toHaveBeenCalledTimes(2);
 
       const options = captured[0];
@@ -678,10 +679,13 @@ describe("resolveAttachment", () => {
         });
 
         expect(result.attachments).toHaveLength(3);
+        // `origin` is host plus pathname only (P16): the query string and the
+        // scheme are not retained, so three distinct URLs report the same origin.
+        const originBase = new URL(baseUrl).host;
         expect(result.attachments.map((attachment) => attachment.origin)).toEqual([
-          `${baseUrl}/image.png?i=0`,
-          `${baseUrl}/image.png?i=1`,
-          `${baseUrl}/image.png?i=2`,
+          `${originBase}/image.png`,
+          `${originBase}/image.png`,
+          `${originBase}/image.png`,
         ]);
         expect(result.omitted).toHaveLength(37);
         expect(result.omitted[0]).toEqual({ index: 3, reason: "count" });
