@@ -14,15 +14,19 @@
  *   OPENCODE_API_URL   base URL of the gateway (default http://127.0.0.1:20123)
  *   OPENCODE_API_KEY   API key to send; defaults to the gateway's built-in
  *                      development key `sk-dummy-123` (a warning is printed)
+ *   SMOKE_REQUEST_TIMEOUT_MS   bound on a buffered request (default 180000)
+ *   SMOKE_STREAM_TIMEOUT_MS    bound on the streamed request, body included
+ *                              (default 180000)
+ *   SMOKE_HEALTH_TIMEOUT_MS    bound on `GET /health` (default 10000)
  *
  * Exit code: 0 when every check passes, 1 otherwise.
  */
 
 const DEFAULT_URL = "http://127.0.0.1:20123";
 const PROMPT = "Reply with exactly the word: pong";
-const REQUEST_TIMEOUT_MS = 180_000;
-const STREAM_TIMEOUT_MS = 180_000;
-const HEALTH_TIMEOUT_MS = 10_000;
+const REQUEST_TIMEOUT_MS = Number(process.env.SMOKE_REQUEST_TIMEOUT_MS ?? 180_000);
+const STREAM_TIMEOUT_MS = Number(process.env.SMOKE_STREAM_TIMEOUT_MS ?? 180_000);
+const HEALTH_TIMEOUT_MS = Number(process.env.SMOKE_HEALTH_TIMEOUT_MS ?? 10_000);
 
 const options = parseArgs(process.argv.slice(2));
 
@@ -184,12 +188,18 @@ async function run(name, fn) {
  * @param {"GET" | "POST"} method
  * @param {string} path
  * @param {{ body?: unknown, timeoutMs?: number, auth?: boolean, extraHeaders?: Record<string, string> }} [init]
+ * @returns {Promise<Response>}
  */
 async function request(method, path, init = {}) {
   const url = `${baseUrl}${path}`;
   const timeoutMs = init.timeoutMs ?? REQUEST_TIMEOUT_MS;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const describe = (error) => {
+    const reason = error instanceof Error ? error.message : String(error);
+    const hint = /abort/i.test(reason) ? ` (timed out after ${timeoutMs}ms)` : "";
+    return `request to ${method} ${url} failed: ${reason}${hint}`;
+  };
   try {
     const response = await fetch(url, {
       method,
@@ -200,14 +210,65 @@ async function request(method, path, init = {}) {
       ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
       signal: controller.signal,
     });
-    return response;
+    if (response.body === null) {
+      clearTimeout(timer);
+      return response;
+    }
+    // The deadline has to outlive the response head: `fetch()` resolves as soon
+    // as the headers land, so clearing the timer here left a stream that stalls
+    // *after* a 200 + `text/event-stream` bounded by nothing and hung the
+    // script. The timer now stays armed until the body settles, which bounds
+    // `readSse()` too, and a stall aborts the read with a timeout message.
+    const guarded = guardBody(response.body, timer, describe);
+    return new Response(guarded, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    const hint = /abort/i.test(reason) ? ` (timed out after ${timeoutMs}ms)` : "";
-    throw new Error(`request to ${method} ${url} failed: ${reason}${hint}`);
-  } finally {
     clearTimeout(timer);
+    throw new Error(describe(error));
   }
+}
+
+/**
+ * Re-emit `stream` while `timer` is still armed, and clear it once the body
+ * settles (end of body, error, or cancellation).
+ *
+ * `pull()` keeps the source's backpressure: one chunk is read per pull, so this
+ * does not buffer the body in memory.
+ *
+ * @param {ReadableStream<Uint8Array>} stream
+ * @param {ReturnType<typeof setTimeout>} timer
+ * @param {(error: unknown) => string} describe
+ * @returns {ReadableStream<Uint8Array>}
+ */
+function guardBody(stream, timer, describe) {
+  const reader = stream.getReader();
+  return new ReadableStream({
+    async pull(controller) {
+      try {
+        const { value, done } = await reader.read();
+        if (done) {
+          clearTimeout(timer);
+          controller.close();
+          return;
+        }
+        controller.enqueue(value);
+      } catch (error) {
+        clearTimeout(timer);
+        controller.error(new Error(describe(error)));
+      }
+    },
+    async cancel(reason) {
+      clearTimeout(timer);
+      try {
+        await reader.cancel(reason);
+      } catch {
+        /* the source already errored */
+      }
+    },
+  });
 }
 
 /** @param {Response} response */
