@@ -14,6 +14,7 @@
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { z } from "zod";
+import { normaliseStopSequences } from "../common/stop.js";
 import { completionDeps, type AppContext } from "../../context.js";
 import { ApiError, toApiError, toOpenAiError } from "../../errors.js";
 import { createDisconnectSignal } from "../../http/disconnect.js";
@@ -191,16 +192,15 @@ function buildRequest(body: CompletionRequest, resolved: ResolvedModel): Interna
   if (typeof body.max_tokens === "number") internal.maxTokens = body.max_tokens;
   if (typeof body.service_tier === "string") internal.serviceTier = body.service_tier;
 
-  const stop = normaliseStop(body.stop);
-  if (stop !== undefined && stop.length > 0) internal.stop = stop;
+  // A-01: the shared helper enforces the documented caps (`MAX_STOP_SEQUENCES`,
+  // `MAX_STOP_SEQUENCE_LENGTH`, `MAX_STOP_SEQUENCE_BYTES`) with a `400
+  // invalid_request` naming `stop`, so an unbounded delimiter list can no longer
+  // make the streamed filter quadratic per delta. Empty entries keep their
+  // historical meaning and are dropped rather than rejected.
+  const stop = normaliseStopSequences(body.stop, "stop");
+  if (stop.length > 0) internal.stop = stop;
 
   return internal;
-}
-
-function normaliseStop(stop: string | string[] | undefined): string[] | undefined {
-  if (stop === undefined) return undefined;
-  if (typeof stop === "string") return stop.length > 0 ? [stop] : [];
-  return stop.filter((entry) => entry.length > 0);
 }
 
 // --------------------------------------------------------- non-streaming out ---

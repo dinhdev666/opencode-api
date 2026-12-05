@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { reasoningFromEffort } from "../common/reasoning.js";
+import { normaliseStopSequences } from "../common/stop.js";
 import type { Config } from "../../config.js";
 import { completionDeps, type AppContext } from "../../context.js";
 import { ApiError, toApiError, toOpenAiError } from "../../errors.js";
@@ -463,6 +464,26 @@ function assertMediaRoles(messages: ChatMessage[]): void {
   }
 }
 
+/**
+ * True when a normalised message carries something the upstream prompt can use.
+ *
+ * A-03, the OpenAI twin of COR-05 on `/v1/messages`: a message whose normalised
+ * form has no text, no attachment and no tool call is dropped before the turn
+ * runs, so `content: ""`, `content: null` and `content: []` cannot turn into an
+ * empty prompt answered 200. A `role: "tool"` message keeps its `toolCallId` as
+ * content, because the transcript has to pair it with the assistant call that
+ * produced it — the same reason the Anthropic surface always keeps a
+ * `tool_result`.
+ */
+export function hasRenderableContent(message: InternalMessage): boolean {
+  return (
+    message.text.trim().length > 0 ||
+    (message.attachments?.length ?? 0) > 0 ||
+    (message.toolCalls?.length ?? 0) > 0 ||
+    message.toolCallId !== undefined
+  );
+}
+
 // ----------------------------------------------------------------- routes ---
 
 export function registerOpenAiChatRoutes(app: FastifyInstance, ctx: AppContext): void {
@@ -532,7 +553,21 @@ async function buildRequest(
   // worker pool. Resolving message by message serialised the pools, so N
   // messages cost the sum of their download times instead of the maximum.
   const drafts = body.messages.map(toInternalMessageDraft);
-  const messages = await resolveMessageMedia(drafts, config, { signal, budget, field: "messages" });
+  const messages = (await resolveMessageMedia(drafts, config, { signal, budget, field: "messages" })).filter(
+    hasRenderableContent,
+  );
+
+  // A-03, mirroring COR-05 on `/v1/messages`: a message whose normalised form
+  // carries no text, no attachment and no tool call is dropped (an empty
+  // `content` used to become an empty internal turn), and a request whose
+  // messages all drop that way is a `400 invalid_request` naming `messages`
+  // instead of a billed turn run on the literal `"Continue."` fallback.
+  if (messages.length === 0) {
+    throw ApiError.badRequest("At least one message must carry text, media or a tool call.", {
+      code: "invalid_request",
+      param: "messages",
+    });
+  }
 
   const internal: InternalRequest = {
     surface: "openai.chat",
@@ -563,8 +598,13 @@ async function buildRequest(
   const maxTokens = body.max_completion_tokens ?? body.max_tokens;
   if (typeof maxTokens === "number") internal.maxTokens = maxTokens;
 
-  const stop = normaliseStop(body.stop);
-  if (stop !== undefined && stop.length > 0) internal.stop = stop;
+  // A-01: the shared helper enforces the documented caps (`MAX_STOP_SEQUENCES`,
+  // `MAX_STOP_SEQUENCE_LENGTH`, `MAX_STOP_SEQUENCE_BYTES`) with a `400
+  // invalid_request` naming `stop`, so an unbounded delimiter list can no longer
+  // make the streamed filter quadratic per delta. Empty entries keep their
+  // historical meaning and are dropped rather than rejected.
+  const stop = normaliseStopSequences(body.stop, "stop");
+  if (stop.length > 0) internal.stop = stop;
 
   if (body.parallel_tool_calls !== undefined) internal.parallelToolCalls = body.parallel_tool_calls;
 
@@ -964,8 +1004,11 @@ export class StopSequenceFilter {
   #matched = false;
 
   constructor(sequences: readonly string[]) {
-    this.#sequences = [...sequences];
-    this.#hold = Math.max(0, sequences.reduce((longest, entry) => Math.max(longest, entry.length), 0) - 1);
+    // Empty entries are dropped for parity with the buffered
+    // `truncateAtStopSequences`: an empty string matches at offset 0, so keeping
+    // one would truncate every answer to nothing on the streamed path only.
+    this.#sequences = sequences.filter((entry) => entry.length > 0);
+    this.#hold = Math.max(0, this.#sequences.reduce((longest, entry) => Math.max(longest, entry.length), 0) - 1);
   }
 
   /** True once a delimiter has been seen; later text is dropped. */
@@ -1278,12 +1321,6 @@ function invalidRequestFromZod(error: z.ZodError): ApiError {
     code: "invalid_request",
     param: path === "" ? undefined : path,
   });
-}
-
-function normaliseStop(stop: string | string[] | undefined): string[] | undefined {
-  if (stop === undefined) return undefined;
-  if (typeof stop === "string") return stop.length > 0 ? [stop] : [];
-  return stop.filter((entry) => entry.length > 0);
 }
 
 /** Read a non-empty, trimmed request header. Shared with the legacy surface. */

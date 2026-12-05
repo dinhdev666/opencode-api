@@ -48,6 +48,7 @@ import { EMPTY_USAGE } from "../common/usage.js";
 import {
   assertHonouredParameters,
   assertMediaRole,
+  hasRenderableContent,
   rejectUnsupported,
   resolveMessageMedia,
   unappliedParameters,
@@ -654,8 +655,19 @@ async function prepare(
     // grows past the engine's argument limit (~125 000 elements), which a body
     // far below `bodyLimitBytes` can reach with minimal input items.
     for (const message of await mapInputItems(body.input, ctx, signal, budget)) {
-      messages.push(message);
+      // A-03, mirroring COR-05 on `/v1/messages`: an item whose normalised form
+      // carries no text, no attachment and no tool call is dropped, so
+      // `input: [{role:"user",content:[]}]` and `input: [{type:"item_reference"}]`
+      // cannot run a billed turn on the literal `"Continue."` fallback.
+      if (hasRenderableContent(message)) messages.push(message);
     }
+  }
+
+  if (messages.length === 0) {
+    throw ApiError.badRequest(
+      "At least one input item must carry text, media or a tool call.",
+      { code: "invalid_request", param: "input" },
+    );
   }
 
   const tools: ToolDefinition[] = (body.tools ?? []).map((tool) => ({
@@ -1400,6 +1412,24 @@ function sendFailure(writer: SseWriter, prepared: Prepared, state: StreamState, 
   emitFrame(writer, state, "error", (sequence) => errorFrame(error, sequence));
 }
 
+/** A pulled `start` event: the only event carrying the session identity. */
+type StartEvent = Extract<CompletionEvent, { kind: "start" }>;
+
+/**
+ * Apply a `start` event to the streamed state.
+ *
+ * Extracted so the head frames can carry the real session identity (A-04): the
+ * event is applied once right after the pre-flight error guard and again when
+ * the event loop reaches it, so the assignment must stay idempotent.
+ */
+function applyStart(state: StreamState, event: StartEvent): void {
+  state.sessionId = event.sessionId;
+  state.agent = event.agent ?? state.agent;
+  state.variant = event.variant ?? null;
+  state.reusedSession = event.reusedSession;
+  state.reasoningEnabled = event.reasoningEnabled;
+}
+
 async function pipeEvents(
   events: AsyncGenerator<CompletionEvent>,
   writer: SseWriter,
@@ -1436,6 +1466,13 @@ async function pipeEvents(
     throw first.value.error;
   }
 
+  // A-04: `response.created` / `response.in_progress` carry the session
+  // identity, so the already-pulled `start` event is applied to `state` before
+  // they are emitted. The pre-flight guard above stays first, so a turn that
+  // fails before its first real event still commits no head and the client sees
+  // the HTTP status instead of a 200 SSE head with empty `x_opencode` fields.
+  if (!first.done && first.value.kind === "start") applyStart(state, first.value);
+
   emitFrame(writer, state, "response.created", (sequence) => ({
     type: "response.created",
     sequence_number: sequence,
@@ -1452,11 +1489,7 @@ async function pipeEvents(
       const event = result.value;
       switch (event.kind) {
         case "start":
-          state.sessionId = event.sessionId;
-          state.agent = event.agent ?? state.agent;
-          state.variant = event.variant ?? null;
-          state.reusedSession = event.reusedSession;
-          state.reasoningEnabled = event.reasoningEnabled;
+          applyStart(state, event);
           break;
 
         case "reasoning_delta": {
