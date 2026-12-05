@@ -559,6 +559,13 @@ function resolveDataUri(source: MediaSource, config: Config, field: string, limi
     assertEncodedWithinLimit(encoded, field, limitBytes);
     buffer = decodeBase64(encoded, field);
   } else {
+    // A payload of L characters decodes to at most 3L bytes (one `%XX` escape is
+    // three characters and at most one 3-byte UTF-8 sequence), so anything over
+    // this bound can never fit: refuse it before `decodeURIComponent()`
+    // materialises the decoded string, mirroring the base64 branch's
+    // encoded-length check. `assertWithinBudget()` below stays the authoritative
+    // check on the decoded bytes.
+    if (payload.length > limitBytes * 3 + 8) throw attachmentTooLarge(field, limitBytes);
     try {
       buffer = Buffer.from(decodeURIComponent(payload), "utf8");
     } catch {
@@ -1178,6 +1185,20 @@ function stripBase64Whitespace(payload: string): string {
 }
 
 /**
+ * The 400 an oversized attachment payload is refused with.
+ *
+ * Shared by the encoded-length guards (base64 and non-base64) and
+ * `assertWithinBudget()`, so a payload refused before decoding and one refused
+ * after it report the same status, code, param and message shape.
+ */
+function attachmentTooLarge(field: string, limitBytes: number): ApiError {
+  return ApiError.badRequest(`Attachment payload is larger than the ${limitBytes}-byte limit.`, {
+    code: "attachment_too_large",
+    param: field,
+  });
+}
+
+/**
  * Refuse a base64 payload that cannot decode to the byte limit, on its encoded
  * length alone.
  *
@@ -1189,12 +1210,7 @@ function stripBase64Whitespace(payload: string): string {
  */
 function assertEncodedWithinLimit(payload: string, field: string, limitBytes: number): void {
   const maxEncoded = Math.ceil((limitBytes * 4) / 3) + 4;
-  if (payload.length > maxEncoded) {
-    throw ApiError.badRequest(`Attachment payload is larger than the ${limitBytes}-byte limit.`, {
-      code: "attachment_too_large",
-      param: field,
-    });
-  }
+  if (payload.length > maxEncoded) throw attachmentTooLarge(field, limitBytes);
 }
 
 const BASE64_ALPHABET = /^[A-Za-z0-9+/=_\-\s]*$/;
@@ -1398,7 +1414,18 @@ export function isPrivateHost(hostname: string): boolean {
   return isPrivateIpv6(host);
 }
 
-/** Convert an IPv4-mapped or IPv4-compatible IPv6 literal to dotted IPv4. */
+/**
+ * Convert an IPv4-embedding IPv6 literal to dotted IPv4.
+ *
+ * Three spellings put an IPv4 address in the last 32 bits: IPv4-mapped
+ * (`::ffff:a.b.c.d`, `g5 === 0xffff`), IPv4-compatible (`::a.b.c.d`, `g5 === 0`),
+ * and the RFC 2765 SIIT / IPv4-translated form (`::ffff:0:a.b.c.d`, which has the
+ * marker in `g4`). The first two are recognised by the prefix alone; the third is
+ * why `::ffff:0:169.254.169.254` used to fall through the IPv6 checks and be
+ * reported public. Only these embedding prefixes are decoded — the last 32 bits
+ * of an arbitrary public literal are not an embedded IPv4 address (`2001:db8::1`
+ * ends in `0.0.0.1` but stays public).
+ */
 function embeddedIpv4(host: string): string | undefined {
   if (!host.includes(":")) return undefined;
   const groups = expandIpv6(host);
@@ -1413,9 +1440,14 @@ function embeddedIpv4(host: string): string | undefined {
     number,
     number,
   ];
-  const mapped = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff;
-  const compatible = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
-  if (!mapped && !compatible) return undefined;
+  const zeroPrefix = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0;
+  const mapped = zeroPrefix && g4 === 0 && g5 === 0xffff;
+  const compatible = zeroPrefix && g4 === 0 && g5 === 0;
+  // RFC 2765 `::ffff:0:0/96`: the `0xffff` marker moves to `g4`, the IPv4
+  // address stays in the last 32 bits. The whole `0000::/8` block is reserved, so
+  // admitting every `g5` here cannot classify a globally routable address.
+  const translated = zeroPrefix && g4 === 0xffff;
+  if (!mapped && !compatible && !translated) return undefined;
   return `${(g6 >> 8) & 0xff}.${g6 & 0xff}.${(g7 >> 8) & 0xff}.${g7 & 0xff}`;
 }
 
@@ -1515,10 +1547,12 @@ function isPrivateIpv6(host: string): boolean {
   // (64:ff9b::/96) and 6to4 (2002::/16).
   if (host.startsWith("64:ff9b:") || host.startsWith("2002:")) return true;
   // The last 32 bits of a literal that is not caught above can still be an
-  // IPv4 address (an IPv4-mapped or IPv4-compatible form the prefix checks do
-  // not cover): classify it through the IPv4 rules instead of trusting the
-  // outer spelling. `embeddedIpv4()` only returns a value when the whole
-  // literal is such a form, so a plain `2001:db8::1` stays public.
+  // embedded IPv4 address (the IPv4-mapped, IPv4-compatible and RFC 2765 SIIT
+  // forms): classify it through the IPv4 rules instead of trusting the outer
+  // spelling. `embeddedIpv4()` only returns a value for those embedding
+  // prefixes, so a plain `2001:db8::1` stays public. `isPrivateHost()` already
+  // applies the same conversion before this function is reached; this is the
+  // defence-in-depth check for a caller that reaches `isPrivateIpv6()` directly.
   const embedded = embeddedIpv4(host);
   if (embedded !== undefined) {
     const octets = parseIpv4(embedded);

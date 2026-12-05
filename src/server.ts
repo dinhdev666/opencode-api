@@ -15,7 +15,7 @@ import { classifyPath, requireApiKey } from "./auth.js";
 import type { AppContext } from "./context.js";
 import type { Config } from "./config.js";
 import { ApiError, toAnthropicError, toApiError, toOpenAiError } from "./errors.js";
-import { createRateLimiters, requireRateLimit } from "./http/rateLimit.js";
+import { createRateLimiters, requireRateLimit, wasAuthRateLimited } from "./http/rateLimit.js";
 import { applyRequestTimeout, armBodyDeadline, clearBodyDeadline } from "./http/timeout.js";
 import { registerAdminRoutes } from "./routes/admin.js";
 import { registerHealthRoutes } from "./routes/health.js";
@@ -257,13 +257,18 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
 
     if (apiError.status >= 500) {
       request.log.error({ err: error, code: apiError.code }, "request failed");
-    } else if (apiError.status === 401) {
+    } else if (apiError.status === 401 || wasAuthRateLimited(request)) {
       // An authentication rejection is an audit event, not debug noise: it must
-      // be visible at the default `info` level. Neither the presented credential
-      // nor any header is logged — only the request id and the route.
+      // be visible at the default `info` level. The throttled form (a 429 from
+      // the failed-auth limiter, which is charged on the rejection path) is the
+      // same event once the caller has spent its budget, so it is audited too.
+      // Neither the presented credential nor any header is logged — only the
+      // request id and the route.
       request.log.warn(
         { requestId: request.id, method: request.method, route: request.routeOptions?.url ?? "unmatched" },
-        "request rejected: authentication failed",
+        apiError.status === 401
+          ? "request rejected: authentication failed"
+          : "request rejected: authentication throttled",
       );
     } else {
       request.log.debug({ code: apiError.code, message: apiError.message }, "request rejected");

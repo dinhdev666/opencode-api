@@ -235,6 +235,27 @@ export function createRateLimiters(config: Config, now?: () => number): RateLimi
 }
 
 /**
+ * Requests the failed-authentication limiter answered with a `429`.
+ *
+ * A `WeakSet`, so nothing keeps a request (or its headers) alive and no
+ * credential is retained. The classification only feeds the audit line: the wire
+ * response is unchanged.
+ */
+const authRateLimited = new WeakSet<FastifyRequest>();
+
+/**
+ * True when `chargeFailedAuth` throttled this request instead of answering `401`.
+ *
+ * The error handler uses it to keep a sustained guessing flood auditable at
+ * `warn`: a `429` is neither `>= 500` nor `401`, so without this marker the
+ * rejections that follow a drained failed-auth bucket fall to `debug` and
+ * disappear at the default `info` level.
+ */
+export function wasAuthRateLimited(request: FastifyRequest): boolean {
+  return authRateLimited.has(request);
+}
+
+/**
  * Charge the failed-authentication buckets, calling it once per rejected request.
  *
  * Called only on the failure path, so a valid credential never spends this
@@ -253,6 +274,7 @@ export function chargeFailedAuth(limiters: RateLimiters, request: FastifyRequest
     // what stops aggregate guessing, and it answers 429 for everyone once spent.
     const globalRetryAfterMs = limiters.authGlobal.take(AUTH_GLOBAL_BUCKET);
     if (globalRetryAfterMs === undefined) return;
+    authRateLimited.add(request);
     const globalSeconds = Math.ceil(globalRetryAfterMs / 1000);
     throw new ApiError(
       429,
@@ -261,6 +283,7 @@ export function chargeFailedAuth(limiters: RateLimiters, request: FastifyRequest
       { code: "rate_limit_exceeded", retryAfterMs: globalRetryAfterMs },
     );
   }
+  authRateLimited.add(request);
   throw new ApiError(
     429,
     "rate_limit_error",

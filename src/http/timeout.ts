@@ -116,8 +116,14 @@ export function armBodyDeadline(
 /**
  * Apply the per-request timeout to the underlying socket.
  *
- * The raw socket is the only place Node exposes this; `IncomingMessage#setTimeout`
- * is absent on test doubles, so the call is guarded.
+ * The bound has to be attached to the socket. `IncomingMessage#setTimeout(ms, cb)`
+ * registers the callback on the *message*, and Node only forwards a socket
+ * `timeout` event to the message while the request is still incomplete
+ * (`!req.complete`); a buffered completion already has its body, so that callback
+ * never ran and only Node's internal fallback reclaimed the socket instead of the
+ * gateway's own bound. `socket.setTimeout(ms, cb)` puts the timer and its
+ * callback on the object the timeout actually fires on. Both calls are guarded,
+ * because test doubles may implement neither.
  */
 export function applyRequestTimeout(
   request: FastifyRequest,
@@ -136,10 +142,14 @@ export function applyRequestTimeout(
   const onTimeout = (): void => {
     raw.destroy();
   };
-  raw.setTimeout(timeoutMs, onTimeout);
-  // `IncomingMessage#setTimeout(ms, cb)` registers a one-shot `timeout` listener
-  // on the socket; drop it when the response ends so a keep-alive connection
-  // cannot accumulate one per request.
+  if (typeof socket?.setTimeout === "function") {
+    socket.setTimeout(timeoutMs, onTimeout);
+  } else {
+    raw.setTimeout(timeoutMs, onTimeout);
+  }
+  // `socket.setTimeout(ms, cb)` registers a one-shot `timeout` listener on the
+  // socket; drop it when the response ends so a keep-alive connection cannot
+  // accumulate one per request.
   reply.raw.once("close", () => {
     socket?.off("timeout", onTimeout);
   });
