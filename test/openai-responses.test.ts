@@ -6,7 +6,7 @@
  */
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { registerOpenAiResponsesRoutes } from "../src/adapter/openai/responses.js";
 import { requireApiKey } from "../src/auth.js";
@@ -1839,11 +1839,27 @@ describe("POST /v1/responses (streaming)", () => {
 describe("POST /v1/responses (media concurrency)", () => {
   let server: http.Server;
   let baseUrl: string;
+  /**
+   * What the fixture saw while it answered.
+   *
+   * The overlap is asserted on this counter rather than on elapsed wall-clock
+   * time: a shared CI runner adds tens of milliseconds to a whole request, so a
+   * margin below that cannot tell concurrent resolution from serial (the
+   * equivalent assertion flaked on the Windows CI job). A serial resolver never
+   * exceeds one in-flight request; the delay only exists to keep two overlapping
+   * downloads open at the same time.
+   */
+  const observed = { maxConcurrent: 0, requests: [] as string[] };
 
   beforeAll(async () => {
-    server = http.createServer((_request, response) => {
-      // Every response is delayed, so resolving N parts serially costs N times
-      // the delay while resolving them concurrently costs roughly one delay.
+    let inFlight = 0;
+    server = http.createServer((request, response) => {
+      inFlight += 1;
+      observed.maxConcurrent = Math.max(observed.maxConcurrent, inFlight);
+      observed.requests.push(request.url ?? "");
+      response.once("close", () => {
+        inFlight -= 1;
+      });
       setTimeout(() => {
         response.writeHead(200, { "content-type": "image/png" });
         response.end(PNG_BUFFER);
@@ -1851,6 +1867,11 @@ describe("POST /v1/responses (media concurrency)", () => {
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+
+  beforeEach(() => {
+    observed.maxConcurrent = 0;
+    observed.requests.length = 0;
   });
 
   afterAll(async () => {
@@ -1864,7 +1885,6 @@ describe("POST /v1/responses (media concurrency)", () => {
       onRun: (request) => (captured = request),
     });
 
-    const startedAt = Date.now();
     const response = await app.inject({
       method: "POST",
       url: "/v1/responses",
@@ -1883,7 +1903,6 @@ describe("POST /v1/responses (media concurrency)", () => {
         ],
       },
     });
-    const elapsed = Date.now() - startedAt;
 
     expect(response.statusCode).toBe(200);
     const attachments = captured?.messages.at(-1)?.attachments ?? [];
@@ -1894,8 +1913,9 @@ describe("POST /v1/responses (media concurrency)", () => {
       `${mediaHost}/second.png`,
     ]);
     expect(attachments.every((attachment) => attachment.mime === "image/png")).toBe(true);
-    // Serial resolution would need at least two full fixture delays.
-    expect(elapsed).toBeLessThan(MEDIA_DELAY_MS * 2 - 10);
+    // Both downloads were open at once, in declaration order.
+    expect(observed.maxConcurrent).toBe(2);
+    expect(observed.requests).toEqual(["/first.png", "/second.png"]);
   });
 
   it("downloads the media of different input items through one request pool", async () => {
@@ -1905,7 +1925,6 @@ describe("POST /v1/responses (media concurrency)", () => {
       onRun: (request) => (captured = request),
     });
 
-    const startedAt = Date.now();
     const response = await app.inject({
       method: "POST",
       url: "/v1/responses",
@@ -1919,7 +1938,6 @@ describe("POST /v1/responses (media concurrency)", () => {
         ],
       },
     });
-    const elapsed = Date.now() - startedAt;
 
     expect(response.statusCode).toBe(200);
     const attachments = captured?.messages.flatMap((message) => message.attachments ?? []) ?? [];
@@ -1929,8 +1947,10 @@ describe("POST /v1/responses (media concurrency)", () => {
       `${mediaHost}/first.png`,
       `${mediaHost}/second.png`,
     ]);
-    // Resolving item by item would serialise two pools and cost two delays.
-    expect(elapsed).toBeLessThan(MEDIA_DELAY_MS * 2 - 10);
+    // One pool per request: resolving item by item would serialise the two
+    // downloads, so the fixture would never see them at the same time.
+    expect(observed.maxConcurrent).toBe(2);
+    expect([...observed.requests].sort()).toEqual(["/first.png", "/second.png"]);
   });
 });
 

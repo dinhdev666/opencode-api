@@ -17,10 +17,40 @@ const MODEL = "opencode/deepseek-v4.1-flash-free";
 const PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
-/** Serve one tiny PNG per request after `delayMs`, so serial fetches are measurable. */
-async function startPngFixture(delayMs: number): Promise<{ origin: string; close: () => Promise<void> }> {
+/** What the fixture observed while it answered: the overlap, not the clock. */
+interface PngFixtureObservation {
+  /** Highest number of requests the fixture was answering at the same time. */
+  maxConcurrent: number;
+  /** Request paths in arrival order. */
+  requests: string[];
+}
+
+/**
+ * Serve one tiny PNG per request after `delayMs`, for `delayMs` long enough that
+ * two overlapping downloads are provably simultaneous.
+ *
+ * `delayMs` is held open on the server side so concurrent requests overlap; the
+ * tests assert that overlap on `observed.maxConcurrent` rather than on elapsed
+ * wall-clock time. A shared CI runner can add tens of milliseconds of scheduling
+ * latency to a fast request, so a margin of a few dozen milliseconds against the
+ * serial sum flakes — it did, once, on the Windows CI job (123 ms against a
+ * 120 ms bound), while the same tree passed everywhere else.
+ */
+async function startPngFixture(
+  delayMs: number,
+): Promise<{ origin: string; observed: PngFixtureObservation; close: () => Promise<void> }> {
   const body = Buffer.from(PNG_BASE64, "base64");
-  const server = http.createServer((_request, response) => {
+  const observed: PngFixtureObservation = { maxConcurrent: 0, requests: [] };
+  let inFlight = 0;
+  const server = http.createServer((request, response) => {
+    inFlight += 1;
+    observed.maxConcurrent = Math.max(observed.maxConcurrent, inFlight);
+    observed.requests.push(request.url ?? "");
+    // `close` fires once the response is finished or the connection is dropped,
+    // whichever happens first, so the counter cannot drift upwards.
+    response.once("close", () => {
+      inFlight -= 1;
+    });
     setTimeout(() => {
       response.writeHead(200, { "content-type": "image/png", "content-length": String(body.byteLength) });
       response.end(body);
@@ -30,6 +60,7 @@ async function startPngFixture(delayMs: number): Promise<{ origin: string; close
   const address = server.address() as AddressInfo;
   return {
     origin: `http://127.0.0.1:${address.port}`,
+    observed,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }
@@ -830,7 +861,6 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
       const ctx = createTestContext({ config: { allowPrivateMediaUrls: true }, onRun: (request) => captured.push(request) });
       const app = await buildServer(ctx);
 
-      const startedAt = Date.now();
       const response = await app.inject({
         method: "POST",
         url: "/v1/chat/completions",
@@ -848,7 +878,6 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
           ],
         },
       });
-      const elapsed = Date.now() - startedAt;
 
       expect(response.statusCode).toBe(200);
       const attachments = captured[0]?.messages[0]?.attachments ?? [];
@@ -860,9 +889,11 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
       expect(attachments[0]?.origin).toBe(`${fixtureHost}/first.png`);
       expect(attachments[1]?.origin).toBe(`${fixtureHost}/second.png`);
 
-      // Serial resolution would cost at least 2 x 80 ms; concurrent resolution
-      // costs max(latency), so anything well under the serial sum proves the overlap.
-      expect(elapsed).toBeLessThan(DELAY_MS * 2 - 40);
+      // Both downloads were open at the same time: the fixture was answering two
+      // requests at once and received them in declaration order. A serial resolver
+      // would never exceed one.
+      expect(fixture.observed.maxConcurrent).toBe(2);
+      expect(fixture.observed.requests).toEqual(["/first.png", "/second.png"]);
 
       await app.close();
     } finally {
@@ -878,7 +909,6 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
       const ctx = createTestContext({ config: { allowPrivateMediaUrls: true }, onRun: (request) => captured.push(request) });
       const app = await buildServer(ctx);
 
-      const startedAt = Date.now();
       const response = await app.inject({
         method: "POST",
         url: "/v1/chat/completions",
@@ -892,7 +922,6 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
           ],
         },
       });
-      const elapsed = Date.now() - startedAt;
 
       expect(response.statusCode).toBe(200);
       const attachments = captured[0]?.messages.flatMap((message) => message.attachments ?? []) ?? [];
@@ -902,8 +931,11 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
         `${fixtureHost}/first.png`,
         `${fixtureHost}/second.png`,
       ]);
-      // Resolving message by message serialises the pools: two fixture delays.
-      expect(elapsed).toBeLessThan(DELAY_MS * 2 - 40);
+      // One pool per request: resolving message by message would serialise the
+      // two downloads, so the fixture would never see them at the same time (and
+      // the arrival order would be the message order either way).
+      expect(fixture.observed.maxConcurrent).toBe(2);
+      expect([...fixture.observed.requests].sort()).toEqual(["/first.png", "/second.png"]);
 
       await app.close();
     } finally {
