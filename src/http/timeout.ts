@@ -3,11 +3,14 @@
  *
  * Two separate bounds exist, because they cover different phases:
  *
- * 1. `armBodyDeadline` — armed in `preParsing`, i.e. before Fastify reads the
- *    request body, and cleared as soon as the body has been parsed. It bounds
- *    *body receipt*: without it a caller can open a connection and dribble a
- *    body forever (an idle socket timer never fires while bytes keep arriving)
- *    while the gateway buffers up to `bodyLimitBytes` per connection.
+ * 1. `armBodyDeadline` — armed in the earliest `onRequest` hook, i.e. before
+ *    Fastify reads the request body, and cleared as soon as the body has been
+ *    parsed. It bounds *body receipt*: without it a caller can open a connection
+ *    and dribble a body forever (an idle socket timer never fires while bytes
+ *    keep arriving) while the gateway buffers up to `bodyLimitBytes` per
+ *    connection. It must be armed before the authenticator: Fastify runs
+ *    `preParsing` only while no earlier hook has ended the request, so a
+ *    deadline armed there never protects a request rejected with a `401`.
  * 2. `applyRequestTimeout` — applied in `preHandler`, i.e. after the body is
  *    known, and only for buffered requests. A buffered completion may not hold
  *    a connection (and an upstream turn) forever, while an SSE response must
@@ -66,6 +69,12 @@ export function clearBodyDeadline(request: FastifyRequest): void {
  * `reply.raw` closes, so a long `stream: true` completion — whose body was
  * received in milliseconds — is never destroyed by this deadline.
  *
+ * The close hook keeps the deadline only when the body never arrived in full. A
+ * request the authenticator rejected still has its response `close` while the
+ * client is dribbling the body, and that is exactly the connection this bound
+ * exists to reclaim; a request whose `IncomingMessage` is already `complete` has
+ * a deadline that is irrelevant from here on either way.
+ *
  * The timer is `unref`'d, so a pending deadline never keeps the process alive.
  */
 export function armBodyDeadline(
@@ -89,6 +98,10 @@ export function armBodyDeadline(
   bodyDeadlines.set(request, timer);
 
   reply.raw.once("close", () => {
+    // `complete` is false while the request body is still arriving. Disarming
+    // here would hand the dribbler back the connection it never finished: the
+    // response is already sent, so nothing else would ever release it.
+    if (request.raw.complete === false) return;
     clearBodyDeadline(request);
   });
 }

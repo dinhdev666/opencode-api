@@ -86,3 +86,33 @@ export function privateMediaUrlWarning(config: { host: string; allowPrivateMedia
     "Set OPENCODE_ALLOW_PRIVATE_MEDIA_URLS=false unless every media URL source is trusted."
   );
 }
+
+/**
+ * Warning printed when `/metrics` is anonymous on a host reachable from the
+ * network.
+ *
+ * `OPENCODE_METRICS_PUBLIC` is documented as safe only on a loopback bind, but —
+ * unlike the private-media switch beside it — it used to be honoured silently.
+ * The endpoint then publishes model names, per-route traffic, token volumes, the
+ * session-cache size and the instance id to anyone who can reach the port. The
+ * gateway does not refuse to start: publishing metrics is a deliberate choice,
+ * and the operator is told exactly what it means. A configured
+ * `OPENCODE_METRICS_TOKEN` re-authenticates the endpoint, so it silences the
+ * warning.
+ */
+export function metricsPublicWarning(config: {
+  host: string;
+  metricsEnabled: boolean;
+  metricsPublic: boolean;
+  metricsToken?: string;
+}): string | undefined {
+  if (!config.metricsEnabled || !config.metricsPublic || config.metricsToken !== undefined) return undefined;
+  if (isLoopbackHost(config.host)) return undefined;
+  return (
+    `OPENCODE_METRICS_PUBLIC is enabled while HOST=${config.host}, which is reachable from the network, and no ` +
+    "OPENCODE_METRICS_TOKEN is configured.\n" +
+    "Anonymous callers can read model names, route traffic and token volumes, the session-cache size and the " +
+    "instance id from GET /metrics.\n" +
+    "Set OPENCODE_METRICS_TOKEN (or bind HOST=127.0.0.1) unless the endpoint really is public."
+  );
+}

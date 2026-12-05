@@ -38,7 +38,7 @@ variable. (Discovery and the spawned CLI read the variables listed in
 | `OPENCODE_API_KEY` | string | *(unset)* | Single-key alias appended to `OPENCODE_API_KEYS`. | Same as above; convenient for local use only. |
 | `OPENCODE_ALLOW_NO_AUTH` | boolean | `false` | Accept every caller, ignoring keys. | Full unauthenticated access to every model and to the OpenCode agent. Use only on a trusted loopback host. |
 | `OPENCODE_ADMIN_API_KEYS` | CSV list | *(unset)* | Optional operator credential tier. When non-empty, `/admin` and `/admin/*` accept only these keys; a general `OPENCODE_API_KEYS` value is rejected there with `401`. Unset keeps the default behaviour (any accepted API key may call the admin routes). When set but empty (`OPENCODE_ADMIN_API_KEYS=","`) the gateway refuses to start, exactly like `OPENCODE_API_KEYS`. | The admin routes can restart the shared upstream (failing every in-flight turn) and drop the sticky-session cache. Give them a separate secret so a tenant key cannot. |
-| `OPENCODE_METRICS_PUBLIC` | boolean | `false` | Exempt `GET /metrics` from authentication. | Metrics expose model names, route traffic and token volumes, so this is only safe when `HOST` is a loopback address; otherwise set `OPENCODE_METRICS_TOKEN` instead of exposing the endpoint anonymously. |
+| `OPENCODE_METRICS_PUBLIC` | boolean | `false` | Exempt `GET /metrics` from authentication. | Metrics expose model names, route traffic and token volumes, so this is only safe when `HOST` is a loopback address; otherwise set `OPENCODE_METRICS_TOKEN` instead of exposing the endpoint anonymously. Enabling it on a non-loopback host with no token logs the exposure at `error` and prints a note to stderr at startup; the gateway still starts. |
 | `OPENCODE_METRICS_TOKEN` | string | *(unset)* | Dedicated scrape credential for `GET /metrics`, compared in constant time before the `OPENCODE_METRICS_PUBLIC` bypass. When set, `/metrics` requires it even if `OPENCODE_METRICS_PUBLIC=true`; a valid general API key is still accepted. | Lets a Prometheus scraper read metrics without handing it a general-purpose key. Prefer it over making the endpoint public. |
 
 Keys are presented as `Authorization: Bearer <key>`, `x-api-key: <key>`,
@@ -66,7 +66,7 @@ ignores the mode).
 
 | Variable | Type | Default | Description | Security implication |
 | --- | --- | --- | --- | --- |
-| `OPENCODE_SERVER_URL` | URL | *(unset)* | Explicit OpenCode server. When set, the gateway never spawns one and fails if the URL is unreachable. | Point only at a server you control; the gateway sends prompts and attachments to it. |
+| `OPENCODE_SERVER_URL` | URL | *(unset)* | Explicit OpenCode server. When set, the gateway never spawns one and fails if the URL is unreachable. A URL that embeds credentials (`http://user:pass@host:port`) is refused at startup: Node rejects a request whose URL carries userinfo, so it could never be reached, and the credential would be echoed by `/admin/config`, `/admin/status` and the failure message. | Point only at a server you control; the gateway sends prompts and attachments to it. Use `OPENCODE_SERVER_PASSWORD` for authentication, never the URL. |
 | `OPENCODE_SERVER_PASSWORD` | string | *(unset)* | Password of the explicit server (`Authorization: Basic opencode:<password>`). | Secret; required for any non-loopback server. |
 | `OPENCODE_AUTOSTART` | boolean | `true` | Spawn a private `opencode serve` when no explicit server is configured. | The child process inherits the gateway's environment, including its own provider credentials. |
 | `OPENCODE_BIN` | path | *(unset)* | Full path to the OpenCode CLI executable. | Prefer an absolute path to a binary you installed; the gateway executes it. |
@@ -171,6 +171,14 @@ The gateway exits with code 1 (before it listens) when:
    network and accepting a key printed in this repository is the one combination
    that must never start silently; set a real key (or, for a throwaway trusted
    network, `OPENCODE_ALLOW_NO_AUTH=true`).
+5. `OPENCODE_ADMIN_API_KEYS` is set but yields no usable key
+   (`OPENCODE_ADMIN_API_KEYS=","`), for the same reason as item 3: an operator
+   who configured the tier must not silently fall back to accepting general keys
+   on `/admin/*`;
+6. `OPENCODE_SERVER_URL` embeds credentials (`http://user:pass@host:port`). It
+   cannot work — Node refuses a request whose URL carries userinfo — and the
+   password would otherwise reach `/admin/config`, `/admin/status` and every
+   caller-visible failure message. Set `OPENCODE_SERVER_PASSWORD` instead.
 
 A missing key on a loopback host is **not** fatal: with neither
 `OPENCODE_API_KEYS` nor `OPENCODE_API_KEY` set, the gateway starts with the

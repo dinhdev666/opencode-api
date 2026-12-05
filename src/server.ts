@@ -121,6 +121,18 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     forceCloseConnections: "idle",
   }) as unknown as FastifyInstance;
 
+  // ------------------------------------------------------------- timeout ---
+  // Body receipt is bounded before Fastify reads a single byte. This has to be an
+  // `onRequest` hook, and the *first* one: Fastify runs `preParsing` only when no
+  // earlier hook ended the request (`runPreParsing()` returns as soon as
+  // `reply.sent` is true), and both authentication and the rate limiter reject
+  // from `onRequest` below. Arming later left an anonymous caller's incomplete
+  // body — the slow-dribble case `OPENCODE_BODY_TIMEOUT_MS` documents — with no
+  // deadline at all, holding a socket and its buffers for free.
+  app.addHook("onRequest", async (request, reply) => {
+    armBodyDeadline(request, reply, ctx.config);
+  });
+
   // Every response — JSON, error and SSE alike — carries the request id.
   app.addHook("onRequest", async (request, reply) => {
     reply.header("x-request-id", request.id);
@@ -203,14 +215,6 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
       ctx.metrics.rateLimitRejections.inc({ scope });
     }),
   );
-
-  // ------------------------------------------------------------- timeout ---
-  // Body receipt is bounded before Fastify reads a single byte: the deadline is
-  // armed in `preParsing` and cancelled as soon as the body is complete, so a
-  // caller cannot dribble a body forever while the gateway buffers it.
-  app.addHook("preParsing", async (request, reply) => {
-    armBodyDeadline(request, reply, ctx.config);
-  });
 
   // Buffered routes get a bounded socket timeout; streaming routes stay
   // unbounded so a long SSE answer is never cut off. This must stay a
