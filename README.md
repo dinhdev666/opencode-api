@@ -489,6 +489,7 @@ model_disabled`. Query `GET /v1/models` instead of guessing.
 | `OPENCODE_BIN` | *(unset)* | Path to the OpenCode CLI executable. |
 | `OPENCODE_START_TIMEOUT_MS` | `30000` | Time allowed for the private upstream server to report readiness. |
 | `OPENCODE_REQUEST_TIMEOUT_MS` | `600000` | Wall-clock budget for one upstream turn. |
+| `OPENCODE_UPSTREAM_LOG_MAX_BYTES` | `33554432` | Cap on `<data dir>/logs/opencode-<port>.log`; the file is truncated and reopened past it, `0` keeps it unbounded. |
 | `OPENCODE_WORKDIR` | `<data dir>/workspace` | Directory the agent may work in. |
 | `OPENCODE_AGENT` | `build` | Default agent for API turns. |
 | `OPENCODE_AGENT_MAX_STEPS` | *(unset)* | Maximum agent steps per turn. |
@@ -526,11 +527,14 @@ Every variable, with types, defaults and security notes:
   `session_cache_entries`, `event_stream_connected`, `event_stream_reconnects_total`,
   `event_frames_dropped_total`, `rate_limit_rejections_total`, plus process
   defaults. Requires a key unless `OPENCODE_METRICS_PUBLIC=true` is set **and** no
-  `OPENCODE_METRICS_TOKEN` is configured: a configured token is always required,
-  even when the endpoint is public, so a general API key is never handed to a
-  scraper. `/metrics` is charged to the same rate-limit bucket as the API routes,
-  so an anonymous scraper cannot walk every collector without limit; only the
-  liveness probes and `OPTIONS` stay exempt.
+  `OPENCODE_METRICS_TOKEN` is configured. With a token configured the endpoint is
+  never anonymous: the token is accepted (and checked first), and a valid general
+  API key is still accepted, so a scraper can be given either. While
+  `OPENCODE_RATE_LIMIT_RPM` is non-zero `/metrics` is charged to the same
+  rate-limit bucket as the API routes, so an anonymous scraper cannot walk every
+  collector without limit; with the default `OPENCODE_RATE_LIMIT_RPM=0` the
+  limiter is off for every route. Only the liveness probes and `OPTIONS` stay
+  exempt.
 * **`/admin/*`** — `/admin/status` (config, upstream binary and URL, catalog
   counts, session count), `/admin/config` (effective configuration with API keys
   and the upstream password redacted), `/admin/models/refresh`, `/admin/sessions`
@@ -686,7 +690,7 @@ opencode-api/                 # package name; the project is "OpenCode API"
 ├── src/
 │   ├── adapter/
 │   │   ├── anthropic/       # /v1/messages, /v1/messages/count_tokens
-│   │   ├── common/          # reasoning mapping, tool bridge, usage maths
+│   │   ├── common/          # reasoning mapping, tool bridge, stop delimiters, usage maths
 │   │   └── openai/          # /v1/chat/completions, /v1/responses, /v1/completions, /v1/models, /v1/embeddings
 │   ├── http/                # SSE writer, client-disconnect signal
 │   ├── media/               # data URI, remote fetch, local path resolution

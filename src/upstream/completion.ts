@@ -120,7 +120,14 @@ export async function* runCompletion(
     // `try` so a failure in either is counted exactly once; `prepared` staying
     // `undefined` is what distinguishes a pre-flight failure below.
     resolved = await deps.models.resolve(request.model);
-    prepared = await prepare(resolved, request, deps, agent, { forceFresh: false });
+    // The caller's signal reaches `createSession()` exactly like the replay
+    // below: without it a disconnect while `POST /api/session` is in flight
+    // parked the handler for the full request budget, then created (and
+    // immediately deleted) a session for a caller that was already gone.
+    prepared = await prepare(resolved, request, deps, agent, {
+      forceFresh: false,
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
 
     try {
       yield* execute(prepared, deps, options);
@@ -560,6 +567,20 @@ async function* execute(
     let firstTokenDeadline = Date.now() + config.upstreamFirstTokenTimeoutMs;
     let gapDeadline: number | undefined;
 
+    /**
+     * Restart the first-token watchdog.
+     *
+     * The watchdog bounds a *silent* upstream, not an unproductive one: a
+     * request that declares no client tools keeps the unrestricted agent, so a
+     * long native `bash`/`webfetch` step emits `session.tool.*` frames and no
+     * text, and killing that turn with "produced no output" was factually wrong.
+     * `sawText` is deliberately left alone, so a model that hangs right after
+     * `session.step.started` — liveness once, then silence — is still bounded.
+     */
+    const refreshFirstTokenDeadline = (): void => {
+      firstTokenDeadline = Date.now() + config.upstreamFirstTokenTimeoutMs;
+    };
+
     for (;;) {
       const remaining = deadline - Date.now();
       if (streamGap) {
@@ -649,6 +670,7 @@ async function* execute(
       switch (event.type) {
         case "session.step.started": {
           stepCount += 1;
+          refreshFirstTokenDeadline();
           if (messageId === "" && typeof data["assistantMessageID"] === "string") {
             messageId = data["assistantMessageID"];
           }
@@ -665,7 +687,7 @@ async function* execute(
           const delta = typeof data["delta"] === "string" ? data["delta"] : "";
           if (delta === "") break;
           sawText = true;
-          firstTokenDeadline = Date.now() + config.upstreamFirstTokenTimeoutMs;
+          refreshFirstTokenDeadline();
           const ordinal = numberValue(data["ordinal"]);
           if (filter) {
             const forwarded = filter.push(delta);
@@ -716,7 +738,7 @@ async function* execute(
           const delta = typeof data["delta"] === "string" ? data["delta"] : "";
           if (delta === "") break;
           sawText = true;
-          firstTokenDeadline = Date.now() + config.upstreamFirstTokenTimeoutMs;
+          refreshFirstTokenDeadline();
           collectedReasoning.push(delta);
           if (prepared.decision.reasoningEnabled) {
             yield { kind: "reasoning_delta", text: delta, ordinal: numberValue(data["ordinal"]) };
@@ -737,6 +759,7 @@ async function* execute(
         }
 
         case "session.tool.input.started": {
+          refreshFirstTokenDeadline();
           const id = stringValue(data["id"]);
           const name = stringValue(data["name"]);
           if (name !== "") toolNames.set(id, name);
@@ -751,6 +774,7 @@ async function* execute(
         }
 
         case "session.tool.called": {
+          refreshFirstTokenDeadline();
           const id = stringValue(data["id"]);
           const activity: NativeToolActivity = {
             id,
@@ -763,6 +787,7 @@ async function* execute(
         }
 
         case "session.tool.success": {
+          refreshFirstTokenDeadline();
           const id = stringValue(data["id"]);
           const activity: NativeToolActivity = {
             id,
@@ -774,6 +799,7 @@ async function* execute(
         }
 
         case "session.tool.failed": {
+          refreshFirstTokenDeadline();
           const id = stringValue(data["id"]);
           const activity: NativeToolActivity = {
             id,
@@ -818,6 +844,13 @@ async function* execute(
         }
 
         case "session.execution.interrupted": {
+          // The upstream cancelled the turn (provider-side cancellation, or the
+          // shared server cancelling the session). Falling through to `finalise()`
+          // reported it as a normal `stop`, so the caller saw HTTP 200,
+          // `stop_reason: end_turn` and a success in `completions_total` for an
+          // answer that was cut short. `"cancelled"` is the `FinishReason` the
+          // Anthropic surface keys `x_opencode.interrupted` on.
+          finishReason = "cancelled";
           yield* finalise();
           return;
         }
@@ -825,12 +858,16 @@ async function* execute(
         case "session.execution.succeeded":
         case "session.execution.stopped":
         case "session.idle": {
-          if (event.type === "session.idle" && typeof data["outcome"] === "string" && data["outcome"] === "failed") {
+          const outcome = event.type === "session.idle" ? stringValue(data["outcome"]) : "";
+          if (outcome === "failed") {
             const error = structuredError(data["error"]);
             recordError(error);
             yield { kind: "error", error };
             return;
           }
+          // `session.idle` reports `interrupted` for a turn the server cancelled
+          // without emitting `session.execution.interrupted`.
+          if (outcome === "interrupted") finishReason = "cancelled";
           yield* finalise();
           return;
         }
@@ -878,20 +915,36 @@ async function* execute(
           metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "reasoning" }, usage.reasoningTokens);
         }
 
-        sessions.commit(key, sessionId, {
-          model: prepared.resolved.canonical,
-          agent: prepared.agent,
-          variant: prepared.decision.variant,
-          messages: prepared.request.messages,
-          toolsHash: prepared.toolsHash,
-          permissionProfile: prepared.permissionProfile,
-        });
+        if (config.sessionCacheEnabled) {
+          sessions.commit(key, sessionId, {
+            model: prepared.resolved.canonical,
+            agent: prepared.agent,
+            variant: prepared.decision.variant,
+            messages: prepared.request.messages,
+            toolsHash: prepared.toolsHash,
+            permissionProfile: prepared.permissionProfile,
+          });
+        } else {
+          // `acquire()` refuses every candidate while the cache is disabled, so
+          // this session was created for this turn and nothing owns it: the
+          // commit would fill the store (and `sessions.json`) that
+          // `OPENCODE_SESSION_CACHE=false` is documented to bypass, and no
+          // eviction hook would ever delete the upstream session. Best effort,
+          // exactly like the failed-turn path below.
+          void client.deleteSession(sessionId).catch((error: unknown) => {
+            log.debug(
+              { sessionId, err: error instanceof Error ? error.message : String(error) },
+              "could not delete the upstream session of a cache-disabled turn",
+            );
+          });
+        }
 
-        // Set only after the record is committed: the flag is what tells the
-        // `finally` below that the session slot is already settled. Setting it
-        // before the commit meant that abandoning the generator inside one of the
-        // yields above skipped the commit *and* the release, leaving the record
-        // `busy` until the sweeper reclaimed it.
+        // Set only after the session is settled — committed, or deleted on the
+        // cache-disabled path: the flag is what tells the `finally` below that
+        // the session slot is already settled. Setting it before the commit meant
+        // that abandoning the generator inside one of the yields above skipped the
+        // commit *and* the release, leaving the record `busy` until the sweeper
+        // reclaimed it.
         sessionSettled = true;
 
         yield {
