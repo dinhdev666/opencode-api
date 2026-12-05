@@ -435,9 +435,10 @@ renderToolResult(message): string, class ToolCallFilter(allowedNames?: Iterable<
 // declared, so the check runs once for every surface.
 
 // usage.ts
-// `Usage.totalTokens` is `inputTokens + outputTokens`: `reasoningTokens` is a
-// subset of `outputTokens`, which is why every surface derives its wire
-// `total_tokens` (and Anthropic `output_tokens`) the same way.
+// Upstream `tokens.output` excludes the thinking tokens and reports the cache
+// buckets apart from `input`. `Usage.totalTokens` is `input + output +
+// reasoning`; the wire `total_tokens` is wider, because each surface folds
+// `cache_read`/`cache_write` into its prompt (or keeps the Anthropic split).
 EMPTY_USAGE, toUsage(tokens), addUsage(a, b), estimateTokens(text), estimateConversationTokens(parts)
 ```
 

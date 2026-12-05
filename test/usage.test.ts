@@ -2,15 +2,16 @@
  * Token accounting shared by every surface.
  *
  * `toUsage()` is the only conversion from the upstream `tokens` object into the
- * normalised `Usage`, so the invariants the surfaces derive their wire values
- * from are pinned here: reasoning is a subset of output, and `totalTokens` is the
- * plain `prompt + completion` sum the OpenAI and Anthropic payloads document.
+ * normalised `Usage`. The invariants pinned here are the ones the surfaces rely
+ * on: upstream `output` excludes the thinking tokens, and the cache buckets are
+ * reported separately from `input`, so `totalTokens` is the sum of the three
+ * upstream token classes rather than any single surface's wire `total_tokens`.
  */
 import { describe, expect, it } from "vitest";
 import { EMPTY_USAGE, addUsage, toUsage } from "../src/adapter/common/usage.js";
 
 describe("toUsage", () => {
-  it("counts reasoning inside output instead of adding it again", () => {
+  it("sums input, output and thinking, and keeps the cache buckets separate", () => {
     const usage = toUsage({
       input: 21,
       output: 9,
@@ -24,9 +25,11 @@ describe("toUsage", () => {
       reasoningTokens: 4,
       cacheReadTokens: 3,
       cacheWriteTokens: 1,
-      // 21 + 9, not 21 + 9 + 4: every surface derives its wire `total_tokens` as
-      // `prompt + completion` with the thinking tokens already inside output.
-      totalTokens: 30,
+      // 21 + 9 + 4: upstream `output` does not include the thinking tokens, so
+      // they are counted once here. The wire total is wider — 38 — because the
+      // surfaces fold the cache buckets into the prompt (25) and add the
+      // thinking tokens to the completion (13).
+      totalTokens: 34,
     });
   });
 
@@ -50,7 +53,8 @@ describe("toUsage", () => {
       reasoningTokens: 5,
       cacheReadTokens: 0,
       cacheWriteTokens: 2,
-      totalTokens: 0,
+      // Thinking tokens are counted even when the other two classes are unusable.
+      totalTokens: 5,
     });
   });
 });
@@ -61,14 +65,14 @@ describe("addUsage", () => {
     const second = toUsage({ input: 5, output: 6, reasoning: 2, cache: { read: 0, write: 1 } });
     const summed = addUsage(first, second);
 
-    expect(summed.totalTokens).toBe(summed.inputTokens + summed.outputTokens);
+    expect(summed.totalTokens).toBe(summed.inputTokens + summed.outputTokens + summed.reasoningTokens);
     expect(summed).toEqual({
       inputTokens: 15,
       outputTokens: 10,
       reasoningTokens: 5,
       cacheReadTokens: 1,
       cacheWriteTokens: 1,
-      totalTokens: 25,
+      totalTokens: 30,
     });
   });
 });

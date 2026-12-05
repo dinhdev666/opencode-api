@@ -9,10 +9,13 @@ export { EMPTY_USAGE };
 /**
  * Convert upstream token accounting into the normalised shape.
  *
- * `reasoningTokens` is a *subset* of `outputTokens` — every surface derives its
- * wire total as `prompt + completion` with the thinking tokens counted inside
- * `completion` (`docs/API.md` §Usage) — so `totalTokens` must not add it a second
- * time.
+ * Upstream reports `output` *without* the thinking tokens, and the cache buckets
+ * separately from `input`. `totalTokens` is therefore the sum of the three
+ * token classes upstream reports — input, output and thinking — and is **not**
+ * the wire `total_tokens`: every surface builds its own prompt/completion pair
+ * (`input + cache_read + cache_write` and `output + reasoning`, see
+ * `docs/API.md` §Token accounting) and derives `total_tokens` from those, so the
+ * cache buckets appear on the wire but not here.
  */
 export function toUsage(tokens: OpencodeTokenUsage | undefined): Usage {
   if (!tokens) return { ...EMPTY_USAGE };
@@ -27,7 +30,7 @@ export function toUsage(tokens: OpencodeTokenUsage | undefined): Usage {
     reasoningTokens,
     cacheReadTokens,
     cacheWriteTokens,
-    totalTokens: inputTokens + outputTokens,
+    totalTokens: inputTokens + outputTokens + reasoningTokens,
   };
 }
 

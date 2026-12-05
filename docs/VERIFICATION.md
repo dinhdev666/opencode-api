@@ -341,7 +341,7 @@ this one is correct.
 | --- | --- |
 | `pnpm typecheck` | **PASS** — `$ tsc -p tsconfig.json --noEmit`, exit 0 |
 | `pnpm build` | **PASS** — `tsc -p tsconfig.build.json`, exit 0, **78** files emitted into `dist/` (39 modules + 39 source maps) |
-| `pnpm test` | **PASS** — **32** files, **789 passed**, 2 skipped (791) |
+| `pnpm test` | **PASS** — **32** files, **792 passed**, 2 skipped (794) |
 | `pnpm exec vitest run test/docs-consistency.test.ts` | **PASS** — 1 file, **16** tests |
 | `pnpm smoke:dist` | **PASS** — `dist/index.js answered /health with version 1.0.0`, then a clean SIGTERM shutdown |
 | `pnpm audit --prod` | **PASS** — `No known vulnerabilities found` |
@@ -352,7 +352,7 @@ Numbers quoted earlier in this document that have since changed:
   `.env.example`, `docs/CONFIGURATION.md` and `README.md`.
 * The `GET /` index in `docs/API.md` lists **19** entries; together with `GET /`
   itself that is exactly the **20** routes `src/` registers.
-* The unit suite is **32 files / 789 passed / 2 skipped**, up from 25 files and
+* The unit suite is **32 files / 792 passed / 2 skipped**, up from 25 files and
   657 passed; `test/usage.test.ts` and `test/discovery.test.ts` are new, and the
   integration file no longer reports a passing test that asserts nothing. The
   guards in `test/docs-consistency.test.ts` are 16.
