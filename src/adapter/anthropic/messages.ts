@@ -21,10 +21,11 @@ import { ApiError, toAnthropicError, toApiError } from "../../errors.js";
 import { createDisconnectSignal } from "../../http/disconnect.js";
 import { SseWriter } from "../../http/sse.js";
 import {
-  AttachmentOmittedError,
   createMediaBudget,
-  resolveAttachment,
+  resolveAttachments,
   type MediaBudget,
+  type MediaSource,
+  type OmittedAttachment,
 } from "../../media/resolve.js";
 import type { CollectedCompletion } from "../../upstream/completion.js";
 import type {
@@ -38,6 +39,7 @@ import type {
 } from "../../types/internal.js";
 import { EMPTY_USAGE } from "../../types/internal.js";
 import { reasoningFromEffort, reasoningFromThinking } from "../common/reasoning.js";
+import { normaliseStopSequences } from "../common/stop.js";
 
 /** Metrics label used by this surface. */
 export const ANTHROPIC_MESSAGES_SURFACE = "anthropic.messages";
@@ -486,6 +488,7 @@ function withToolError(label: boolean, text: string): string {
   return text.length > 0 ? `[tool error]\n${text}` : "[tool error]";
 }
 
+/** The placeholder text a media block contributes when its bytes are not sent. */
 function mediaPlaceholder(block: MediaBlock): string {
   const source = block.source;
   const hint = source.type === "url" ? source.url : (source.media_type ?? "");
@@ -493,42 +496,107 @@ function mediaPlaceholder(block: MediaBlock): string {
 }
 
 /**
- * Turn one media block into an `Attachment`, or into text when the block
- * carries inline text (`document` with a `text` source) or media resolution is
- * switched off.
+ * The resolvable source of a media block.
+ *
+ * Returns nothing for a block that carries no bytes (`document` with a `text`
+ * source), which is rendered as text instead of being fetched.
  */
-async function resolveMediaBlock(block: MediaBlock, options: ToInternalOptions): Promise<Attachment | string> {
-  if (block.type === "document" && block.source.type === "text") {
-    // Anthropic's inline-text document source carries plain text, not bytes.
-    return [block.title, block.context, block.source.data]
-      .filter((part): part is string => typeof part === "string" && part.length > 0)
-      .join("\n");
-  }
-  if (options.resolveMedia === false) return mediaPlaceholder(block);
-
+function mediaSourceOf(block: MediaBlock): MediaSource | undefined {
   const source = block.source;
-  try {
-    if (source.type === "base64") {
-      return await resolveAttachment({ base64: source.data, mime: source.media_type }, options.ctx.config, {
-        field: "messages",
-        signal: options.signal,
-        ...(options.budget !== undefined ? { budget: options.budget } : {}),
-      });
+  if (source.type === "base64") return { base64: source.data, mime: source.media_type };
+  if (source.type === "url") return { url: source.url };
+  return undefined;
+}
+
+/**
+ * Resolve the media blocks of one message through the shared download pool.
+ *
+ * Every block that needs bytes is handed to one `resolveAttachments()` call, so
+ * the downloads run through the request's bounded worker pool (four by default)
+ * instead of one unbounded `Promise.all` per block, and the byte budget is
+ * enforced before the pool dials a source. A block that needs no fetch — an
+ * inline-text document, or any block when resolution is switched off — fills its
+ * slot immediately and keeps its declaration position; a source the budget
+ * refuses comes back in `omitted` and keeps the placeholder its slot was seeded
+ * with, so an omitted block is announced rather than dropped.
+ */
+async function resolveBlockMedia(
+  content: readonly ContentBlock[],
+  options: ToInternalOptions,
+): Promise<{ media: Array<Attachment | string>; toolResultMedia: Array<Array<Attachment | string>> }> {
+  const mediaBlocks = content.filter(
+    (block): block is MediaBlock =>
+      block.type === "image" || block.type === "document" || block.type === "audio" || block.type === "video",
+  );
+  const toolResultBlocks = content.filter((block): block is ToolResultBlock => block.type === "tool_result");
+  const nestedToolResultMedia = toolResultBlocks.map((block) => toolResultMediaBlocks(block.content));
+
+  // Every slot starts as the placeholder it falls back to, so an omission or an
+  // unfetchable source needs no special case when the results are mapped back.
+  const media: Array<Attachment | string> = mediaBlocks.map((block) => mediaPlaceholder(block));
+  const toolResultMedia: Array<Array<Attachment | string>> = nestedToolResultMedia.map((blocks) =>
+    blocks.map((block) => mediaPlaceholder(block)),
+  );
+
+  // One callback per scheduled fetch, in declaration order: it fills the slot the
+  // block owns once the pool has resolved that source.
+  const pending: Array<(value: Attachment | string) => void> = [];
+  const sources: MediaSource[] = [];
+  const schedule = (block: MediaBlock, assign: (value: Attachment | string) => void): void => {
+    if (block.type === "document" && block.source.type === "text") {
+      // Anthropic's inline-text document source carries plain text, not bytes.
+      assign(
+        [block.title, block.context, block.source.data]
+          .filter((part): part is string => typeof part === "string" && part.length > 0)
+          .join("\n"),
+      );
+      return;
     }
-    if (source.type === "url") {
-      return await resolveAttachment({ url: source.url }, options.ctx.config, {
-        field: "messages",
-        signal: options.signal,
-        ...(options.budget !== undefined ? { budget: options.budget } : {}),
-      });
-    }
-  } catch (error) {
-    // A block the request budget cannot fit is announced, not fetched: the model
-    // still learns that something was there, and the turn continues.
-    if (error instanceof AttachmentOmittedError) return mediaPlaceholder(block);
-    throw error;
+    if (options.resolveMedia === false) return;
+    const source = mediaSourceOf(block);
+    if (source === undefined) return;
+    pending.push(assign);
+    sources.push(source);
+  };
+
+  // Top-level blocks first, then the ones nested in a `tool_result`, both in
+  // declaration order: that is the order the slots were claimed in before the
+  // pool, and it decides which block an exhausted count budget omits.
+  for (const [index, block] of mediaBlocks.entries()) {
+    schedule(block, (value) => {
+      media[index] = value;
+    });
   }
-  return mediaPlaceholder(block);
+  for (const [blockIndex, blocks] of nestedToolResultMedia.entries()) {
+    const slots = toolResultMedia[blockIndex];
+    if (slots === undefined) continue;
+    for (const [nestedIndex, block] of blocks.entries()) {
+      schedule(block, (value) => {
+        slots[nestedIndex] = value;
+      });
+    }
+  }
+
+  const resolved =
+    sources.length > 0
+      ? await resolveAttachments(sources, options.ctx.config, {
+          field: "messages",
+          ...(options.signal !== undefined ? { signal: options.signal } : {}),
+          ...(options.budget !== undefined ? { budget: options.budget } : {}),
+        })
+      : { attachments: [] as Attachment[], omitted: [] as OmittedAttachment[] };
+
+  const omitted = new Set(resolved.omitted.map((entry) => entry.index));
+  let attachmentIndex = 0;
+  for (const [index, assign] of pending.entries()) {
+    // An omitted source keeps the placeholder seeded above.
+    if (omitted.has(index)) continue;
+    const attachment = resolved.attachments[attachmentIndex];
+    attachmentIndex += 1;
+    if (attachment !== undefined) assign(attachment);
+  }
+
+  return { media, toolResultMedia };
 }
 
 function mapToolChoice(choice: AnthropicRequestInput["tool_choice"]): InternalRequest["toolChoice"] {
@@ -616,23 +684,14 @@ export async function toInternalRequest(
     // turn `collectAttachments` forwards upstream.
     const toolResultAttachments: Attachment[] = [];
 
-    // Media resolution is the only asynchronous part of a message. The top-level
-    // blocks and the image/document blocks nested in a tool_result are resolved
-    // concurrently and re-assembled in declaration order.
-    const mediaBlocks = message.content.filter(
-      (block): block is MediaBlock =>
-        block.type === "image" || block.type === "document" || block.type === "audio" || block.type === "video",
+    // Media resolution is the only asynchronous part of a message. Every block
+    // that needs bytes goes through one pooled `resolveAttachments()` call, so
+    // the downloads share the bounded pool instead of fanning out one request
+    // per block, and the results are re-assembled in declaration order.
+    const { media: resolvedMedia, toolResultMedia: resolvedToolResultMedia } = await resolveBlockMedia(
+      message.content,
+      scoped,
     );
-    const toolResultBlocks = message.content.filter(
-      (block): block is ToolResultBlock => block.type === "tool_result",
-    );
-    const nestedToolResultMedia = toolResultBlocks.map((block) => toolResultMediaBlocks(block.content));
-    const [resolvedMedia, resolvedToolResultMedia] = await Promise.all([
-      Promise.all(mediaBlocks.map((block) => resolveMediaBlock(block, scoped))),
-      Promise.all(
-        nestedToolResultMedia.map((blocks) => Promise.all(blocks.map((block) => resolveMediaBlock(block, scoped)))),
-      ),
-    ]);
     let mediaCursor = 0;
     let toolResultCursor = 0;
 
@@ -758,9 +817,12 @@ export async function toInternalRequest(
   if (body.temperature !== undefined) request.temperature = body.temperature;
   if (body.top_p !== undefined) request.topP = body.top_p;
   if (body.max_tokens !== undefined) request.maxTokens = body.max_tokens;
-  // An empty sequence would match at position 0 and truncate every turn, so
-  // empty entries are dropped before the value reaches the internal request.
-  const stopSequences = (body.stop_sequences ?? []).filter((sequence) => sequence.length > 0);
+  // `normaliseStopSequences()` drops an empty entry — one would match at
+  // position 0 and truncate every turn — and bounds the entry count, the length
+  // of one entry and the combined size, because the streamed filter scans every
+  // declared sequence on every delta. The caps and their error are shared with
+  // the OpenAI surfaces.
+  const stopSequences = normaliseStopSequences(body.stop_sequences, "stop_sequences");
   if (stopSequences.length > 0) request.stop = stopSequences;
   const toolChoice = mapToolChoice(body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
@@ -1305,6 +1367,12 @@ async function streamAnthropicMessage(
           }
           case "error": {
             if (!opened) throw event.error;
+            // Whatever the step already delivered is still real content, and an
+            // Anthropic `error` frame carries no partial message: returning
+            // before the flush and the block stop left the client with a block
+            // it could never close. Mirror the `finishReason: "error"` path.
+            sendText(stopFilter.flush());
+            closeOpen();
             send(anthropicErrorFrame(event.error), "error");
             return reply;
           }
@@ -1318,6 +1386,11 @@ async function streamAnthropicMessage(
       }
     } catch (error) {
       if (!opened) throw error;
+      // The response head is committed and a block may still be open: close it
+      // before the terminal `error` frame, exactly like the in-band failure
+      // paths above, so the client can assemble the partial message.
+      sendText(stopFilter.flush());
+      closeOpen();
       send(anthropicErrorFrame(toApiError(error, "OpenCode completion failed.")), "error");
       return reply;
     }

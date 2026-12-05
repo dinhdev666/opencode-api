@@ -14,6 +14,7 @@ import {
   toInternalRequest,
   truncateAtStopSequence,
 } from "../src/adapter/anthropic/messages.js";
+import { MAX_STOP_SEQUENCE_LENGTH } from "../src/adapter/common/stop.js";
 import { buildServer } from "../src/server.js";
 import { EMPTY_USAGE, type CompletionEvent, type InternalRequest, type Usage } from "../src/types/internal.js";
 import { createTestContext, defaultScript, parseSse, type TestContextOptions } from "./helpers/context.js";
@@ -1696,17 +1697,22 @@ describe("streamed content blocks (P-22, P-23)", () => {
 });
 
 describe("stop-sequence scan cost (P-24)", () => {
-  it("streams a 64 KiB near-match in bounded time, with linear scanned work", async () => {
-    // `#heldSuffixLength()` walked every suffix length of the pending text and
-    // sliced at each step, so a tail that shared a long prefix with a stop
-    // sequence cost O(n^2): 64 KiB took ~5 s of blocked event loop. The hold
-    // rule is now O(1) per delta (the same one `StopSequenceFilter` in
-    // `src/adapter/openai/chat.ts` uses), so the scan must stay linear.
-    const sequence = "a".repeat(64 * 1024);
-    const nearMatch = `${"a".repeat(64 * 1024 - 1)}b`;
+  it("streams a many-delta near-match in bounded time, with linear scanned work", async () => {
+    // The filter holds back only `longest sequence - 1` characters and re-scans
+    // that bounded window on every delta. It used to walk every suffix length of
+    // the pending text and slice at each step, so a tail that shared a prefix
+    // with a sequence cost O(longest^2) per delta: at the documented
+    // 256-character cap that is ~65k character operations for *every* delta,
+    // because the near-match below ends in "b" and no suffix of it is a prefix
+    // of the sequence, so the walk had to try every length before giving up.
+    // 20 000 such deltas cost ~1.4 s against the previous implementation, while
+    // the bounded rule scans a constant window and stays in the tens of ms.
+    const sequence = "a".repeat(MAX_STOP_SEQUENCE_LENGTH);
+    const delta = `${"a".repeat(MAX_STOP_SEQUENCE_LENGTH - 1)}b`;
+    const deltas = 20_000;
     const events: CompletionEvent[] = [
       START,
-      { kind: "text_delta", text: nearMatch, ordinal: 0 },
+      ...Array.from({ length: deltas }, (): CompletionEvent => ({ kind: "text_delta", text: delta, ordinal: 0 })),
       { kind: "usage", usage: usage(1, 1) },
       { kind: "end", finishReason: "stop", usage: usage(1, 1), messageId: "msg_hardening" },
     ];
@@ -1729,8 +1735,9 @@ describe("stop-sequence scan cost (P-24)", () => {
       .map((frame) => frame.delta?.text ?? "")
       .join("");
     // No match, so the held tail is released unchanged.
-    expect(visible).toBe(nearMatch);
-    // ~5 s before the fix; a quadratic implementation cannot pass this bound.
+    expect(visible).toBe(delta.repeat(deltas));
+    // ~1.4 s with the per-delta suffix walk; a per-delta quadratic scan cannot
+    // pass this bound while every allowed sequence is at most 256 characters.
     expect(elapsed).toBeLessThan(1_000);
   });
 });
