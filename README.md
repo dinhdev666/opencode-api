@@ -657,10 +657,12 @@ writable by UID 1000. CI builds the image on every pull request
 | `pnpm build` | Remove `dist/` first, then type-check and emit `src/` into it with `tsc -p tsconfig.build.json`, so a removed or renamed source cannot leave stale output behind. |
 | `pnpm typecheck` | `tsc -p tsconfig.json --noEmit`. |
 | `pnpm test` | Unit tests (excludes `test/integration/**`). |
+| `pnpm test:watch` | The same unit suite in watch mode. |
 | `pnpm test:integration` | Integration tests against a live gateway/upstream. |
 | `pnpm test:all` | Unit **and** integration tests. Refuses to start (exit 1) unless `OPENCODE_API_URL` and `OPENCODE_API_KEY` are set, because the integration suite skips itself without them. |
 | `pnpm lint:commits` | Lint the latest commit message against `commitlint.config.mjs`. |
 | `pnpm smoke` | Run `scripts/smoke.mjs` against a running gateway. |
+| `pnpm smoke:dist` | Start the already-built `dist/index.js` on a scratch port, probe `/health` and shut it down again (run `pnpm build` first). This is the only check that exercises the emitted output as it ships, and the step the CI `Verify` job runs. |
 
 `pnpm test:all` means what it says: instead of silently running the unit suite
 only, it prints the missing variables and exits 1. Use `pnpm test` for the unit
