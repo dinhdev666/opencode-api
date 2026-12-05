@@ -1698,6 +1698,18 @@ function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamStat
   // `response.completed` payload must reuse these exact ids, shapes and indexes,
   // not regenerate them, or clients cannot correlate the stream with the result.
   const items: Array<{ index: number; item: ResponseOutputItem }> = [];
+  /**
+   * An announced item's closing frames, held back until every item is known.
+   *
+   * The blocks below are written in a fixed order (reasoning, message, function
+   * calls), but an item's `output_index` is fixed when it is *announced*, and a
+   * turn that emits text before its reasoning announces the message first. Sending
+   * the held-back frames in block order then closed index 1 before index 0, while
+   * the terminal `output[]` is sorted by index — a client reading the `.done`
+   * frames and one reading the result object disagreed. The thunks keep each
+   * item's internal frame order (text, part, item) and only the items are sorted.
+   */
+  const closings: Array<{ index: number; emit: () => void }> = [];
 
   const incompleteReasonForTurn = incompleteReason(state.finishReason);
   const failed = state.finishReason === "error";
@@ -1708,66 +1720,80 @@ function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamStat
   if (state.reasoningVisible && state.reasoningIndex !== undefined) {
     const outputIndex = state.reasoningIndex;
     const reasoningText = streamReasoning(state);
+    const reasoningClosed = state.reasoningClosed;
     // The summary is closed here rather than on every `reasoning_end`: upstream
     // emits one end event per step, and closing per step emitted several `.done`
     // frames for the same `summary_index`, each with a partial snapshot.
-    if (!state.reasoningClosed) {
-      state.reasoningClosed = true;
-      emitFrame(writer, state, "response.reasoning_summary_text.done", (sequence) => ({
-        type: "response.reasoning_summary_text.done",
-        sequence_number: sequence,
-        item_id: state.reasoningId,
-        output_index: outputIndex,
-        summary_index: 0,
-        text: reasoningText,
-      }));
-      emitFrame(writer, state, "response.reasoning_summary_part.done", (sequence) => ({
-        type: "response.reasoning_summary_part.done",
-        sequence_number: sequence,
-        item_id: state.reasoningId,
-        output_index: outputIndex,
-        summary_index: 0,
-        part: { type: "summary_text", text: reasoningText },
-      }));
-    }
+    state.reasoningClosed = true;
     const item = reasoningItem(state.reasoningId, reasoningText, "completed");
-    emitFrame(writer, state, "response.output_item.done", (sequence) => ({
-      type: "response.output_item.done",
-      sequence_number: sequence,
-      output_index: outputIndex,
-      item,
-    }));
+    closings.push({
+      index: outputIndex,
+      emit: () => {
+        if (!reasoningClosed) {
+          emitFrame(writer, state, "response.reasoning_summary_text.done", (sequence) => ({
+            type: "response.reasoning_summary_text.done",
+            sequence_number: sequence,
+            item_id: state.reasoningId,
+            output_index: outputIndex,
+            summary_index: 0,
+            text: reasoningText,
+          }));
+          emitFrame(writer, state, "response.reasoning_summary_part.done", (sequence) => ({
+            type: "response.reasoning_summary_part.done",
+            sequence_number: sequence,
+            item_id: state.reasoningId,
+            output_index: outputIndex,
+            summary_index: 0,
+            part: { type: "summary_text", text: reasoningText },
+          }));
+        }
+        emitFrame(writer, state, "response.output_item.done", (sequence) => ({
+          type: "response.output_item.done",
+          sequence_number: sequence,
+          output_index: outputIndex,
+          item,
+        }));
+      },
+    });
     items.push({ index: outputIndex, item });
   }
 
   if (state.messageStarted && state.messageIndex !== undefined) {
     const outputIndex = state.messageIndex;
     const text = streamText(state);
-    emitFrame(writer, state, "response.output_text.done", (sequence) => ({
-      type: "response.output_text.done",
-      sequence_number: sequence,
-      item_id: state.messageId,
-      output_index: outputIndex,
-      content_index: 0,
-      text,
-    }));
-    emitFrame(writer, state, "response.content_part.done", (sequence) => ({
-      type: "response.content_part.done",
-      sequence_number: sequence,
-      item_id: state.messageId,
-      output_index: outputIndex,
-      content_index: 0,
-      part: { type: "output_text", text, annotations: [] },
-    }));
     const item = messageItem(state.messageId, text, messageStatus);
-    emitFrame(writer, state, "response.output_item.done", (sequence) => ({
-      type: "response.output_item.done",
-      sequence_number: sequence,
-      output_index: outputIndex,
-      item,
-    }));
+    closings.push({
+      index: outputIndex,
+      emit: () => {
+        emitFrame(writer, state, "response.output_text.done", (sequence) => ({
+          type: "response.output_text.done",
+          sequence_number: sequence,
+          item_id: state.messageId,
+          output_index: outputIndex,
+          content_index: 0,
+          text,
+        }));
+        emitFrame(writer, state, "response.content_part.done", (sequence) => ({
+          type: "response.content_part.done",
+          sequence_number: sequence,
+          item_id: state.messageId,
+          output_index: outputIndex,
+          content_index: 0,
+          part: { type: "output_text", text, annotations: [] },
+        }));
+        emitFrame(writer, state, "response.output_item.done", (sequence) => ({
+          type: "response.output_item.done",
+          sequence_number: sequence,
+          output_index: outputIndex,
+          item,
+        }));
+      },
+    });
     items.push({ index: outputIndex, item });
   }
+
+  // Close the already-announced items in the order they were announced.
+  for (const closing of [...closings].sort((left, right) => left.index - right.index)) closing.emit();
 
   // Function calls are the only items still opened at finalisation time, so they
   // continue the announcement order after whatever was emitted before.

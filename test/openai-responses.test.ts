@@ -1730,6 +1730,19 @@ describe("POST /v1/responses (streaming)", () => {
     expect(final.output[0]?.content?.[0]?.text).toBe("Answer first.");
     expect(final.output[1]?.summary).toEqual([{ type: "summary_text", text: "thinking harder" }]);
     expect(final.output_text).toBe("Answer first.");
+
+    // The closing frames follow the same order as the terminal `output[]`. They
+    // used to be emitted in the fixed reasoning/message block order, so a client
+    // that assembled items from `response.output_item.done` got the reverse of a
+    // client that read `response.completed.response.output`.
+    const doneIndexes = parsed
+      .filter((frame) => frame.json["type"] === "response.output_item.done")
+      .map((frame) => frame.json["output_index"]);
+    expect(doneIndexes).toEqual([0, 1]);
+    const doneIds = parsed
+      .filter((frame) => frame.json["type"] === "response.output_item.done")
+      .map((frame) => (frame.json["item"] as ResponseItem).id);
+    expect(doneIds).toEqual(final.output.map((item) => item.id));
   });
 
   it("adopts a step-level reasoning_end only when it is longer than the streamed deltas", async () => {
