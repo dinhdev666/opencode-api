@@ -1299,7 +1299,7 @@ describe("usage accounting", () => {
     });
     const streamedUsage = parseSseJson<Chunk>(streamed.payload)
       .map((frame) => frame.json)
-      .find((chunk) => chunk.usage !== undefined)?.usage ?? {};
+      .find((chunk) => chunk.usage !== undefined && chunk.usage !== null)?.usage ?? {};
     expect(streamedUsage).toEqual(usage);
 
     await app.close();
@@ -1341,6 +1341,31 @@ describe("POST /v1/chat/completions (streaming)", () => {
     expect(chunks[3]?.choices[0]?.finish_reason).toBe("stop");
     expect(chunks[4]?.choices).toEqual([]);
     expect(chunks[4]?.usage).toMatchObject({ prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 });
+
+    await app.close();
+  });
+
+  it("carries usage: null on every chunk before the terminal usage chunk", async () => {
+    const app = await buildServer(createTestContext());
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Hi" }],
+        stream: true,
+        stream_options: { include_usage: true },
+      },
+    });
+
+    const chunks = parseSseJson<{ usage?: unknown }>(response.body).map((frame) => frame.json);
+    // The OpenAI contract: with `include_usage`, every other chunk still carries
+    // `usage: null` so a client can read the field unconditionally.
+    for (const chunk of chunks.slice(0, -1)) {
+      expect(chunk.usage).toBeNull();
+    }
+    expect(chunks.at(-1)?.usage).not.toBeNull();
 
     await app.close();
   });

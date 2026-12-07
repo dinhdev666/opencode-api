@@ -1078,6 +1078,14 @@ async function streamChat(
   const id = `chatcmpl-${randomUUID().replace(/-/g, "")}`;
   const created = unixSeconds();
   const base = { id, object: "chat.completion.chunk", created, model: request.model };
+  /**
+   * Chunk body for every frame before the terminal one.
+   *
+   * With `stream_options.include_usage` the OpenAI contract is that every other
+   * chunk still carries `usage: null`, so a client can parse the field
+   * unconditionally; without the option the key stays absent, exactly as before.
+   */
+  const chunk = options.includeUsage ? { ...base, usage: null } : base;
   const stopFilter = new StopSequenceFilter(request.stop ?? []);
 
   let writer: SseWriter | undefined;
@@ -1100,7 +1108,7 @@ async function streamChat(
       started = true;
       writer.open();
       writer.send({
-        ...base,
+        ...chunk,
         choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }],
       });
     }
@@ -1120,7 +1128,7 @@ async function streamChat(
           textLength += event.text.length;
           if (text.length === 0) break;
           ensure().send({
-            ...base,
+            ...chunk,
             choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
           });
           break;
@@ -1140,7 +1148,7 @@ async function streamChat(
           const text = stopFilter.push(delta);
           if (text.length === 0) break;
           ensure().send({
-            ...base,
+            ...chunk,
             choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
           });
           break;
@@ -1150,7 +1158,7 @@ async function streamChat(
           reasoningLength += event.text.length;
           const delta: Record<string, string> = { reasoning_content: event.text };
           if (ctx.config.reasoningField === "both") delta["reasoning"] = event.text;
-          ensure().send({ ...base, choices: [{ index: 0, delta, finish_reason: null }] });
+          ensure().send({ ...chunk, choices: [{ index: 0, delta, finish_reason: null }] });
           break;
         }
 
@@ -1167,7 +1175,7 @@ async function streamChat(
           reasoningLength = event.text.length;
           const delta: Record<string, string> = { reasoning_content: summary };
           if (ctx.config.reasoningField === "both") delta["reasoning"] = summary;
-          ensure().send({ ...base, choices: [{ index: 0, delta, finish_reason: null }] });
+          ensure().send({ ...chunk, choices: [{ index: 0, delta, finish_reason: null }] });
           break;
         }
 
@@ -1176,7 +1184,7 @@ async function streamChat(
           const active = ensure();
           for (const call of event.calls) {
             active.send({
-              ...base,
+              ...chunk,
               choices: [{ index: 0, delta: { tool_calls: [streamToolCall(call, toolIndex)] }, finish_reason: null }],
             });
             toolIndex += 1;
@@ -1226,14 +1234,14 @@ async function streamChat(
     const tail = stopFilter.finish();
     if (tail.length > 0) {
       ensure().send({
-        ...base,
+        ...chunk,
         choices: [{ index: 0, delta: { content: tail }, finish_reason: null }],
       });
     }
 
     const active = ensure();
     active.send({
-      ...base,
+      ...chunk,
       choices: [{ index: 0, delta: {}, finish_reason: mapFinishReason(finishReason) }],
     });
     if (options.includeUsage) {

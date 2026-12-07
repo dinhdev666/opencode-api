@@ -173,6 +173,15 @@ function buildRequest(body: CompletionRequest, resolved: ResolvedModel): Interna
   // only unwraps a one-element array — it never merges prompts.
   const prompt = body.prompt;
   const text = Array.isArray(prompt) ? (prompt[0] ?? "") : prompt;
+  // An empty prompt used to reach the orchestrator, which substituted the literal
+  // `"Continue."` and billed a turn the caller never asked for. Chat and
+  // Responses reject the equivalent empty turn; the legacy surface now does too.
+  if (text.trim().length === 0) {
+    throw ApiError.badRequest("`prompt` must contain at least one non-empty string.", {
+      code: "invalid_request",
+      param: "prompt",
+    });
+  }
   const messages: InternalMessage[] = [{ role: "user", text }];
 
   const internal: InternalRequest = {
@@ -266,6 +275,9 @@ async function streamCompletion(
   const chunk = (text: string, reason: string | null): Record<string, unknown> => ({
     ...base,
     choices: [{ text, index: 0, logprobs: null, finish_reason: reason }],
+    // With `include_usage` every chunk before the terminal one must still carry
+    // `usage: null`, so a client can read the field unconditionally.
+    ...(options.includeUsage ? { usage: null } : {}),
   });
 
   ctx.metrics.activeStreams.inc({ surface: SURFACE });
