@@ -354,6 +354,15 @@ export class UpstreamProcess {
   #starting?: Promise<UpstreamEndpoint>;
   #stopping = false;
   /**
+   * Monotonic stop counter.
+   *
+   * `#stopping` is reset by every `#spawn()`, so it cannot answer "was a stop
+   * requested after this resolve began?". A resolve captures the value on entry
+   * and refuses to publish an endpoint once it changed, which is what keeps a
+   * racing start from resurrecting an endpoint after `stop()`.
+   */
+  #stopGeneration = 0;
+  /**
    * Set by `shutdown()` only. Unlike `#stopping` — which merely suppresses the
    * crash report for a process the gateway killed itself — this state is
    * permanent: once the process-exit path ran, no endpoint may be published and
@@ -469,6 +478,7 @@ export class UpstreamProcess {
   }
 
   async stop(): Promise<void> {
+    this.#stopGeneration += 1;
     this.#stopping = true;
     this.#stopped = true;
     // A deliberate stop is not a start failure. The accumulated bookkeeping
@@ -601,9 +611,34 @@ export class UpstreamProcess {
     }
   }
 
+  /**
+   * Record a failed endpoint attempt and arm the bounded start backoff.
+   *
+   * Shared by the spawn path and the configured-`OPENCODE_SERVER_URL` probe so a
+   * dead endpoint fails fast instead of being re-probed on every request.
+   */
+  #armStartBackoff(): number {
+    this.#startFailures += 1;
+    const delayMs = Math.min(2 ** this.#startFailures * START_BACKOFF_BASE_MS, START_BACKOFF_MAX_MS);
+    this.#startBackoffUntil = Date.now() + delayMs;
+    return delayMs;
+  }
+
   async #resolveInternal(): Promise<UpstreamEndpoint> {
     this.#lastError = undefined;
     this.#assertNotTerminated();
+    // A stop that arrives while this resolve is in flight must win: publishing an
+    // endpoint afterwards made `status().ready` true after an operator stop and
+    // let `POST /admin/upstream/restart` return the server it had just stopped.
+    const stopGeneration = this.#stopGeneration;
+    const assertNotStopped = (): void => {
+      this.#assertNotTerminated();
+      if (stopGeneration !== this.#stopGeneration) {
+        throw ApiError.unavailable("The upstream was stopped while it was starting.", {
+          code: "upstream_unavailable",
+        });
+      }
+    };
 
     // After a failed start, refuse to spawn again inside the backoff window: a
     // crash-looping `opencode serve` would otherwise turn ordinary traffic into a
@@ -626,15 +661,24 @@ export class UpstreamProcess {
       };
       const probe = await this.#probeEndpoint(endpoint);
       if (probe === "ok") {
-        this.#assertNotTerminated();
+        assertNotStopped();
         this.#endpoint = endpoint;
+        // The configured endpoint answers: the failure chain is broken.
+        this.#startFailures = 0;
+        this.#startBackoffUntil = 0;
         return endpoint;
       }
       if (probe === "unauthorized") {
         this.#lastError = unauthorizedMessage(endpoint.url);
+        this.#armStartBackoff();
         throw ApiError.unavailable(this.#lastError, { code: "upstream_unauthorized" });
       }
       this.#lastError = `Configured OPENCODE_SERVER_URL is not reachable: ${endpoint.url}`;
+      // A dead configured upstream used to pay a fresh probe on every request
+      // (and every hub reconnect). The same bounded window as the spawn path
+      // makes the next attempt fail fast instead.
+      const retryInMs = this.#armStartBackoff();
+      this.#log.warn({ url: endpoint.url, retryInMs }, "configured OpenCode server is not reachable; backing off");
       throw ApiError.unavailable(this.#lastError, { code: "upstream_unreachable" });
     }
 
@@ -648,7 +692,7 @@ export class UpstreamProcess {
     if (this.#reprobe && remembered) {
       this.#reprobe = false;
       const probe = await this.#probeEndpoint(remembered);
-      this.#assertNotTerminated();
+      assertNotStopped();
       if (probe === "ok") {
         this.#endpoint = remembered;
         this.#log.info({ url: remembered.url }, "re-verified the OpenCode server after a timed-out request");
@@ -672,8 +716,10 @@ export class UpstreamProcess {
     }
 
     if (this.#config.upstreamAutostart) {
+      assertNotStopped();
       try {
         const spawned = await this.#spawn();
+        assertNotStopped();
         this.#endpoint = spawned.endpoint;
         this.#reprobe = false;
         this.#childUrl = spawned.endpoint.url;
@@ -692,9 +738,7 @@ export class UpstreamProcess {
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         failures.push(`spawn failed: ${message}`);
-        this.#startFailures += 1;
-        const delayMs = Math.min(2 ** this.#startFailures * START_BACKOFF_BASE_MS, START_BACKOFF_MAX_MS);
-        this.#startBackoffUntil = Date.now() + delayMs;
+        const delayMs = this.#armStartBackoff();
         this.#log.warn(
           { err: message, failures: this.#startFailures, retryInMs: delayMs },
           "could not start private OpenCode server; trying discovery",
@@ -702,13 +746,14 @@ export class UpstreamProcess {
       }
     }
 
-    // A shutdown that arrived while the spawn was failing must not spend another
-    // probe budget on discovery, and must not publish an endpoint afterwards.
-    this.#assertNotTerminated();
+    // A shutdown or stop that arrived while the spawn was failing must not spend
+    // another probe budget on discovery, and must not publish an endpoint
+    // afterwards.
+    assertNotStopped();
 
     const discovered = await this.#discoverService();
     if (discovered) {
-      this.#assertNotTerminated();
+      assertNotStopped();
       this.#endpoint = discovered;
       this.#reprobe = false;
       // Discovery succeeded, so the failure chain is broken: a later resolve

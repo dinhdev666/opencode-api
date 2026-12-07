@@ -680,9 +680,10 @@ describe("UpstreamProcess.stop during a pending start (COR-11)", () => {
     await process.stop();
 
     // The child was inside its readiness window; without the fix it was adopted
-    // afterwards as if it were the replacement server.
+    // afterwards as if it were the replacement server. The resolve now fails
+    // because the stop won the race (before the fix: because readiness never came).
     expect(children[0]?.signals).toContain("SIGKILL");
-    await expect(pending).rejects.toThrow(/readiness|OpenCode server/);
+    await expect(pending).rejects.toThrow(/readiness|OpenCode server|stopped/);
     expect(process.status().ready).toBe(false);
 
     // `stop()` stays non-terminal: the instance is not marked terminal, so the
@@ -692,6 +693,51 @@ describe("UpstreamProcess.stop during a pending start (COR-11)", () => {
     expect(followUp).toBeInstanceOf(ApiError);
     expect(followUp.code).toBe("upstream_unavailable");
     expect(followUp.message).not.toContain("shutting down");
+  });
+
+  it("does not publish an endpoint when a discovery result races a stop", async () => {
+    let release!: (value: undefined) => void;
+    const gate = new Promise<undefined>((resolve) => {
+      release = resolve;
+    });
+    const { process } = harness({
+      // The spawn fails, so the resolve reaches the discovery path and parks.
+      ready: false,
+      discover: async () => {
+        await gate;
+        return { url: "http://127.0.0.1:1", password: "p", source: "discovered" as const };
+      },
+    });
+
+    const pending = process.resolve();
+    // Let the spawn failure settle into the gated discovery call.
+    await new Promise((resolve) => setImmediate(resolve));
+    const stopping = process.stop();
+    release(undefined);
+    await stopping;
+
+    // Without the stop-generation guard the interrupted resolve fell through to
+    // discovery, published the endpoint and left `status().ready` true after an
+    // operator stop.
+    await expect(pending).rejects.toBeInstanceOf(ApiError);
+    expect(process.status().ready).toBe(false);
+  });
+
+  it("backs off instead of re-probing a dead configured upstream on every resolve", async () => {
+    const probes: string[] = [];
+    const { process } = harness({
+      upstreamUrl: "http://127.0.0.1:9",
+      probe: async (endpoint) => {
+        probes.push(endpoint.url);
+        return "absent";
+      },
+    });
+
+    await expect(process.resolve()).rejects.toMatchObject({ code: "upstream_unreachable" });
+    // Inside the backoff window the next attempt fails fast instead of paying a
+    // fresh probe: a dying `OPENCODE_SERVER_URL` used to cost one per request.
+    await expect(process.resolve()).rejects.toMatchObject({ code: "upstream_unavailable" });
+    expect(probes).toHaveLength(1);
   });
 });
 
