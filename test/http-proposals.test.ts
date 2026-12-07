@@ -482,3 +482,49 @@ describe("P3b: SseWriter.send() cannot be used to inject SSE framing", () => {
     expect(framesFrom("", "message")).toEqual(["event: message\ndata: \n\n"]);
   });
 });
+
+// ---------------------------------------------------------------------- S-04 ---
+
+describe("framework error rendering and CORS headers", () => {
+  it("answers a framework 4xx with a stable message but keeps its code", async () => {
+    const app = await buildServer(createTestContext());
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: { ...AUTH, "content-type": "application/json" },
+        payload: "{",
+      });
+
+      expect(response.statusCode).toBe(400);
+      const body = response.json() as { error: { code: string; message: string } };
+      // The parser code stays branchable; the parser's own message (which quotes
+      // request internals and is not part of the error contract) does not.
+      expect(body.error.code).toBe("FST_ERR_CTP_INVALID_JSON_BODY");
+      expect(body.error.message).toBe("The request could not be processed.");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("lets a browser send the x-request-id it documents as the correlation id", async () => {
+    const ctx = createTestContext({ config: { corsOrigins: ["https://example.test"] } });
+    const app = await buildServer(ctx);
+    try {
+      const response = await app.inject({
+        method: "OPTIONS",
+        url: "/v1/chat/completions",
+        headers: {
+          origin: "https://example.test",
+          "access-control-request-method": "POST",
+          "access-control-request-headers": "x-request-id, authorization",
+        },
+      });
+
+      expect(response.statusCode).toBe(204);
+      expect(String(response.headers["access-control-allow-headers"])).toContain("x-request-id");
+    } finally {
+      await app.close();
+    }
+  });
+});
