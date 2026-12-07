@@ -1,4 +1,6 @@
 import http from "node:http";
+import https from "node:https";
+import { EventEmitter } from "node:events";
 import type { LookupAddress, LookupOptions } from "node:dns";
 import dns from "node:dns/promises";
 import { constants as fsConstants } from "node:fs";
@@ -113,7 +115,11 @@ describe("mime helpers", () => {
   it("maps extensions to MIME types", () => {
     expect(extensionToMime(".png")).toBe("image/png");
     expect(extensionToMime("photo.JPEG")).toBe("image/jpeg");
+    // A bare extension (no dot, no file name) is documented as accepted.
+    expect(extensionToMime("png")).toBe("image/png");
+    expect(extensionToMime(" PNG ")).toBe("image/png");
     expect(extensionToMime(".unknown")).toBeUndefined();
+    expect(extensionToMime("")).toBeUndefined();
   });
 
   it("derives attachment kinds", () => {
@@ -131,6 +137,27 @@ describe("mime helpers", () => {
     expect(sniffMime(Buffer.from("RIFF0000WAVE"))).toBe("audio/wav");
     expect(sniffMime(Buffer.from("unknown"), "text/plain")).toBe("text/plain");
     expect(sniffMime(Buffer.from("unknown"))).toBe("application/octet-stream");
+    // The fallback goes through the same validator as a declaration: a comma or
+    // CRLF must not reach a `data:` URI.
+    expect(sniffMime(Buffer.from("unknown"), "image/png,text/html")).toBe("application/octet-stream");
+    expect(sniffMime(Buffer.from("unknown"), "image/png\r\nx")).toBe("application/octet-stream");
+  });
+
+  it("does not treat text that merely starts with BM as a bitmap", () => {
+    // Two bytes were enough to override an explicit `text/plain`, so a plain
+    // document reached a text-only model as `image/bmp` and failed
+    // `unsupported_modality`.
+    expect(sniffMime(Buffer.from("BMW is a car brand"), "text/plain")).toBe("text/plain");
+    expect(sniffMime(Buffer.from("BM"))).toBe("application/octet-stream");
+
+    // A real BMP header (14-byte header, zero reserved fields, pixel data past it)
+    // is still recognised.
+    const bmp = Buffer.alloc(20);
+    bmp.write("BM", 0, "latin1");
+    bmp.writeUInt32LE(20, 2);
+    bmp.writeUInt32LE(0, 6);
+    bmp.writeUInt32LE(14, 10);
+    expect(sniffMime(bmp)).toBe("image/bmp");
   });
 
   it("rejects a MIME value that is not a type/subtype token (SEC-07)", () => {
@@ -602,12 +629,11 @@ describe("resolveAttachment", () => {
       expect(Date.now() - startedAt).toBeLessThan(2_000);
     });
 
-    it("blocks hostnames whose DNS answer turns private before the connection", async () => {
+    it("blocks a hostname whose DNS answer is private, resolving exactly once", async () => {
       const hitsBefore = hits;
       const lookup = vi
         .spyOn(dns, "lookup")
-        .mockResolvedValueOnce([{ address: "93.184.216.34", family: 4 }] as unknown as LookupAddress)
-        .mockResolvedValueOnce([{ address: "127.0.0.1", family: 4 }] as unknown as LookupAddress);
+        .mockResolvedValue([{ address: "127.0.0.1", family: 4 }] as unknown as LookupAddress);
 
       await expect(
         resolveAttachment(
@@ -616,7 +642,9 @@ describe("resolveAttachment", () => {
         ),
       ).rejects.toMatchObject({ code: "private_media_blocked" });
 
-      expect(lookup).toHaveBeenCalledTimes(2);
+      // One lookup per hop: the second, redundant resolution doubled resolver
+      // latency and doubled the exposure to a stalled `getaddrinfo`.
+      expect(lookup).toHaveBeenCalledTimes(1);
       expect(hits).toBe(hitsBefore);
     });
 
@@ -634,7 +662,10 @@ describe("resolveAttachment", () => {
       }) as typeof http.request);
       const lookup = vi
         .spyOn(dns, "lookup")
-        .mockResolvedValue([{ address: "93.184.216.34", family: 4 }] as unknown as LookupAddress);
+        .mockResolvedValue([
+          { address: "93.184.216.34", family: 4 },
+          { address: "2606:2800:220:1:248:1893:25c8:1946", family: 6 },
+        ] as unknown as LookupAddress);
 
       const attachment = await resolveAttachment(
         { url: `http://media.example.test:${port}/image.png` },
@@ -644,7 +675,7 @@ describe("resolveAttachment", () => {
       expect(attachment.mime).toBe("image/png");
       expect(attachment.size).toBe(PNG_BUFFER.byteLength);
       expect(attachment.origin).toBe(`media.example.test:${port}/image.png`);
-      expect(lookup).toHaveBeenCalledTimes(2);
+      expect(lookup).toHaveBeenCalledTimes(1);
 
       const options = captured[0];
       expect(options?.headers).toMatchObject({ host: `media.example.test:${port}` });
@@ -659,8 +690,13 @@ describe("resolveAttachment", () => {
           else reject(new Error("expected all addresses"));
         });
       });
-      // The socket target is the validated address, not a fresh resolution.
-      expect(addresses).toEqual([{ address: "93.184.216.34", family: 4 }]);
+      // The socket target is the validated address, not a fresh resolution. The
+      // whole list is pinned so happy-eyeballs can still fail over to the other
+      // family; returning one entry disabled that fallback.
+      expect(addresses).toEqual([
+        { address: "93.184.216.34", family: 4 },
+        { address: "2606:2800:220:1:248:1893:25c8:1946", family: 6 },
+      ]);
 
       requestSpy.mockRestore();
       lookup.mockRestore();
@@ -929,6 +965,42 @@ describe("resolveAttachment", () => {
         // each 302 to a `file:` Location leaked one keep-alive socket until the
         // agent idle timeout: 8 sequential attachments left 8 sockets open.
         expect(await countConnections(hop)).toBeLessThanOrEqual(1);
+      });
+
+      it("refuses an https to http redirect downgrade (M-07)", async () => {
+        vi.spyOn(dns, "lookup").mockResolvedValue([
+          { address: "93.184.216.34", family: 4 },
+        ] as unknown as LookupAddress);
+        // The media module talks to `node:https` directly, so the redirect is
+        // scripted at that layer: no TLS fixture is needed to assert the rule.
+        const requestSpy = vi.spyOn(https, "request").mockImplementation(((
+          _options: https.RequestOptions,
+        ) => {
+          const request = new EventEmitter() as EventEmitter & { end: () => void };
+          request.end = (): void => {
+            const response = Object.assign(new EventEmitter(), {
+              statusCode: 302,
+              headers: { location: "http://public.example.test/x.png" },
+              destroyed: false,
+              destroy: (): void => {
+                response.destroyed = true;
+              },
+            });
+            setImmediate(() => request.emit("response", response));
+          };
+          return request as unknown as http.ClientRequest;
+        }) as typeof https.request);
+
+        try {
+          await expect(
+            resolveAttachment(
+              { url: "https://media.example.test/x.png" },
+              config({ allowPrivateMediaUrls: false }),
+            ),
+          ).rejects.toMatchObject({ code: "attachment_download_failed", status: 400 });
+        } finally {
+          requestSpy.mockRestore();
+        }
       });
     });
   });
@@ -1284,6 +1356,33 @@ describe("host and path guards", () => {
     // Public addresses must stay public in any spelling.
     expect(isPrivateHost("0:0:0:0:0:ffff:808:808")).toBe(false);
     expect(isPrivateHost("2001:0db8:0:0:0:0:0:1")).toBe(false);
+  });
+
+  it("normalises non-canonical IPv4 spellings and transport mechanisms (M-01)", () => {
+    // The address parser used to run on the un-stripped name and only accepted a
+    // decimal dotted quad, so these classified public.
+    expect(isPrivateHost("127.0.0.1.")).toBe(true);
+    expect(isPrivateHost("10.0.0.1.")).toBe(true);
+    expect(isPrivateHost("0177.0.0.1")).toBe(true);
+    expect(isPrivateHost("0x7f.0.0.1")).toBe(true);
+    expect(isPrivateHost("2130706433")).toBe(true);
+    expect(isPrivateHost("127.1")).toBe(true);
+    expect(isPrivateHost("0")).toBe(true);
+    expect(isPrivateHost("8.8.8.8.")).toBe(false);
+
+    // IPv6 is classified from the expanded groups, not a textual prefix.
+    expect(isPrivateHost("fd00::1")).toBe(true);
+    expect(isPrivateHost("fe80::1")).toBe(true);
+    expect(isPrivateHost("fec0::1")).toBe(true);
+    expect(isPrivateHost("ff02::1")).toBe(true);
+    expect(isPrivateHost("64:ff9b::7f00:1")).toBe(true);
+    expect(isPrivateHost("2002:7f00:1::")).toBe(true);
+    expect(isPrivateHost("2001:0:4136:e378:8000:63bf:5601:5601")).toBe(true);
+    expect(isPrivateHost("2001:db8:0:0:0:5efe:127.0.0.1")).toBe(true);
+    // `fd0::1` is `0fd0::1`, which is *not* in fc00::/7: the leading zero is
+    // part of the value, so it must stay public.
+    expect(isPrivateHost("0fd0::1")).toBe(false);
+    expect(isPrivateHost("2606:4700::1111")).toBe(false);
   });
 
   it("checks path containment", () => {

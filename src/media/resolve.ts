@@ -188,6 +188,17 @@ export interface MediaBudget extends MediaBudgetLimits {
   admit(bytes: number): boolean;
 }
 
+/**
+ * Clamp a limit to a non-negative integer.
+ *
+ * `Math.max(0, Math.trunc(NaN))` is `NaN`, and every comparison against `NaN`
+ * is false: a `NaN` limit used to switch the budget off entirely.
+ */
+function finiteLimit(value: number): number {
+  const truncated = Math.trunc(value);
+  return Number.isFinite(truncated) ? Math.max(0, truncated) : 0;
+}
+
 /** The only budget implementation; `createMediaBudget` is the public factory. */
 class RequestMediaBudget implements MediaBudget {
   readonly maxCount: number;
@@ -196,8 +207,8 @@ class RequestMediaBudget implements MediaBudget {
   #usedBytes = 0;
 
   constructor(limits: MediaBudgetLimits) {
-    this.maxCount = Math.max(0, Math.trunc(limits.maxCount));
-    this.maxBytes = Math.max(0, Math.trunc(limits.maxBytes));
+    this.maxCount = finiteLimit(limits.maxCount);
+    this.maxBytes = finiteLimit(limits.maxBytes);
   }
 
   get usedCount(): number {
@@ -302,6 +313,10 @@ export async function resolveAttachment(
 ): Promise<Attachment> {
   const field = options.field ?? "attachment";
   const budget = options.budget;
+  // An already-disconnected caller must not spend disk/CPU on a local file, a
+  // base64 payload or a data URI: only the network path used to observe the
+  // signal, so up to `maxAttachments × maxAttachmentBytes` was still read.
+  throwIfAborted(options.signal, field);
   // The count slot is claimed synchronously, before the first `await`, so two
   // concurrent resolutions can never both take the last slot. Byte admission
   // happens once the payload size is known: booking a per-entry ceiling up front
@@ -456,10 +471,14 @@ export async function resolveAttachments(
   };
 
   const requested = options.concurrency ?? DEFAULT_MEDIA_CONCURRENCY;
-  const poolSize = Math.min(
-    Math.max(1, Math.min(MAX_MEDIA_CONCURRENCY, Math.trunc(requested))),
-    Math.max(1, sources.length),
-  );
+  const truncated = Math.trunc(requested);
+  // `Math.trunc(NaN)` is `NaN`, and `Math.max(1, NaN)` is `NaN` too: the pool
+  // then built zero workers and every source was silently dropped with no
+  // omission note.
+  const bounded = Number.isFinite(truncated)
+    ? Math.max(1, Math.min(MAX_MEDIA_CONCURRENCY, truncated))
+    : DEFAULT_MEDIA_CONCURRENCY;
+  const poolSize = Math.min(bounded, Math.max(1, sources.length));
 
   try {
     await Promise.all(Array.from({ length: poolSize }, () => worker()));
@@ -531,7 +550,7 @@ async function resolveSource(
     return resolveBase64(source, config, field, limitBytes);
   }
   if (source.url) return resolveUrl(source, config, field, limitBytes, signal);
-  return resolveLocalFile(source, config, field, limitBytes);
+  return resolveLocalFile(source, config, field, limitBytes, signal);
 }
 
 /** Build a `data:` URI from an attachment payload. */
@@ -752,6 +771,19 @@ async function resolveUrl(
         );
         throw error;
       }
+      // A TLS-protected fetch must not be downgraded by a redirect: a network
+      // attacker could substitute the media after the guard ran.
+      if (current.protocol === "https:" && next.protocol === "http:") {
+        logMediaDebug(
+          config,
+          { field, url: describeUrl(current), next: describeUrl(next) },
+          "attachment redirect downgraded https to http",
+        );
+        throw ApiError.badRequest("Attachment redirect downgraded HTTPS to HTTP.", {
+          code: "attachment_download_failed",
+          param: field,
+        });
+      }
       current = next;
     }
 
@@ -782,11 +814,16 @@ async function resolveUrl(
   }
 }
 
-/** An address that passed the private-network guard and will be dialled directly. */
+/** Addresses that passed the private-network guard and will be dialled directly. */
 interface PinnedAddress {
-  readonly address: string;
-  /** 4 or 6. */
-  readonly family: number;
+  /**
+   * Every validated address, in resolver order.
+   *
+   * The whole list is pinned rather than its first entry: Node's happy-eyeballs
+   * fallback (`autoSelectFamily`) needs the other candidates to fail over to a
+   * working address family, and returning one entry disabled it.
+   */
+  readonly addresses: readonly LookupAddress[];
 }
 
 /** First value of an HTTP header that Node may expose as an array. */
@@ -840,25 +877,21 @@ async function resolvePinnedAddress(
   }
 
   const literal = net.isIP(hostname);
-  if (literal !== 0) return { address: hostname, family: literal };
+  if (literal !== 0) return { addresses: [{ address: hostname, family: literal }] };
 
+  // One lookup, validated, then pinned for the connect. The second lookup this
+  // used to perform resolved the same hostname again and threw the first answer
+  // away, which doubled resolver latency per redirect hop (up to six) and doubled
+  // the exposure to a stalled `getaddrinfo` that cannot be cancelled.
   const validated = await lookupAddressesWithin(hostname, budget);
   assertAddressesPublic(validated, hostname, field);
-
-  // Resolve once more immediately before dialling: the first answer validated
-  // above, the second is what the socket will use. Both must be public, so a
-  // hostname that flips to a private address between the check and the connect
-  // is rejected instead of reached.
-  const pinned = await lookupAddressesWithin(hostname, budget);
-  assertAddressesPublic(pinned, hostname, field);
-  const first = pinned[0];
-  if (first === undefined) {
+  if (validated.length === 0) {
     throw ApiError.badRequest(`Attachment host ${hostname} resolved to no addresses.`, {
       code: "attachment_download_failed",
       param: field,
     });
   }
-  return { address: first.address, family: first.family };
+  return { addresses: validated };
 }
 
 /**
@@ -909,6 +942,16 @@ async function lookupAddresses(hostname: string): Promise<LookupAddress[]> {
   return dns.lookup(hostname, { all: true, verbatim: true });
 }
 
+/** Throw a disconnected caller's abort as the documented media failure. */
+function throwIfAborted(signal: AbortSignal | undefined, field = "attachment"): void {
+  if (signal?.aborted === true) {
+    throw ApiError.badRequest("Client closed the request before the attachment was resolved.", {
+      code: "attachment_download_failed",
+      param: field,
+    });
+  }
+}
+
 function assertAddressesPublic(addresses: readonly LookupAddress[], hostname: string, field: string): void {
   for (const entry of addresses) {
     if (isPrivateHost(entry.address)) {
@@ -920,14 +963,16 @@ function assertAddressesPublic(addresses: readonly LookupAddress[], hostname: st
   }
 }
 
-/** A `net` lookup callback that always returns the pinned address. */
+/** A `net` lookup callback that always returns the validated addresses. */
 function pinnedLookup(pinned: PinnedAddress): net.LookupFunction {
+  const addresses = pinned.addresses;
   return (_hostname, options, callback) => {
     if (options.all === true) {
-      callback(null, [{ address: pinned.address, family: pinned.family }]);
+      callback(null, [...addresses]);
       return;
     }
-    callback(null, pinned.address, pinned.family);
+    const first = addresses[0] as LookupAddress;
+    callback(null, first.address, first.family);
   };
 }
 
@@ -1011,7 +1056,9 @@ async function resolveLocalFile(
   config: Config,
   field: string,
   limitBytes: number,
+  signal?: AbortSignal,
 ): Promise<Attachment> {
+  throwIfAborted(signal, field);
   if (!config.allowLocalFiles) {
     throw ApiError.badRequest(
       "Local file attachments are disabled on this server (OPENCODE_ALLOW_LOCAL_FILES=false).",
@@ -1048,10 +1095,13 @@ async function resolveLocalFile(
   );
 
   if (!isWithinRoots(realPath, roots)) {
-    throw ApiError.badRequest(
-      `Attachment path is outside the allowed roots (${config.allowedFileRoots.join(", ")}).`,
-      { code: "attachment_path_forbidden", param: field },
-    );
+    // The operator's absolute roots are deployment detail, so they never reach
+    // the caller; the debug log keeps them for diagnosis.
+    logMediaDebug(config, { path: realPath, roots: [...config.allowedFileRoots] }, "attachment path outside roots");
+    throw ApiError.badRequest("Attachment path is outside the allowed roots.", {
+      code: "attachment_path_forbidden",
+      param: field,
+    });
   }
 
   // One handle owns the whole operation: the `stat` cannot disagree with the
@@ -1118,7 +1168,7 @@ async function resolveLocalFile(
     // meaningless (procfs reports size 0 for a regular file), and `readFile()`
     // used to materialise the whole file before the cap was re-applied. The
     // shared collector enforces the same bound as the remote path.
-    buffer = await collectBounded(readHandleChunks(handle, limitBytes), limitBytes, () =>
+    buffer = await collectBounded(readHandleChunks(handle, limitBytes, signal, field), limitBytes, () =>
       ApiError.badRequest(`Attachment is larger than the ${limitBytes}-byte limit.`, {
         code: "attachment_too_large",
         param: field,
@@ -1344,10 +1394,18 @@ async function collectBounded(
  * the cap rejects it: the collector throws on the first chunk that pushes the
  * total past `limitBytes`.
  */
-async function* readHandleChunks(handle: FileHandle, limitBytes: number): AsyncGenerator<Uint8Array> {
+async function* readHandleChunks(
+  handle: FileHandle,
+  limitBytes: number,
+  signal?: AbortSignal,
+  field = "attachment",
+): AsyncGenerator<Uint8Array> {
   let offset = 0;
 
   for (;;) {
+    // A local read is chunked and awaited, so a disconnect must be observed
+    // between chunks rather than after the whole file was materialised.
+    throwIfAborted(signal, field);
     const remaining = limitBytes + 1 - offset;
     if (remaining <= 0) return;
     const size = Math.min(MEDIA_READ_CHUNK_BYTES, remaining);
@@ -1505,16 +1563,51 @@ function isPrivateHostname(host: string): boolean {
   const name = host.endsWith(".") ? host.slice(0, -1) : host;
   if (name === "localhost" || name.endsWith(".localhost")) return true;
   if (name.endsWith(".local") || name.endsWith(".internal") || name.endsWith(".home.arpa")) return true;
-  const octets = parseIpv4(host);
+  // Parsed from `name`, not `host`: the trailing dot was stripped for the name
+  // rules above and the address parser used to receive the un-stripped spelling,
+  // so `127.0.0.1.` classified public.
+  const octets = parseIpv4(name);
   return octets !== undefined && isPrivateIpv4(octets);
 }
 
+/**
+ * Parse an IPv4 address in every spelling the WHATWG URL parser accepts.
+ *
+ * `new URL()` canonicalises `0177.0.0.1`, `0x7f.0.0.1` and the single-integer
+ * form (`2130706433`) into dotted decimal, so `resolveAttachment()` normally
+ * only sees the canonical spelling. `isPrivateHost()` is exported and documented
+ * to classify any spelling, though, and matching on raw text made those forms
+ * look public. A last part wider than 255 spans the remaining octets (`127.1`),
+ * exactly like the URL parser, and a trailing dot is the absolute form.
+ */
 function parseIpv4(host: string): [number, number, number, number] | undefined {
-  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (!match) return undefined;
-  const octets = match.slice(1, 5).map((part) => Number(part));
-  if (octets.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return undefined;
-  return octets as [number, number, number, number];
+  const parts = host.split(".");
+  if (parts.length > 1 && parts[parts.length - 1] === "") parts.pop();
+  if (parts.length === 0 || parts.length > 4) return undefined;
+
+  const numbers: number[] = [];
+  for (const part of parts) {
+    let value: number;
+    if (/^0[xX][0-9a-fA-F]+$/.test(part)) value = Number.parseInt(part.slice(2), 16);
+    else if (/^0[0-7]+$/.test(part)) value = Number.parseInt(part.slice(1), 8);
+    else if (/^\d+$/.test(part)) value = Number(part);
+    else return undefined;
+    if (!Number.isSafeInteger(value) || value < 0) return undefined;
+    numbers.push(value);
+  }
+
+  const last = numbers.length - 1;
+  for (let index = 0; index < last; index += 1) {
+    if ((numbers[index] as number) > 255) return undefined;
+  }
+  const lastValue = numbers[last] as number;
+  if (lastValue >= 256 ** (4 - last)) return undefined;
+
+  let combined = lastValue;
+  for (let index = 0; index < last; index += 1) {
+    combined += (numbers[index] as number) * 256 ** (3 - index);
+  }
+  return [(combined >>> 24) & 0xff, (combined >>> 16) & 0xff, (combined >>> 8) & 0xff, combined & 0xff];
 }
 
 function isPrivateIpv4(octets: readonly [number, number, number, number]): boolean {
@@ -1536,16 +1629,29 @@ function isPrivateIpv6(host: string): boolean {
   // as a hostname (more than one colon cannot be a port suffix either), so it is
   // classified private rather than allowed through unclassified.
   if (net.isIP(host) !== 6) return true;
-  if (host === "::" || host === "::1") return true;
+  // Classify from the expanded groups, never from the textual prefix: a
+  // leading-zero spelling (`0fd0::1`) or a dotted tail used to slip past the
+  // `fc`/`fd`/`fe`/`64:ff9b:` string tests even though it names the same range.
+  const groups = expandIpv6(host);
+  if (groups === undefined) return true;
+  const g0 = groups[0] as number;
+  const g1 = groups[1] as number;
+  // Unspecified `::` and loopback `::1`.
+  if (groups.every((group) => group === 0)) return true;
+  if (groups[7] === 1 && groups.slice(0, 7).every((group) => group === 0)) return true;
   // Unique-local fc00::/7 and link-local fe80::/10.
-  if (host.startsWith("fc") || host.startsWith("fd")) return true;
-  if (/^fe[89ab]/.test(host)) return true;
+  if ((g0 & 0xfe00) === 0xfc00) return true;
+  if ((g0 & 0xffc0) === 0xfe80) return true;
   // Deprecated site-local fec0::/10 and multicast ff00::/8.
-  if (/^fe[c-f]/.test(host)) return true;
-  if (host.startsWith("ff")) return true;
+  if ((g0 & 0xffc0) === 0xfec0) return true;
+  if ((g0 & 0xff00) === 0xff00) return true;
   // Transition mechanisms that can carry another address family: NAT64
-  // (64:ff9b::/96) and 6to4 (2002::/16).
-  if (host.startsWith("64:ff9b:") || host.startsWith("2002:")) return true;
+  // (64:ff9b::/96), 6to4 (2002::/16) and Teredo (2001::/32).
+  if (g0 === 0x0064 && g1 === 0xff9b) return true;
+  if (g0 === 0x2002) return true;
+  if (g0 === 0x2001 && g1 === 0x0000) return true;
+  // ISATAP: the interface identifier is `0:5efe:<ipv4>`.
+  if (groups[4] === 0 && groups[5] === 0x5efe) return true;
   // The last 32 bits of a literal that is not caught above can still be an
   // embedded IPv4 address (the IPv4-mapped, IPv4-compatible and RFC 2765 SIIT
   // forms): classify it through the IPv4 rules instead of trusting the outer

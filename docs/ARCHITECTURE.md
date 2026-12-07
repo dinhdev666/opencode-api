@@ -558,8 +558,10 @@ download and while reading a local file through the same bounded chunk loop (do
 not buffer unbounded; the `stat` size can be stale). When private URLs are blocked
 the remote download is
 dialled with `node:http`/`node:https` and a `lookup` callback pinned to the
-validated address, so the guard and the connection cannot disagree (DNS
-rebinding); redirects are followed manually with per-hop re-validation, and every
+validated address list, so the guard and the connection cannot disagree (DNS
+rebinding); the resolver runs once per hop and the whole list is pinned, which
+keeps Node's happy-eyeballs fallback available. Redirects are followed manually
+with per-hop re-validation, an `https:` → `http:` downgrade is refused, and every
 hop body is destroyed before the next hop is validated, so a redirect the scheme
 allow-list rejects cannot park a keep-alive socket. Name resolution counts against
 `config.mediaFetchTimeoutMs` and the caller's disconnect signal, so a stalled
@@ -573,15 +575,23 @@ A declared MIME value (`media_type`, `mime_type`, or a remote `Content-Type`) is
 embedded in the upstream `data:` URI only when it matches the RFC 6838
 `type/subtype` grammar; otherwise the bytes are sniffed and, failing that, labelled
 `application/octet-stream`. A value carrying a comma would otherwise turn the
-payload into a non-base64 body the receiver never decodes.
+payload into a non-base64 body the receiver never decodes. `sniffMime()`'s
+fallback goes through the same validator, and the two-byte `BM` signature only
+matches a BMP header with plausible size, reserved and pixel-offset fields, so a
+text payload that merely starts with `BM` keeps its declared type.
 
 `isPrivateHost()` normalises the address itself before classifying it: an IPv6
 zone identifier (`%en0`, `%25en0`) is stripped, any IPv6
-spelling (full, compressed, IPv4-mapped, IPv4-compatible, dotted tail) is expanded
+spelling (full, compressed, IPv4-mapped, IPv4-compatible, dotted tail, leading-zero
+groups) is expanded
 first, then IPv4 is canonicalised, then loopback, RFC1918, link-local, unique-local,
-multicast, `0.0.0.0`, `100.64/10` and the cloud-metadata ranges are matched. A
+multicast, `0.0.0.0`, `100.64/10` and the cloud-metadata ranges are matched. IPv4 is
+parsed in every spelling the WHATWG URL parser accepts (`0177.0.0.1`,
+`0x7f.0.0.1`, the single integer `2130706433`, `127.1`). A
 colon-containing host that `net.isIP` rejects, and an otherwise unrecognised IPv6
-literal whose last 32 bits decode to a private IPv4, are treated as private; a
+literal whose last 32 bits decode to a private IPv4, are treated as private, as are
+the transition prefixes that can carry another address family (NAT64, 6to4,
+Teredo) and the ISATAP interface identifier; a
 single trailing dot is stripped before the hostname table is consulted, so
 `localhost.` is loopback. A remote attachment stores `${host}${pathname}` in
 `origin` — never a credential or a query string.

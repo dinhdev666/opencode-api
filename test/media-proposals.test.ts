@@ -78,9 +78,13 @@ async function servePng(): Promise<string> {
 }
 
 /** Resolve a source and return the `ApiError` it rejected with. */
-async function mediaFailure(source: MediaSource, options: Config): Promise<ApiError> {
+async function mediaFailure(
+  source: MediaSource,
+  options: Config,
+  resolveOptions: { signal?: AbortSignal } = {},
+): Promise<ApiError> {
   try {
-    await resolveAttachment(source, options);
+    await resolveAttachment(source, options, resolveOptions);
   } catch (error) {
     if (error instanceof ApiError) return error;
     throw error;
@@ -381,6 +385,55 @@ describe("P16: a remote attachment origin drops credentials and the query string
       expect(captured[0]?.messages[0]?.attachments?.[0]?.origin).toBe(`${authority}/a.png`);
     } finally {
       await app.close();
+    }
+  });
+});
+describe("second media pass: limits, disclosure and abort", () => {
+  it("treats a NaN budget as zero instead of switching the caps off", () => {
+    // `Math.max(0, Math.trunc(NaN))` is NaN, and every comparison against NaN is
+    // false: both caps silently admitted everything.
+    const budget = createMediaBudget({ maxCount: Number.NaN, maxBytes: Number.NaN });
+    expect(budget.claimSlot()).toBe(false);
+    expect(budget.admit(1)).toBe(false);
+  });
+
+  it("still resolves with a NaN concurrency instead of dropping every source", async () => {
+    // `Array.from({ length: NaN })` is `[]`, so the pool had zero workers and the
+    // batch returned no attachments and no omissions.
+    const result = await resolveAttachments([{ base64: PNG_BASE64 }], config(), { concurrency: Number.NaN });
+    expect(result.attachments).toHaveLength(1);
+    expect(result.omitted).toHaveLength(0);
+  });
+
+  it("does not echo the operator's allowed roots to the caller", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "opencode-api-root-"));
+    const outside = await fsp.mkdtemp(path.join(os.tmpdir(), "opencode-api-outside-"));
+    try {
+      await fsp.writeFile(path.join(outside, "secret.png"), PNG_BUFFER);
+      const error = await mediaFailure(
+        { path: path.join(outside, "secret.png") },
+        config({ allowLocalFiles: true, allowedFileRoots: [root] }),
+      );
+      expect(error.code).toBe("attachment_path_forbidden");
+      expect(error.message).not.toContain(root);
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+      await fsp.rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("does not read a local file for an already-aborted caller", async () => {
+    const workspace = await fsp.mkdtemp(path.join(os.tmpdir(), "opencode-api-ws-"));
+    try {
+      await fsp.writeFile(path.join(workspace, "image.png"), PNG_BUFFER);
+      const error = await mediaFailure(
+        { path: path.join(workspace, "image.png") },
+        config({ allowLocalFiles: true, allowedFileRoots: [workspace] }),
+        { signal: AbortSignal.abort() },
+      );
+      expect(error.code).toBe("attachment_download_failed");
+    } finally {
+      await fsp.rm(workspace, { recursive: true, force: true });
     }
   });
 });
