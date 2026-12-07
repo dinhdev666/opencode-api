@@ -292,9 +292,14 @@ permissions — even through an explicit `x-conversation-id`.
 `markStale(reason)` always drops the cached endpoint; when it was a spawned child
 it also kills and forgets the process, so the next `resolve()` spawns a
 replacement instead of retrying a dead URL. A failed start is remembered: after a
-spawn or readiness failure `resolve()` fails fast with `503 upstream_unavailable`
-for a bounded, exponentially growing window (at most 30 s) instead of respawning
-once per incoming request, and the window resets after a successful start.
+spawn or readiness failure, and equally after a configured `OPENCODE_SERVER_URL`
+(or a re-probe) fails, `resolve()` fails fast with `503 upstream_unavailable` for
+a bounded, exponentially growing window (at most 30 s) instead of paying another
+probe once per incoming request, and the window resets after a successful start.
+Every publication of an endpoint re-checks the stop generation captured when the
+resolve began, so a `stop()` that races a spawn or a discovery wins: the racing
+`resolve()` rejects and `status().ready` stays false instead of resurrecting the
+endpoint the operator just stopped.
 `reprobe(reason)` is the non-destructive variant: it drops the published endpoint
 but keeps the child and the URL/password it reported, so the next `resolve()`
 re-probes that remembered endpoint (bounded by `#probe`'s own 5 s timeout) and
