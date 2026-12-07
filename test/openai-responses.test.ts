@@ -2229,7 +2229,8 @@ describe("POST /v1/responses (input validation)", () => {
     expect(rejected.statusCode).toBe(400);
     const error = (rejected.json() as { error: { code: string; param: string | null } }).error;
     expect(error.code).toBe("invalid_request");
-    expect(error.param).toBe("reasoning_effort");
+    // The error names the field the caller actually sent, not the legacy alias.
+    expect(error.param).toBe("reasoning.effort");
 
     const accepted = await app.inject({
       method: "POST",

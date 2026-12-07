@@ -677,7 +677,7 @@ async function prepare(
   }));
 
   const choice = mapToolChoice(body.tool_choice);
-  const reasoning = reasoningFromEffort(body.reasoning?.effort);
+  const reasoning = reasoningFromEffort(body.reasoning?.effort, "reasoning.effort");
   const responseFormat = mapResponseFormat(body.text?.format);
   const conversationKey = headerValue(request, "x-conversation-id");
   const agent = headerValue(request, "x-opencode-agent");

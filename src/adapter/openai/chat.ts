@@ -582,7 +582,8 @@ async function buildRequest(
   const choice = toToolChoice(body.tool_choice);
   if (choice !== undefined) internal.toolChoice = choice;
 
-  const reasoning = reasoningFromEffort(body.reasoning_effort) ?? reasoningFromEffort(body.reasoning?.effort);
+  const reasoning =
+    reasoningFromEffort(body.reasoning_effort) ?? reasoningFromEffort(body.reasoning?.effort, "reasoning.effort");
   if (reasoning !== undefined) internal.reasoning = reasoning;
 
   const responseFormat = toResponseFormat(body.response_format);

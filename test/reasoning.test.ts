@@ -248,4 +248,40 @@ describe("reasoning effort helpers", () => {
     // Whitespace-only is still "unset", not an invalid value.
     expect(reasoningFromEffort("   ")).toBeUndefined();
   });
+
+  it("validates thinking.effort through the same alias table", () => {
+    // The documented alias used to bypass validation: `{type:"enabled",
+    // effort:"banana"}` was accepted verbatim and `resolveVariant()` bucketed it
+    // to `medium`, so a typo silently turned thinking on.
+    expect(reasoningFromThinking({ type: "enabled", effort: "HIGH" })).toEqual({ enabled: true, effort: "high" });
+    expect(reasoningFromThinking({ type: "enabled", effort: "none" })).toMatchObject({
+      enabled: false,
+      disabled: true,
+    });
+    try {
+      reasoningFromThinking({ type: "enabled", effort: "banana" });
+      expect.unreachable("an unmapped thinking effort must be rejected");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ApiError);
+      expect((error as ApiError).status).toBe(400);
+      expect((error as ApiError).param).toBe("thinking.effort");
+    }
+    // Whitespace-only is "unset", so `type: "enabled"` still means medium.
+    expect(reasoningFromThinking({ type: "enabled", effort: " " })).toMatchObject({ enabled: true, effort: "medium" });
+  });
+
+  it("names the parameter the caller actually sent", () => {
+    try {
+      reasoningFromEffort("banana", "reasoning.effort");
+      expect.unreachable("an unmapped effort must be rejected");
+    } catch (error) {
+      expect((error as ApiError).param).toBe("reasoning.effort");
+    }
+    try {
+      reasoningFromEffort("banana", "output_config.effort");
+      expect.unreachable("an unmapped effort must be rejected");
+    } catch (error) {
+      expect((error as ApiError).param).toBe("output_config.effort");
+    }
+  });
 });
