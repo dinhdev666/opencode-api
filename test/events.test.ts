@@ -22,6 +22,8 @@ interface FixtureOptions {
   idleTimeoutMs?: number;
   /** Delay the response head by this long, simulating a hung connect phase. */
   beforeHeadMs?: number;
+  /** Answer `/api/event` with this status instead of a `200` stream. */
+  rejectStatus?: number;
 }
 
 /** Start a fake `/api/event` server and point an EventHub at it. */
@@ -45,6 +47,11 @@ async function fixture(
       closed += 1;
     });
     const start = (): void => {
+      if (options.rejectStatus !== undefined) {
+        response.writeHead(options.rejectStatus);
+        response.end();
+        return;
+      }
       response.writeHead(200, { "content-type": "text/event-stream" });
       cleanups.push(writeFrames(response, connection));
     };
@@ -250,6 +257,23 @@ describe("EventHub", () => {
       3_000,
     );
     expect(await counterValue(item.metrics, "opencode_api_event_stream_reconnects_total", { reason: "idle" })).toBe(0);
+  });
+
+  it("counts a rejected connection under reason=rejected", async () => {
+    // The documented `rejected` label was never emitted: the counter was only
+    // incremented after a live connection, which a hub the upstream answers 401
+    // to never reaches, so the failure was invisible except for the gauge.
+    const item = await fixture(() => () => undefined, { rejectStatus: 401 });
+    active.push(item);
+
+    item.hub.start();
+    await waitForAsync(
+      async () =>
+        (await counterValue(item.metrics, "opencode_api_event_stream_reconnects_total", { reason: "rejected" })) >= 1,
+      3_000,
+    );
+    expect(item.hub.connected).toBe(false);
+    expect(await counterValue(item.metrics, "opencode_api_event_stream_connected", {})).toBe(0);
   });
 
   it("releases every concurrent ensureConnected waiter", async () => {

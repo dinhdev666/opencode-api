@@ -102,6 +102,17 @@ export class EventHub {
     return this.#connected;
   }
 
+  /**
+   * True once `start()` has begun the connection loop.
+   *
+   * `/ready` only gates on the event stream while the hub is expected to be
+   * connected: a gateway whose process never started the hub (the unit-test
+   * harness, for example) must not be permanently unready.
+   */
+  get started(): boolean {
+    return this.#running;
+  }
+
   /** Current reconnect backoff; exposed so tests can pin the churn floor. */
   get reconnectDelayMs(): number {
     return this.#reconnectDelayMs;
@@ -214,9 +225,13 @@ export class EventHub {
     const reason = this.#dropReason ?? "ended";
     this.#connected = false;
     this.#connectedAt = undefined;
+    // Every ended attempt is a reconnect trigger, including one that never
+    // reached `server.connected`. Incrementing only after a live connection made
+    // the documented `reason="rejected"` series permanently empty, so a hub the
+    // upstream rejects with 401 was invisible except for the gauge.
+    this.#metrics.eventStreamReconnects.inc({ reason });
     if (!wasConnected) return;
     this.#metrics.eventStream.set(0);
-    this.#metrics.eventStreamReconnects.inc({ reason });
     for (const listener of this.#reconnectListeners) {
       try {
         listener();
