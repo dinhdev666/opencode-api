@@ -45,9 +45,21 @@ const MIME_BY_EXTENSION: Record<string, string> = {
   ".mpg": "video/mpeg",
 };
 
-/** Look up a MIME type from a file name or extension. */
+/**
+ * Look up a MIME type from a file name or extension.
+ *
+ * Accepts a dotted extension (`.png`), a bare one (`png`) and a file name
+ * (`photo.PNG`); the bare extension form used to return `undefined` because
+ * `path.extname("png")` is `""`.
+ */
 export function extensionToMime(extension: string): string | undefined {
-  const normalised = extension.startsWith(".") ? extension : path.extname(extension);
+  const trimmed = extension.trim();
+  if (trimmed === "") return undefined;
+  const normalised = trimmed.startsWith(".")
+    ? trimmed
+    : trimmed.includes(".")
+      ? path.extname(trimmed)
+      : `.${trimmed}`;
   return MIME_BY_EXTENSION[normalised.toLowerCase()];
 }
 
@@ -133,7 +145,26 @@ export function normaliseMimeType(mime: string): string | undefined {
 export function sniffMime(buffer: Buffer, fallback?: string): string {
   const detected = detectFromMagic(buffer);
   if (detected) return detected;
-  return fallback ? normalise(fallback) : "application/octet-stream";
+  // The fallback may be a raw declaration or a header value: route it through
+  // the same validator as every other MIME value so a comma or CRLF cannot end
+  // up in a `data:` URI when a caller passes one straight through.
+  return (fallback === undefined ? undefined : normaliseMimeType(fallback)) ?? "application/octet-stream";
+}
+
+/**
+ * True when `buffer` starts with a BMP header the image decoders would accept.
+ *
+ * Guards the two-byte `BM` signature: a text payload that merely starts with
+ * those letters used to be advertised as `image/bmp`, so a text-only model
+ * answered `400 unsupported_modality` for a plain document.
+ */
+function isPlausibleBmp(buffer: Buffer): boolean {
+  if (buffer.length < 14) return false;
+  const fileSize = buffer.readUInt32LE(2);
+  if (fileSize !== 0 && fileSize !== 0xffffffff && fileSize > buffer.length) return false;
+  if (buffer.readUInt32LE(6) !== 0) return false;
+  const pixelOffset = buffer.readUInt32LE(10);
+  return pixelOffset >= 14 && pixelOffset <= buffer.length;
 }
 
 function detectFromMagic(buffer: Buffer): string | undefined {
@@ -148,7 +179,10 @@ function detectFromMagic(buffer: Buffer): string | undefined {
   if (startsWith([0xff, 0xd8, 0xff])) return "image/jpeg";
   if (ascii(0, 3) === "GIF") return "image/gif";
   if (ascii(0, 4) === "RIFF" && ascii(8, 4) === "WEBP") return "image/webp";
-  if (ascii(0, 2) === "BM") return "image/bmp";
+  // A two-byte `BM` signature is far too weak: any text starting with "BM"
+  // matched. A real BMP carries two zero reserved fields, a plausible file-size
+  // field and a pixel-data offset past the 14-byte header.
+  if (ascii(0, 2) === "BM" && isPlausibleBmp(buffer)) return "image/bmp";
   if (startsWith([0x49, 0x49, 0x2a, 0x00]) || startsWith([0x4d, 0x4d, 0x00, 0x2a])) return "image/tiff";
   if (ascii(4, 4) === "ftyp") {
     const brand = ascii(8, 4);
