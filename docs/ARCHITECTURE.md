@@ -224,7 +224,7 @@ completion work.
 `Surface`, `Attachment`, `AttachmentKind`, `ToolDefinition`, `ToolCall`,
 `MessageRole`, `InternalMessage`, `ReasoningRequest`, `ResponseFormat`,
 `InternalRequest`, `Usage`, `FinishReason`, `NativeToolActivity`,
-`CompletionEvent`.
+`CompletionEvent`, and the `EMPTY_USAGE` constant every adapter starts from.
 
 `InternalRequest.parallelToolCalls?: boolean` (absent/`true` = the model may emit
 several bridged calls) was added; the unused `InternalRequest.sticky` flag was
@@ -249,7 +249,8 @@ caller can see they were not applied. Every reference doc says so per surface.
 ```ts
 class ApiError extends Error {
   status: number; kind: ErrorKind; code: string; param?: string;
-  upstreamStatus?: number; retryAfterMs?: number;
+  upstreamStatus?: number; retryAfterMs?: number; upstreamBody?: string;
+  details?: Record<string, unknown>;
 }
 ApiError.badRequest/unauthorized/forbidden/notFound/notImplemented/timeout/internal/unavailable
 toOpenAiError(error): OpenAiErrorBody
@@ -267,7 +268,7 @@ must recognise a vanished session and retry on a fresh one; every other upstream
 
 ```ts
 class UpstreamProcess { resolve(): Promise<UpstreamEndpoint>; status(): UpstreamStatus; invalidate(reason); reprobe(reason); stop(); shutdown(); markStale(reason) }
-class OpencodeClient  { request<T>(path, options): Promise<T>; listModels(); listProviders(); listAgents();
+class OpencodeClient  { request<T>(path, options): Promise<T>; endpoint(); config; listModels(); listProviders(); listAgents();
                         createSession(payload, options?: { signal?: AbortSignal }); getSession(id); getMessages(id);
                         prompt(id, text, files?, options?: { signal?: AbortSignal });
                         interrupt(id); deleteSession(id); generate(id, prompt, opts); ping() }
@@ -275,6 +276,7 @@ class EventHub        { start(); stop(); ensureConnected(timeoutMs); subscribe(s
 class ModelRegistry   { catalog(force?); list(); agents(); providers(); find(name); resolve(name);
                         variantsOf(info); supportsInput(info, modality) }
 class SessionStore    { acquire(input): AcquireResult; commit(key, sessionId, input);
+                        deriveKey(input): string; hashMessages(messages): string; sessionHashStats(): { passes: number; hashed: number };
                         release(key, sessionId?, keep?); invalidate(key, reason, sessionId?);
                         clear(); sweep(now?); list(); size(); startSweeper(intervalMs?); stop(); onEvict(handler) }
 runCompletion(request, deps, options?): AsyncGenerator<CompletionEvent>
@@ -508,6 +510,9 @@ normaliseStopSequences(value, param): string[]
 // resolve.ts
 export interface MediaSource { url?: string; dataUri?: string; base64?: string; mime?: string;
                                path?: string; name?: string; }
+export interface ResolveOptions { field?: string; signal?: AbortSignal; budget?: MediaBudget }
+export type OmissionReason = "count" | "bytes";
+export interface OmittedAttachment { index: number; name?: string; reason: OmissionReason }
 export interface MediaBudgetLimits { maxCount: number; maxBytes: number }
 export interface MediaBudget extends MediaBudgetLimits {
   usedCount: number; usedBytes: number; claimSlot(): boolean; releaseSlot(): void; admit(bytes: number): boolean;
@@ -515,11 +520,12 @@ export interface MediaBudget extends MediaBudgetLimits {
 export function createMediaBudget(limits: MediaBudgetLimits): MediaBudget;
 export class AttachmentOmittedError extends ApiError { reason: "count" | "bytes" }
 export function resolveAttachment(source: MediaSource, config: Config,
-  opts?: { field?: string; signal?: AbortSignal; budget?: MediaBudget }): Promise<Attachment>;
+  opts?: ResolveOptions): Promise<Attachment>;
+export interface ResolveAttachmentsOptions extends ResolveOptions { concurrency?: number;
+  onOmit?: (omission: OmittedAttachment) => void }
+export interface ResolveAttachmentsResult { attachments: Attachment[]; omitted: OmittedAttachment[] }
 export function resolveAttachments(sources: readonly MediaSource[], config: Config,
-  opts?: { field?: string; signal?: AbortSignal; budget?: MediaBudget; concurrency?: number;
-           onOmit?: (omission: OmittedAttachment) => void }
-): Promise<{ attachments: Attachment[]; omitted: OmittedAttachment[] }>;
+  opts?: ResolveAttachmentsOptions): Promise<ResolveAttachmentsResult>;
 export function formatOmissionNote(omitted: readonly OmittedAttachment[], limits: MediaBudgetLimits): string;
 export function buildDataUri(attachment: Pick<Attachment, "data" | "mime">): string;
 export function isPrivateHost(host: string): boolean;

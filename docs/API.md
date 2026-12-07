@@ -1,6 +1,7 @@
 # OpenCode API — HTTP API reference
 
-The gateway exposes eight public endpoints under a single origin. The default
+The gateway exposes eight model-facing endpoints under a single origin (nine
+route spellings: the model lookup has both an `{id}` and a wildcard form). The default
 listen address is `http://127.0.0.1:20123`.
 
 | Method | Path | Compatibility |
@@ -101,7 +102,7 @@ with a `retry-after` header once that budget is spent.
 | `stream` | boolean | `false` | Emit SSE frames instead of one JSON body. |
 | `stream_options.include_usage` | boolean | `false` | Append a usage-only chunk (with `choices: []`) before `[DONE]`. Every chunk before it then also carries `usage: null`, as the OpenAI contract requires. |
 | `tools` | array | *(none)* | OpenAI declarations `{type:"function",function:{name,description,parameters}}`. Bridged through the prompt. |
-| `tool_choice` | `auto` \| `none` \| `required` \| `{type:"function",function:{name}}` | `auto` | Rendered into the bridge instructions. `400 invalid_request` (`param: "tool_choice"`) when it requires a tool but `tools` is absent or empty, or when it names a function the request never declared. |
+| `tool_choice` | `auto` \| `none` \| `required` \| `{type:"function",function:{name}}` | `auto` | Rendered into the bridge instructions. A value that fails this shape (for example `"bogus"`, or the Responses `{type:"function",name}` form) is rejected by the request schema as `400 invalid_request` (`param: "tool_choice"`), whereas `/v1/responses` reports the same input as `400 unsupported_parameter`. `400 invalid_request` (`param: "tool_choice"`) when it requires a tool but `tools` is absent or empty, or when it names a function the request never declared. |
 | `reasoning_effort` | string | *(unset)* | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` plus aliases (`off`, `min`, `maximum`, ...). A non-empty value outside that set is `400 invalid_request` (`param: "reasoning_effort"`) instead of being silently folded into `medium`. |
 | `reasoning.effort` | string | *(unset)* | Used when `reasoning_effort` is absent; an unrecognised non-empty value is `400 invalid_request` with `param: "reasoning.effort"`. |
 | `max_tokens` / `max_completion_tokens` | number | *(unset)* | `max_completion_tokens` wins. Accepted and recorded, not enforced upstream: OpenCode's agent owns the generation budget. Listed in `x_opencode.unapplied` when supplied. |

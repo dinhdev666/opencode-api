@@ -276,15 +276,18 @@ Local paths must resolve, after expanding `~` and resolving symlinks, inside one
 of `OPENCODE_ALLOWED_FILE_ROOTS` (which defaults to `OPENCODE_WORKDIR`).
 Anything outside is rejected with `400`.
 
-Supported MIME categories:
+Supported MIME categories (the sniffed types plus every extension the media
+layer recognises):
 
 * **Images**: `image/png`, `image/jpeg`, `image/webp`, `image/gif`, `image/bmp`,
-  `image/tiff`, `image/svg+xml`
+  `image/tiff`, `image/avif`, `image/heic`, `image/svg+xml`
 * **Audio**: `audio/mpeg`, `audio/mp3`, `audio/wav`, `audio/x-wav`, `audio/ogg`,
   `audio/opus`, `audio/flac`, `audio/aac`, `audio/mp4`, `audio/webm`
-* **Video**: `video/mp4`, `video/webm`, `video/ogg`, `video/quicktime`
+* **Video**: `video/mp4`, `video/webm`, `video/ogg`, `video/quicktime`,
+  `video/x-matroska`, `video/x-msvideo`, `video/mpeg`
 * **Documents**: `application/pdf`
-* **Text**: `text/*`, `application/json`, `application/xml`, `text/csv`
+* **Text**: `text/*`, `application/json`, `application/xml`, `application/yaml`,
+  `text/csv`, `text/markdown`
 
 Whatever the MIME category, the selected model must advertise it in
 `capabilities.input` (`GET /v1/models`). Asking an image-blind model for an
