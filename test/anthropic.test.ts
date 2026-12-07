@@ -205,6 +205,74 @@ describe("POST /v1/messages", () => {
     expect(capture.request?.maxTokens).toBe(64);
   });
 
+  it("rejects a media block on an assistant message before resolving it", async () => {
+    // The assistant turn never forwards attachments, so the block used to be
+    // downloaded, charged to the media budget and then silently dropped.
+    let ran = false;
+    const { app } = await serverWith({
+      onRun: () => {
+        ran = true;
+      },
+    });
+
+    const response = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 8,
+      messages: [
+        { role: "user", content: "hi" },
+        {
+          role: "assistant",
+          content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: PNG_1X1 } }],
+        },
+      ],
+    });
+
+    expect(response.statusCode).toBe(400);
+    const body = JSON.parse(response.body) as AnthropicErrorBody;
+    expect(body.error.type).toBe("invalid_request_error");
+    expect(body.error.message).toContain("only supported on `user` messages");
+    expect(ran).toBe(false);
+
+    await expect(
+      toInternalRequest(
+        parseAnthropicMessagesBody({
+          model: MODEL,
+          max_tokens: 8,
+          messages: [
+            { role: "user", content: "hi" },
+            {
+              role: "assistant",
+              content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: PNG_1X1 } }],
+            },
+          ],
+        }),
+        { ctx: createTestContext(), model: MODEL },
+      ),
+    ).rejects.toMatchObject({ code: "invalid_request", param: "messages" });
+  });
+
+  it("rejects an unknown thinking effort instead of bucketing it to medium", async () => {
+    let ran = false;
+    const { app } = await serverWith({
+      onRun: () => {
+        ran = true;
+      },
+    });
+
+    const response = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 8,
+      messages: [{ role: "user", content: "think hard" }],
+      thinking: { type: "enabled", effort: "banana" },
+    });
+
+    expect(response.statusCode).toBe(400);
+    const body = JSON.parse(response.body) as AnthropicErrorBody;
+    expect(body.error.type).toBe("invalid_request_error");
+    expect(body.error.message).toContain("thinking.effort");
+    expect(ran).toBe(false);
+  });
+
   it("resolves media inside tool_result content onto the user turn", async () => {
     const capture: { request?: InternalRequest } = {};
     const { app } = await serverWith({

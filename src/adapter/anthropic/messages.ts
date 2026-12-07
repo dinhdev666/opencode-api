@@ -509,6 +509,18 @@ function mediaSourceOf(block: MediaBlock): MediaSource | undefined {
 }
 
 /**
+ * True when a content block carries media rather than text.
+ *
+ * Only the `user` turn forwards attachments upstream, so this is what the
+ * role check below counts and what `resolveBlockMedia()` schedules.
+ */
+function isMediaBlock(
+  block: ContentBlock,
+): block is MediaBlock & { type: "image" | "document" | "audio" | "video" } {
+  return block.type === "image" || block.type === "document" || block.type === "audio" || block.type === "video";
+}
+
+/**
  * Resolve the media blocks of one message through the shared download pool.
  *
  * Every block that needs bytes is handed to one `resolveAttachments()` call, so
@@ -524,10 +536,7 @@ async function resolveBlockMedia(
   content: readonly ContentBlock[],
   options: ToInternalOptions,
 ): Promise<{ media: Array<Attachment | string>; toolResultMedia: Array<Array<Attachment | string>> }> {
-  const mediaBlocks = content.filter(
-    (block): block is MediaBlock =>
-      block.type === "image" || block.type === "document" || block.type === "audio" || block.type === "video",
-  );
+  const mediaBlocks = content.filter(isMediaBlock);
   const toolResultBlocks = content.filter((block): block is ToolResultBlock => block.type === "tool_result");
   const nestedToolResultMedia = toolResultBlocks.map((block) => toolResultMediaBlocks(block.content));
 
@@ -684,6 +693,20 @@ export async function toInternalRequest(
     // turn `collectAttachments` forwards upstream.
     const toolResultAttachments: Attachment[] = [];
 
+    // Media rides on the user turn only, so a media block on an assistant
+    // message would be downloaded, charged to the request budget and then
+    // dropped when the assistant turn is rebuilt. Reject it before resolution,
+    // like the chat and Responses surfaces do.
+    if (message.role !== "user") {
+      const mediaCount = message.content.filter(isMediaBlock).length;
+      if (mediaCount > 0) {
+        throw ApiError.badRequest(
+          `Media content blocks are only supported on \`user\` messages (received a \`${message.role}\` message).`,
+          { code: "invalid_request", param: "messages" },
+        );
+      }
+    }
+
     // Media resolution is the only asynchronous part of a message. Every block
     // that needs bytes goes through one pooled `resolveAttachments()` call, so
     // the downloads share the bounded pool instead of fanning out one request
@@ -797,7 +820,7 @@ export async function toInternalRequest(
   // `reasoning_effort` convenience alias.
   const reasoning =
     reasoningFromThinking(body.thinking) ??
-    reasoningFromEffort(body.output_config?.effort) ??
+    reasoningFromEffort(body.output_config?.effort, "output_config.effort") ??
     reasoningFromEffort(body.reasoning_effort);
 
   const request: InternalRequest = {
