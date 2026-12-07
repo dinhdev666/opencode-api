@@ -228,7 +228,14 @@ export class OpencodeClient {
       "/api/model",
       { operation: "model.list", timeoutMs: this.#catalogueTimeoutMs },
     );
-    return response.data ?? [];
+    const data = response.data;
+    if (!Array.isArray(data)) return [];
+    // A malformed entry used to survive into the catalogue, where a media request
+    // dereferenced `capabilities.input` and escaped as a bare `TypeError` — an
+    // HTTP 500 outside the `ApiError` taxonomy. Entries the gateway cannot use
+    // are dropped here; `ModelRegistry` never caches an empty catalogue, so an
+    // all-malformed answer is retried rather than served.
+    return data.filter(isUsableModelInfo);
   }
 
   async listProviders(): Promise<OpencodeProviderInfo[]> {
@@ -257,7 +264,7 @@ export class OpencodeClient {
       operation: "session.create",
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     });
-    return requireData(response);
+    return requireDataId<OpencodeSessionInfo>(response, "a session");
   }
 
   async getSession(sessionId: string): Promise<OpencodeSessionInfo> {
@@ -293,7 +300,7 @@ export class OpencodeClient {
         ...(options.signal === undefined ? {} : { signal: options.signal }),
       },
     );
-    return requireData(response);
+    return requireDataId<{ id: string }>(response, "a prompt acknowledgement");
   }
 
   async interrupt(sessionId: string): Promise<void> {
@@ -370,6 +377,17 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** True when a catalogue answer entry has the fields every surface reads. */
+function isUsableModelInfo(value: unknown): value is OpencodeModelInfo {
+  if (!isJsonObject(value)) return false;
+  for (const key of ["id", "modelID", "providerID"]) {
+    if (typeof value[key] !== "string" || value[key].length === 0) return false;
+  }
+  const capabilities = value["capabilities"];
+  if (!isJsonObject(capabilities)) return false;
+  return Array.isArray(capabilities["input"]) && Array.isArray(capabilities["output"]);
+}
+
 /**
  * Read the `{ data: object }` field of a 2xx envelope.
  *
@@ -386,6 +404,24 @@ function requireData<T extends object>(response: { data?: unknown }): T {
     });
   }
   return data as T;
+}
+
+/**
+ * Read a `{ data: { id } }` envelope and require a usable session id.
+ *
+ * `requireData()` only proves that `data` is an object, so `{"data":{}}` used to
+ * hand `undefined` to the caller: the id then reached
+ * `/api/session/undefined/prompt`, the event subscription and the session store,
+ * and the caller saw a spurious 404 or a turn that never received a frame.
+ */
+function requireDataId<T extends object>(response: { data?: unknown }, what: string): T {
+  const data = requireData<Record<string, unknown>>(response);
+  if (typeof data["id"] !== "string" || data["id"].length === 0) {
+    throw ApiError.unavailable(`OpenCode returned ${what} without an id.`, {
+      code: "upstream_invalid_json",
+    });
+  }
+  return data as unknown as T;
 }
 
 function duration(metrics: Metrics, operation: string, startedAt: bigint): void {
