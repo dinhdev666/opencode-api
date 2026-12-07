@@ -154,10 +154,6 @@ function digest(value: string): Buffer {
   return createHash("sha256").update(value, "utf8").digest();
 }
 
-function safeEqual(left: string, right: string): boolean {
-  return timingSafeEqual(digest(left), digest(right));
-}
-
 /**
  * Digests of the configured keys, memoised per `Config`.
  *
@@ -168,6 +164,8 @@ function safeEqual(left: string, right: string): boolean {
  */
 const apiKeyDigests = new WeakMap<Config, readonly Buffer[]>();
 const adminKeyDigests = new WeakMap<Config, readonly Buffer[]>();
+/** The single metrics token, memoised like the key lists. */
+const metricsTokenDigests = new WeakMap<Config, Buffer>();
 
 function configuredDigests(
   cache: WeakMap<Config, readonly Buffer[]>,
@@ -234,7 +232,14 @@ export function isAdminAuthorized(config: Config, presented: string | undefined)
  */
 export function isMetricsToken(config: Config, presented: string | undefined): boolean {
   if (config.metricsToken === undefined || presented === undefined) return false;
-  return safeEqual(config.metricsToken, presented);
+  // The configured token is digested once per `Config`, not once per scrape: it
+  // was the only credential set without the per-Config memo.
+  let expected = metricsTokenDigests.get(config);
+  if (expected === undefined) {
+    expected = digest(config.metricsToken);
+    metricsTokenDigests.set(config, expected);
+  }
+  return timingSafeEqual(expected, digest(presented));
 }
 
 function unauthorized(message?: string): ApiError {
