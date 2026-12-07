@@ -1,7 +1,7 @@
 /**
  * Unit tests for the OpenAI-compatible chat completions surface.
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { createToolBridge } from "../src/adapter/common/tools.js";
@@ -1299,7 +1299,7 @@ describe("usage accounting", () => {
     });
     const streamedUsage = parseSseJson<Chunk>(streamed.payload)
       .map((frame) => frame.json)
-      .find((chunk) => chunk.usage !== undefined)?.usage ?? {};
+      .find((chunk) => chunk.usage !== undefined && chunk.usage !== null)?.usage ?? {};
     expect(streamedUsage).toEqual(usage);
 
     await app.close();
@@ -1341,6 +1341,31 @@ describe("POST /v1/chat/completions (streaming)", () => {
     expect(chunks[3]?.choices[0]?.finish_reason).toBe("stop");
     expect(chunks[4]?.choices).toEqual([]);
     expect(chunks[4]?.usage).toMatchObject({ prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 });
+
+    await app.close();
+  });
+
+  it("carries usage: null on every chunk before the terminal usage chunk", async () => {
+    const app = await buildServer(createTestContext());
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Hi" }],
+        stream: true,
+        stream_options: { include_usage: true },
+      },
+    });
+
+    const chunks = parseSseJson<{ usage?: unknown }>(response.body).map((frame) => frame.json);
+    // The OpenAI contract: with `include_usage`, every other chunk still carries
+    // `usage: null` so a client can read the field unconditionally.
+    for (const chunk of chunks.slice(0, -1)) {
+      expect(chunk.usage).toBeNull();
+    }
+    expect(chunks.at(-1)?.usage).not.toBeNull();
 
     await app.close();
   });
@@ -1580,6 +1605,84 @@ describe("POST /v1/embeddings", () => {
     const body = response.json() as { error: { type: string; code: string } };
     expect(body.error.code).toBe("not_implemented_error");
     expect(body.error.type).toBe("invalid_request_error");
+
+    await app.close();
+  });
+
+  it("answers 501 without resolving a model or calling the upstream", async () => {
+    // The documented contract is "no model resolution and no upstream call": a
+    // test that only checks the 501 body would still pass if the route resolved
+    // the model first (and answered 404 for an unknown one).
+    const ctx = createTestContext();
+    const listModels = vi.spyOn(ctx.client, "listModels");
+    const resolve = vi.spyOn(ctx.models, "resolve");
+    const app = await buildServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/embeddings",
+      headers: AUTH,
+      payload: { model: "no/such-model", input: "hello" },
+    });
+
+    expect(response.statusCode).toBe(501);
+    expect((response.json() as { error: { code: string } }).error.code).toBe("not_implemented_error");
+    expect(listModels).not.toHaveBeenCalled();
+    expect(resolve).not.toHaveBeenCalled();
+
+    await app.close();
+  });
+});
+
+describe("streamed writer lifecycle (M-03)", () => {
+  it("aborts the upstream turn when the SSE writer closes", async () => {
+    // Only the Anthropic surface wired `writer.closedSignal` into the turn, so a
+    // reader that stopped draining left the other three surfaces consuming (and
+    // billing) provider quota into a closed socket.
+    const ctx = createTestContext();
+    let runnerSignal: AbortSignal | undefined;
+    let framesProduced = 0;
+    ctx.completion.run = async function* (request, _deps, options) {
+      runnerSignal = options?.signal;
+      yield {
+        kind: "start",
+        sessionId: "ses_writer",
+        messageId: "msg_writer",
+        model: request.model,
+        agent: "build",
+        reusedSession: false,
+        reasoningEnabled: false,
+      };
+      for (let index = 0; index < 10_000; index += 1) {
+        if (options?.signal?.aborted === true) return;
+        framesProduced += 1;
+        yield { kind: "text_delta", text: "x", ordinal: 0 };
+      }
+    };
+
+    const app = await buildServer(ctx);
+    app.addHook("preHandler", async (_request, reply) => {
+      const raw = reply.raw;
+      // A socket that never drains, then dies: `closedSignal` must abort.
+      raw.write = (() => false) as typeof raw.write;
+      setTimeout(() => raw.emit("close"), 10);
+    });
+
+    // The socket death destroys the injected response, which is the point of the
+    // test: the runner still has to observe the abort.
+    await app
+      .inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: AUTH,
+        payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], stream: true },
+      })
+      .catch(() => undefined);
+
+    expect(runnerSignal).toBeDefined();
+    expect(runnerSignal?.aborted).toBe(true);
+    // The producer stopped instead of walking the whole scripted turn.
+    expect(framesProduced).toBeLessThan(10_000);
 
     await app.close();
   });

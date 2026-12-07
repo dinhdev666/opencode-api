@@ -408,7 +408,7 @@ interface ResponseBody {
   id: string;
   object: "response";
   created_at: number;
-  status: "in_progress" | "completed" | "incomplete" | "failed";
+  status: "in_progress" | "completed" | "incomplete" | "failed" | "cancelled";
   model: string;
   output: ResponseOutputItem[];
   output_text: string;
@@ -434,6 +434,8 @@ interface ResponseBody {
     variant: string | null;
     reused_session: boolean;
     native_tool_calls: NativeToolActivity[];
+    /** True when the orchestrator gave up on the turn (`cancelled`). */
+    interrupted: boolean;
   };
 }
 
@@ -677,7 +679,7 @@ async function prepare(
   }));
 
   const choice = mapToolChoice(body.tool_choice);
-  const reasoning = reasoningFromEffort(body.reasoning?.effort);
+  const reasoning = reasoningFromEffort(body.reasoning?.effort, "reasoning.effort");
   const responseFormat = mapResponseFormat(body.text?.format);
   const conversationKey = headerValue(request, "x-conversation-id");
   const agent = headerValue(request, "x-opencode-agent");
@@ -851,12 +853,25 @@ function messageDraft(
             { code: "unsupported_file_reference", param: "input" },
           );
         }
+        // A part with no source at all used to build an empty `MediaSource` and
+        // fail in the media layer as `invalid_attachment`; name the field instead.
+        if (part.file_data === undefined && part.file_url === undefined) {
+          throw ApiError.badRequest("`input_file` needs `file_data` (base64 or a data URI) or `file_url`.", {
+            code: "invalid_request",
+            param: "input",
+          });
+        }
         const source: MediaSource = {};
         if (part.file_data !== undefined) {
           if (isDataUri(part.file_data)) source.dataUri = part.file_data;
           else source.base64 = part.file_data;
         }
-        if (part.file_url !== undefined) source.url = part.file_url;
+        if (part.file_url !== undefined) {
+          // A `data:` URI is an inline payload, not something to fetch: handing it
+          // to the URL resolver failed with "Unsupported attachment URL protocol".
+          if (isDataUri(part.file_url)) source.dataUri = part.file_url;
+          else source.url = part.file_url;
+        }
         if (part.filename !== undefined) source.name = part.filename;
         media.push(source);
         break;
@@ -1098,8 +1113,9 @@ function buildOutput(reasoning: string, text: string, calls: ToolCall[], finishR
   if (reasoning.length > 0) output.push(reasoningItem(newId("rs"), reasoning, "completed"));
   if (text.length > 0) {
     // An incomplete response carries an incomplete message item, exactly like the
-    // streamed path, so the two forms agree.
-    const status: MessageItem["status"] = incompleteReason(finishReason) === null ? "completed" : "incomplete";
+    // streamed path, so the two forms agree. A cancelled turn is incomplete too.
+    const status: MessageItem["status"] =
+      incompleteReason(finishReason) === null && finishReason !== "cancelled" ? "completed" : "incomplete";
     output.push(messageItem(newId("msg"), text, status));
   }
   for (const call of calls) output.push(functionCallItem(call, "completed"));
@@ -1140,6 +1156,10 @@ function incompleteReason(finishReason: FinishReason | undefined): string | null
  */
 function responseStatus(finishReason: FinishReason): ResponseBody["status"] {
   if (finishReason === "error") return "failed";
+  // A cancelled turn is its own wire status on the buffered path; the streamed
+  // path has no `response.cancelled` event, so it reports the status inside the
+  // terminal `response.incomplete` frame instead.
+  if (finishReason === "cancelled") return "cancelled";
   if (incompleteReason(finishReason) !== null) return "incomplete";
   return "completed";
 }
@@ -1147,14 +1167,17 @@ function responseStatus(finishReason: FinishReason): ResponseBody["status"] {
 function baseResponse(prepared: Prepared, state: ResponseState): ResponseBody {
   const inProgress = state.status === "in_progress";
   const failed = state.status === "failed";
-  const incompleteReasonForTurn = inProgress || failed ? null : incompleteReason(state.finishReason);
+  const cancelled = !inProgress && !failed && state.finishReason === "cancelled";
+  const incompleteReasonForTurn = inProgress || failed || cancelled ? null : incompleteReason(state.finishReason);
   const status: ResponseBody["status"] = inProgress
     ? "in_progress"
     : failed
       ? "failed"
-      : incompleteReasonForTurn !== null
-        ? "incomplete"
-        : "completed";
+      : cancelled
+        ? "cancelled"
+        : incompleteReasonForTurn !== null
+          ? "incomplete"
+          : "completed";
 
   return {
     id: state.id,
@@ -1186,6 +1209,10 @@ function baseResponse(prepared: Prepared, state: ResponseState): ResponseBody {
       variant: state.variant,
       reused_session: state.reusedSession,
       native_tool_calls: state.nativeTools,
+      // A cancelled turn is not a completed one: flag it so a client that only
+      // looks at `x_opencode` (the Anthropic surface flags the same condition)
+      // can tell a truncated answer from a finished one.
+      interrupted: state.finishReason === "cancelled",
       // Omitted when the caller sent no unapplied generation knob, so payloads
       // that do not use them keep exactly their previous shape.
       ...(prepared.echo.unapplied.length > 0 ? { unapplied: [...prepared.echo.unapplied] } : {}),
@@ -1259,6 +1286,10 @@ async function streamResponse(
   signal: AbortSignal,
 ): Promise<void> {
   const writer = new SseWriter(reply);
+  // A writer that closed on a drain-deadline expiry must end the upstream turn
+  // too: the reader is gone, so continuing to consume provider quota only bills
+  // frames into a closed socket.
+  const runSignal = AbortSignal.any([signal, writer.closedSignal]);
   ctx.metrics.activeStreams.inc({ surface: SURFACE });
   let opened = false;
   const ensureOpen = (): void => {
@@ -1296,7 +1327,7 @@ async function streamResponse(
   };
 
   try {
-    const events = ctx.completion.run(prepared.request, completionDeps(ctx), { signal });
+    const events = ctx.completion.run(prepared.request, completionDeps(ctx), { signal: runSignal });
     await pipeEvents(events, writer, prepared, state);
   } catch (error) {
     // A head that could not be written still has a status line to send, so the
@@ -1746,9 +1777,11 @@ function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamStat
 
   const incompleteReasonForTurn = incompleteReason(state.finishReason);
   const failed = state.finishReason === "error";
-  const incomplete = !failed && incompleteReasonForTurn !== null;
-  // An incomplete response has an incomplete message item, matching the real API.
-  const messageStatus: MessageItem["status"] = incomplete ? "incomplete" : "completed";
+  const cancelled = state.finishReason === "cancelled";
+  const incomplete = !failed && !cancelled && incompleteReasonForTurn !== null;
+  // An incomplete or cancelled response has an incomplete message item, matching
+  // the real API.
+  const messageStatus: MessageItem["status"] = incomplete || cancelled ? "incomplete" : "completed";
 
   if (state.reasoningVisible && state.reasoningIndex !== undefined) {
     const outputIndex = state.reasoningIndex;
@@ -1872,7 +1905,13 @@ function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamStat
   const final = baseResponse(prepared, {
     id: state.id,
     createdAt: state.createdAt,
-    status: failed ? "failed" : incomplete ? "incomplete" : "completed",
+    status: failed
+      ? "failed"
+      : cancelled
+        ? "cancelled"
+        : incomplete
+          ? "incomplete"
+          : "completed",
     output,
     outputText: streamText(state),
     usage: toResponseUsage(state.usage ?? EMPTY_USAGE),
@@ -1885,7 +1924,10 @@ function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamStat
     error: failed ? FAILED_TURN : null,
   });
 
-  const type = failed ? "response.failed" : incomplete ? "response.incomplete" : "response.completed";
+  // There is no `response.cancelled` streaming event in the Responses event set,
+  // so a cancelled turn closes with `response.incomplete` and carries
+  // `status: "cancelled"` (and `x_opencode.interrupted`) inside the payload.
+  const type = failed ? "response.failed" : incomplete || cancelled ? "response.incomplete" : "response.completed";
   emitFrame(writer, state, type, (sequence) => ({ type, sequence_number: sequence, response: final }));
 
   if (failed) {

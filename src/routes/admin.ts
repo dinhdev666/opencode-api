@@ -3,9 +3,18 @@
  */
 import type { FastifyInstance } from "fastify";
 import type { AppContext } from "../context.js";
+import { ApiError } from "../errors.js";
 import { SERVICE_NAME, VERSION } from "../version.js";
 
 export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void {
+  /**
+   * When the last `POST /admin/upstream/restart` ran.
+   *
+   * A restart kills the shared upstream and fails every in-flight turn, so the
+   * route is rate-limited to `OPENCODE_UPSTREAM_RESTART_COOLDOWN_MS` (5 s by
+   * default). `0` disables the cooldown.
+   */
+  let lastRestartAt = 0;
   app.get("/admin/status", async () => {
     const upstream = ctx.upstream.status();
     const catalog = ctx.models.cached;
@@ -136,6 +145,18 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
   });
 
   app.post("/admin/upstream/restart", async () => {
+    const cooldownMs = ctx.config.upstreamRestartCooldownMs;
+    const sinceLast = Date.now() - lastRestartAt;
+    if (cooldownMs > 0 && lastRestartAt > 0 && sinceLast < cooldownMs) {
+      const retryAfterMs = cooldownMs - sinceLast;
+      throw new ApiError(
+        429,
+        "rate_limit_error",
+        `The upstream was restarted ${Math.round(sinceLast / 1000)}s ago; retry in ${Math.ceil(retryAfterMs / 1000)}s.`,
+        { code: "rate_limit_exceeded", retryAfterMs },
+      );
+    }
+    lastRestartAt = Date.now();
     await ctx.upstream.invalidate("manual restart requested");
     await ctx.upstream.stop();
     const endpoint = await ctx.upstream.resolve();

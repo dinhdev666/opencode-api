@@ -234,13 +234,16 @@ export function resolveVariant(input: ResolveVariantInput): VariantDecision {
  * other adapter field is validated the same way (see `assertHonouredParameters`).
  * An empty value still means "unset", exactly as before.
  */
-export function reasoningFromEffort(effort: string | undefined | null): ReasoningRequest | undefined {
+export function reasoningFromEffort(
+  effort: string | undefined | null,
+  param: string = "reasoning_effort",
+): ReasoningRequest | undefined {
   if (effort === undefined || effort === null || effort.trim() === "") return undefined;
   const normalised = normaliseEffort(effort);
   if (normalised === undefined) {
     throw ApiError.badRequest(
-      `\`reasoning_effort\` must be one of ${EFFORT_ORDER.join(", ")} (received \`${effort}\`).`,
-      { code: "invalid_request", param: "reasoning_effort" },
+      `\`${param}\` must be one of ${EFFORT_ORDER.join(", ")} (received \`${effort}\`).`,
+      { code: "invalid_request", param },
     );
   }
   if (normalised === "none") return { enabled: false, effort: "none", disabled: true };
@@ -257,8 +260,11 @@ export function reasoningFromThinking(
   if (typeof thinking.budget_tokens === "number") {
     return { enabled: true, budgetTokens: thinking.budget_tokens };
   }
-  if (typeof thinking.effort === "string") {
-    return { enabled: true, effort: thinking.effort };
+  // `thinking.effort` is the documented alias of `reasoning_effort`, so it goes
+  // through the same validation: an unknown value used to be accepted verbatim
+  // and silently bucketed to `medium` by `resolveVariant()`.
+  if (typeof thinking.effort === "string" && thinking.effort.trim() !== "") {
+    return reasoningFromEffort(thinking.effort, "thinking.effort");
   }
   if (type === "enabled") return { enabled: true, effort: "medium" };
   return undefined;

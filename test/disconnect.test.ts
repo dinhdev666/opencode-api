@@ -98,6 +98,8 @@ class FakeRawResponse extends EventEmitter {
   readonly written: string[] = [];
   full = false;
   headWritten = false;
+  /** Headers passed to `writeHead()`, for the framing contract. */
+  head?: Record<string, unknown>;
   ended = false;
   destroyed = false;
 
@@ -106,8 +108,11 @@ class FakeRawResponse extends EventEmitter {
     return !this.full;
   }
 
-  writeHead(..._args: unknown[]): void {
+  writeHead(...args: unknown[]): void {
     this.headWritten = true;
+    this.head = args.find((value) => typeof value === "object" && value !== null) as
+      | Record<string, unknown>
+      | undefined;
   }
 
   flushHeaders(): void {
@@ -202,6 +207,35 @@ describe("SseWriter backpressure and liveness (A3)", () => {
     other.open();
     other.close();
     expect(other.closedSignal.aborted).toBe(true);
+  });
+
+  it("writes the documented SSE head", () => {
+    const raw = new FakeRawResponse();
+    const writer = writerWith(raw, 5_000, 0);
+    writer.open();
+
+    // The framing contract: a proxy must not buffer or transform the stream, and
+    // the client must not cache it.
+    expect(raw.head).toMatchObject({
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+    writer.close();
+  });
+
+  it("emits the documented keep-alive heartbeat", async () => {
+    vi.useFakeTimers();
+    const raw = new FakeRawResponse();
+    const writer = writerWith(raw, 5_000, 15_000);
+    writer.open();
+
+    expect(raw.written.some((chunk) => chunk.startsWith(":"))).toBe(false);
+    await vi.advanceTimersByTimeAsync(15_000);
+    // A comment frame keeps an idle connection alive through a proxy.
+    expect(raw.written.some((chunk) => chunk.startsWith(": keep-alive"))).toBe(true);
+    writer.close();
   });
 
   it("drops frames written after the connection died", () => {

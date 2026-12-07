@@ -392,4 +392,38 @@ describe("OpencodeClient endpoint invalidation (COR-09)", () => {
     expect(upstream.stale).toHaveLength(1);
     expect(upstream.reprobe).toHaveLength(0);
   });
+
+  it("rejects a session envelope without a usable id", async () => {
+    // `requireData()` only proved the payload was an object, so `{"data":{}}`
+    // handed `undefined` to subscribe/prompt/commit and the caller saw a
+    // spurious 404 or 504 instead of an upstream failure.
+    const upstream = await respondingUpstream('{"data":{}}');
+
+    await expect(upstream.client.createSession({} as never)).rejects.toMatchObject({
+      status: 503,
+      code: "upstream_invalid_json",
+    });
+    await expect(upstream.client.prompt("ses_1", "hello")).rejects.toMatchObject({
+      status: 503,
+      code: "upstream_invalid_json",
+    });
+  });
+
+  it("drops a catalogue entry the surfaces cannot read", async () => {
+    // An entry without `capabilities` used to reach `supportsInput()` and escape
+    // as a bare TypeError (HTTP 500) on the first media request.
+    const upstream = await respondingUpstream(
+      JSON.stringify({
+        data: [
+          { id: "good", modelID: "good", providerID: "opencode", capabilities: { input: ["text"], output: ["text"] } },
+          { id: "no-capabilities", modelID: "no-capabilities", providerID: "opencode" },
+          { id: "no-output", modelID: "no-output", providerID: "opencode", capabilities: { input: ["text"] } },
+          "not-an-object",
+        ],
+      }),
+    );
+
+    const models = await upstream.client.listModels();
+    expect(models.map((model) => model.id)).toEqual(["good"]);
+  });
 });

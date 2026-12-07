@@ -133,7 +133,10 @@ export function isProcessAlive(pid: number | undefined): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    // `EPERM` means the process exists but belongs to another user: treating it
+    // as dead made the gateway skip a live discovered service on a shared host
+    // and spawn a second server.
+    return (error as NodeJS.ErrnoException).code === "EPERM";
   }
 }

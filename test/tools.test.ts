@@ -162,6 +162,22 @@ describe("parseToolCallBody", () => {
     expect(calls[0]?.arguments).toBe('{"city":"Hanoi"}');
   });
 
+  it("parses a tool_name-keyed envelope instead of leaking it as text", () => {
+    const calls = parseToolCallBody('{"tool_name":"get_weather","arguments":{"city":"Hanoi"}}', ["get_weather"]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.name).toBe("get_weather");
+    expect(calls[0]?.arguments).toBe('{"city":"Hanoi"}');
+  });
+
+  it("unwraps an envelope whose payload was JSON-encoded twice", () => {
+    const calls = parseToolCallBody('"{\\"name\\":\\"get_weather\\",\\"arguments\\":{\\"city\\":\\"Hanoi\\"}}"', [
+      "get_weather",
+    ]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.name).toBe("get_weather");
+    expect(JSON.parse(calls[0]?.arguments ?? "null")).toEqual({ city: "Hanoi" });
+  });
+
   it("strips code fences and repairs trailing commas", () => {
     const calls = parseToolCallBody('```json\n{"name":"a","arguments":{"x":1,},}\n```');
     expect(calls).toHaveLength(1);

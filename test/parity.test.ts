@@ -182,6 +182,14 @@ interface SurfaceCase {
   expectedUsage: unknown;
   buffered: (body: Record<string, unknown>) => CanonicalTurn;
   streamed: (body: string) => CanonicalTurn;
+  /**
+   * Optional turn override.
+   *
+   * The legacy surface cannot produce a tool call, and the orchestrator
+   * downgrades `tool_calls` to `stop` when no bridged call exists, so the shared
+   * script's `tool_calls` finish reason is unreachable there.
+   */
+  script?: (request: InternalRequest) => CompletionEvent[];
 }
 
 const CHAT_TOOL = {
@@ -355,11 +363,19 @@ const RESPONSES: SurfaceCase = {
 const COMPLETIONS: SurfaceCase = {
   name: "POST /v1/completions",
   url: "/v1/completions",
+  script: (request) =>
+    parityScript(request).map((event) =>
+      event.kind === "tool_calls"
+        ? ({ kind: "usage", usage: USAGE } as CompletionEvent)
+        : event.kind === "end"
+          ? { ...event, finishReason: "stop" }
+          : event,
+    ),
   // The legacy wire format has no reasoning or tool-call representation, so the
   // scripted turn is reduced to text and usage on both paths.
   expectsReasoning: false,
   expectsToolCalls: false,
-  expectedFinishReason: "tool_calls",
+  expectedFinishReason: "stop",
   expectedUsage: {
     // The legacy surface shares `openAiUsage()`, so the cache buckets are part
     // of `prompt_tokens` here too (P4).
@@ -575,7 +591,7 @@ const SURFACE_CASES: SurfaceCase[] = [CHAT, RESPONSES, COMPLETIONS, ANTHROPIC];
 
 describe.each(SURFACE_CASES)("streamed/buffered parity — $name", (surface) => {
   it("returns the same turn on both paths", async () => {
-    const ctx = createTestContext({ script: parityScript });
+    const ctx = createTestContext({ script: surface.script ?? parityScript });
     const app = await buildServer(ctx);
     try {
       const buffered = await app.inject({

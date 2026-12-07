@@ -5,6 +5,7 @@ import pino, { type DestinationStream } from "pino";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isAuthorized } from "../src/auth.js";
 import { DEFAULT_API_KEY, loadConfig, resetConfigCache, type Config } from "../src/config.js";
+import { createRateLimiters } from "../src/http/rateLimit.js";
 import { loggerOptions } from "../src/logger.js";
 import { buildServer } from "../src/server.js";
 import { defaultApiKeyNote, isLoopbackHost, privateMediaUrlWarning } from "../src/startup.js";
@@ -420,6 +421,38 @@ describe("OPENCODE_METRICS_TOKEN and the rate-limit variables (A2, A10)", () => 
 
     setEnv("OPENCODE_RATE_LIMIT_RPM", "-10");
     expect(config().rateLimitRpm).toBe(0);
+  });
+
+  it("clamps an out-of-range RPM instead of disabling the limiter (S-01)", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      // Above `Number.MAX_SAFE_INTEGER`, `parseStrictInt()` rejects the value and
+      // the default `0` used to win — the operator asking for the strictest
+      // possible limit got no limiter at all.
+      setEnv("OPENCODE_RATE_LIMIT_RPM", "999999999999999999999");
+      const resolved = config();
+      expect(resolved.rateLimitRpm).toBe(1_000_000);
+      expect(createRateLimiters(resolved).api.enabled).toBe(true);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("OPENCODE_RATE_LIMIT_RPM"));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("warns when an integer is clamped to its documented range (S-02)", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      setEnv("PORT", "70000");
+      expect(config().port).toBe(65_535);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("PORT"));
+
+      warn.mockClear();
+      setEnv("OPENCODE_MAX_ATTACHMENTS", "0");
+      expect(config().maxAttachments).toBe(1);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("OPENCODE_MAX_ATTACHMENTS"));
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 

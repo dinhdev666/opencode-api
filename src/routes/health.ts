@@ -5,6 +5,19 @@ import type { FastifyInstance } from "fastify";
 import type { AppContext } from "../context.js";
 import { SERVICE_NAME, VERSION } from "../version.js";
 
+/**
+ * Why the readiness probe is unavailable, in the order the conditions matter.
+ *
+ * The catalogue check keeps its original wording so a caller polling `/ready`
+ * during a cold start sees the same error it always did.
+ */
+function readinessError(upstreamReady: boolean, hasCatalog: boolean, eventStreamReady: boolean): string {
+  if (!hasCatalog) return "model catalogue is not cached";
+  if (!upstreamReady) return "upstream endpoint is not ready";
+  if (!eventStreamReady) return "upstream event stream is not connected";
+  return "gateway is not ready";
+}
+
 export function registerHealthRoutes(app: FastifyInstance, ctx: AppContext): void {
   app.get("/health", async () => ({
     status: "ok",
@@ -27,11 +40,17 @@ export function registerHealthRoutes(app: FastifyInstance, ctx: AppContext): voi
   app.get("/ready", async (request, reply) => {
     const status = ctx.upstream.status();
     const catalog = ctx.models.cached;
-    const ready = status.ready && catalog !== undefined;
+    // Completions cannot succeed while the global event stream is down: the hub
+    // is started at boot, so once it is running its connectivity is part of
+    // readiness. A hub that was never started (the unit-test harness) does not
+    // gate the probe.
+    const eventStreamRequired = ctx.events.started;
+    const eventStreamReady = !eventStreamRequired || ctx.events.connected;
+    const ready = status.ready && catalog !== undefined && eventStreamReady;
 
     if (!ready) {
       request.log.debug(
-        { upstreamReady: status.ready, hasCatalog: catalog !== undefined },
+        { upstreamReady: status.ready, hasCatalog: catalog !== undefined, eventStreamReady },
         "readiness probe: cached state is not ready",
       );
       return reply.status(503).send({
@@ -43,7 +62,8 @@ export function registerHealthRoutes(app: FastifyInstance, ctx: AppContext): voi
           source: status.source ?? null,
           url: status.url ?? null,
           models: catalog?.models.length ?? 0,
-          error: catalog === undefined ? "model catalogue is not cached" : "upstream endpoint is not ready",
+          event_stream: ctx.events.connected,
+          error: readinessError(status.ready, catalog !== undefined, eventStreamReady),
         },
       });
     }
@@ -57,6 +77,7 @@ export function registerHealthRoutes(app: FastifyInstance, ctx: AppContext): voi
         source: status.source ?? null,
         url: status.url ?? null,
         models: catalog.models.length,
+        event_stream: ctx.events.connected,
       },
     };
   });

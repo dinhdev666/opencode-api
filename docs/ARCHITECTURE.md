@@ -224,7 +224,7 @@ completion work.
 `Surface`, `Attachment`, `AttachmentKind`, `ToolDefinition`, `ToolCall`,
 `MessageRole`, `InternalMessage`, `ReasoningRequest`, `ResponseFormat`,
 `InternalRequest`, `Usage`, `FinishReason`, `NativeToolActivity`,
-`CompletionEvent`.
+`CompletionEvent`, and the `EMPTY_USAGE` constant every adapter starts from.
 
 `InternalRequest.parallelToolCalls?: boolean` (absent/`true` = the model may emit
 several bridged calls) was added; the unused `InternalRequest.sticky` flag was
@@ -249,7 +249,8 @@ caller can see they were not applied. Every reference doc says so per surface.
 ```ts
 class ApiError extends Error {
   status: number; kind: ErrorKind; code: string; param?: string;
-  upstreamStatus?: number; retryAfterMs?: number;
+  upstreamStatus?: number; retryAfterMs?: number; upstreamBody?: string;
+  details?: Record<string, unknown>;
 }
 ApiError.badRequest/unauthorized/forbidden/notFound/notImplemented/timeout/internal/unavailable
 toOpenAiError(error): OpenAiErrorBody
@@ -267,7 +268,7 @@ must recognise a vanished session and retry on a fresh one; every other upstream
 
 ```ts
 class UpstreamProcess { resolve(): Promise<UpstreamEndpoint>; status(): UpstreamStatus; invalidate(reason); reprobe(reason); stop(); shutdown(); markStale(reason) }
-class OpencodeClient  { request<T>(path, options): Promise<T>; listModels(); listProviders(); listAgents();
+class OpencodeClient  { request<T>(path, options): Promise<T>; endpoint(); config; listModels(); listProviders(); listAgents();
                         createSession(payload, options?: { signal?: AbortSignal }); getSession(id); getMessages(id);
                         prompt(id, text, files?, options?: { signal?: AbortSignal });
                         interrupt(id); deleteSession(id); generate(id, prompt, opts); ping() }
@@ -275,6 +276,7 @@ class EventHub        { start(); stop(); ensureConnected(timeoutMs); subscribe(s
 class ModelRegistry   { catalog(force?); list(); agents(); providers(); find(name); resolve(name);
                         variantsOf(info); supportsInput(info, modality) }
 class SessionStore    { acquire(input): AcquireResult; commit(key, sessionId, input);
+                        deriveKey(input): string; hashMessages(messages): string; sessionHashStats(): { passes: number; hashed: number };
                         release(key, sessionId?, keep?); invalidate(key, reason, sessionId?);
                         clear(); sweep(now?); list(); size(); startSweeper(intervalMs?); stop(); onEvict(handler) }
 runCompletion(request, deps, options?): AsyncGenerator<CompletionEvent>
@@ -292,9 +294,14 @@ permissions — even through an explicit `x-conversation-id`.
 `markStale(reason)` always drops the cached endpoint; when it was a spawned child
 it also kills and forgets the process, so the next `resolve()` spawns a
 replacement instead of retrying a dead URL. A failed start is remembered: after a
-spawn or readiness failure `resolve()` fails fast with `503 upstream_unavailable`
-for a bounded, exponentially growing window (at most 30 s) instead of respawning
-once per incoming request, and the window resets after a successful start.
+spawn or readiness failure, and equally after a configured `OPENCODE_SERVER_URL`
+(or a re-probe) fails, `resolve()` fails fast with `503 upstream_unavailable` for
+a bounded, exponentially growing window (at most 30 s) instead of paying another
+probe once per incoming request, and the window resets after a successful start.
+Every publication of an endpoint re-checks the stop generation captured when the
+resolve began, so a `stop()` that races a spawn or a discovery wins: the racing
+`resolve()` rejects and `status().ready` stays false instead of resurrecting the
+endpoint the operator just stopped.
 `reprobe(reason)` is the non-destructive variant: it drops the published endpoint
 but keeps the child and the URL/password it reported, so the next `resolve()`
 re-probes that remembered endpoint (bounded by `#probe`'s own 5 s timeout) and
@@ -503,6 +510,9 @@ normaliseStopSequences(value, param): string[]
 // resolve.ts
 export interface MediaSource { url?: string; dataUri?: string; base64?: string; mime?: string;
                                path?: string; name?: string; }
+export interface ResolveOptions { field?: string; signal?: AbortSignal; budget?: MediaBudget }
+export type OmissionReason = "count" | "bytes";
+export interface OmittedAttachment { index: number; name?: string; reason: OmissionReason }
 export interface MediaBudgetLimits { maxCount: number; maxBytes: number }
 export interface MediaBudget extends MediaBudgetLimits {
   usedCount: number; usedBytes: number; claimSlot(): boolean; releaseSlot(): void; admit(bytes: number): boolean;
@@ -510,11 +520,12 @@ export interface MediaBudget extends MediaBudgetLimits {
 export function createMediaBudget(limits: MediaBudgetLimits): MediaBudget;
 export class AttachmentOmittedError extends ApiError { reason: "count" | "bytes" }
 export function resolveAttachment(source: MediaSource, config: Config,
-  opts?: { field?: string; signal?: AbortSignal; budget?: MediaBudget }): Promise<Attachment>;
+  opts?: ResolveOptions): Promise<Attachment>;
+export interface ResolveAttachmentsOptions extends ResolveOptions { concurrency?: number;
+  onOmit?: (omission: OmittedAttachment) => void }
+export interface ResolveAttachmentsResult { attachments: Attachment[]; omitted: OmittedAttachment[] }
 export function resolveAttachments(sources: readonly MediaSource[], config: Config,
-  opts?: { field?: string; signal?: AbortSignal; budget?: MediaBudget; concurrency?: number;
-           onOmit?: (omission: OmittedAttachment) => void }
-): Promise<{ attachments: Attachment[]; omitted: OmittedAttachment[] }>;
+  opts?: ResolveAttachmentsOptions): Promise<ResolveAttachmentsResult>;
 export function formatOmissionNote(omitted: readonly OmittedAttachment[], limits: MediaBudgetLimits): string;
 export function buildDataUri(attachment: Pick<Attachment, "data" | "mime">): string;
 export function isPrivateHost(host: string): boolean;
@@ -553,8 +564,10 @@ download and while reading a local file through the same bounded chunk loop (do
 not buffer unbounded; the `stat` size can be stale). When private URLs are blocked
 the remote download is
 dialled with `node:http`/`node:https` and a `lookup` callback pinned to the
-validated address, so the guard and the connection cannot disagree (DNS
-rebinding); redirects are followed manually with per-hop re-validation, and every
+validated address list, so the guard and the connection cannot disagree (DNS
+rebinding); the resolver runs once per hop and the whole list is pinned, which
+keeps Node's happy-eyeballs fallback available. Redirects are followed manually
+with per-hop re-validation, an `https:` → `http:` downgrade is refused, and every
 hop body is destroyed before the next hop is validated, so a redirect the scheme
 allow-list rejects cannot park a keep-alive socket. Name resolution counts against
 `config.mediaFetchTimeoutMs` and the caller's disconnect signal, so a stalled
@@ -568,15 +581,23 @@ A declared MIME value (`media_type`, `mime_type`, or a remote `Content-Type`) is
 embedded in the upstream `data:` URI only when it matches the RFC 6838
 `type/subtype` grammar; otherwise the bytes are sniffed and, failing that, labelled
 `application/octet-stream`. A value carrying a comma would otherwise turn the
-payload into a non-base64 body the receiver never decodes.
+payload into a non-base64 body the receiver never decodes. `sniffMime()`'s
+fallback goes through the same validator, and the two-byte `BM` signature only
+matches a BMP header with plausible size, reserved and pixel-offset fields, so a
+text payload that merely starts with `BM` keeps its declared type.
 
 `isPrivateHost()` normalises the address itself before classifying it: an IPv6
 zone identifier (`%en0`, `%25en0`) is stripped, any IPv6
-spelling (full, compressed, IPv4-mapped, IPv4-compatible, dotted tail) is expanded
+spelling (full, compressed, IPv4-mapped, IPv4-compatible, dotted tail, leading-zero
+groups) is expanded
 first, then IPv4 is canonicalised, then loopback, RFC1918, link-local, unique-local,
-multicast, `0.0.0.0`, `100.64/10` and the cloud-metadata ranges are matched. A
+multicast, `0.0.0.0`, `100.64/10` and the cloud-metadata ranges are matched. IPv4 is
+parsed in every spelling the WHATWG URL parser accepts (`0177.0.0.1`,
+`0x7f.0.0.1`, the single integer `2130706433`, `127.1`). A
 colon-containing host that `net.isIP` rejects, and an otherwise unrecognised IPv6
-literal whose last 32 bits decode to a private IPv4, are treated as private; a
+literal whose last 32 bits decode to a private IPv4, are treated as private, as are
+the transition prefixes that can carry another address family (NAT64, 6to4,
+Teredo) and the ISATAP interface identifier; a
 single trailing dot is stripped before the hostname table is consulted, so
 `localhost.` is loopback. A remote attachment stores `${host}${pathname}` in
 `origin` — never a credential or a query string.

@@ -136,4 +136,17 @@ describe("isProcessAlive", () => {
     expect(pid).toBeDefined();
     expect(isProcessAlive(pid)).toBe(false);
   });
+
+  it("treats EPERM as alive instead of skipping another user's service", () => {
+    // `kill(pid, 0)` throws EPERM when the process exists but belongs to another
+    // user; treating that as dead made the gateway spawn a second server.
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+      throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+    });
+    try {
+      expect(isProcessAlive(1234)).toBe(true);
+    } finally {
+      kill.mockRestore();
+    }
+  });
 });

@@ -157,7 +157,11 @@ export class ModelRegistry {
 
     for (const delayMs of [250, 750]) {
       if (currentModels.length > 0 && currentAgents.length > 0) break;
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      // The timer is unref'd: a cold-start retry must never hold the event loop
+      // open once shutdown has begun.
+      await new Promise((resolve) => {
+        setTimeout(resolve, delayMs).unref();
+      });
 
       if (currentModels.length === 0) {
         try {
@@ -253,6 +257,10 @@ export class ModelRegistry {
   /** True when the model accepts the given input modality (`image`, `audio`, ...). */
   supportsInput(info: OpencodeModelInfo | undefined, modality: string): boolean {
     if (!info) return true; // unknown models are not pre-emptively rejected
+    // The catalogue is validated on load, but a registry built around a stub
+    // client can still carry an entry without `capabilities`; never throw from a
+    // media check.
+    if (!Array.isArray(info.capabilities?.input)) return false;
     return info.capabilities.input.map((entry) => entry.toLowerCase()).includes(modality.toLowerCase());
   }
 

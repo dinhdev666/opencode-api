@@ -772,4 +772,42 @@ describe("POST /admin/upstream/restart", () => {
       await app.close();
     }
   });
+
+  it("answers 429 inside the restart cooldown window", async () => {
+    const calls: string[] = [];
+    const base = createTestContext();
+    const ctx: AppContext = {
+      ...base,
+      config: { ...base.config, upstreamRestartCooldownMs: 60_000 },
+      upstream: {
+        ...base.upstream,
+        invalidate: async (): Promise<void> => {
+          calls.push("invalidate");
+        },
+        stop: async (): Promise<void> => {
+          calls.push("stop");
+        },
+        resolve: async (): Promise<UpstreamEndpoint> => {
+          calls.push("resolve");
+          return { url: "http://127.0.0.1:20222", password: "rotated", source: "spawned", pid: 987 };
+        },
+      } as unknown as AppContext["upstream"],
+    };
+    const app = await buildServer(ctx);
+    try {
+      const first = await app.inject({ method: "POST", url: "/admin/upstream/restart", headers: AUTH });
+      expect(first.statusCode).toBe(200);
+
+      // A restart kills the shared upstream and fails every in-flight turn; with
+      // the default rate limiter off, any key could otherwise cycle it freely.
+      const second = await app.inject({ method: "POST", url: "/admin/upstream/restart", headers: AUTH });
+      expect(second.statusCode).toBe(429);
+      expect((second.json() as { error: { code: string } }).error.code).toBe("rate_limit_exceeded");
+      expect(second.headers["retry-after"]).toBeDefined();
+      // The throttled call never touched the upstream.
+      expect(calls).toEqual(["invalidate", "stop", "resolve"]);
+    } finally {
+      await app.close();
+    }
+  });
 });

@@ -156,6 +156,9 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     "authorization",
     "content-type",
     "x-api-key",
+    // `x-request-id` is read, echoed and documented as the correlation id, so a
+    // browser must be allowed to send it.
+    "x-request-id",
     "x-conversation-id",
     "x-opencode-agent",
     "anthropic-version",
@@ -250,7 +253,11 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
         : validation && validation.length > 0
           ? ApiError.badRequest(message, { code: "invalid_request", param: validation[0]?.instancePath })
           : typeof frameworkStatus === "number" && frameworkStatus >= 400 && frameworkStatus < 500
-            ? new ApiError(frameworkStatus, "invalid_request_error", message, {
+            ? new ApiError(frameworkStatus, "invalid_request_error", "The request could not be processed.", {
+                // The framework code is kept (a client can branch on
+                // `FST_ERR_CTP_INVALID_JSON_BODY`), but the framework message is
+                // not echoed: the JSON parser quotes request internals and the
+                // `FST_ERR_*` text is not part of this gateway's error contract.
                 code: (error as { code?: string }).code ?? "invalid_request",
               })
             : toApiError(error, "Internal server error while handling the request.");

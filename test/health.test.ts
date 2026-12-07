@@ -63,6 +63,33 @@ describe("health routes", () => {
     }
   });
 
+  it("returns 503 while a started event stream is disconnected", async () => {
+    // Every completion needs the global event stream, so a gateway that answers
+    // /ready with a dead hub sends traffic into a 5 s wait and
+    // `event_stream_unavailable`. The hub is started here (as `src/index.ts`
+    // does) but never connects to the scripted upstream.
+    const ctx = createTestContext();
+    await ctx.models.catalog();
+    ctx.events.start();
+    const app = await buildServer(ctx);
+
+    try {
+      const response = await app.inject({ method: "GET", url: "/ready" });
+      expect(response.statusCode).toBe(503);
+      expect(response.json()).toMatchObject({
+        status: "unavailable",
+        upstream: { ready: false, event_stream: false, error: "upstream event stream is not connected" },
+      });
+
+      // Liveness is unaffected: /health only reports the endpoint.
+      const health = await app.inject({ method: "GET", url: "/health" });
+      expect(health.statusCode).toBe(200);
+    } finally {
+      await ctx.events.stop();
+      await app.close();
+    }
+  });
+
   it("keeps /health and /healthz cheap and public", async () => {
     const ctx = createTestContext();
     const listModels = vi.spyOn(ctx.client, "listModels");

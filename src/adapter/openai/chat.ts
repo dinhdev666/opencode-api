@@ -582,7 +582,8 @@ async function buildRequest(
   const choice = toToolChoice(body.tool_choice);
   if (choice !== undefined) internal.toolChoice = choice;
 
-  const reasoning = reasoningFromEffort(body.reasoning_effort) ?? reasoningFromEffort(body.reasoning?.effort);
+  const reasoning =
+    reasoningFromEffort(body.reasoning_effort) ?? reasoningFromEffort(body.reasoning?.effort, "reasoning.effort");
   if (reasoning !== undefined) internal.reasoning = reasoning;
 
   const responseFormat = toResponseFormat(body.response_format);
@@ -1077,9 +1078,17 @@ async function streamChat(
   const id = `chatcmpl-${randomUUID().replace(/-/g, "")}`;
   const created = unixSeconds();
   const base = { id, object: "chat.completion.chunk", created, model: request.model };
+  /**
+   * Chunk body for every frame before the terminal one.
+   *
+   * With `stream_options.include_usage` the OpenAI contract is that every other
+   * chunk still carries `usage: null`, so a client can parse the field
+   * unconditionally; without the option the key stays absent, exactly as before.
+   */
+  const chunk = options.includeUsage ? { ...base, usage: null } : base;
   const stopFilter = new StopSequenceFilter(request.stop ?? []);
 
-  let writer: SseWriter | undefined;
+  const writer = new SseWriter(reply);
   let started = false;
   let finishReason: FinishReason = "stop";
   let failure: ApiError | undefined;
@@ -1092,23 +1101,28 @@ async function streamChat(
   let reasoningLength = 0;
 
   // Headers are sent lazily so that a failure before the first event is still
-  // reported with a proper HTTP status instead of a 200 SSE body.
+  // reported with a proper HTTP status instead of a 200 SSE body. The writer
+  // object itself exists from the start so its `closedSignal` can end the
+  // upstream turn when the reader stops draining.
   const ensure = (): SseWriter => {
-    if (writer === undefined) writer = new SseWriter(reply);
     if (!started) {
       started = true;
       writer.open();
       writer.send({
-        ...base,
+        ...chunk,
         choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }],
       });
     }
     return writer;
   };
 
+  const runSignal = AbortSignal.any(
+    options.signal === undefined ? [writer.closedSignal] : [options.signal, writer.closedSignal],
+  );
+
   ctx.metrics.activeStreams.inc({ surface: "openai.chat" });
   try {
-    for await (const event of ctx.completion.run(request, completionDeps(ctx), { signal: options.signal })) {
+    for await (const event of ctx.completion.run(request, completionDeps(ctx), { signal: runSignal })) {
       switch (event.kind) {
         case "start":
           ensure();
@@ -1119,7 +1133,7 @@ async function streamChat(
           textLength += event.text.length;
           if (text.length === 0) break;
           ensure().send({
-            ...base,
+            ...chunk,
             choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
           });
           break;
@@ -1139,7 +1153,7 @@ async function streamChat(
           const text = stopFilter.push(delta);
           if (text.length === 0) break;
           ensure().send({
-            ...base,
+            ...chunk,
             choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
           });
           break;
@@ -1149,7 +1163,7 @@ async function streamChat(
           reasoningLength += event.text.length;
           const delta: Record<string, string> = { reasoning_content: event.text };
           if (ctx.config.reasoningField === "both") delta["reasoning"] = event.text;
-          ensure().send({ ...base, choices: [{ index: 0, delta, finish_reason: null }] });
+          ensure().send({ ...chunk, choices: [{ index: 0, delta, finish_reason: null }] });
           break;
         }
 
@@ -1166,7 +1180,7 @@ async function streamChat(
           reasoningLength = event.text.length;
           const delta: Record<string, string> = { reasoning_content: summary };
           if (ctx.config.reasoningField === "both") delta["reasoning"] = summary;
-          ensure().send({ ...base, choices: [{ index: 0, delta, finish_reason: null }] });
+          ensure().send({ ...chunk, choices: [{ index: 0, delta, finish_reason: null }] });
           break;
         }
 
@@ -1175,7 +1189,7 @@ async function streamChat(
           const active = ensure();
           for (const call of event.calls) {
             active.send({
-              ...base,
+              ...chunk,
               choices: [{ index: 0, delta: { tool_calls: [streamToolCall(call, toolIndex)] }, finish_reason: null }],
             });
             toolIndex += 1;
@@ -1202,7 +1216,7 @@ async function streamChat(
           break;
 
         case "error":
-          if (writer === undefined) throw event.error;
+          if (!started) throw event.error;
           writer.send(openAiErrorFrame(event.error));
           return;
 
@@ -1212,7 +1226,7 @@ async function streamChat(
       // Throttle the producer when the client is not reading: `send()` never
       // blocks, so without this wait a slow reader would grow the write queue
       // without bound (bounded by the writer's drain timeout).
-      if (writer !== undefined) await writer.drain();
+      await writer.drain();
     }
 
     // A turn the upstream ended with `error` is a failure, not a completion:
@@ -1225,14 +1239,14 @@ async function streamChat(
     const tail = stopFilter.finish();
     if (tail.length > 0) {
       ensure().send({
-        ...base,
+        ...chunk,
         choices: [{ index: 0, delta: { content: tail }, finish_reason: null }],
       });
     }
 
     const active = ensure();
     active.send({
-      ...base,
+      ...chunk,
       choices: [{ index: 0, delta: {}, finish_reason: mapFinishReason(finishReason) }],
     });
     if (options.includeUsage) {
@@ -1241,10 +1255,13 @@ async function streamChat(
     active.send("[DONE]");
   } catch (error) {
     const apiError = toApiError(error, "The chat completion stream failed.");
-    if (writer === undefined) throw apiError;
+    if (!started) throw apiError;
     writer.send(openAiErrorFrame(apiError));
   } finally {
-    writer?.close();
+    // Only a writer whose head was written may end the response: calling
+    // `close()` on a stream that never opened would send an implicit 200 and
+    // hide the real HTTP status of a pre-stream failure.
+    if (started) writer.close();
     ctx.metrics.activeStreams.dec({ surface: "openai.chat" });
   }
 }

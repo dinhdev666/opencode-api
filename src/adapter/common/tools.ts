@@ -375,7 +375,11 @@ export function parseToolCallBody(body: string, allowedNames?: Iterable<string>)
     const nested = record["tool_calls"] ?? record["calls"] ?? record["toolCalls"];
     if (Array.isArray(nested)) {
       for (const entry of nested) collectFromObject(entry, pushCall);
-    } else if (typeof record["name"] === "string" || typeof record["tool"] === "string") {
+    } else if (
+      typeof record["name"] === "string" ||
+      typeof record["tool"] === "string" ||
+      typeof record["tool_name"] === "string"
+    ) {
       collectFromObject(record, pushCall);
     } else if (typeof record["function"] === "object" && record["function"] !== null) {
       collectFromObject(record, pushCall);
@@ -393,6 +397,14 @@ export function parseToolCallBody(body: string, allowedNames?: Iterable<string>)
   const whole = parseJsonValue(cleaned);
   if (whole) {
     collectParsed(whole.value);
+    // The model may have JSON-encoded the envelope itself, so the payload parses
+    // as a string instead of an object. Unwrap one level rather than leaking the
+    // markers into the assistant text.
+    if (results.length === 0 && typeof whole.value === "string" && whole.value.trim() !== "") {
+      const inner = parseJsonValue(whole.value.trim());
+      if (inner) collectParsed(inner.value);
+      else for (const value of scanTopLevelJsonValues(whole.value)) collectParsed(value);
+    }
     return results;
   }
 
@@ -521,6 +533,7 @@ const RESERVED_ARGUMENT_KEYS = new Set([
   "type",
   "call_id",
   "tool_call_id",
+  "tool_name",
 ]);
 
 function collectFromObject(entry: unknown, pushCall: (name: unknown, args: unknown) => void): void {

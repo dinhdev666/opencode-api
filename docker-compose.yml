@@ -44,12 +44,15 @@ services:
     # The container runs as uid/gid 1000 (`node`). Make sure the two host
     # directories above are writable by that user:
     #   mkdir -p .opencode-api workspace && sudo chown -R 1000:1000 .opencode-api workspace
+    # Readiness, not liveness: /health answers 200 without an upstream, so a
+    # compose deployment would route traffic to a gateway whose completions all
+    # fail.
     healthcheck:
       test:
         - CMD
         - node
         - -e
-        - "fetch('http://127.0.0.1:20123/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        - "fetch('http://127.0.0.1:20123/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
       interval: 30s
       timeout: 5s
       start_period: 10s

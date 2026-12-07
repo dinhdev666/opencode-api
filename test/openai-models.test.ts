@@ -83,6 +83,41 @@ describe("GET /v1/models", () => {
     await app.close();
   });
 
+  it("reports an empty ladder for a model whose only variant is none", async () => {
+    // `supported: false` promises `efforts: []` and `default_effort: null`; the
+    // `none` variant used to be listed as an effort and named the default.
+    const ctx = createTestContext({
+      models: [
+        {
+          id: "none-only",
+          modelID: "none-only",
+          providerID: "opencode",
+          canonical: "opencode",
+          type: "chat",
+          name: "None Only",
+          capabilities: { tools: true, input: ["text"], output: ["text"], temperature: true },
+          variants: [{ id: "none" }],
+          time: { released: 0 },
+          cost: [],
+          status: "active",
+          enabled: true,
+          limit: { context: 1_000, output: 100 },
+        },
+      ],
+    });
+    const app = await buildServer(ctx);
+
+    const response = await app.inject({ method: "GET", url: "/v1/models/none-only", headers: AUTH });
+    expect(response.statusCode).toBe(200);
+    expect((response.json() as ModelEntry).reasoning).toEqual({
+      supported: false,
+      efforts: [],
+      default_effort: null,
+    });
+
+    await app.close();
+  });
+
   it("forces a catalogue refresh with ?refresh=1", async () => {
     const ctx = createTestContext();
     const forces: Array<boolean | undefined> = [];

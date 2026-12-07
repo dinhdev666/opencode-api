@@ -355,6 +355,32 @@ describe("POST /v1/completions (non-streaming)", () => {
     await app.close();
   });
 
+  it("rejects an empty prompt instead of billing the `Continue.` fallback", async () => {
+    let ran = false;
+    const ctx = createTestContext({
+      onRun: () => {
+        ran = true;
+      },
+    });
+    const app = await buildCompletionServer(ctx);
+
+    for (const prompt of ["", "   ", [""], []]) {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/completions",
+        headers: AUTH,
+        payload: { model: MODEL, prompt },
+      });
+      expect(response.statusCode, `${JSON.stringify(prompt)} must be rejected`).toBe(400);
+      const body = response.json() as { error: { code: string; param: string } };
+      expect(body.error.code).toBe("invalid_request");
+      expect(body.error.param).toBe("prompt");
+    }
+
+    expect(ran).toBe(false);
+    await app.close();
+  });
+
   it("reports an errored turn as 502 upstream_error instead of a completed 200", async () => {
     const ctx = createTestContext({
       script: (request: InternalRequest): CompletionEvent[] => [
@@ -447,6 +473,11 @@ describe("POST /v1/completions (streaming)", () => {
       prompt_tokens_details: { cached_tokens: 0 },
     });
     expect(parseSse(response.body).at(-1)?.data).toBe("[DONE]");
+    // With `include_usage`, every chunk before the terminal usage chunk carries
+    // `usage: null` so a client can read the field unconditionally.
+    for (const chunk of chunks.slice(0, -1)) {
+      expect(chunk.usage).toBeNull();
+    }
 
     await app.close();
   });

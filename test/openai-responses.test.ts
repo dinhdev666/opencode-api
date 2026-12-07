@@ -117,6 +117,7 @@ interface ResponsePayload {
     variant: string | null;
     reused_session: boolean;
     native_tool_calls: unknown[];
+    interrupted: boolean;
     unapplied?: string[];
   };
 }
@@ -380,6 +381,56 @@ describe("POST /v1/responses (non-streaming)", () => {
 
     expect(response.statusCode).toBe(400);
     expect((response.json() as { error: { code: string } }).error.code).toBe("unsupported_file_reference");
+  });
+
+  it("names the missing source on an input_file with neither file_data nor file_url", async () => {
+    const app = await makeApp();
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: {
+        model: "opencode/deepseek-v4.1-flash-free",
+        input: [
+          {
+            role: "user",
+            content: [{ type: "input_text", text: "read this" }, { type: "input_file" }],
+          },
+        ],
+      },
+    });
+
+    expect(response.statusCode).toBe(400);
+    const error = (response.json() as { error: { code: string; param: string } }).error;
+    expect(error.code).toBe("invalid_request");
+    expect(error.param).toBe("input");
+  });
+
+  it("accepts a data URI in file_url instead of handing it to the URL resolver", async () => {
+    let captured: InternalRequest | undefined;
+    const app = await makeApp({ onRun: (request) => (captured = request) });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: {
+        model: "opencode/deepseek-v4.1-flash-free",
+        input: [
+          {
+            role: "user",
+            content: [
+              { type: "input_text", text: "read this" },
+              { type: "input_file", file_url: "data:application/pdf;base64,JVBERi0=" },
+            ],
+          },
+        ],
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(captured?.messages[0]?.attachments?.[0]?.mime).toBe("application/pdf");
   });
 
   it("turns instructions into a leading system message", async () => {
@@ -695,6 +746,36 @@ describe("POST /v1/responses (non-streaming)", () => {
     expect(body.incomplete_details).toEqual({ reason: "content_filter" });
     expect(body.error).toBeNull();
     expect(body.output_text).toBe("blocked");
+    expect(body.output[0]?.status).toBe("incomplete");
+  });
+
+  it("reports a cancelled turn as cancelled, not completed", async () => {
+    // A cancelled turn used to answer `status: "completed"`, so a truncated
+    // answer was indistinguishable from a finished one.
+    const app = await makeApp({
+      script: (request): CompletionEvent[] => {
+        const usage = { ...EMPTY_USAGE, inputTokens: 3, outputTokens: 1, totalTokens: 4 };
+        return [
+          { kind: "start", sessionId: "ses_cancel", messageId: "msg_cancel", model: request.model, agent: "build", reusedSession: false, reasoningEnabled: false },
+          { kind: "text_delta", text: "partial", ordinal: 0 },
+          { kind: "end", finishReason: "cancelled", usage, messageId: "msg_cancel" },
+        ];
+      },
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Go." },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as ResponsePayload;
+    expect(body.status).toBe("cancelled");
+    expect(body.incomplete_details).toBeNull();
+    expect(body.error).toBeNull();
+    expect(body.x_opencode.interrupted).toBe(true);
     expect(body.output[0]?.status).toBe("incomplete");
   });
 
@@ -1224,6 +1305,38 @@ describe("POST /v1/responses (streaming)", () => {
     expect(final.status).toBe("incomplete");
     expect(final.incomplete_details).toEqual({ reason: "content_filter" });
     expect(final.output_text).toBe("blocked");
+    expect(final.output[0]?.status).toBe("incomplete");
+  });
+
+  it("closes a cancelled streamed turn as incomplete with status cancelled", async () => {
+    const app = await makeApp({
+      script: (request): CompletionEvent[] => {
+        const usage = { ...EMPTY_USAGE, inputTokens: 2, outputTokens: 1, totalTokens: 3 };
+        return [
+          { kind: "start", sessionId: "ses_cancel_stream", messageId: "msg_cancel_stream", model: request.model, agent: "build", reusedSession: false, reasoningEnabled: false },
+          { kind: "text_delta", text: "partial", ordinal: 0 },
+          { kind: "end", finishReason: "cancelled", usage, messageId: "msg_cancel_stream" },
+        ];
+      },
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Go.", stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const parsed = frames(response.payload);
+    const types = parsed.map((frame) => frame.json["type"]);
+    // There is no `response.cancelled` event, so the turn closes as incomplete.
+    expect(types).toContain("response.incomplete");
+    expect(types).not.toContain("response.completed");
+
+    const final = parsed.at(-1)?.json["response"] as ResponsePayload;
+    expect(final.status).toBe("cancelled");
+    expect(final.x_opencode.interrupted).toBe(true);
     expect(final.output[0]?.status).toBe("incomplete");
   });
 
@@ -2229,7 +2342,8 @@ describe("POST /v1/responses (input validation)", () => {
     expect(rejected.statusCode).toBe(400);
     const error = (rejected.json() as { error: { code: string; param: string | null } }).error;
     expect(error.code).toBe("invalid_request");
-    expect(error.param).toBe("reasoning_effort");
+    // The error names the field the caller actually sent, not the legacy alias.
+    expect(error.param).toBe("reasoning.effort");
 
     const accepted = await app.inject({
       method: "POST",

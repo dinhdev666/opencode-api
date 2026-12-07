@@ -1,6 +1,7 @@
 # OpenCode API — HTTP API reference
 
-The gateway exposes eight public endpoints under a single origin. The default
+The gateway exposes eight model-facing endpoints under a single origin (nine
+route spellings: the model lookup has both an `{id}` and a wildcard form). The default
 listen address is `http://127.0.0.1:20123`.
 
 | Method | Path | Compatibility |
@@ -22,7 +23,7 @@ operational; it is summarised at the end of this document and in the README.
 
 | Name | Kind | Meaning |
 | --- | --- | --- |
-| `x_opencode` | response field | Non-standard object carried by every buffered completion payload and by the `response` object of the `/v1/responses` SSE events (`response.created`, `response.in_progress`, `response.completed`, `response.failed`): `session_id`, `agent`, `variant`, `reused_session`, and `native_tool_calls` (an array on the OpenAI surfaces, a count on the Anthropic surface) plus `reasoning: {enabled, note}` on the two OpenAI completion surfaces (`/v1/chat/completions`, `/v1/completions`). `unapplied` (array) names the generation knobs the request supplied that the gateway recorded but could not apply, in the fixed order `temperature, top_p, presence_penalty, frequency_penalty, seed, logit_bias, max_tokens, max_completion_tokens, max_output_tokens, service_tier`; the key is omitted when none were supplied. The Anthropic streamed sequence and the two OpenAI streamed sequences do not carry `x_opencode`; one exception: the Anthropic `message_delta` of a cancelled turn carries `x_opencode: {"interrupted": true}`, because the stop reason alone cannot express the interruption. |
+| `x_opencode` | response field | Non-standard object carried by every buffered completion payload and by the `response` object of the `/v1/responses` SSE events (`response.created`, `response.in_progress`, `response.completed`, `response.incomplete`, `response.failed`): `session_id`, `agent`, `variant`, `reused_session`, `interrupted`, and `native_tool_calls` (an array on the OpenAI surfaces, a count on the Anthropic surface) plus `reasoning: {enabled, note}` on the two OpenAI completion surfaces (`/v1/chat/completions`, `/v1/completions`). `unapplied` (array) names the generation knobs the request supplied that the gateway recorded but could not apply, in the fixed order `temperature, top_p, presence_penalty, frequency_penalty, seed, logit_bias, max_tokens, max_completion_tokens, max_output_tokens, service_tier`; the key is omitted when none were supplied. `interrupted` is `true` on a cancelled turn (the orchestrator gave up on it), `false` otherwise. The Anthropic streamed sequence and the two OpenAI streamed sequences do not carry `x_opencode`; one exception: the Anthropic `message_delta` of a cancelled turn carries `x_opencode: {"interrupted": true}`, because the stop reason alone cannot express the interruption. |
 | `x-conversation-id` | request header | Explicit sticky-session key. Requests carrying the same value reuse the same upstream OpenCode session only while the model, agent, variant, tool set, permission profile and message prefix all still match. |
 | `x-opencode-agent` | request header | Run this request with a specific OpenCode agent instead of `OPENCODE_AGENT`. |
 | `x-request-id` | request/response header | Caller-supplied correlation id, echoed on every response (JSON and SSE). Accepted when it matches `[A-Za-z0-9._:-]{1,128}`; anything else is replaced by a generated id. The same value is used as the request id in the gateway logs. |
@@ -99,11 +100,11 @@ with a `retry-after` header once that budget is spent.
 | `messages[].tool_call_id` | string | — | Required on `role: "tool"` messages. |
 | `messages[].name` | string | — | Optional tool name on `role: "tool"`. |
 | `stream` | boolean | `false` | Emit SSE frames instead of one JSON body. |
-| `stream_options.include_usage` | boolean | `false` | Append a usage-only chunk (with `choices: []`) before `[DONE]`. |
+| `stream_options.include_usage` | boolean | `false` | Append a usage-only chunk (with `choices: []`) before `[DONE]`. Every chunk before it then also carries `usage: null`, as the OpenAI contract requires. |
 | `tools` | array | *(none)* | OpenAI declarations `{type:"function",function:{name,description,parameters}}`. Bridged through the prompt. |
-| `tool_choice` | `auto` \| `none` \| `required` \| `{type:"function",function:{name}}` | `auto` | Rendered into the bridge instructions. `400 invalid_request` (`param: "tool_choice"`) when it requires a tool but `tools` is absent or empty, or when it names a function the request never declared. |
+| `tool_choice` | `auto` \| `none` \| `required` \| `{type:"function",function:{name}}` | `auto` | Rendered into the bridge instructions. A value that fails this shape (for example `"bogus"`, or the Responses `{type:"function",name}` form) is rejected by the request schema as `400 invalid_request` (`param: "tool_choice"`), whereas `/v1/responses` reports the same input as `400 unsupported_parameter`. `400 invalid_request` (`param: "tool_choice"`) when it requires a tool but `tools` is absent or empty, or when it names a function the request never declared. |
 | `reasoning_effort` | string | *(unset)* | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` plus aliases (`off`, `min`, `maximum`, ...). A non-empty value outside that set is `400 invalid_request` (`param: "reasoning_effort"`) instead of being silently folded into `medium`. |
-| `reasoning.effort` | string | *(unset)* | Used when `reasoning_effort` is absent. |
+| `reasoning.effort` | string | *(unset)* | Used when `reasoning_effort` is absent; an unrecognised non-empty value is `400 invalid_request` with `param: "reasoning.effort"`. |
 | `max_tokens` / `max_completion_tokens` | number | *(unset)* | `max_completion_tokens` wins. Accepted and recorded, not enforced upstream: OpenCode's agent owns the generation budget. Listed in `x_opencode.unapplied` when supplied. |
 | `temperature`, `top_p` | number | *(unset)* | Accepted and recorded, but not forwarded: OpenCode's agent loop owns the sampling parameters. Listed in `x_opencode.unapplied` when supplied. |
 | `stop` | string \| string[] | *(unset)* | **Honoured on both paths**: the visible text is truncated at the first delimiter, empty strings are dropped. Bounded, because the streamed filter scans every declared delimiter on every delta: at most **16 entries**, each at most **256 characters**, **1024 characters** in total; past that the request is `400 invalid_request` with `param: "stop"`. Generation upstream is not interrupted, so `usage` counts the full turn and `finish_reason` stays `stop`. |
@@ -298,7 +299,7 @@ reasoning mapping and tool bridging with the chat endpoint.
 | `stream` | boolean | `false` | Emit the typed SSE sequence. |
 | `tools` | array | *(none)* | Flat function tools `{type:"function",name,description,parameters}`. |
 | `tool_choice` | `auto` \| `none` \| `required` \| `{type:"function",name}` | `auto` | Bridged into the prompt; echoed back as `auto`, `none`, `required` or `function:<name>`. Anything else (for example `"bogus"` or the `allowed_tools` form) is `400 unsupported_parameter` with `param: "tool_choice"` instead of being silently ignored, and the echo always reflects the validated value. `400 invalid_request` (`param: "tool_choice"`) when it requires a tool but `tools` is absent or empty, or when it names a function the request never declared. |
-| `reasoning.effort` | string | *(unset)* | Same ladder as `reasoning_effort`. `reasoning.summary` is echoed only. |
+| `reasoning.effort` | string | *(unset)* | Same ladder as `reasoning_effort`; an unrecognised non-empty value is `400 invalid_request` with `param: "reasoning.effort"`. `reasoning.summary` is echoed only. |
 | `max_output_tokens`, `temperature`, `top_p`, `metadata`, `truncation` | — | — | Accepted and echoed back; `truncation` defaults to `"disabled"` and is **not applied** (the gateway never trims history), and the other four are echoed but not forwarded to the provider. `metadata` is not logged. `max_output_tokens`, `temperature` and `top_p` are named in `x_opencode.unapplied` when supplied. |
 | `service_tier` | string | *(unset)* | Accepted and recorded but **not echoed**; named in `x_opencode.unapplied` when supplied. |
 | `parallel_tool_calls` | boolean | `true` | Echoed; `false` makes the tool bridge ask for at most one bridged tool call per turn. |
@@ -315,8 +316,10 @@ previous response's `output` verbatim, but provider-side thinking state cannot b
 replayed (same policy as `thinking`/`redacted_thinking` on `/v1/messages`).
 `function_call` items become assistant tool calls;
 `function_call_output` items become `role: "tool"` turns. An `input_file` part
-accepts `file_data`/`file_url`; a reference carrying only `file_id` is rejected
-with `400 unsupported_file_reference` instead of being silently dropped.
+accepts `file_data`/`file_url` (a `data:` URI in `file_url` is treated as the
+inline payload it is); a part with neither is `400 invalid_request` naming
+`input`, and a reference carrying only `file_id` is rejected with
+`400 unsupported_file_reference` instead of being silently dropped.
 A `function_call_output.output` may itself be an array of content parts: the text
 parts become the tool turn, and `input_image`/`input_file`/`input_audio` parts
 are resolved like any other media and attached to the enclosing user turn,
@@ -381,8 +384,10 @@ leaving a `[image: <mime>]` / `[document: <mime>]` marker in the tool text
 ```
 
 * `status` is `in_progress`, `completed`, `incomplete` when the upstream
-  stopped because of the output-length limit, or `failed` when the turn ended
-  with an upstream error. `incomplete_details` is then
+  stopped because of the output-length limit, `cancelled` when the orchestrator
+  gave up on the turn (the streamed path has no `response.cancelled` event, so it
+  closes with `response.incomplete` and a `status: "cancelled"` payload), or
+  `failed` when the turn ended with an upstream error. `incomplete_details` is then
   `{"reason":"max_output_tokens"}`; a failed response carries
   `error: {code, message}` and `output` keeps whatever was produced before the
   failure.
@@ -514,10 +519,10 @@ the wire format. Use `/v1/chat/completions` for anything new.
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `model` | string | — | Required. `provider/model`, bare id, optional `#variant`; resolved before the response starts (unknown models → `404`). |
-| `prompt` | string \| string[] | — | Required. One element is accepted and becomes the user message; more than one is `400 unsupported_parameter` with `param: "prompt"`, because the gateway produces exactly one candidate and silently joining them would return a completion that matches none of the prompts. |
+| `prompt` | string \| string[] | — | Required, and it must be non-empty: `""`, `[""]` and `[]` are `400 invalid_request` with `param: "prompt"` instead of billing the `Continue.` fallback. One element is accepted and becomes the user message; more than one is `400 unsupported_parameter` with `param: "prompt"`, because the gateway produces exactly one candidate and silently joining them would return a completion that matches none of the prompts. |
 | `n` | number | `1` | Only `1` is supported; any other value is `400 invalid_request`. |
 | `stream` | boolean | `false` | Emit `text_completion` SSE chunks terminated by `data: [DONE]`. |
-| `stream_options.include_usage` | boolean | `false` | Adds a final usage-only chunk (`choices: []`). |
+| `stream_options.include_usage` | boolean | `false` | Adds a final usage-only chunk (`choices: []`); every chunk before it then also carries `usage: null`. |
 | `max_tokens`, `temperature`, `top_p` | — | *(unset)* | Accepted and recorded; the OpenCode agent owns the generation budget and the sampling parameters, so they are not applied. All are named in `x_opencode.unapplied` when supplied. |
 | `stop` | string \| string[] | *(unset)* | **Honoured on both paths**: the visible text is truncated at the first delimiter and `finish_reason` stays `stop`. Same caps as `/v1/chat/completions` (16 entries, 256 characters each, 1024 in total; `400 invalid_request` with `param: "stop"` past that). Generation upstream is not interrupted. |
 | `presence_penalty`, `frequency_penalty`, `seed`, `logit_bias` | — | *(unset)* | Accepted and recorded, not applied; named in `x_opencode.unapplied` when supplied. |
@@ -608,9 +613,9 @@ Anthropic Messages API.
 | `stop_sequences` | array of string | *(none)* | Honoured on this surface, on both paths: the visible text is truncated at the first match, `stop_reason` becomes `stop_sequence` and `stop_sequence` names the matched entry. Empty strings are dropped. Bounded, because the streamed filter scans every declared sequence on every delta: at most **16 entries**, each at most **256 characters**, **1024 characters** in total; past that the request is `400 invalid_request` with `param: "stop_sequences"`. Only assistant text is matched — never `thinking` output or tool arguments. Generation upstream is **not** interrupted, so `usage.output_tokens` still counts the whole turn and the sticky session is not disturbed. |
 | `system` | string \| array | *(unset)* | Array form accepts `{type:"text",text}` blocks. Joined with blank lines. |
 | `stream` | boolean | `false` | Emit the Anthropic SSE sequence. |
-| `thinking` | object | *(unset)* | `{type:"enabled",budget_tokens}` or `{type:"disabled"}`. `budget_tokens` must be an **integer ≥ 1**, and `type:"enabled"` without it is `400 invalid_request` with `param: "thinking.budget_tokens"`, matching the Anthropic contract. (The non-standard `effort` key is accepted and mapped exactly like the top-level `reasoning_effort`; a request using only `effort` does not need a budget.) |
+| `thinking` | object | *(unset)* | `{type:"enabled",budget_tokens}` or `{type:"disabled"}`. `budget_tokens` must be an **integer ≥ 1**, and `type:"enabled"` without it is `400 invalid_request` with `param: "thinking.budget_tokens"`, matching the Anthropic contract. (The non-standard `effort` key is accepted and mapped exactly like the top-level `reasoning_effort`, including the `400 invalid_request` with `param: "thinking.effort"` for a value outside the ladder; a request using only `effort` does not need a budget.) |
 | `reasoning_effort` | string | *(unset)* | Extension: OpenAI-style alias for `thinking`. Ignored when `thinking` is present. An unrecognised non-empty value is `400 invalid_request` (`param: "reasoning_effort"`). |
-| `output_config` | object | *(unset)* | `{effort?, format?}`. `effort` selects the thinking level exactly like `reasoning_effort` but only when `thinking` is absent, and `format` (`{type:"text"}` \| `{type:"json_object"}` \| `{type:"json_schema",schema?}`) becomes the internal response format, rendered into the prompt like `response_format`. `null` is treated as unset. |
+| `output_config` | object | *(unset)* | `{effort?, format?}`. `effort` selects the thinking level exactly like `reasoning_effort` but only when `thinking` is absent (an unrecognised value is `400 invalid_request` with `param: "output_config.effort"`), and `format` (`{type:"text"}` \| `{type:"json_object"}` \| `{type:"json_schema",schema?}`) becomes the internal response format, rendered into the prompt like `response_format`. `null` is treated as unset. |
 | `tools` | array | *(none)* | `{name,description,input_schema}`. Bridged through the prompt. |
 | `tool_choice` | `{type:"auto"}` \| `{type:"any"}` \| `{type:"none"}` \| `{type:"tool",name}` | auto | `any` maps to a required call, `tool` to a named call. Any of `auto`, `any` and `tool` additionally accepts `disable_parallel_tool_use: true`, which caps the turn at one tool call. `400 invalid_request` (`param: "tool_choice"`) when it requires a tool but `tools` is absent or empty, or when a named tool was never declared. |
 | `temperature`, `top_p`, `metadata.user_id` | — | *(unset)* | Accepted and recorded; not forwarded to the provider (the OpenCode agent owns sampling), and `metadata` is **not** logged. |
@@ -996,7 +1001,7 @@ These are not model surfaces; they report or control gateway state.
 | Method | Path | Auth | Response |
 | --- | --- | --- | --- |
 | `GET` | `/health` | public | `{status:"ok", service, version, uptimeSeconds, upstream:{ready, source}}` — liveness only, never calls upstream. |
-| `GET` | `/ready` | public | `200 {status:"ready", ..., upstream:{ready,source,url,models}}` only when an upstream endpoint is resolved **and** a model catalogue is already cached; otherwise `503 {status:"unavailable", ..., upstream:{ready:false,...,error}}`. Reads cached state only, so an anonymous probe cannot trigger upstream work. Force a refresh with `POST /admin/models/refresh`. |
+| `GET` | `/ready` | public | `200 {status:"ready", ..., upstream:{ready,source,url,models,event_stream}}` only when an upstream endpoint is resolved **and** a model catalogue is already cached **and** the started upstream event stream is connected (a stream that was never started, as in the unit-test harness, does not gate the probe); otherwise `503 {status:"unavailable", ..., upstream:{ready:false,...,event_stream,error}}`. Reads cached state only, so an anonymous probe cannot trigger upstream work. Force a refresh with `POST /admin/models/refresh`. |
 | `GET` | `/healthz` | public | Minimal liveness alias `{status:"ok", service, version}`. |
 | `GET` | `/metrics` | key or `OPENCODE_METRICS_TOKEN`, unless `OPENCODE_METRICS_PUBLIC=true` **and** no token is configured | Prometheus text exposition (`opencode_api_*`). `404 metrics_disabled` when `OPENCODE_METRICS_ENABLED=false`. |
 | `GET` | `/admin/status` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Service version, uptime, a config subset, upstream status (URL/pid/last error/`stderrTail` — the last 50 stderr lines of the supervised server, with any `server password` value redacted), catalogue counts and session-cache counts. |
@@ -1004,7 +1009,7 @@ These are not model surfaces; they report or control gateway state.
 | `POST` | `/admin/models/refresh` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Forces a catalogue reload and returns `{refreshedAt, models, providers, agents}`. |
 | `GET` | `/admin/sessions` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Every cached sticky session: key, session id, model, agent, variant, delivered/reused counts, `busy`, timestamps. |
 | `DELETE` | `/admin/sessions` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Drops every cached session; returns `{cleared}`. |
-| `POST` | `/admin/upstream/restart` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Invalidates the endpoint, stops the spawned server if there is one, and resolves a new one; returns `{url, source, pid}`. |
+| `POST` | `/admin/upstream/restart` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Invalidates the endpoint, stops the spawned server if there is one, and resolves a new one; returns `{url, source, pid}`. A second call inside `OPENCODE_UPSTREAM_RESTART_COOLDOWN_MS` (5 s by default) answers `429 rate_limit_exceeded` with `retry-after`. |
 
 When `OPENCODE_RATE_LIMIT_RPM` is non-zero every authenticated request is charged
 against a per-key token bucket (with a separate bucket for `/admin/*`). A
