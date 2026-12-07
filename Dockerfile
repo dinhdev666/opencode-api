@@ -61,9 +61,11 @@ USER node
 
 EXPOSE 20123
 
-# Probe the public liveness endpoint with the bundled Node runtime. Uses
+# Probe the readiness endpoint: /health is liveness only, so it answers 200 even
+# when the upstream is unreachable and an orchestrator would keep routing
+# traffic into a gateway whose completions all fail. Uses
 # `node -e` rather than wget/curl so no extra packages are needed.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD ["node", "-e", "fetch(`http://127.0.0.1:${process.env.PORT ?? 20123}/health`).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+  CMD ["node", "-e", "fetch(`http://127.0.0.1:${process.env.PORT ?? 20123}/ready`).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
 
 CMD ["node", "dist/index.js"]
