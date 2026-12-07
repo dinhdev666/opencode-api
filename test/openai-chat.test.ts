@@ -1,7 +1,7 @@
 /**
  * Unit tests for the OpenAI-compatible chat completions surface.
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { createToolBridge } from "../src/adapter/common/tools.js";
@@ -1605,6 +1605,30 @@ describe("POST /v1/embeddings", () => {
     const body = response.json() as { error: { type: string; code: string } };
     expect(body.error.code).toBe("not_implemented_error");
     expect(body.error.type).toBe("invalid_request_error");
+
+    await app.close();
+  });
+
+  it("answers 501 without resolving a model or calling the upstream", async () => {
+    // The documented contract is "no model resolution and no upstream call": a
+    // test that only checks the 501 body would still pass if the route resolved
+    // the model first (and answered 404 for an unknown one).
+    const ctx = createTestContext();
+    const listModels = vi.spyOn(ctx.client, "listModels");
+    const resolve = vi.spyOn(ctx.models, "resolve");
+    const app = await buildServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/embeddings",
+      headers: AUTH,
+      payload: { model: "no/such-model", input: "hello" },
+    });
+
+    expect(response.statusCode).toBe(501);
+    expect((response.json() as { error: { code: string } }).error.code).toBe("not_implemented_error");
+    expect(listModels).not.toHaveBeenCalled();
+    expect(resolve).not.toHaveBeenCalled();
 
     await app.close();
   });

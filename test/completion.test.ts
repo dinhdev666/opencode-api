@@ -18,7 +18,7 @@ import type { CompletionEvent, InternalRequest, ToolDefinition } from "../src/ty
 import type { OpencodeEvent } from "../src/types/opencode.js";
 import { OpencodeClient } from "../src/upstream/client.js";
 import type { UpstreamProcess } from "../src/upstream/process.js";
-import { defaultModels, testConfig } from "./helpers/context.js";
+import { aggregate, defaultModels, testConfig } from "./helpers/context.js";
 
 interface Harness {
   deps: CompletionDeps;
@@ -856,6 +856,50 @@ describe("collectCompletion", () => {
     const ends = events.filter((item): item is Extract<CompletionEvent, { kind: "end" }> => item.kind === "end");
     expect(ends).toHaveLength(1);
     expect(ends[0]?.finishReason).toBe("stop");
+  });
+});
+
+describe("test helper aggregate", () => {
+  it("mirrors every field collectCompletion reads", () => {
+    // The helper's `aggregate()` used to drop `native_tool`, `agent`, `model` and
+    // `note`, so every buffered adapter test bypassed the real collector and the
+    // buffered `x_opencode.native_tool_calls` path was never exercised.
+    const events: CompletionEvent[] = [
+      {
+        kind: "start",
+        sessionId: "ses_helper",
+        messageId: "msg_helper",
+        model: "opencode/seaglass-alpha-free",
+        agent: "plan",
+        variant: "high",
+        reusedSession: true,
+        reasoningEnabled: true,
+        note: "helper note",
+      },
+      { kind: "reasoning_delta", text: "think ", ordinal: 0 },
+      { kind: "text_delta", text: "answer", ordinal: 0 },
+      { kind: "tool_calls", calls: [{ id: "call_1", name: "lookup", arguments: "{}" }] },
+      { kind: "native_tool", activity: { id: "tool_1", name: "bash", status: "called" } },
+      {
+        kind: "end",
+        finishReason: "stop",
+        usage: { inputTokens: 3, outputTokens: 4, reasoningTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 8 },
+        messageId: "msg_helper",
+      },
+    ];
+
+    const helper = aggregate(request(), events);
+    expect(helper.text).toBe("answer");
+    expect(helper.reasoning).toBe("think ");
+    expect(helper.calls).toEqual([{ id: "call_1", name: "lookup", arguments: "{}" }]);
+    expect(helper.nativeTools).toEqual([{ id: "tool_1", name: "bash", status: "called" }]);
+    expect(helper.model).toBe("opencode/seaglass-alpha-free");
+    expect(helper.agent).toBe("plan");
+    expect(helper.note).toBe("helper note");
+    expect(helper.reusedSession).toBe(true);
+    expect(helper.reasoningEnabled).toBe(true);
+    expect(helper.finishReason).toBe("stop");
+    expect(helper.usage.totalTokens).toBe(8);
   });
 });
 

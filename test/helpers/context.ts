@@ -9,7 +9,13 @@ import { loadConfig, resetConfigCache, type Config } from "../../src/config.js";
 import type { AppContext, CompletionRunner } from "../../src/context.js";
 import { createLogger } from "../../src/logger.js";
 import { createMetrics } from "../../src/metrics/registry.js";
-import { EMPTY_USAGE, type CompletionEvent, type InternalRequest, type Usage } from "../../src/types/internal.js";
+import {
+  EMPTY_USAGE,
+  type CompletionEvent,
+  type InternalRequest,
+  type NativeToolActivity,
+  type Usage,
+} from "../../src/types/internal.js";
 import type { OpencodeModelInfo } from "../../src/types/opencode.js";
 import { OpencodeClient } from "../../src/upstream/client.js";
 import { EventHub } from "../../src/upstream/events.js";
@@ -134,7 +140,14 @@ export function defaultScript(request: InternalRequest): CompletionEvent[] {
   ];
 }
 
-/** Aggregate a scripted event list the same way `collectCompletion` does. */
+/**
+ * Aggregate a scripted event list the same way `collectCompletion` does.
+ *
+ * The cases mirror `collectCompletion()` field for field: the helper used to
+ * drop `native_tool`, `agent`, `model` and `note`, so every buffered adapter
+ * test bypassed the real collector and the buffered
+ * `x_opencode.native_tool_calls` path was never exercised.
+ */
 export function aggregate(request: InternalRequest, events: CompletionEvent[]) {
   const result = {
     text: "",
@@ -149,16 +162,20 @@ export function aggregate(request: InternalRequest, events: CompletionEvent[]) {
     variant: undefined as string | undefined,
     reasoningEnabled: false,
     reusedSession: false,
-    nativeTools: [] as never[],
+    nativeTools: [] as NativeToolActivity[],
+    note: undefined as string | undefined,
   };
   for (const event of events) {
     switch (event.kind) {
       case "start":
         result.sessionId = event.sessionId;
         result.messageId = event.messageId;
+        result.model = event.model;
+        result.agent = event.agent ?? result.agent;
         result.variant = event.variant;
         result.reasoningEnabled = event.reasoningEnabled;
         result.reusedSession = event.reusedSession;
+        result.note = event.note;
         break;
       case "text_delta":
         result.text += event.text;
@@ -177,6 +194,9 @@ export function aggregate(request: InternalRequest, events: CompletionEvent[]) {
         break;
       case "tool_calls":
         result.calls.push(...event.calls);
+        break;
+      case "native_tool":
+        result.nativeTools.push(event.activity);
         break;
       case "usage":
         result.usage = event.usage;

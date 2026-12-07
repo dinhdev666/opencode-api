@@ -165,12 +165,23 @@ function registeredRoutes(): string[] {
   // `app.get<{ Params: ... }>("...")` declares a generic before the path, so the
   // typed registrations have to match too.
   const pattern = /\bapp\.(get|post|delete|put|patch)(?:<[^>]*>)?\(\s*"([^"]+)"/g;
+  // `app.route({ method, url })` is the other registration Fastify offers; the
+  // literal-verb pattern above cannot see it, so a route registered that way
+  // could drift out of the documented index unnoticed.
+  const objectPattern = /\bapp\.route\(\s*\{[^}]*?\bmethod:\s*"([A-Za-z]+)"[^}]*?\burl:\s*"([^"]+)"/gs;
   for (const file of files) {
-    for (const match of readFileSync(path.join(repoRoot, file), "utf8").matchAll(pattern)) {
+    const source = readFileSync(path.join(repoRoot, file), "utf8");
+    for (const match of source.matchAll(pattern)) {
       const method = match[1];
       const routePath = match[2];
       if (method === undefined || routePath === undefined) continue;
       // Fastify spells a parameter `:id`; the documented index spells it `{id}`.
+      routes.add(`${method.toUpperCase()} ${routePath.replace(/:([A-Za-z0-9_]+)/g, "{$1}")}`);
+    }
+    for (const match of source.matchAll(objectPattern)) {
+      const method = match[1];
+      const routePath = match[2];
+      if (method === undefined || routePath === undefined) continue;
       routes.add(`${method.toUpperCase()} ${routePath.replace(/:([A-Za-z0-9_]+)/g, "{$1}")}`);
     }
   }
