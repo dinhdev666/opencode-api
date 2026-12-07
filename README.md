@@ -490,6 +490,7 @@ model_disabled`. Query `GET /v1/models` instead of guessing.
 | `OPENCODE_START_TIMEOUT_MS` | `30000` | Time allowed for the private upstream server to report readiness. |
 | `OPENCODE_REQUEST_TIMEOUT_MS` | `600000` | Wall-clock budget for one upstream turn. |
 | `OPENCODE_UPSTREAM_LOG_MAX_BYTES` | `33554432` | Cap on `<data dir>/logs/opencode-<port>.log`; the file is truncated and reopened past it, `0` keeps it unbounded. |
+| `OPENCODE_UPSTREAM_RESTART_COOLDOWN_MS` | `5000` | Minimum spacing between two `POST /admin/upstream/restart` calls; inside the window the route answers `429` with `retry-after`. `0` disables the cooldown. |
 | `OPENCODE_WORKDIR` | `<data dir>/workspace` | Directory the agent may work in. |
 | `OPENCODE_AGENT` | `build` | Default agent for API turns. |
 | `OPENCODE_AGENT_MAX_STEPS` | *(unset)* | Maximum agent steps per turn. |
@@ -647,7 +648,8 @@ The compose file maps `20123:20123`, reads `.env`, mounts
 
 The image itself is built from `node:22-bookworm-slim`, declares `/data` and
 `/workspace` as volumes, defaults `HOST=0.0.0.0` and `PORT=20123`, ships a
-`HEALTHCHECK` that probes `/health` with the bundled Node runtime, and runs as
+`HEALTHCHECK` that probes `/ready` (readiness, not liveness) with the bundled
+Node runtime, and runs as
 the non-root `node` user (uid/gid 1000) — so the mounted directories must be
 writable by UID 1000. CI builds the image on every pull request
 (`.github/workflows/ci.yml`, job "Docker image") and validates this compose file.

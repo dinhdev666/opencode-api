@@ -77,6 +77,7 @@ ignores the mode).
 | `OPENCODE_REQUEST_TIMEOUT_MS` | integer ≥ 1000 | `600000` | Wall-clock budget for one upstream turn; on expiry the session is interrupted. | — |
 | `OPENCODE_FIRST_TOKEN_TIMEOUT_MS` | integer ≥ 1000 | `180000` | Budget for the first text/reasoning delta of a turn. It is re-armed by every upstream liveness frame — text and reasoning deltas, a step start and native tool activity — so a turn that is actively running tools is not killed for "producing no output". | — |
 | `OPENCODE_UPSTREAM_LOG_MAX_BYTES` | integer ≥ 0 | `33554432` (32 MiB) | Cap on `<OPENCODE_DATA_DIR>/logs/opencode-<port>.log`. The file is truncated and reopened once the cap would be crossed, so the most recent output is kept instead of growing the file without bound; `0` disables the cap. | The file holds the supervised server's stdout/stderr with the upstream password and any `Authorization` header redacted; a bound keeps a chatty server from filling the disk. |
+| `OPENCODE_UPSTREAM_RESTART_COOLDOWN_MS` | integer 0–3600000 | `5000` | Minimum spacing between two `POST /admin/upstream/restart` calls; a call inside the window answers `429 rate_limit_exceeded` with a `retry-after` header. `0` disables the cooldown. | A restart kills the shared upstream and fails every in-flight turn, and the default rate limiter is off, so any authenticated key could otherwise cycle it as fast as the network allows. |
 
 ## Agent and workspace
 
