@@ -73,6 +73,15 @@ export interface Config {
    * bound continuous traffic grows it without limit.
    */
   readonly upstreamLogMaxBytes: number;
+  /**
+   * Minimum spacing between two `POST /admin/upstream/restart` calls, in
+   * milliseconds; `0` disables the cooldown.
+   *
+   * An unconditional restart fails every in-flight turn of the shared upstream,
+   * and with the default rate limiter off any authenticated key could cycle it
+   * as fast as the network allows.
+   */
+  readonly upstreamRestartCooldownMs: number;
 
   /** Directory handed to OpenCode as the session location. */
   readonly workdir: string;
@@ -177,8 +186,22 @@ function envInt(name: string, fallback: number, min = Number.NEGATIVE_INFINITY, 
   if (raw === undefined) return fallback;
   const parsed = parseStrictInt(raw);
   if (parsed === undefined) {
+    // A decimal string outside the safe-integer range is still a number the
+    // operator asked for: clamping it beats falling back. The fallback for
+    // `OPENCODE_RATE_LIMIT_RPM` is 0, which *disables* the limiter, so an
+    // absurdly large value used to switch the control off entirely.
+    const numeric = /^-?\d+$/.test(raw) ? Number(raw) : Number.NaN;
+    if (Number.isFinite(numeric)) {
+      console.warn(`opencode-api: clamping ${name} to the documented range [${min}, ${max}]`);
+      return numeric > 0 ? max : min;
+    }
     warnInvalidEnv(name, fallback);
     return fallback;
+  }
+  if (parsed < min || parsed > max) {
+    // Clamping used to be silent, so an operator who wrote `PORT=70000` never
+    // learned the effective value differed from what they set.
+    console.warn(`opencode-api: clamping ${name} to the documented range [${min}, ${max}]`);
   }
   return Math.min(max, Math.max(min, parsed));
 }
@@ -453,6 +476,15 @@ function parseAliases(): Record<string, string> | undefined {
 const REASONING_DEFAULTS: readonly Config["reasoningDefault"][] = ["off", "on-request", "always"];
 const REASONING_FIELDS: readonly Config["reasoningField"][] = ["reasoning_content", "both"];
 
+/**
+ * Ceiling for `OPENCODE_RATE_LIMIT_RPM` / `_BURST`.
+ *
+ * Without a ceiling a value above `Number.MAX_SAFE_INTEGER` fell back to the
+ * `0` default, which disables the limiter: the operator asking for the strictest
+ * possible limit got none at all.
+ */
+const MAX_RATE_LIMIT_RPM = 1_000_000;
+
 let cached: Config | undefined;
 export function loadConfig(overrides: Partial<Config> = {}): Config {
   if (cached && Object.keys(overrides).length === 0) return cached;
@@ -503,7 +535,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
   const config: Config = {
     host: envStr("HOST", "127.0.0.1"),
     port: envInt("PORT", 20123, 1, 65_535),
-    bodyLimitBytes: envInt("OPENCODE_MAX_BODY_BYTES", 64 * 1024 * 1024, 1024),
+    bodyLimitBytes: envInt("OPENCODE_MAX_BODY_BYTES", 64 * 1024 * 1024, 1024, 1024 * 1024 * 1024),
     // Bounds receiving the body itself, which the preHandler socket timeout
     // cannot: that timer only starts once the body has been parsed. 5 minutes
     // is generous for a 64 MiB upload and short enough to bound a slow drip.
@@ -516,8 +548,8 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     allowNoAuth: envBool("OPENCODE_ALLOW_NO_AUTH", false),
     metricsPublic: envBool("OPENCODE_METRICS_PUBLIC", false),
     metricsToken: envOptStr("OPENCODE_METRICS_TOKEN"),
-    rateLimitRpm: envInt("OPENCODE_RATE_LIMIT_RPM", 0, 0),
-    rateLimitBurst: envInt("OPENCODE_RATE_LIMIT_BURST", 0, 0),
+    rateLimitRpm: envInt("OPENCODE_RATE_LIMIT_RPM", 0, 0, MAX_RATE_LIMIT_RPM),
+    rateLimitBurst: envInt("OPENCODE_RATE_LIMIT_BURST", 0, 0, MAX_RATE_LIMIT_RPM),
     corsOrigins: Object.freeze(envList("OPENCODE_CORS_ORIGINS")),
 
     upstreamUrl: parseUpstreamUrl(),
@@ -531,6 +563,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     upstreamRequestTimeoutMs: envInt("OPENCODE_REQUEST_TIMEOUT_MS", 600_000, 1000),
     upstreamFirstTokenTimeoutMs: envInt("OPENCODE_FIRST_TOKEN_TIMEOUT_MS", 180_000, 1000),
     upstreamLogMaxBytes: envInt("OPENCODE_UPSTREAM_LOG_MAX_BYTES", 32 * 1024 * 1024, 0),
+    upstreamRestartCooldownMs: envInt("OPENCODE_UPSTREAM_RESTART_COOLDOWN_MS", 5_000, 0, 3_600_000),
 
     workdir,
     agent: envStr("OPENCODE_AGENT", "build"),
@@ -562,8 +595,8 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     // fetch loopback, private-range and cloud-metadata addresses (SSRF). Set
     // OPENCODE_ALLOW_PRIVATE_MEDIA_URLS=true only when every URL source is trusted.
     allowPrivateMediaUrls: envBool("OPENCODE_ALLOW_PRIVATE_MEDIA_URLS", false),
-    maxAttachmentBytes: envInt("OPENCODE_MAX_ATTACHMENT_BYTES", 20 * 1024 * 1024, 1),
-    maxAttachments: envInt("OPENCODE_MAX_ATTACHMENTS", 16, 1),
+    maxAttachmentBytes: envInt("OPENCODE_MAX_ATTACHMENT_BYTES", 20 * 1024 * 1024, 1, 512 * 1024 * 1024),
+    maxAttachments: envInt("OPENCODE_MAX_ATTACHMENTS", 16, 1, 1_000),
     mediaFetchTimeoutMs: envInt("OPENCODE_MEDIA_FETCH_TIMEOUT_MS", 15_000, 100),
 
     reasoningDefault: ((): Config["reasoningDefault"] =>
