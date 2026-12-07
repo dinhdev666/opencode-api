@@ -22,7 +22,7 @@ operational; it is summarised at the end of this document and in the README.
 
 | Name | Kind | Meaning |
 | --- | --- | --- |
-| `x_opencode` | response field | Non-standard object carried by every buffered completion payload and by the `response` object of the `/v1/responses` SSE events (`response.created`, `response.in_progress`, `response.completed`, `response.failed`): `session_id`, `agent`, `variant`, `reused_session`, and `native_tool_calls` (an array on the OpenAI surfaces, a count on the Anthropic surface) plus `reasoning: {enabled, note}` on the two OpenAI completion surfaces (`/v1/chat/completions`, `/v1/completions`). `unapplied` (array) names the generation knobs the request supplied that the gateway recorded but could not apply, in the fixed order `temperature, top_p, presence_penalty, frequency_penalty, seed, logit_bias, max_tokens, max_completion_tokens, max_output_tokens, service_tier`; the key is omitted when none were supplied. The Anthropic streamed sequence and the two OpenAI streamed sequences do not carry `x_opencode`; one exception: the Anthropic `message_delta` of a cancelled turn carries `x_opencode: {"interrupted": true}`, because the stop reason alone cannot express the interruption. |
+| `x_opencode` | response field | Non-standard object carried by every buffered completion payload and by the `response` object of the `/v1/responses` SSE events (`response.created`, `response.in_progress`, `response.completed`, `response.incomplete`, `response.failed`): `session_id`, `agent`, `variant`, `reused_session`, `interrupted`, and `native_tool_calls` (an array on the OpenAI surfaces, a count on the Anthropic surface) plus `reasoning: {enabled, note}` on the two OpenAI completion surfaces (`/v1/chat/completions`, `/v1/completions`). `unapplied` (array) names the generation knobs the request supplied that the gateway recorded but could not apply, in the fixed order `temperature, top_p, presence_penalty, frequency_penalty, seed, logit_bias, max_tokens, max_completion_tokens, max_output_tokens, service_tier`; the key is omitted when none were supplied. `interrupted` is `true` on a cancelled turn (the orchestrator gave up on it), `false` otherwise. The Anthropic streamed sequence and the two OpenAI streamed sequences do not carry `x_opencode`; one exception: the Anthropic `message_delta` of a cancelled turn carries `x_opencode: {"interrupted": true}`, because the stop reason alone cannot express the interruption. |
 | `x-conversation-id` | request header | Explicit sticky-session key. Requests carrying the same value reuse the same upstream OpenCode session only while the model, agent, variant, tool set, permission profile and message prefix all still match. |
 | `x-opencode-agent` | request header | Run this request with a specific OpenCode agent instead of `OPENCODE_AGENT`. |
 | `x-request-id` | request/response header | Caller-supplied correlation id, echoed on every response (JSON and SSE). Accepted when it matches `[A-Za-z0-9._:-]{1,128}`; anything else is replaced by a generated id. The same value is used as the request id in the gateway logs. |
@@ -99,7 +99,7 @@ with a `retry-after` header once that budget is spent.
 | `messages[].tool_call_id` | string | — | Required on `role: "tool"` messages. |
 | `messages[].name` | string | — | Optional tool name on `role: "tool"`. |
 | `stream` | boolean | `false` | Emit SSE frames instead of one JSON body. |
-| `stream_options.include_usage` | boolean | `false` | Append a usage-only chunk (with `choices: []`) before `[DONE]`. |
+| `stream_options.include_usage` | boolean | `false` | Append a usage-only chunk (with `choices: []`) before `[DONE]`. Every chunk before it then also carries `usage: null`, as the OpenAI contract requires. |
 | `tools` | array | *(none)* | OpenAI declarations `{type:"function",function:{name,description,parameters}}`. Bridged through the prompt. |
 | `tool_choice` | `auto` \| `none` \| `required` \| `{type:"function",function:{name}}` | `auto` | Rendered into the bridge instructions. `400 invalid_request` (`param: "tool_choice"`) when it requires a tool but `tools` is absent or empty, or when it names a function the request never declared. |
 | `reasoning_effort` | string | *(unset)* | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` plus aliases (`off`, `min`, `maximum`, ...). A non-empty value outside that set is `400 invalid_request` (`param: "reasoning_effort"`) instead of being silently folded into `medium`. |
@@ -315,8 +315,10 @@ previous response's `output` verbatim, but provider-side thinking state cannot b
 replayed (same policy as `thinking`/`redacted_thinking` on `/v1/messages`).
 `function_call` items become assistant tool calls;
 `function_call_output` items become `role: "tool"` turns. An `input_file` part
-accepts `file_data`/`file_url`; a reference carrying only `file_id` is rejected
-with `400 unsupported_file_reference` instead of being silently dropped.
+accepts `file_data`/`file_url` (a `data:` URI in `file_url` is treated as the
+inline payload it is); a part with neither is `400 invalid_request` naming
+`input`, and a reference carrying only `file_id` is rejected with
+`400 unsupported_file_reference` instead of being silently dropped.
 A `function_call_output.output` may itself be an array of content parts: the text
 parts become the tool turn, and `input_image`/`input_file`/`input_audio` parts
 are resolved like any other media and attached to the enclosing user turn,
@@ -381,8 +383,10 @@ leaving a `[image: <mime>]` / `[document: <mime>]` marker in the tool text
 ```
 
 * `status` is `in_progress`, `completed`, `incomplete` when the upstream
-  stopped because of the output-length limit, or `failed` when the turn ended
-  with an upstream error. `incomplete_details` is then
+  stopped because of the output-length limit, `cancelled` when the orchestrator
+  gave up on the turn (the streamed path has no `response.cancelled` event, so it
+  closes with `response.incomplete` and a `status: "cancelled"` payload), or
+  `failed` when the turn ended with an upstream error. `incomplete_details` is then
   `{"reason":"max_output_tokens"}`; a failed response carries
   `error: {code, message}` and `output` keeps whatever was produced before the
   failure.
@@ -514,10 +518,10 @@ the wire format. Use `/v1/chat/completions` for anything new.
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `model` | string | — | Required. `provider/model`, bare id, optional `#variant`; resolved before the response starts (unknown models → `404`). |
-| `prompt` | string \| string[] | — | Required. One element is accepted and becomes the user message; more than one is `400 unsupported_parameter` with `param: "prompt"`, because the gateway produces exactly one candidate and silently joining them would return a completion that matches none of the prompts. |
+| `prompt` | string \| string[] | — | Required, and it must be non-empty: `""`, `[""]` and `[]` are `400 invalid_request` with `param: "prompt"` instead of billing the `Continue.` fallback. One element is accepted and becomes the user message; more than one is `400 unsupported_parameter` with `param: "prompt"`, because the gateway produces exactly one candidate and silently joining them would return a completion that matches none of the prompts. |
 | `n` | number | `1` | Only `1` is supported; any other value is `400 invalid_request`. |
 | `stream` | boolean | `false` | Emit `text_completion` SSE chunks terminated by `data: [DONE]`. |
-| `stream_options.include_usage` | boolean | `false` | Adds a final usage-only chunk (`choices: []`). |
+| `stream_options.include_usage` | boolean | `false` | Adds a final usage-only chunk (`choices: []`); every chunk before it then also carries `usage: null`. |
 | `max_tokens`, `temperature`, `top_p` | — | *(unset)* | Accepted and recorded; the OpenCode agent owns the generation budget and the sampling parameters, so they are not applied. All are named in `x_opencode.unapplied` when supplied. |
 | `stop` | string \| string[] | *(unset)* | **Honoured on both paths**: the visible text is truncated at the first delimiter and `finish_reason` stays `stop`. Same caps as `/v1/chat/completions` (16 entries, 256 characters each, 1024 in total; `400 invalid_request` with `param: "stop"` past that). Generation upstream is not interrupted. |
 | `presence_penalty`, `frequency_penalty`, `seed`, `logit_bias` | — | *(unset)* | Accepted and recorded, not applied; named in `x_opencode.unapplied` when supplied. |

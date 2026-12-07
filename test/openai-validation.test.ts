@@ -399,6 +399,7 @@ describe("A-04 — the Responses head frames carry the resolved session identity
         variant: "high",
         reused_session: true,
         native_tool_calls: [],
+        interrupted: false,
       });
     }
 
