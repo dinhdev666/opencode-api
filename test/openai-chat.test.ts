@@ -1609,3 +1609,57 @@ describe("POST /v1/embeddings", () => {
     await app.close();
   });
 });
+
+describe("streamed writer lifecycle (M-03)", () => {
+  it("aborts the upstream turn when the SSE writer closes", async () => {
+    // Only the Anthropic surface wired `writer.closedSignal` into the turn, so a
+    // reader that stopped draining left the other three surfaces consuming (and
+    // billing) provider quota into a closed socket.
+    const ctx = createTestContext();
+    let runnerSignal: AbortSignal | undefined;
+    let framesProduced = 0;
+    ctx.completion.run = async function* (request, _deps, options) {
+      runnerSignal = options?.signal;
+      yield {
+        kind: "start",
+        sessionId: "ses_writer",
+        messageId: "msg_writer",
+        model: request.model,
+        agent: "build",
+        reusedSession: false,
+        reasoningEnabled: false,
+      };
+      for (let index = 0; index < 10_000; index += 1) {
+        if (options?.signal?.aborted === true) return;
+        framesProduced += 1;
+        yield { kind: "text_delta", text: "x", ordinal: 0 };
+      }
+    };
+
+    const app = await buildServer(ctx);
+    app.addHook("preHandler", async (_request, reply) => {
+      const raw = reply.raw;
+      // A socket that never drains, then dies: `closedSignal` must abort.
+      raw.write = (() => false) as typeof raw.write;
+      setTimeout(() => raw.emit("close"), 10);
+    });
+
+    // The socket death destroys the injected response, which is the point of the
+    // test: the runner still has to observe the abort.
+    await app
+      .inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: AUTH,
+        payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], stream: true },
+      })
+      .catch(() => undefined);
+
+    expect(runnerSignal).toBeDefined();
+    expect(runnerSignal?.aborted).toBe(true);
+    // The producer stopped instead of walking the whole scripted turn.
+    expect(framesProduced).toBeLessThan(10_000);
+
+    await app.close();
+  });
+});

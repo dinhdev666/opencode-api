@@ -1088,7 +1088,7 @@ async function streamChat(
   const chunk = options.includeUsage ? { ...base, usage: null } : base;
   const stopFilter = new StopSequenceFilter(request.stop ?? []);
 
-  let writer: SseWriter | undefined;
+  const writer = new SseWriter(reply);
   let started = false;
   let finishReason: FinishReason = "stop";
   let failure: ApiError | undefined;
@@ -1101,9 +1101,10 @@ async function streamChat(
   let reasoningLength = 0;
 
   // Headers are sent lazily so that a failure before the first event is still
-  // reported with a proper HTTP status instead of a 200 SSE body.
+  // reported with a proper HTTP status instead of a 200 SSE body. The writer
+  // object itself exists from the start so its `closedSignal` can end the
+  // upstream turn when the reader stops draining.
   const ensure = (): SseWriter => {
-    if (writer === undefined) writer = new SseWriter(reply);
     if (!started) {
       started = true;
       writer.open();
@@ -1115,9 +1116,13 @@ async function streamChat(
     return writer;
   };
 
+  const runSignal = AbortSignal.any(
+    options.signal === undefined ? [writer.closedSignal] : [options.signal, writer.closedSignal],
+  );
+
   ctx.metrics.activeStreams.inc({ surface: "openai.chat" });
   try {
-    for await (const event of ctx.completion.run(request, completionDeps(ctx), { signal: options.signal })) {
+    for await (const event of ctx.completion.run(request, completionDeps(ctx), { signal: runSignal })) {
       switch (event.kind) {
         case "start":
           ensure();
@@ -1211,7 +1216,7 @@ async function streamChat(
           break;
 
         case "error":
-          if (writer === undefined) throw event.error;
+          if (!started) throw event.error;
           writer.send(openAiErrorFrame(event.error));
           return;
 
@@ -1221,7 +1226,7 @@ async function streamChat(
       // Throttle the producer when the client is not reading: `send()` never
       // blocks, so without this wait a slow reader would grow the write queue
       // without bound (bounded by the writer's drain timeout).
-      if (writer !== undefined) await writer.drain();
+      await writer.drain();
     }
 
     // A turn the upstream ended with `error` is a failure, not a completion:
@@ -1250,10 +1255,13 @@ async function streamChat(
     active.send("[DONE]");
   } catch (error) {
     const apiError = toApiError(error, "The chat completion stream failed.");
-    if (writer === undefined) throw apiError;
+    if (!started) throw apiError;
     writer.send(openAiErrorFrame(apiError));
   } finally {
-    writer?.close();
+    // Only a writer whose head was written may end the response: calling
+    // `close()` on a stream that never opened would send an implicit 200 and
+    // hide the real HTTP status of a pre-stream failure.
+    if (started) writer.close();
     ctx.metrics.activeStreams.dec({ surface: "openai.chat" });
   }
 }

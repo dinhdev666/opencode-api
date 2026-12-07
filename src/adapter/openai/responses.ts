@@ -1286,6 +1286,10 @@ async function streamResponse(
   signal: AbortSignal,
 ): Promise<void> {
   const writer = new SseWriter(reply);
+  // A writer that closed on a drain-deadline expiry must end the upstream turn
+  // too: the reader is gone, so continuing to consume provider quota only bills
+  // frames into a closed socket.
+  const runSignal = AbortSignal.any([signal, writer.closedSignal]);
   ctx.metrics.activeStreams.inc({ surface: SURFACE });
   let opened = false;
   const ensureOpen = (): void => {
@@ -1323,7 +1327,7 @@ async function streamResponse(
   };
 
   try {
-    const events = ctx.completion.run(prepared.request, completionDeps(ctx), { signal });
+    const events = ctx.completion.run(prepared.request, completionDeps(ctx), { signal: runSignal });
     await pipeEvents(events, writer, prepared, state);
   } catch (error) {
     // A head that could not be written still has a status line to send, so the

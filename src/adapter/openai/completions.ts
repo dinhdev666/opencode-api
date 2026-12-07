@@ -251,7 +251,7 @@ async function streamCompletion(
   const base = { id, object: "text_completion", created, model: request.model };
   const stopFilter = new StopSequenceFilter(request.stop ?? []);
 
-  let writer: SseWriter | undefined;
+  const writer = new SseWriter(reply);
   let startEmitted = false;
   let finishReason: FinishReason = "stop";
   let failure: ApiError | undefined;
@@ -262,15 +262,20 @@ async function streamCompletion(
   let textLength = 0;
 
   // Headers are sent lazily so that a failure before the first event is still
-  // reported with a proper HTTP status instead of a 200 SSE body.
+  // reported with a proper HTTP status instead of a 200 SSE body. The writer
+  // object exists from the start so its `closedSignal` can end the upstream turn
+  // when the reader stops draining.
   const ensure = (): SseWriter => {
-    if (writer === undefined) writer = new SseWriter(reply);
     if (!startEmitted) {
       startEmitted = true;
       writer.open();
     }
     return writer;
   };
+
+  const runSignal = AbortSignal.any(
+    options.signal === undefined ? [writer.closedSignal] : [options.signal, writer.closedSignal],
+  );
 
   const chunk = (text: string, reason: string | null): Record<string, unknown> => ({
     ...base,
@@ -282,7 +287,7 @@ async function streamCompletion(
 
   ctx.metrics.activeStreams.inc({ surface: SURFACE });
   try {
-    for await (const event of ctx.completion.run(request, completionDeps(ctx), { signal: options.signal })) {
+    for await (const event of ctx.completion.run(request, completionDeps(ctx), { signal: runSignal })) {
       switch (event.kind) {
         case "start":
           ensure();
@@ -320,7 +325,7 @@ async function streamCompletion(
           break;
 
         case "error":
-          if (writer === undefined) throw event.error;
+          if (!startEmitted) throw event.error;
           writer.send(openAiErrorFrame(event.error));
           return;
 
@@ -332,7 +337,7 @@ async function streamCompletion(
       // Throttle the producer when the client is not reading: `send()` never
       // blocks, so without this wait a slow reader would grow the write queue
       // without bound (bounded by the writer's drain timeout).
-      if (writer !== undefined) await writer.drain();
+      await writer.drain();
     }
 
     // A turn the upstream ended with `error` is a failure, not a completion:
@@ -353,10 +358,12 @@ async function streamCompletion(
     active.send("[DONE]");
   } catch (error) {
     const apiError = toApiError(error, "The completion stream failed.");
-    if (writer === undefined) throw apiError;
+    if (!startEmitted) throw apiError;
     writer.send(openAiErrorFrame(apiError));
   } finally {
-    writer?.close();
+    // Only a writer whose head was written may end the response: `close()` on an
+    // unopened stream sends an implicit 200 and hides a pre-stream failure.
+    if (startEmitted) writer.close();
     ctx.metrics.activeStreams.dec({ surface: SURFACE });
   }
 }
