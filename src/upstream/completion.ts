@@ -12,7 +12,7 @@ import { resolveVariant, type VariantDecision } from "../adapter/common/reasonin
 import { createToolBridge, renderTranscript, type ToolBridge } from "../adapter/common/tools.js";
 import { EMPTY_USAGE, addUsage, toUsage } from "../adapter/common/usage.js";
 import type { Config } from "../config.js";
-import { ApiError, toApiError } from "../errors.js";
+import { ApiError, fromUpstreamError, toApiError } from "../errors.js";
 import { buildDataUri } from "../media/resolve.js";
 import type { Logger } from "../logger.js";
 import type { Metrics } from "../metrics/registry.js";
@@ -488,6 +488,7 @@ async function* execute(
    * dimension; error messages never become a label value.
    */
   const recordOutcome = (finishReason: FinishReason, errorCode = ""): void => {
+    outcomeSettled = true;
     metrics.completions.inc({
       surface: prepared.request.surface,
       model: prepared.resolved.canonical,
@@ -502,6 +503,10 @@ async function* execute(
   const recordError = (error: ApiError): void => {
     recordOutcome("error", error.code);
   };
+  /** True once some path counted a `completions_total` outcome for this turn. */
+  let outcomeSettled = false;
+  /** True when the generator is unwinding through a throw, not an abandonment. */
+  let threw = false;
 
   try {
     if (!(await events.ensureConnected(5_000))) {
@@ -521,6 +526,21 @@ async function* execute(
       throw new ApiError(499, "timeout_error", "Client disconnected.");
     }
 
+    // The turn boundary: every event the upstream creates after this instant
+    // belongs to this turn. The subscription above was opened before the prompt,
+    // so a leftover frame from the previous turn on the same sticky session can
+    // already be sitting in the queue (see the staleness check in the loop).
+    const turnFloor = Date.now();
+
+    await client.prompt(sessionId, prepared.promptText, prepared.promptFiles, {
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+
+    // Emitted only once the prompt was accepted. A sticky session that vanished
+    // upstream makes `prompt()` throw, the caller replays on a fresh session, and
+    // the old position of this yield produced a `start` for a turn that never ran
+    // (a second `message_start` on `/v1/messages`, a mixed session identity on
+    // `/v1/responses`). Now the single `start` names the session that answered.
     yield {
       kind: "start",
       sessionId,
@@ -532,16 +552,6 @@ async function* execute(
       reasoningEnabled: prepared.decision.reasoningEnabled,
       ...(prepared.decision.note ? { note: prepared.decision.note } : {}),
     };
-
-    // The turn boundary: every event the upstream creates after this instant
-    // belongs to this turn. The subscription above was opened before the prompt,
-    // so a leftover frame from the previous turn on the same sticky session can
-    // already be sitting in the queue (see the staleness check in the loop).
-    const turnFloor = Date.now();
-
-    await client.prompt(sessionId, prepared.promptText, prepared.promptFiles, {
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
 
     const filter = bridge.active ? bridge.createFilter() : undefined;
     const singleStep = bridge.active;
@@ -557,14 +567,31 @@ async function* execute(
      */
     const toolNames = new Map<string, string>();
     let usage: Usage = { ...EMPTY_USAGE };
+    /**
+     * Publish the accumulated token counts.
+     *
+     * Called by `finalise()` and by the failed-step path: a step that burned
+     * tokens and then failed still cost the provider, so its usage must reach
+     * `tokens_total` instead of disappearing with the error.
+     */
+    const recordTokenUsage = (): void => {
+      metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "input" }, usage.inputTokens);
+      metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "output" }, usage.outputTokens);
+      if (usage.reasoningTokens > 0) {
+        metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "reasoning" }, usage.reasoningTokens);
+      }
+    };
     let messageId = "";
     let finishReason: FinishReason = "stop";
     let rawFinish: string | undefined;
     let sawText = false;
     let stepCount = 0;
     let bridgedToolCalls = 0;
-    const deadline = Date.now() + config.upstreamRequestTimeoutMs;
-    let firstTokenDeadline = Date.now() + config.upstreamFirstTokenTimeoutMs;
+    // Both deadlines are anchored at `turnFloor`, not at "after the prompt
+    // returned": `OPENCODE_REQUEST_TIMEOUT_MS` is documented as the wall-clock
+    // budget for one turn, so a slow prompt must not buy a second full budget.
+    const deadline = turnFloor + config.upstreamRequestTimeoutMs;
+    let firstTokenDeadline = turnFloor + config.upstreamFirstTokenTimeoutMs;
     let gapDeadline: number | undefined;
 
     /**
@@ -591,7 +618,7 @@ async function* execute(
         // budget authoritative, and the specific error wins over a generic timeout.
         const graceExpiry = gapDeadline ?? Date.now() + Math.min(Math.max(remaining, 0), STREAM_GAP_GRACE_MS);
         gapDeadline = graceExpiry;
-        if (Date.now() >= graceExpiry) {
+        if (Date.now() >= graceExpiry && queue.pending === 0) {
           await safeInterrupt(client, sessionId, log);
           const error = ApiError.unavailable("OpenCode event stream reconnected mid-turn; the response may be incomplete.", {
             code: "event_stream_lost",
@@ -601,14 +628,14 @@ async function* execute(
           return;
         }
       }
-      if (remaining <= 0) {
+      if (remaining <= 0 && queue.pending === 0) {
         await safeInterrupt(client, sessionId, log);
         const error = ApiError.timeout("OpenCode did not finish the request in time.");
         recordError(error);
         yield { kind: "error", error };
         return;
       }
-      if (!sawText && Date.now() > firstTokenDeadline) {
+      if (!sawText && Date.now() > firstTokenDeadline && queue.pending === 0) {
         await safeInterrupt(client, sessionId, log);
         const error = ApiError.timeout("OpenCode produced no output before the first-token timeout.");
         recordError(error);
@@ -830,6 +857,8 @@ async function* execute(
         }
 
         case "session.step.failed": {
+          usage = addUsage(usage, toUsage(data["tokens"] as never));
+          recordTokenUsage();
           const error = structuredError(data["error"]);
           recordError(error);
           yield { kind: "error", error };
@@ -909,11 +938,7 @@ async function* execute(
         }
 
         recordOutcome(finishReason);
-        metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "input" }, usage.inputTokens);
-        metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "output" }, usage.outputTokens);
-        if (usage.reasoningTokens > 0) {
-          metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "reasoning" }, usage.reasoningTokens);
-        }
+        recordTokenUsage();
 
         if (config.sessionCacheEnabled) {
           sessions.commit(key, sessionId, {
@@ -956,9 +981,22 @@ async function* execute(
         };
       }
     }
+  } catch (error) {
+    // A throw is counted by `runCompletion()`'s own catch (a pre-flight or
+    // execution failure has exactly one outcome); only a generator abandoned
+    // without an exception reaches the `finally` below uncounted.
+    threw = true;
+    throw error;
   } finally {
     unsubscribe();
     offReconnect();
+    if (!outcomeSettled && !threw) {
+      // The consumer stopped iterating (a client disconnect the surfaces handled
+      // without unwinding this generator). Release the slot *and* count the turn:
+      // `docs/ARCHITECTURE.md` §4.3 promises an outcome for every exit, and an
+      // abandoned turn used to be invisible in `completions_total`.
+      recordOutcome("cancelled");
+    }
     // The record is only cleared by `finalise()` when the turn completed. On any
     // other exit — abort, timeout, upstream failure, or the consumer abandoning
     // the generator — drop it, otherwise the record would stay `busy: true` and
@@ -1195,28 +1233,18 @@ function mapFinish(finish: OpencodeFinish | undefined): FinishReason {
 
 function structuredError(value: unknown): ApiError {
   const record = (typeof value === "object" && value !== null ? value : {}) as OpencodeStructuredError;
-  const message = typeof record.message === "string" ? record.message : "OpenCode reported a failure.";
-  const status = typeof record.status === "number" ? record.status : undefined;
-  // Mirrors `fromUpstreamError()`: `provider.rate-limit` is the same quota class
-  // as `provider.free-limit`, and a 404 must stay a not-found condition so the
-  // stale-session replay can see it instead of a generic 400.
-  if (status === 429 || record.type === "provider.free-limit" || record.type === "provider.rate-limit") {
-    return new ApiError(429, "rate_limit_error", message, {
-      code: record.type ?? "rate_limit_error",
-      upstreamStatus: status,
-      retryAfterMs: record.retryAfterMs,
-    });
-  }
-  if (status !== undefined && status >= 500) {
-    return new ApiError(503, "overloaded_error", message, { code: record.type ?? "upstream_error", upstreamStatus: status });
-  }
-  if (status === 404) {
-    return ApiError.notFound(message, { code: record.type ?? "not_found_error", upstreamStatus: status });
-  }
-  if (status !== undefined && status >= 400 && status < 500) {
-    return new ApiError(400, "invalid_request_error", message, { code: record.type ?? "invalid_request_error", upstreamStatus: status });
-  }
-  return new ApiError(502, "upstream_error", message, { code: record.type ?? "upstream_error", upstreamStatus: status });
+  // One classifier for both transports. The event path used to map every 4xx
+  // other than 404/429 to a caller-fault 400 (an upstream 401 became the
+  // caller's fault) and every 5xx to 503 (the HTTP path answers 502), and it
+  // never checked `provider.unavailable`, so the same provider condition
+  // produced a different status — and a different metric label — depending on
+  // whether it arrived in a response or an event.
+  return fromUpstreamError({
+    ...(record.type === undefined ? {} : { type: record.type }),
+    message: typeof record.message === "string" ? record.message : "OpenCode reported a failure.",
+    ...(record.status === undefined ? {} : { status: record.status }),
+    ...(record.retryAfterMs === undefined ? {} : { retryAfterMs: record.retryAfterMs }),
+  });
 }
 
 function structuredErrorMessage(value: unknown): string {
@@ -1265,6 +1293,11 @@ class EventQueue {
     return this.#overflowed;
   }
 
+  /** Frames waiting for the consumer. A terminal frame already here must win. */
+  get pending(): number {
+    return this.#items.length - this.#head;
+  }
+
   push(event: OpencodeEvent): void {
     const waiter = this.#waiters.shift();
     if (waiter) waiter(event);
@@ -1273,6 +1306,10 @@ class EventQueue {
   }
 
   async next(timeoutMs: number, signal?: AbortSignal): Promise<OpencodeEvent | "timeout" | "aborted"> {
+    // The abort wins over any buffered frame. Draining the backlog first let a
+    // disconnected caller keep billing up to `MAX_QUEUED_EVENTS` frames, then
+    // recorded the turn as a success and committed its session.
+    if (signal?.aborted) return "aborted";
     if (this.#head < this.#items.length) {
       const event = this.#items[this.#head] as OpencodeEvent;
       this.#head += 1;
@@ -1282,7 +1319,6 @@ class EventQueue {
       }
       return event;
     }
-    if (signal?.aborted) return "aborted";
 
     return await new Promise<OpencodeEvent | "timeout" | "aborted">((resolve) => {
       let settled = false;

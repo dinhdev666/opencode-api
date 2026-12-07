@@ -680,6 +680,36 @@ describe("collectCompletion", () => {
     expect(createSessionCalls).toHaveLength(2);
   });
 
+  it("emits exactly one start when a sticky session is replayed", async () => {
+    const { deps } = harness((_sessionId, call) => {
+      if (call === 0) return simpleTurn("Hi there");
+      if (call === 1) throw new ApiError(404, "not_found_error", "session vanished upstream");
+      return simpleTurn("recovered");
+    });
+
+    const first = [{ role: "user" as const, text: "Hello" }];
+    await collectCompletion(request({ conversationKey: "single-start", messages: first }), deps);
+
+    const events: CompletionEvent[] = [];
+    for await (const item of runCompletion(
+      request({
+        conversationKey: "single-start",
+        messages: [...first, { role: "assistant", text: "Hi there" }, { role: "user", text: "again" }],
+      }),
+      deps,
+    )) {
+      events.push(item);
+    }
+
+    const starts = events.filter((item) => item.kind === "start");
+    // Before the fix `execute()` yielded `start` before prompting, so the replay
+    // produced a second one: `/v1/messages` sent two `message_start` frames and
+    // `/v1/responses` mixed the old and the new session identity.
+    expect(starts).toHaveLength(1);
+    expect(starts[0]?.kind === "start" && starts[0].reusedSession).toBe(false);
+    expect(events.filter((item) => item.kind === "text_delta").length).toBeGreaterThan(0);
+  });
+
   it("replays a sticky session that vanished upstream instead of returning 400", async () => {
     // A real `OpencodeClient` against a stub HTTP upstream: `fromUpstreamError()`
     // is what rewrites the upstream 404, so the stale-session recovery only runs
@@ -1152,6 +1182,49 @@ describe("caller abort propagation", () => {
     ).rejects.toMatchObject({ status: 499 });
     expect(harnessed.promptCalls).toHaveLength(0);
   });
+
+  it("observes the abort before draining a queued backlog", async () => {
+    const harnessed = harness(() => simpleTurn(Array.from({ length: 40 }, (_, index) => `w${index}`).join(" ")), {
+      upstreamRequestTimeoutMs: 5_000,
+      upstreamFirstTokenTimeoutMs: 5_000,
+    });
+    harnessed.sessions.commit("queued-abort", "ses_test", {
+      model: "opencode/seaglass-alpha-free",
+      agent: "build",
+      messages: [],
+      toolsHash: "none",
+      permissionProfile: "default",
+    });
+
+    const controller = new AbortController();
+    const iterator = runCompletion(
+      request({ conversationKey: "queued-abort", messages: [{ role: "user", text: "Hello" }] }),
+      harnessed.deps,
+      { signal: controller.signal },
+    )[Symbol.asyncIterator]();
+
+    const first = await iterator.next();
+    expect(first.value?.kind).toBe("start");
+    // Every delta and the terminal frame are already queued: `prompt()` scripted
+    // them. Aborting must be observed before they are drained — the old order
+    // returned the whole backlog first, billed the turn, recorded a success and
+    // committed the session.
+    controller.abort();
+
+    const rest: CompletionEvent[] = [];
+    for (;;) {
+      const step = await iterator.next();
+      if (step.done === true) break;
+      rest.push(step.value);
+    }
+
+    expect(rest.filter((item) => item.kind === "text_delta")).toHaveLength(0);
+    const failure = rest.at(-1);
+    expect(failure?.kind).toBe("error");
+    if (failure?.kind !== "error") throw new Error("expected an error event");
+    expect(failure.error.status).toBe(499);
+    expect(harnessed.sessions.list()).toHaveLength(0);
+  });
 });
 
 describe("abandoned turn", () => {
@@ -1192,6 +1265,76 @@ describe("abandoned turn", () => {
     await iterator.return(undefined);
 
     expect(harnessed.sessions.list()).toHaveLength(0);
+
+    // The abandoned turn is a `cancelled` outcome, not an invisible one:
+    // `docs/ARCHITECTURE.md` §4.3 promises an outcome for every exit.
+    const cancelled = (await metricSeries(harnessed.metrics, "opencode_api_completions_total")).find((entry) =>
+      matches(entry.labels, { finish_reason: "cancelled" }),
+    );
+    expect(cancelled?.value).toBe(1);
+  });
+});
+
+describe("terminal frame at the deadline and event-path errors", () => {
+  it("keeps a terminal frame that is already queued when the budget expires", async () => {
+    const harnessed = harness(() => simpleTurn("late answer"), {
+      upstreamRequestTimeoutMs: 40,
+      upstreamFirstTokenTimeoutMs: 60_000,
+    });
+
+    const iterator = runCompletion(request(), harnessed.deps)[Symbol.asyncIterator]();
+    // The first `next()` prompts (queueing every frame) and yields `start`; park
+    // past the request deadline before consuming again.
+    const first = await iterator.next();
+    expect(first.value?.kind).toBe("start");
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    const rest: CompletionEvent[] = [];
+    for (;;) {
+      const step = await iterator.next();
+      if (step.done === true) break;
+      rest.push(step.value);
+    }
+
+    // The deadline check used to run before the queue was consulted, so an
+    // already-buffered terminal frame was discarded and the turn answered 504.
+    expect(rest.at(-1)?.kind).toBe("end");
+  });
+
+  it("classifies an event-path upstream failure like the HTTP path", async () => {
+    const { deps } = harness(() => [
+      event("session.step.started", { assistantMessageID: "msg_a1" }),
+      event("session.execution.failed", {
+        assistantMessageID: "msg_a1",
+        error: { status: 401, message: "the upstream password is wrong" },
+      }),
+    ]);
+
+    const error = await collectCompletion(request(), deps).catch((thrown: unknown) => thrown);
+    // The HTTP path maps an upstream 401 to `502 upstream_error` (the gateway's
+    // credential is wrong, not the caller's); the event path used to answer 400.
+    expect(error).toMatchObject({ status: 502, kind: "upstream_error" });
+  });
+
+  it("counts the tokens a failed step already burned", async () => {
+    const { deps, metrics } = harness(() => [
+      event("session.step.started", { assistantMessageID: "msg_a1" }),
+      event("session.step.failed", {
+        assistantMessageID: "msg_a1",
+        tokens: { input: 100, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        error: { type: "provider.unavailable", message: "the provider is gone", status: 500 },
+      }),
+    ]);
+
+    const error = await collectCompletion(request(), deps).catch((thrown: unknown) => thrown);
+    // `provider.unavailable` is the documented 503 class on both transports, and
+    // the failed step's tokens must reach `tokens_total` instead of disappearing
+    // with the error.
+    expect(error).toMatchObject({ status: 503 });
+    const input = (await metricSeries(metrics, "opencode_api_tokens_total")).find((entry) =>
+      matches(entry.labels, { direction: "input" }),
+    );
+    expect(input?.value).toBe(100);
   });
 });
 
