@@ -117,7 +117,13 @@ async function main(): Promise<void> {
 
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
-    if (shuttingDown) return;
+    if (shuttingDown) {
+      // A repeat signal is the operator (or the supervisor) asking to stop now.
+      // Returning silently left a hung stop hook with no way out: the drain is
+      // bounded, but a hook that never settles is not.
+      log.warn({ signal }, "second shutdown signal received; exiting now");
+      process.exit(1);
+    }
     shuttingDown = true;
     log.info({ signal }, "received shutdown signal");
     await performShutdown(ctx, app, DEFAULT_DRAIN_MS);
