@@ -49,8 +49,27 @@ export function addUsage(left: Usage, right: Usage): Usage {
 /** Characters of ordinary Latin text that fit in one token, on average. */
 const LATIN_CHARS_PER_TOKEN = 4;
 
-/** Matches one CJK ideograph, kana, Hangul syllable or CJK punctuation mark. */
-const CJK_CHARACTER = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/;
+/**
+ * Matches one CJK ideograph, kana, Hangul syllable or CJK punctuation mark.
+ *
+ * The ranges used to be a regular expression that was tested once per character
+ * in the `count_tokens` hot path; the predicate below answers the same question
+ * allocation-free. Korean was also missing: Hangul syllables and jamo are
+ * one-token characters, so a Korean prompt was under-counted by roughly 4x.
+ */
+function isCjkCodePoint(codePoint: number): boolean {
+  return (
+    (codePoint >= 0x1100 && codePoint <= 0x11ff) || // Hangul jamo
+    (codePoint >= 0x3000 && codePoint <= 0x303f) || // CJK punctuation
+    (codePoint >= 0x3040 && codePoint <= 0x30ff) || // hiragana + katakana
+    (codePoint >= 0x3130 && codePoint <= 0x318f) || // Hangul compatibility jamo
+    (codePoint >= 0x3400 && codePoint <= 0x4dbf) || // CJK unification extension A
+    (codePoint >= 0x4e00 && codePoint <= 0x9fff) || // CJK unified ideographs
+    (codePoint >= 0xac00 && codePoint <= 0xd7af) || // Hangul syllables
+    (codePoint >= 0xf900 && codePoint <= 0xfaff) || // CJK compatibility ideographs
+    (codePoint >= 0xff00 && codePoint <= 0xffef) // halfwidth and fullwidth forms
+  );
+}
 
 /**
  * Rough token estimate used by `count_tokens`.
@@ -69,7 +88,7 @@ export function estimateTokens(text: string): number {
   let tokens = 0;
   let latinCharacters = 0;
   for (const character of text) {
-    if (CJK_CHARACTER.test(character)) {
+    if (isCjkCodePoint(character.codePointAt(0) ?? 0)) {
       tokens += 1;
       continue;
     }

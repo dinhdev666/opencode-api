@@ -8,7 +8,7 @@
  * upstream token classes rather than any single surface's wire `total_tokens`.
  */
 import { describe, expect, it } from "vitest";
-import { EMPTY_USAGE, addUsage, toUsage } from "../src/adapter/common/usage.js";
+import { EMPTY_USAGE, addUsage, estimateTokens, toUsage } from "../src/adapter/common/usage.js";
 
 describe("toUsage", () => {
   it("sums input, output and thinking, and keeps the cache buckets separate", () => {
@@ -56,6 +56,28 @@ describe("toUsage", () => {
       // Thinking tokens are counted even when the other two classes are unusable.
       totalTokens: 5,
     });
+  });
+});
+
+describe("estimateTokens", () => {
+  it("counts one token per CJK character, including Korean", () => {
+    // Hangul syllables and jamo used to miss the CJK class, so a Korean prompt
+    // was estimated at roughly a quarter of its real size.
+    expect(estimateTokens("你好世界")).toBe(4);
+    expect(estimateTokens("こんにちは")).toBe(5);
+    expect(estimateTokens("안녕하세요")).toBe(5);
+    expect(estimateTokens("한국어 텍스트입니다")).toBe(10);
+    expect(estimateTokens("한")).toBe(1);
+    // Hangul jamo (U+1100-U+11FF) and compatibility jamo (U+3130-U+318F).
+    expect(estimateTokens("\u1100\u1101")).toBe(2);
+    expect(estimateTokens("\u3131\u314f")).toBe(2);
+  });
+
+  it("keeps the Latin rule and the non-empty floor", () => {
+    expect(estimateTokens("")).toBe(0);
+    expect(estimateTokens("abcd")).toBe(1);
+    expect(estimateTokens("a")).toBe(1);
+    expect(estimateTokens("abcde")).toBe(2);
   });
 });
 
