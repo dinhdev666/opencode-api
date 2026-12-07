@@ -110,7 +110,13 @@ function modelEntry(info: OpencodeModelInfo, now: number): OpenAiModelEntry {
   const variants = (info.variants ?? [])
     .map((variant) => variant.id)
     .filter((id): id is string => typeof id === "string" && id.length > 0);
-  const efforts = EFFORT_ORDER.filter((effort) => variants.some((variant) => normaliseEffort(variant) === effort));
+  // `supported: false` promises an empty ladder; a model whose only variant is
+  // `none` cannot reason, so listing that variant as an effort (and naming it the
+  // default) contradicted the documented shape.
+  const supported = supportsReasoning(variants);
+  const efforts = supported
+    ? EFFORT_ORDER.filter((effort) => variants.some((variant) => normaliseEffort(variant) === effort))
+    : [];
 
   return {
     id: `${info.providerID}/${info.modelID}`,
@@ -127,9 +133,9 @@ function modelEntry(info: OpencodeModelInfo, now: number): OpenAiModelEntry {
       temperature: info.capabilities.temperature ?? true,
     },
     reasoning: {
-      supported: supportsReasoning(variants),
+      supported,
       efforts,
-      default_effort: defaultEffort(efforts),
+      default_effort: supported ? defaultEffort(efforts) : null,
     },
     status: info.status,
     enabled: info.enabled,
