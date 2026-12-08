@@ -5,6 +5,7 @@
  * from stopping its upstream child, and a second signal must not run the hooks
  * again.
  */
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_DRAIN_MS, shutdown, type ShutdownApp, type ShutdownDeps } from "../src/http/shutdown.js";
 import { buildServer } from "../src/server.js";
@@ -110,6 +111,14 @@ describe("shutdown", () => {
 
   it("keeps a 10 second default drain", () => {
     expect(DEFAULT_DRAIN_MS).toBe(10_000);
+  });
+
+  it("uses the configured drain bound at the entry point", () => {
+    // The drain was the only request-path budget held in a module constant, so an
+    // operator could not shorten it for a supervised deployment. The entry point
+    // must pass `Config.drainMs` (OPENCODE_DRAIN_MS) instead of the constant.
+    const source = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
+    expect(source).toContain("performShutdown(ctx, app, config.drainMs)");
   });
 
   it("resolves for an app that never called listen() and still stops the upstream", async () => {

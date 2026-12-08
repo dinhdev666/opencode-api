@@ -203,6 +203,38 @@ describe("resolveAttachment", () => {
     await expect(resolveAttachment({ base64: "!!!not-base64!!!" }, config())).rejects.toBeInstanceOf(ApiError);
   });
 
+  it("rejects a base64 payload whose length cannot decode (P-08)", async () => {
+    // `Buffer.from(value, "base64")` silently drops a dangling character, so a
+    // corrupted payload used to be inlined as shortened media instead of the
+    // documented 400. `"AAAAA"` decoded to three bytes and `"AAA=="` to two.
+    for (const payload of ["A", "AAAAA", "AAA==", "AA=", "QUJD=", "QUJD=="]) {
+      await expect(
+        resolveAttachment({ base64: payload, mime: "text/plain" }, config()),
+        payload,
+      ).rejects.toMatchObject({ code: "invalid_attachment", status: 400 });
+    }
+  });
+
+  it("still accepts every canonical padded and unpadded base64 length (P-08)", async () => {
+    for (const text of ["A", "AB", "ABC", "ABCD", "ABCDE"]) {
+      const padded = Buffer.from(text).toString("base64");
+      // Unpadded base64 is the same payload without its `=` run and stays valid.
+      for (const payload of [padded, padded.replace(/=+$/, "")]) {
+        const attachment = await resolveAttachment({ base64: payload, mime: "text/plain" }, config());
+        expect(Buffer.from(attachment.data, "base64").toString("utf8"), payload).toBe(text);
+      }
+    }
+  });
+
+  it("does not treat a ;base64 prefix parameter as the base64 flag (P-09)", async () => {
+    // `;base64foo=1` is a different parameter that merely starts with `base64`;
+    // matching it as a prefix decoded the literal payload as base64 garbage.
+    const attachment = await resolveAttachment({ dataUri: "data:text/plain;base64foo=1,hello" }, config());
+
+    expect(attachment.mime).toBe("text/plain");
+    expect(Buffer.from(attachment.data, "base64").toString("utf8")).toBe("hello");
+  });
+
   it("enforces the per-attachment size limit", async () => {
     await expect(
       resolveAttachment({ dataUri: `data:image/png;base64,${PNG_BASE64}` }, config({ maxAttachmentBytes: 10 })),
@@ -1406,5 +1438,22 @@ describe("host and path guards", () => {
     expect(isWithinRoots(`${root}${path.sep}..${path.sep}evil.png`, roots)).toBe(false);
     // A sibling whose name merely starts with the root's name stays outside.
     expect(isWithinRoots(path.join(os.tmpdir(), "rootEvil", "x.png"), roots)).toBe(false);
+  });
+});
+
+describe("batch media resolution abort (P-10)", () => {
+  it("refuses inline sources for an already-aborted batch caller", async () => {
+    // `resolveAttachments()` aborted its own download controller for an
+    // already-aborted caller, but the base64 and data-URI branches are resolved
+    // synchronously and never consulted it: a disconnected caller still had both
+    // payloads decoded and charged to the request budget, unlike the
+    // single-source path that refuses them up front.
+    await expect(
+      resolveAttachments(
+        [{ base64: PNG_BASE64 }, { dataUri: `data:image/png;base64,${PNG_BASE64}` }],
+        config(),
+        { signal: AbortSignal.abort() },
+      ),
+    ).rejects.toMatchObject({ code: "attachment_download_failed", status: 400 });
   });
 });

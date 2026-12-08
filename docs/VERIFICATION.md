@@ -455,3 +455,81 @@ verified before the fix was applied):
   empty-content rule, the `error`-frame block closing and the `/v1/responses` head-frame
   `x_opencode` values are in `docs/API.md`; every changed contract is in
   `docs/ARCHITECTURE.md`.
+
+### Addendum — audit-and-fix pass of 2026-12-08
+
+A fourth audit was run against `4295fe9` (five read-only workstreams: security and
+the HTTP layer, the upstream layer, the OpenAI adapters, the Anthropic surface plus
+media, and infrastructure/documentation). Every candidate was reproduced by the
+lead before it was accepted; the accepted set is the one `IMPROVEMENT_PROPOSALS.md`
+carried during the pass, and that file was removed once each item was implemented
+and covered. This addendum is the authoritative **current** state.
+
+| Command | Result |
+| --- | --- |
+| `pnpm typecheck` | **PASS** — `tsc -p tsconfig.json --noEmit`, exit 0 |
+| `pnpm build` | **PASS** — **82** files emitted into `dist/` (41 modules + 41 source maps) |
+| `pnpm test` | **PASS** — **39** files, **960 passed**, 13 skipped (973) |
+| `pnpm smoke:dist` | **PASS** — `dist/index.js answered /health with version 1.0.0`, then a clean SIGTERM shutdown |
+| `pnpm audit --prod` | **PASS** — `No known vulnerabilities found` |
+
+Numbers quoted earlier in this document that have since changed:
+
+* `src/config.ts` reads **54** environment variables (was 52), all of them listed in
+  `.env.example`, `docs/CONFIGURATION.md` and `README.md`; `OPENCODE_DRAIN_MS` is
+  the new one.
+* `src/` has **41** modules (was 40): `src/adapter/openai/inputTokens.ts` is new.
+* The unit suite is **39 files / 960 passed**, up from 37 files / 861 passed.
+  `test/logger.test.ts` and `test/openai-input-tokens.test.ts` are new.
+* The `GET /` index in `docs/API.md` lists **20** entries; with `GET /` itself that
+  is exactly the **21** routes `src/` registers (`POST /v1/responses/input_tokens`
+  is new).
+
+Fixed in this pass, each with a regression test that failed before the change:
+
+* **High / medium (correctness)** — a `document` (PDF) attachment was rejected with
+  `400 unsupported_modality` for every model, because the catalogue's
+  `capabilities.input` vocabulary has no `pdf` member (`src/upstream/completion.ts`);
+  the `OPENCODE_AGENT_MAX_STEPS` cut-off was reported as a completed `stop`
+  (`finish_reason: "length"` now); step-scoped `session.text.ended` /
+  `session.reasoning.ended` snapshots were spliced by *cumulative* length, so two
+  delta-less steps streamed `abefg` for the answer `abcdefg` and the `stop` filter
+  never saw a delimiter that straddled the boundary; the second consolidated tool
+  call of a turn was discarded (the duplicate guard was turn-scoped, the frame is
+  step-scoped); `commit()` evicted a **busy** sticky session when a conversation
+  root overflowed, deleting the upstream session of an in-flight turn; a `tool`
+  turn whose client echoed only `tool_call_id` reached the model with an anonymous
+  result.
+* **Security** — the request log carried the full URL, query string included, so a
+  credential sent as `?api_key=…` reached the operator's log (a `req` serializer now
+  logs the path only); an omitted Anthropic media block copied its raw `source.url`
+  (userinfo, signed query) into the prompt; a hop-count `OPENCODE_TRUST_PROXY` on a
+  network-reachable bind silently removed the anonymous and failed-auth rate limits
+  and is now reported at startup (the misleading comment and the configuration
+  recommendation were corrected).
+* **Media / Anthropic** — a base64 payload whose length cannot decode (`"AAAAA"`)
+  was silently truncated; `;base64` matched as a *prefix*, decoding a non-base64
+  data URI; the batch resolver decoded inline sources for an already-aborted
+  caller; `count_tokens` accepted media `/v1/messages` rejects; a `data:` URI in
+  `source.url` — documented as supported — was refused.
+* **Features** — `POST /v1/responses/input_tokens` estimates the input size of a
+  Responses request; `session.step.ended.cost` is summed into `x_opencode.cost` and
+  the new `opencode_api_cost_total{model}` counter; the ignored generation knobs are
+  now named on the streamed OpenAI finish chunk and on the Anthropic payload
+  (`x_opencode.unapplied`); `OPENCODE_DRAIN_MS` makes the shutdown drain bound
+  configurable; `GET /admin/config` reports every effective setting (body and drain
+  budgets, rate limits, upstream log cap and restart cooldown, admin key count,
+  whether a metrics token is configured).
+* **Infrastructure** — `pnpm verify` runs the whole gate; `publish.yml` fails when
+  the pushed tag does not match `package.json.version`; `.gitignore` ignores
+  `.env.*` while keeping `.env.example`; the pull-request template lists
+  `pnpm smoke:dist` and `pnpm audit --prod`.
+
+Deliberately not changed (with the reasoning) is recorded in the "Found and
+deliberately not changed" section of the proposals file that accompanied this pass:
+the persisted-cache eviction that reaches no delete hook, the two waits that are not
+raced against the caller signal, the two test-only exports, the upstream-unreachable
+features (`logprobs`, embeddings, audio, `previous_response_id`), the Responses
+function-call announcement latency, and the pending Dependabot bumps (vitest 5,
+TypeScript 7, `@types/node` 26, `node:26-bookworm-slim`, which needs the Dockerfile to
+install pnpm without Corepack first).

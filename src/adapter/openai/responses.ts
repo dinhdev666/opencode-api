@@ -48,6 +48,7 @@ import { EMPTY_USAGE } from "../common/usage.js";
 import {
   assertHonouredParameters,
   assertMediaRole,
+  completionCost,
   hasRenderableContent,
   rejectUnsupported,
   resolveMessageMedia,
@@ -436,6 +437,8 @@ interface ResponseBody {
     native_tool_calls: NativeToolActivity[];
     /** True when the orchestrator gave up on the turn (`cancelled`). */
     interrupted: boolean;
+    /** Per-turn spend the orchestrator accumulated (P-22). */
+    cost?: number;
   };
 }
 
@@ -616,6 +619,7 @@ export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppCont
           variant: collected.variant ?? null,
           reusedSession: collected.reusedSession,
           nativeTools: collected.nativeTools,
+          cost: completionCost(collected),
           error: collected.finishReason === "error" ? FAILED_TURN : null,
         }),
       );
@@ -1136,6 +1140,8 @@ interface ResponseState {
   variant: string | null;
   reusedSession: boolean;
   nativeTools: NativeToolActivity[];
+  /** Per-turn spend the orchestrator accumulated, when it reported one (P-22). */
+  cost?: number;
   /** Populated only for a `failed` response. */
   error?: { code: string; message: string } | null;
 }
@@ -1213,6 +1219,9 @@ function baseResponse(prepared: Prepared, state: ResponseState): ResponseBody {
       // looks at `x_opencode` (the Anthropic surface flags the same condition)
       // can tell a truncated answer from a finished one.
       interrupted: state.finishReason === "cancelled",
+      // Omitted when the orchestrator reported no spend, so a turn without one
+      // keeps exactly its previous payload shape (P-22).
+      ...(state.cost === undefined ? {} : { cost: state.cost }),
       // Omitted when the caller sent no unapplied generation knob, so payloads
       // that do not use them keep exactly their previous shape.
       ...(prepared.echo.unapplied.length > 0 ? { unapplied: [...prepared.echo.unapplied] } : {}),
@@ -1264,6 +1273,8 @@ interface StreamState {
   calls: ToolCall[];
   usage: Usage | null;
   finishReason: FinishReason;
+  /** Per-turn spend the orchestrator reported on the terminal event (P-22). */
+  cost: number | undefined;
   /**
    * Next `sequence_number` to emit. It lives on the state (rather than in a
    * local of `pipeEvents`) so a failure raised after the loop — in
@@ -1322,6 +1333,7 @@ async function streamResponse(
     calls: [],
     usage: null,
     finishReason: "stop",
+    cost: undefined,
     sequence: 0,
     ensureOpen,
   };
@@ -1422,6 +1434,7 @@ function failedStreamResponse(
     variant: state.variant,
     reusedSession: state.reusedSession,
     nativeTools: state.nativeTools,
+    cost: state.cost,
     error,
   });
 }
@@ -1713,6 +1726,7 @@ async function pipeEvents(
         case "end":
           state.finishReason = event.finishReason;
           state.usage = event.usage;
+          state.cost = completionCost(event);
           break;
 
         case "error":
@@ -1921,6 +1935,7 @@ function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamStat
     variant: state.variant,
     reusedSession: state.reusedSession,
     nativeTools: state.nativeTools,
+    cost: state.cost,
     error: failed ? FAILED_TURN : null,
   });
 

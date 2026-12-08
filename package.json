@@ -55,7 +55,8 @@
     "test:integration": "vitest run test/integration",
     "test:all": "node scripts/test-all.mjs",
     "smoke": "node scripts/smoke.mjs",
-    "smoke:dist": "node scripts/smoke-dist.mjs"
+    "smoke:dist": "node scripts/smoke-dist.mjs",
+    "verify": "pnpm typecheck && pnpm build && pnpm test && pnpm smoke:dist && pnpm audit --prod"
   },
   "dependencies": {
     "dotenv": "^17.2.3",

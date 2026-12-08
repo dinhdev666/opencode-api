@@ -342,10 +342,20 @@ export class SessionStore {
     const replaced = candidates.length - others.length;
     others.unshift(record);
 
-    // Drop the oldest sessions that share this root.
+    // Drop the oldest *idle* sessions that share this root. A busy record is
+    // serving an in-flight turn, and the eviction hook deletes its upstream
+    // session, so evicting it would fail that turn (and its later `release()`
+    // would find nothing). The bucket is therefore allowed to stay above
+    // `MAX_CANDIDATES_PER_ROOT` until the turn releases — exactly like
+    // `#evictIfNeeded()`, which stops when every record is busy.
     let trimmed = 0;
     while (others.length > MAX_CANDIDATES_PER_ROOT) {
-      const removed = others.pop();
+      // Index 0 is the record this `commit()` just unshifted: the trim may never
+      // drop it, exactly like the previous `pop()` from the tail could not.
+      let index = others.length - 1;
+      while (index >= 1 && others[index]?.busy === true) index -= 1;
+      if (index < 1) break;
+      const removed = others.splice(index, 1)[0];
       if (!removed) break;
       trimmed += 1;
       this.#notifyEvict(removed.sessionId);

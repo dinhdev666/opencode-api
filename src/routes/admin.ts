@@ -54,12 +54,21 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
       host: config.host,
       port: config.port,
       bodyLimitBytes: config.bodyLimitBytes,
+      bodyTimeoutMs: config.bodyTimeoutMs,
+      drainMs: config.drainMs,
       trustProxy: config.trustProxy,
       auth: {
         apiKeyCount: config.apiKeys.length,
+        adminKeyCount: config.adminApiKeys.length,
         usingDefaultApiKey: config.usingDefaultApiKey,
         allowNoAuth: config.allowNoAuth,
         metricsPublic: config.metricsPublic,
+        // Whether a scrape token is configured, never the token itself.
+        metricsTokenConfigured: config.metricsToken !== undefined,
+      },
+      rateLimit: {
+        rpm: config.rateLimitRpm,
+        burst: config.rateLimitBurst,
       },
       corsOrigins: config.corsOrigins,
       upstream: {
@@ -73,6 +82,8 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
         startTimeoutMs: config.upstreamStartTimeoutMs,
         requestTimeoutMs: config.upstreamRequestTimeoutMs,
         firstTokenTimeoutMs: config.upstreamFirstTokenTimeoutMs,
+        logMaxBytes: config.upstreamLogMaxBytes,
+        restartCooldownMs: config.upstreamRestartCooldownMs,
       },
       agent: {
         name: config.agent,

@@ -37,11 +37,56 @@ export function loggerOptions(config: Config): LoggerOptions {
     level: config.logLevel,
     base: { service: "opencode-api", instance: config.instanceId },
     timestamp: pino.stdTimeFunctions.isoTime,
+    serializers: { req: requestSerializer },
     redact: {
       paths: [...REDACT_PATHS],
       censor: "[redacted]",
       remove: false,
     },
+  };
+}
+
+/**
+ * The request shape a pino `req` serializer receives.
+ *
+ * Fastify passes its `FastifyRequest` through, but every field is typed
+ * `unknown` here: the serializer is the last boundary before the log line, so a
+ * missing or differently shaped property must degrade instead of throwing
+ * inside the logger.
+ */
+interface LoggedRequest {
+  method?: unknown;
+  url?: unknown;
+  host?: unknown;
+  ip?: unknown;
+  headers?: Record<string, unknown>;
+  socket?: { remotePort?: unknown } | null;
+}
+
+/**
+ * Serialize a request line without its query string.
+ *
+ * Fastify's default serializer (`node_modules/fastify/lib/logger-pino.js`)
+ * passes `req.url` through verbatim, so a credential sent as a query parameter
+ * (`?api_key=…`, a presigned token) reaches the operator's log even though the
+ * gateway never reads it. Fastify merges a `loggerInstance`'s serializers over
+ * its own, so replacing `req` here is the supported extension point; the other
+ * fields keep the default serializer's shape.
+ */
+function requestSerializer(request: LoggedRequest): Record<string, unknown> {
+  const url = typeof request.url === "string" ? request.url : "";
+  // Only the first `?` starts the query string; everything before it is the
+  // path, so a query value can never influence the logged value.
+  const queryStart = url.indexOf("?");
+  const path = queryStart === -1 ? url : url.slice(0, queryStart);
+  const headers = request.headers;
+  return {
+    method: request.method,
+    url: path,
+    version: headers === undefined ? undefined : headers["accept-version"],
+    host: request.host,
+    remoteAddress: request.ip,
+    remotePort: request.socket?.remotePort,
   };
 }
 

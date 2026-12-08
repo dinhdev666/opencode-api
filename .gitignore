@@ -14,8 +14,11 @@ workspace/
 
 # Environment
 .env
-.env.local
-.env.*.local
+# Every other `.env.*` file is ignored too, so a `.env.prod` (or any operator
+# overlay) cannot be committed. The shipped template stays tracked: the negation
+# only works because it comes after the ignore.
+.env.*
+!.env.example
 
 # Editors / OS
 .vscode/

@@ -65,6 +65,10 @@ opencode serve --hostname 127.0.0.1 --port <port>
   `none,high` / no variants at all.
 * `capabilities.input` lists accepted modalities: `text`, `image`, `audio`,
   `video`. The gateway must **reject** unsupported modalities with HTTP 400.
+  The vocabulary has no entry for a PDF, so a `document` attachment is forwarded
+  without a capability check (the provider answers for itself); gating it on a
+  `"pdf"` string rejected every document with `400 unsupported_modality` before a
+  session existed.
 * There is exactly one provider in a default install: `opencode`
   (`@opencode/ai/providers/openai-compatible`), holding the free-tier models.
 * A freshly spawned `opencode serve` answers `/api/model` (and `/api/agent`) with
@@ -235,6 +239,12 @@ surfaces can use the same identifiers as the buffered aggregate.
 `InternalRequest.serviceTier?: string` is the latest additive field: the OpenAI
 surfaces accept `service_tier` for client compatibility, record it there and name
 it in `x_opencode.unapplied`, because no OpenCode equivalent exists.
+The terminal `CompletionEvent` (`kind: "end"`) gained an optional `cost`: the sum
+of the `session.step.ended` costs the provider reported for the turn, absent when
+no step reported one, so a surface publishes `x_opencode.cost` only when the
+number is real. `session.step.ended` `cost` and the per-step reconciliation of
+`session.text.ended` / `session.reasoning.ended` (see §4.3) are the two upstream
+facts behind it.
 
 `InternalRequest.stop`, `maxTokens`, `temperature` and `topP` were write-only for
 a while. `stop` is now consumed by the Anthropic surface and by the OpenAI chat
@@ -418,10 +428,17 @@ the default instance id contains the pid, an unpinned `OPENCODE_INSTANCE_ID`
 means a restart starts with an empty persisted cache.
 
 `collectCompletion()` adopts a consolidated `text_end` / `reasoning_end` payload
-only when it is **longer** than the text accumulated from deltas, so a provider
-that reports the whole answer in the terminal event (and sends no deltas) is not
-lost, while a step-level event that repeats a shorter fragment never truncates the
-answer. The streamed surfaces apply the same rule independently and emit the
+only when it is **longer** than the text accumulated from deltas. What makes that
+rule safe is that `runCompletion()` never emits a *step's* snapshot as if it were
+the turn's: `session.text.ended` and `session.reasoning.ended` are step-scoped, so
+the orchestrator reconciles each one against what that same step already delivered
+through the delta channel and emits only the unseen tail as a `text_delta` /
+`reasoning_delta`. A step that sent no deltas contributes its whole snapshot that
+way, and the `text_end` / `reasoning_end` frames it emits afterwards carry the turn
+text produced **so far**. Splicing a step snapshot by cumulative length instead
+produced `ab` + `efg` for the answer `abcdefg`, and the `stop` filter — which only
+sees the delta channel — never matched a delimiter that straddled the boundary.
+The streamed surfaces apply the same "adopt only when longer" rule and emit the
 unseen suffix on their own delta channel (`response.output_text.delta` /
 `response.reasoning_summary_text.delta`), so a client that accumulates deltas and
 one that reads the final payload always agree.
@@ -526,6 +543,8 @@ export interface ResolveAttachmentsOptions extends ResolveOptions { concurrency?
 export interface ResolveAttachmentsResult { attachments: Attachment[]; omitted: OmittedAttachment[] }
 export function resolveAttachments(sources: readonly MediaSource[], config: Config,
   opts?: ResolveAttachmentsOptions): Promise<ResolveAttachmentsResult>;
+export function describeUrl(url: URL): string;
+export function assertEncodedSourceValid(source: MediaSource, field: string, limitBytes: number): void;
 export function formatOmissionNote(omitted: readonly OmittedAttachment[], limits: MediaBudgetLimits): string;
 export function buildDataUri(attachment: Pick<Attachment, "data" | "mime">): string;
 export function isPrivateHost(host: string): boolean;
@@ -600,7 +619,11 @@ the transition prefixes that can carry another address family (NAT64, 6to4,
 Teredo) and the ISATAP interface identifier; a
 single trailing dot is stripped before the hostname table is consulted, so
 `localhost.` is loopback. A remote attachment stores `${host}${pathname}` in
-`origin` — never a credential or a query string.
+`origin` — never a credential or a query string. The Anthropic omission
+placeholder (the text a media block contributes when its bytes are not sent)
+renders the same credential-free string and falls back to `[<type>]` for a URL it
+cannot parse or that is not `http(s)`; `describeUrl()` is exported so both paths
+share one rule.
 `isWithinRoots()` compares resolved real paths, so a caller must `realpath` the
 candidate first. Both are exported for the media path and for tests; the media
 code never relies on `new URL()` having canonicalised the hostname.
@@ -621,8 +644,9 @@ and every adapter resolves its media against it: the count slot is claimed
 synchronously, so a burst of blocks cannot all take the last slot, and a source
 the budget cannot fit is reported through `OmittedAttachment` /
 `formatOmissionNote` instead of being downloaded. Downloads run in a bounded pool
-(4 by default, 8 maximum) and the first hard failure aborts the request-level
-controller, which is also chained to the caller's disconnect signal — without
+(4 by default, 8 maximum); an already-aborted caller is refused before any source
+— inline ones included — is decoded, and the first hard failure aborts the
+request-level controller, which is also chained to the caller's disconnect signal — without
 that, a rejected `Promise.all` left its siblings running to
 `config.mediaFetchTimeoutMs`. The bounds are the same ones the prompt builder
 applies later, so a request inside the caps behaves byte-identically.

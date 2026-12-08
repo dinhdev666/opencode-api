@@ -110,3 +110,24 @@ describe("GET /metrics authentication", () => {
     }
   });
 });
+
+describe("cost accounting (P-22)", () => {
+  it("exposes the per-turn cost counter by model", async () => {
+    const ctx = createTestContext({ config: { metricsEnabled: true, metricsPublic: true } });
+    // The orchestrator increments this where `session.step.ended.cost` is
+    // accumulated; the scrape must expose the series with its `model` label.
+    ctx.metrics.cost.inc({ model: "opencode/deepseek-v4.1-flash-free" }, 0.25);
+    const app = await buildServer(ctx);
+    try {
+      const response = await app.inject({ method: "GET", url: "/metrics" });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.body).toContain(`${SERIES_PREFIX}cost_total`);
+      expect(response.body).toContain(
+        `${SERIES_PREFIX}cost_total{model="opencode/deepseek-v4.1-flash-free"} 0.25`,
+      );
+    } finally {
+      await app.close();
+    }
+  });
+});

@@ -14,7 +14,7 @@ import { createLogger } from "./logger.js";
 import { createMetrics } from "./metrics/registry.js";
 import type { AppContext } from "./context.js";
 import { defaultCompletionRunner } from "./context.js";
-import { DEFAULT_DRAIN_MS, shutdown as performShutdown } from "./http/shutdown.js";
+import { shutdown as performShutdown } from "./http/shutdown.js";
 import { setMediaLogger } from "./media/resolve.js";
 import { OpencodeClient } from "./upstream/client.js";
 import { EventHub } from "./upstream/events.js";
@@ -22,7 +22,13 @@ import { ModelRegistry } from "./upstream/models.js";
 import { UpstreamProcess } from "./upstream/process.js";
 import { SessionStore } from "./upstream/sessions.js";
 import { SERVICE_NAME, VERSION } from "./version.js";
-import { defaultApiKeyNote, defaultKeyExposureError, metricsPublicWarning, privateMediaUrlWarning } from "./startup.js";
+import {
+  defaultApiKeyNote,
+  defaultKeyExposureError,
+  metricsPublicWarning,
+  privateMediaUrlWarning,
+  trustProxyWarning,
+} from "./startup.js";
 
 /** Directory holding this file: `<root>/dist` when built, `<root>/src` under tsx. */
 const moduleDir = path.dirname(fileURLToPath(import.meta.url));
@@ -89,6 +95,15 @@ async function main(): Promise<void> {
     process.stderr.write(`\n${metricsWarning}\n\n`);
   }
 
+  const proxyWarning = trustProxyWarning(config);
+  if (proxyWarning !== undefined) {
+    // A hop count or `true` lets a direct caller choose `request.ip`, which the
+    // credential-less rate-limit buckets are keyed on. Non-fatal: behind a proxy
+    // that overwrites `x-forwarded-for` the setting can still be right.
+    log.error({ host: config.host, trustProxy: config.trustProxy }, "trusted proxy headers are caller-controlled");
+    process.stderr.write(`\n${proxyWarning}\n\n`);
+  }
+
   const metrics = createMetrics({ enabled: config.metricsEnabled });
   const upstream = new UpstreamProcess(config, log, metrics);
   const client = new OpencodeClient(upstream, config, log, metrics);
@@ -126,7 +141,7 @@ async function main(): Promise<void> {
     }
     shuttingDown = true;
     log.info({ signal }, "received shutdown signal");
-    await performShutdown(ctx, app, DEFAULT_DRAIN_MS);
+    await performShutdown(ctx, app, config.drainMs);
     process.exit(0);
   };
 

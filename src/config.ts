@@ -8,6 +8,7 @@ import fs from "node:fs";
 import { isIP } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { DEFAULT_DRAIN_MS } from "./http/shutdown.js";
 
 export interface Config {
   readonly host: string;
@@ -15,6 +16,15 @@ export interface Config {
   readonly bodyLimitBytes: number;
   /** Wall-clock bound, in milliseconds, on receiving one request body. */
   readonly bodyTimeoutMs: number;
+  /**
+   * Bound, in milliseconds, on the graceful HTTP drain during shutdown.
+   *
+   * Fastify's `close()` waits for in-flight requests, and one SSE completion can
+   * hold it open for the whole upstream timeout budget, so the drain is bounded:
+   * when the deadline expires the remaining connections are force-closed and the
+   * spawned `opencode serve` child still stops. `0` closes immediately.
+   */
+  readonly drainMs: number;
   /**
    * Fastify's `trustProxy` value: `false` (never trust `x-forwarded-*`),
    * `true` (trust every hop), a non-negative hop count, or a list of trusted
@@ -266,9 +276,13 @@ function isTrustedProxyEntry(entry: string): boolean {
  * The grammar extends the boolean spellings the gateway always supported with
  * the two forms a bare `true` cannot express: a hop count and a comma-separated
  * IP/CIDR allow-list. A positive integer is always a hop count — including `1`,
- * which trusts the immediate peer only and is therefore strictly safer than
- * `true` (an untrusted client cannot prepend a forged `x-forwarded-for` entry).
- * The boolean words keep their old meaning.
+ * which trusts the immediate peer only. That is narrower than `true`, but it is
+ * not safe by itself: the immediate peer of a direct caller is the caller, so
+ * its own `x-forwarded-for` entry becomes `request.ip` and a forged value still
+ * steers the credential-less rate-limit bucket. `trustProxyWarning()` reports
+ * both forms on a network-reachable bind, and the CIDR allow-list is the form
+ * that only resolves an address through a declared proxy. The boolean words keep
+ * their old meaning.
  *
  * The hop count is kept as a number here for `GET /admin/config`; `src/server.ts`
  * compiles it into the function form Fastify actually honours (its option parser
@@ -394,12 +408,27 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * The effects a permission rule may carry.
+ *
+ * Kept as a closed set because these rules gate the agent's own tools; an
+ * unrecognised spelling is a startup error rather than a value forwarded
+ * upstream.
+ */
+const PERMISSION_EFFECTS: readonly string[] = ["allow", "ask", "deny"];
+
+/**
  * Parse the agent permission ruleset.
  *
  * Only "unset" yields `undefined`: a set variable whose JSON is not an array of
  * rule objects used to be ignored, which silently dropped an intended `deny`
  * rule. It is now a startup error. A rule without an explicit `effect` defaults
  * to `ask`, never `allow`.
+ *
+ * `effect` is restricted to `allow | ask | deny` (case-insensitive, normalised
+ * to lower case) and anything else is a startup error naming the rule index.
+ * These rules are what keep a bridged session from reaching the agent's own
+ * bash/web tools, so a typo must not depend on upstream tolerance: the wrong
+ * value would otherwise be forwarded verbatim to `POST /api/session`.
  */
 function parsePermissions(): Config["agentPermissions"] {
   const raw = env("OPENCODE_AGENT_PERMISSIONS");
@@ -425,10 +454,17 @@ function parsePermissions(): Config["agentPermissions"] {
         throw new Error(`OPENCODE_AGENT_PERMISSIONS[${index}].${key} must be a string.`);
       }
     }
+    const effect = entry["effect"];
+    const normalisedEffect = typeof effect === "string" ? effect.toLowerCase() : "ask";
+    if (!PERMISSION_EFFECTS.includes(normalisedEffect)) {
+      throw new Error(
+        `OPENCODE_AGENT_PERMISSIONS[${index}].effect must be one of ${PERMISSION_EFFECTS.join(", ")}.`,
+      );
+    }
     return {
       action: typeof entry["action"] === "string" ? entry["action"] : "*",
       resource: typeof entry["resource"] === "string" ? entry["resource"] : "*",
-      effect: typeof entry["effect"] === "string" ? entry["effect"] : "ask",
+      effect: normalisedEffect,
     };
   });
 
@@ -540,6 +576,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     // cannot: that timer only starts once the body has been parsed. 5 minutes
     // is generous for a 64 MiB upload and short enough to bound a slow drip.
     bodyTimeoutMs: envInt("OPENCODE_BODY_TIMEOUT_MS", 300_000, 1000),
+    drainMs: envInt("OPENCODE_DRAIN_MS", DEFAULT_DRAIN_MS, 0, 600_000),
     trustProxy: parseTrustProxy(),
 
     apiKeys: Object.freeze(apiKeys),

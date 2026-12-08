@@ -10,7 +10,14 @@
 import type { FastifyInstance } from "fastify";
 import type { Logger } from "../logger.js";
 
-/** Default drain deadline: enough for a normal request, far below any grace period. */
+/**
+ * Default drain deadline: enough for a normal request, far below any grace
+ * period.
+ *
+ * It is also the default of `Config.drainMs` (`OPENCODE_DRAIN_MS`), so the
+ * helper stays usable without a configuration object while
+ * `src/index.ts` passes the operator's value through.
+ */
 export const DEFAULT_DRAIN_MS = 10_000;
 
 /** The context surface `shutdown` needs; structurally satisfied by `AppContext`. */

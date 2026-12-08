@@ -74,6 +74,7 @@ interface Chunk {
   model: string;
   choices: Array<{ index: number; delta: Record<string, unknown>; finish_reason: string | null }>;
   usage?: Record<string, unknown>;
+  x_opencode?: Record<string, unknown>;
 }
 
 interface ChatMessageBody {
@@ -306,6 +307,42 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
       "max_completion_tokens",
     ]);
     await app.close();
+  });
+
+  it("reports x_opencode.cost on the buffered body (P-22)", async () => {
+    // The orchestrator accumulates `session.step.ended.cost` and puts the total
+    // on the collected result; the scripted collector in
+    // `test/helpers/context.ts` does not aggregate it, so the field is attached
+    // here to exercise the adapter in isolation.
+    const ctx = createTestContext();
+    const collect = ctx.completion.collect;
+    ctx.completion.collect = async (request, deps, options) =>
+      Object.assign(await collect(request, deps, options), { cost: 0.25 });
+
+    const app = await buildServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }] },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect((response.json() as ChatBody).x_opencode["cost"]).toBe(0.25);
+
+    // A turn that reported no cost adds nothing, so the payload shape of a
+    // plain request is unchanged.
+    const plainApp = await buildServer(createTestContext());
+    const plain = await plainApp.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }] },
+    });
+    expect((plain.json() as ChatBody).x_opencode["cost"]).toBeUndefined();
+
+    await app.close();
+    await plainApp.close();
   });
 
   it("rejects every field that changes the response shape with 400 unsupported_parameter", async () => {
@@ -1343,6 +1380,72 @@ describe("POST /v1/chat/completions (streaming)", () => {
     expect(chunks[4]?.usage).toMatchObject({ prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 });
 
     await app.close();
+  });
+
+  it("reports x_opencode.unapplied on the streamed finish chunk", async () => {
+    // P-16: `docs/API.md` promises `unapplied` on every response, but the
+    // streamed finish chunk carried no `x_opencode` at all while the buffered
+    // body already named the ignored generation knobs.
+    const app = await buildServer(createTestContext());
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Hi" }],
+        temperature: 0.2,
+        stream: true,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const chunks = parseSseJson<Chunk>(response.body).map((frame) => frame.json);
+    const finish = chunks.find((chunk) => chunk.choices[0]?.finish_reason === "stop");
+    expect(finish?.x_opencode).toEqual({ unapplied: ["temperature"] });
+    // Only the terminal chunk carries the extension, so every earlier chunk
+    // keeps exactly its previous shape.
+    expect(chunks[0]?.x_opencode).toBeUndefined();
+
+    await app.close();
+  });
+
+  it("reports x_opencode.cost on the streamed finish chunk (P-22)", async () => {
+    // The orchestrator accumulates `session.step.ended.cost` and reports it on
+    // the terminal `end` event; a turn that produced none must stay unchanged.
+    const ctx = createTestContext({
+      script: (request: InternalRequest): CompletionEvent[] => [
+        ...defaultScript(request).slice(0, -1),
+        { kind: "end", finishReason: "stop", usage: USAGE, messageId: "msg_test", cost: 0.25 },
+      ],
+    });
+    const app = await buildServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const chunks = parseSseJson<Chunk>(response.body).map((frame) => frame.json);
+    const finish = chunks.find((chunk) => chunk.choices[0]?.finish_reason === "stop");
+    expect(finish?.x_opencode).toEqual({ cost: 0.25 });
+    expect(chunks[0]?.x_opencode).toBeUndefined();
+
+    const plainApp = await buildServer(createTestContext());
+    const plain = await plainApp.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], stream: true },
+    });
+    const plainChunks = parseSseJson<Chunk>(plain.body).map((frame) => frame.json);
+    const plainFinish = plainChunks.find((chunk) => chunk.choices[0]?.finish_reason === "stop");
+    expect(plainFinish?.x_opencode).toBeUndefined();
+
+    await app.close();
+    await plainApp.close();
   });
 
   it("carries usage: null on every chunk before the terminal usage chunk", async () => {

@@ -88,13 +88,16 @@ function logMediaDebug(config: Config, details: Record<string, unknown>, message
 }
 
 /**
- * A URL without its credentials, for a message or a log line.
+ * A URL without its credentials, for a message, a log line or a prompt hint.
  *
  * `URL.toString()` keeps a `user:password@` userinfo component, which the
  * request itself never sends (`requestMedia()` sets `host` from `url.host` and
  * no `auth`), so interpolating it would leak a secret the download never used.
+ * The query string is dropped for the same reason: a signed URL's credential
+ * travels there. Exported so the Anthropic placeholder renders the same
+ * `host + pathname` instead of the raw `source.url` (P-07).
  */
-function describeUrl(url: URL): string {
+export function describeUrl(url: URL): string {
   return `${url.host}${url.pathname}`;
 }
 
@@ -298,6 +301,16 @@ const MAX_MEDIA_CONCURRENCY = 8;
 const DATA_URI_PATTERN = /^data:([^,]*?),(.*)$/s;
 
 /**
+ * The `;base64` data-URI parameter.
+ *
+ * The lookahead requires the parameter to end its header segment: `/;base64/i`
+ * alone matched a *different* parameter that merely starts with the flag
+ * (`;base64foo=1`), so a plain-text URI took the base64 branch and its literal
+ * text was decoded into garbage bytes (P-09).
+ */
+const DATA_URI_BASE64_FLAG = /;base64(?=;|$)/i;
+
+/**
  * `O_NOFOLLOW` where the platform has it.
  *
  * Windows exposes no equivalent flag, so the final-component guarantee is
@@ -370,6 +383,11 @@ export async function resolveAttachments(
   options: ResolveAttachmentsOptions = {},
 ): Promise<ResolveAttachmentsResult> {
   const field = options.field ?? "attachment";
+  // The batch path used to abort only its own download controller, so an
+  // already-disconnected caller still had every inline (base64 / data URI)
+  // payload decoded and charged to the request budget — the opposite of the
+  // guarantee `resolveAttachment()` gives the same caller.
+  throwIfAborted(options.signal, field);
   const budget =
     options.budget ?? createMediaBudget({ maxCount: config.maxAttachments, maxBytes: config.maxAttachmentBytes });
   // One attachment may still use the whole request budget; the aggregate is
@@ -455,6 +473,10 @@ export async function resolveAttachments(
       }
 
       try {
+        // An inline source is resolved synchronously and never observes the
+        // request-level controller, so an abort that lands between two sources
+        // must be checked before this decode as well as up front.
+        throwIfAborted(controller.signal, field);
         const attachment = await resolveSource(source, config, field, limitBytes, controller.signal);
         decisions.set(index, { kind: "resolved", attachment });
         drain();
@@ -565,7 +587,7 @@ function resolveDataUri(source: MediaSource, config: Config, field: string, limi
   }
   const meta = match[1] ?? "";
   const payload = match[2] ?? "";
-  const isBase64 = /;base64/i.test(meta);
+  const isBase64 = DATA_URI_BASE64_FLAG.test(meta);
   const declaredMime = normaliseMimeType(meta.split(";")[0] ?? "");
 
   let buffer: Buffer;
@@ -1267,20 +1289,86 @@ const BASE64_ALPHABET = /^[A-Za-z0-9+/=_\-\s]*$/;
 /** A base64 payload may only end in at most two `=` padding characters. */
 const BASE64_PADDING = /^[A-Za-z0-9+/_\-\s]*={0,2}\s*$/;
 
-function decodeBase64(payload: string, field: string): Buffer {
+/**
+ * Reject a payload that is not a base64 encoding, without decoding it.
+ *
+ * `Buffer.from(value, "base64")` ignores everything after a dangling character,
+ * so a corrupted payload was inlined as shortened media instead of being
+ * refused: `"AAAAA"` decoded to three bytes and `"AAA=="` to two. Canonical
+ * base64 has a length that is a multiple of four once padded, and an unpadded
+ * payload may end on a 2- or 3-character quantum but never on a single leftover
+ * character (P-08).
+ *
+ * The alphabet and padding patterns run on the payload as it arrived (they
+ * tolerate whitespace, so a caller that did not strip it is still checked
+ * as-is); the length check measures the whitespace-stripped payload, because the
+ * line wrapping of a MIME-wrapped payload carries no bytes.
+ *
+ * Shared with the `count_tokens` path (P-19), which never decodes but must
+ * refuse the same shapes.
+ */
+function assertBase64Shape(payload: string, field: string): void {
   if (payload.trim().length === 0) {
     throw ApiError.badRequest("Attachment payload is empty.", { code: "invalid_attachment", param: field });
   }
-  // The alphabet is validated on the payload as it arrived (the pattern tolerates
-  // whitespace, so a caller that did not strip it is still checked as-is), so no
-  // throw-away copy is built just to check it. The byte bound was applied to the
-  // whitespace-stripped encoded length before this function was entered.
   if (!BASE64_ALPHABET.test(payload) || !BASE64_PADDING.test(payload)) {
     throw ApiError.badRequest("Attachment payload is not valid base64.", {
       code: "invalid_attachment",
       param: field,
     });
   }
+  const cleaned = stripBase64Whitespace(payload);
+  const remainder = cleaned.length % 4;
+  if (remainder === 1 || (cleaned.endsWith("=") && remainder !== 0)) {
+    throw ApiError.badRequest("Attachment payload is not valid base64.", {
+      code: "invalid_attachment",
+      param: field,
+    });
+  }
+}
+
+/**
+ * Validate a source's encoded payload without fetching or decoding it.
+ *
+ * `count_tokens` answers without resolving media, so it used to accept
+ * `data: ""`, a non-base64 alphabet or an oversized payload that `/v1/messages`
+ * refuses with 400 `invalid_attachment` (P-19). The shape and the encoded-length
+ * bound are the same checks the resolver applies before its decode, so a payload
+ * that passes here is exactly the one the real turn would accept.
+ *
+ * A `url` source is not validated: its size is unknown until it is downloaded,
+ * which the count path deliberately never does.
+ */
+export function assertEncodedSourceValid(source: MediaSource, field: string, limitBytes: number): void {
+  if (source.base64 !== undefined) {
+    const payload = stripBase64Whitespace(source.base64);
+    assertEncodedWithinLimit(payload, field, limitBytes);
+    assertBase64Shape(payload, field);
+    return;
+  }
+  if (source.dataUri !== undefined && source.dataUri.length > 0) {
+    const match = DATA_URI_PATTERN.exec(source.dataUri);
+    if (!match) {
+      throw ApiError.badRequest("Malformed data URI in attachment.", { code: "invalid_attachment", param: field });
+    }
+    const meta = match[1] ?? "";
+    const payload = match[2] ?? "";
+    if (DATA_URI_BASE64_FLAG.test(meta)) {
+      const encoded = stripBase64Whitespace(payload);
+      assertEncodedWithinLimit(encoded, field, limitBytes);
+      assertBase64Shape(encoded, field);
+      return;
+    }
+    // A non-base64 payload of L characters decodes to at most 3L bytes, the same
+    // bound `resolveDataUri()` applies before `decodeURIComponent()`.
+    if (payload.length > limitBytes * 3 + 8) throw attachmentTooLarge(field, limitBytes);
+  }
+}
+
+function decodeBase64(payload: string, field: string): Buffer {
+  // The byte bound was applied to the whitespace-stripped encoded length before
+  // this function was entered; the shape check is shared with the count path.
+  assertBase64Shape(payload, field);
   // `Buffer` ignores whitespace; only base64url alphabets need a swap.
   const normalised = payload.includes("-") || payload.includes("_") ? payload.replace(/-/g, "+").replace(/_/g, "/") : payload;
   const buffer = Buffer.from(normalised, "base64");

@@ -156,3 +156,80 @@ describe("POST /v1/messages/count_tokens estimate", () => {
     expect(await estimateInputTokens(app, { model: MODEL, messages: [{ role: "user", content: "hi" }] })).toBe(5);
   });
 });
+
+interface AnthropicErrorBody {
+  type: string;
+  error: { type: string; message: string };
+}
+
+describe("POST /v1/messages/count_tokens media validation (P-19)", () => {
+  async function appWithLimit(maxAttachmentBytes: number): Promise<FastifyInstance> {
+    const app = await buildServer(createTestContext({ config: { maxAttachmentBytes } }));
+    apps.push(app);
+    return app;
+  }
+
+  function imageBody(source: Record<string, unknown>, extra: Record<string, unknown> = {}): object {
+    return {
+      model: MODEL,
+      messages: [{ role: "user", content: [{ type: "image", source }] }],
+      ...extra,
+    };
+  }
+
+  async function post(app: FastifyInstance, payload: object): Promise<{ statusCode: number; body: string }> {
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/messages/count_tokens",
+      headers: { ...AUTH, "content-type": "application/json" },
+      payload,
+    });
+    return { statusCode: response.statusCode, body: response.body };
+  }
+
+  it.each([
+    ["an empty inline payload", ""],
+    ["a non-base64 alphabet", "!!!"],
+    ["a payload whose length cannot decode", "AAAAA"],
+  ])("rejects %s that /v1/messages rejects", async (_label, data) => {
+    const app = await server();
+    // `count_tokens` never fetches or decodes media, so it used to answer 200
+    // for a payload the real endpoint answers 400 `invalid_attachment` to.
+    const response = await post(app, imageBody({ type: "base64", media_type: "image/png", data }));
+
+    expect(response.statusCode).toBe(400);
+    const error = JSON.parse(response.body) as AnthropicErrorBody;
+    expect(error.error.type).toBe("invalid_request_error");
+  });
+
+  it("rejects an oversized encoded payload that /v1/messages rejects", async () => {
+    const app = await appWithLimit(64);
+    const data = "A".repeat(200);
+
+    const response = await post(app, imageBody({ type: "base64", media_type: "image/png", data }));
+
+    expect(response.statusCode).toBe(400);
+    const error = JSON.parse(response.body) as AnthropicErrorBody;
+    expect(error.error.type).toBe("invalid_request_error");
+    expect(error.error.message).toContain("larger than");
+  });
+
+  it("rejects an empty data: URI in source.url that /v1/messages rejects", async () => {
+    const app = await server();
+    // A `data:` URI is accepted in `source.url` (P-14), so the count path must
+    // validate the same inline payload the real turn would decode.
+    const response = await post(app, imageBody({ type: "url", url: "data:image/png;base64," }));
+
+    expect(response.statusCode).toBe(400);
+    const error = JSON.parse(response.body) as AnthropicErrorBody;
+    expect(error.error.type).toBe("invalid_request_error");
+  });
+
+  it("still answers 200 for a canonical inline payload", async () => {
+    const app = await server();
+
+    const response = await post(app, imageBody({ type: "base64", media_type: "image/png", data: PNG_1X1 }));
+
+    expect(response.statusCode).toBe(200);
+  });
+});

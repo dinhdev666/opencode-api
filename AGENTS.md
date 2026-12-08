@@ -34,6 +34,7 @@ pnpm build            # tsc emit into dist/
 pnpm test             # unit tests, no network or CLI needed
 pnpm test:integration # needs a running gateway + real upstream quota
 pnpm lint:commits     # commitlint on your last local commit
+pnpm verify           # typecheck + build + test + smoke:dist + audit --prod
 ```
 
 `main` is protected: never commit to it directly. Work on a branch

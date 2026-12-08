@@ -528,6 +528,7 @@ export function registerOpenAiChatRoutes(app: FastifyInstance, ctx: AppContext):
       await streamChat(ctx, internal, reply, {
         includeUsage: body.stream_options?.include_usage === true,
         signal: abort.signal,
+        unapplied,
       });
       return reply;
     } finally {
@@ -935,11 +936,14 @@ function messagePayload(collected: CollectedCompletion, field: ReasoningField): 
  * `unapplied` lists the generation knobs the caller supplied that the gateway
  * could not apply, in a stable order; the key is omitted when there are none, so
  * a request that sends no such field keeps exactly its previous payload shape.
+ * `cost` (P-22) is the spend the orchestrator accumulated for the turn and is
+ * omitted the same way when no step reported one.
  */
 export function openCodeExtension(
   collected: CollectedCompletion,
   unapplied: readonly string[] = [],
 ): Record<string, unknown> {
+  const cost = completionCost(collected);
   return {
     session_id: collected.sessionId,
     agent: collected.agent,
@@ -947,6 +951,38 @@ export function openCodeExtension(
     reused_session: collected.reusedSession,
     reasoning: { enabled: collected.reasoningEnabled, note: collected.note ?? null },
     native_tool_calls: collected.nativeTools,
+    ...(cost === undefined ? {} : { cost }),
+    ...(unapplied.length > 0 ? { unapplied: [...unapplied] } : {}),
+  };
+}
+
+/**
+ * The per-turn spend the orchestrator reported, when there is one.
+ *
+ * `session.step.ended.cost` is optional upstream and the orchestrator omits the
+ * field when no step reported a positive cost (P-22), so the value is
+ * normalised here: an absent or zero cost must add nothing to a payload.
+ */
+export function completionCost(value: { cost?: number }): number | undefined {
+  const cost = value.cost;
+  return cost !== undefined && Number.isFinite(cost) && cost > 0 ? cost : undefined;
+}
+
+/**
+ * The streamed twin of `openCodeExtension`.
+ *
+ * A streaming surface holds no `CollectedCompletion`, so the terminal frame
+ * carries only the fields that are meaningful without one. The key is omitted
+ * entirely when there is nothing to report, so a plain turn keeps exactly its
+ * previous chunk shape.
+ */
+export function streamOpenCodeExtension(
+  unapplied: readonly string[] = [],
+  cost?: number,
+): Record<string, unknown> | undefined {
+  if (unapplied.length === 0 && cost === undefined) return undefined;
+  return {
+    ...(cost === undefined ? {} : { cost }),
     ...(unapplied.length > 0 ? { unapplied: [...unapplied] } : {}),
   };
 }
@@ -986,6 +1022,11 @@ export function openAiUsage(usage: Usage): Record<string, unknown> {
 interface StreamOptions {
   includeUsage: boolean;
   signal: AbortSignal;
+  /**
+   * Generation knobs the caller supplied that the gateway could not apply; the
+   * terminal chunk reports them through `x_opencode.unapplied` (P-16).
+   */
+  unapplied: readonly string[];
 }
 
 /**
@@ -1093,6 +1134,8 @@ async function streamChat(
   let finishReason: FinishReason = "stop";
   let failure: ApiError | undefined;
   let usage: Usage = { ...EMPTY_USAGE };
+  // Per-turn spend, reported by the orchestrator on the terminal event (P-22).
+  let cost: number | undefined;
   let toolIndex = 0;
   // Length of the visible text that was produced so far, deltas and consolidated
   // end events together. It is the streamed twin of `CollectedCompletion.text`
@@ -1213,6 +1256,7 @@ async function streamChat(
           finishReason = event.finishReason;
           if (event.finishReason === "error") failure = failedTurnError();
           usage = event.usage;
+          cost = completionCost(event);
           break;
 
         case "error":
@@ -1245,9 +1289,14 @@ async function streamChat(
     }
 
     const active = ensure();
+    const extension = streamOpenCodeExtension(options.unapplied, cost);
     active.send({
       ...chunk,
       choices: [{ index: 0, delta: {}, finish_reason: mapFinishReason(finishReason) }],
+      // P-16/P-22: the terminal chunk names the ignored generation knobs and the
+      // per-turn cost, exactly like the buffered body; a turn that has neither
+      // keeps its previous frame shape.
+      ...(extension === undefined ? {} : { x_opencode: extension }),
     });
     if (options.includeUsage) {
       active.send({ ...base, choices: [], usage: openAiUsage(usage) });

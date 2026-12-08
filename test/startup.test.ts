@@ -14,6 +14,7 @@ import {
   isLoopbackHost,
   metricsPublicWarning,
   privateMediaUrlWarning,
+  trustProxyWarning,
 } from "../src/startup.js";
 
 /** Base configuration for the guard: default key, auth required, exposed host. */
@@ -127,6 +128,41 @@ describe("metricsPublicWarning", () => {
     expect(metricsPublicWarning({ ...EXPOSED_METRICS, metricsToken: "scrape-secret" })).toBeUndefined();
     expect(metricsPublicWarning({ ...EXPOSED_METRICS, metricsEnabled: false })).toBeUndefined();
     expect(metricsPublicWarning({ ...EXPOSED_METRICS, metricsPublic: false })).toBeUndefined();
+  });
+});
+
+describe("trustProxyWarning", () => {
+  it("warns when a hop count is trusted on a network-reachable bind", () => {
+    // `hop < 1` makes the immediate peer the trusted hop, so `request.ip` is
+    // taken from the caller's own `x-forwarded-for` entry — the identity the
+    // anonymous and failed-auth rate-limit buckets use. Nothing said so at
+    // startup before this warning existed.
+    const message = trustProxyWarning({ host: "0.0.0.0", trustProxy: 1 });
+    expect(message).toBeDefined();
+    expect(message).toContain("HOST=0.0.0.0");
+    expect(message).toContain("x-forwarded-for");
+    expect(message).toContain("request.ip");
+    // The supported form is named: a CIDR list only resolves the client address
+    // through a declared proxy.
+    expect(message).toContain("10.0.0.0/8");
+  });
+
+  it("warns for a bare true as well", () => {
+    const message = trustProxyWarning({ host: "gateway.example.com", trustProxy: true });
+    expect(message).toBeDefined();
+    expect(message).toContain("OPENCODE_TRUST_PROXY");
+  });
+
+  it("stays silent on a loopback bind or when no hop is trusted", () => {
+    for (const host of ["127.0.0.1", "127.5.5.5", "::1", "localhost"]) {
+      expect(trustProxyWarning({ host, trustProxy: true }), host).toBeUndefined();
+      expect(trustProxyWarning({ host, trustProxy: 2 }), host).toBeUndefined();
+    }
+    expect(trustProxyWarning({ host: "0.0.0.0", trustProxy: false })).toBeUndefined();
+    expect(trustProxyWarning({ host: "0.0.0.0", trustProxy: 0 })).toBeUndefined();
+    // A CIDR allow-list is the documented form: the caller cannot pick the
+    // address unless a declared proxy peers with the gateway.
+    expect(trustProxyWarning({ host: "0.0.0.0", trustProxy: ["10.0.0.0/8"] })).toBeUndefined();
   });
 });
 

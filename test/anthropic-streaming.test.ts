@@ -396,9 +396,84 @@ describe("pooled media resolution (A-06)", () => {
         `${fixture.originBase}/a.png`,
         `${fixture.originBase}/b.png`,
       ]);
-      // The third block is announced as a placeholder instead of being dialled.
-      expect(capture.request?.messages[0]?.text).toContain(`[image: ${fixture.base}/c.png]`);
+      // The third block is announced as a placeholder instead of being dialled;
+      // the placeholder keeps host plus pathname only, like `Attachment.origin`.
+      expect(capture.request?.messages[0]?.text).toContain(`[image: ${fixture.originBase}/c.png]`);
       expect([...fixture.state.hits].sort()).toEqual(["/a.png", "/b.png"]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it("announces an omitted url block without copying its credentials into the prompt", async () => {
+    const fixture = await startMediaFixture(1);
+    const capture: { request?: InternalRequest } = {};
+    const app = await serverWith({
+      config: { allowPrivateMediaUrls: true, maxAttachments: 1 },
+      onRun: (request) => {
+        capture.request = request;
+      },
+    });
+
+    try {
+      const response = await post(app, {
+        ...messageBody(),
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "image", source: { type: "url", url: `${fixture.base}/a.png` } },
+              // A credential in the userinfo and a signed token in the query: the
+              // download never sends either, so the placeholder the model reads
+              // for the omitted block must not copy them into the prompt.
+              {
+                type: "image",
+                source: { type: "url", url: `http://user:sekret@${fixture.originBase}/b.png?token=s3cret` },
+              },
+            ],
+          },
+        ],
+      });
+
+      expect(response.statusCode).toBe(200);
+      const text = capture.request?.messages[0]?.text ?? "";
+      expect(text).toContain(`[image: ${fixture.originBase}/b.png]`);
+      expect(text).not.toContain("sekret");
+      expect(text).not.toContain("user:");
+      expect(text).not.toContain("token");
+      expect(text).not.toContain("http://");
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it("falls back to the block type for a url placeholder it cannot parse", async () => {
+    const fixture = await startMediaFixture(1);
+    const capture: { request?: InternalRequest } = {};
+    const app = await serverWith({
+      config: { allowPrivateMediaUrls: true, maxAttachments: 1 },
+      onRun: (request) => {
+        capture.request = request;
+      },
+    });
+
+    try {
+      const response = await post(app, {
+        ...messageBody(),
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "image", source: { type: "url", url: `${fixture.base}/a.png` } },
+              { type: "image", source: { type: "url", url: "not a url" } },
+            ],
+          },
+        ],
+      });
+
+      // The placeholder must not throw for a URL the parser rejects.
+      expect(response.statusCode).toBe(200);
+      expect(capture.request?.messages[0]?.text).toBe("[image]");
     } finally {
       await fixture.close();
     }
