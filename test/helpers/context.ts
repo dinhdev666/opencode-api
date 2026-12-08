@@ -164,6 +164,7 @@ export function aggregate(request: InternalRequest, events: CompletionEvent[]) {
     reusedSession: false,
     nativeTools: [] as NativeToolActivity[],
     note: undefined as string | undefined,
+    cost: undefined as number | undefined,
   };
   for (const event of events) {
     switch (event.kind) {
@@ -207,6 +208,7 @@ export function aggregate(request: InternalRequest, events: CompletionEvent[]) {
         // Mirror `collectCompletion`: the terminal event carries the upstream
         // assistant message id, which the surfaces use for thinking signatures.
         result.messageId = event.messageId || result.messageId;
+        result.cost = event.cost;
         break;
       case "error":
         throw event.error;

@@ -25,6 +25,7 @@ pnpm test
 pnpm smoke:dist     # boots the emitted dist/ and probes /health
 pnpm audit --prod   # the merge gate for shipped dependencies
 pnpm lint:commits   # lints your latest local commit message
+pnpm verify         # all of the above in one command: typecheck, build, test, smoke:dist, audit --prod
 ```
 
 Every push to `main` and every pull request runs the same steps in GitHub

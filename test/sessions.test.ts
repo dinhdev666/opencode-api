@@ -457,6 +457,46 @@ describe("SessionStore", () => {
     expect(sessions.clear()).toBe(4);
   });
 
+  it("does not evict a busy session when a conversation root overflows", () => {
+    // `commit()` trimmed the bucket with `pop()` without looking at `busy`, so a
+    // fifth commit evicted the oldest record even while it was serving an
+    // in-flight turn — and the eviction hook deletes that upstream session,
+    // failing the turn that owns it. The global cap already skips busy records
+    // (`#oldestEvictable()`); the per-root trim must do the same and leave the
+    // bucket above `MAX_CANDIDATES_PER_ROOT` until a turn releases.
+    const sessions = store();
+    const evicted: string[] = [];
+    sessions.onEvict((sessionId) => evicted.push(sessionId));
+
+    const conversation: InternalMessage[] = Array.from({ length: 5 }, (_, index) => ({
+      role: "user",
+      text: `turn ${index}`,
+    }));
+    for (const [index, count] of [1, 2, 3, 4].entries()) {
+      sessions.commit("root", `ses_${index}`, { ...BASE_INPUT, messages: conversation.slice(0, count) });
+    }
+
+    // Four acquires of the same conversation turn each candidate busy in turn:
+    // `acquire()` skips the record that is already running and takes the next
+    // matching prefix.
+    const busy: string[] = [];
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const result = sessions.acquire({ ...BASE_INPUT, key: "root", messages: conversation });
+      expect(result.reused).toBe(true);
+      if (result.sessionId !== undefined) busy.push(result.sessionId);
+    }
+    expect(new Set(busy).size).toBe(4);
+
+    // The fifth commit overflows the bucket while every candidate is busy.
+    sessions.commit("root", "ses_5", { ...BASE_INPUT, messages: conversation });
+
+    expect(evicted).toEqual([]);
+    expect(sessions.list()).toHaveLength(5);
+    for (const sessionId of busy) {
+      expect(sessions.list().map((record) => record.sessionId)).toContain(sessionId);
+    }
+  });
+
   it("calls the eviction hook", () => {
     const sessions = store();
     const evicted: string[] = [];

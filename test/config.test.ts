@@ -5,6 +5,7 @@ import pino, { type DestinationStream } from "pino";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isAuthorized } from "../src/auth.js";
 import { DEFAULT_API_KEY, loadConfig, resetConfigCache, type Config } from "../src/config.js";
+import { DEFAULT_DRAIN_MS } from "../src/http/shutdown.js";
 import { createRateLimiters } from "../src/http/rateLimit.js";
 import { loggerOptions } from "../src/logger.js";
 import { buildServer } from "../src/server.js";
@@ -167,6 +168,47 @@ describe("OPENCODE_AGENT_PERMISSIONS", () => {
   it("keeps an explicitly empty ruleset empty instead of treating it as unset", () => {
     setEnv("OPENCODE_AGENT_PERMISSIONS", "[]");
     expect(config().agentPermissions).toEqual([]);
+  });
+
+  it("rejects an unknown permission effect, naming the rule index", () => {
+    // Only the *shape* used to be validated, so a typo was forwarded verbatim to
+    // the upstream session — and these rules are what keep a bridged session
+    // from reaching bash/web tools.
+    setEnv("OPENCODE_AGENT_PERMISSIONS", '[{"action":"bash","resource":"*","effect":"dney"}]');
+    expect(() => config()).toThrow(/OPENCODE_AGENT_PERMISSIONS\[0\]\.effect/);
+  });
+
+  it("does not echo the rejected effect", () => {
+    setEnv("OPENCODE_AGENT_PERMISSIONS", '[{"action":"bash","resource":"*","effect":"dney"}]');
+    let thrown: Error | undefined;
+    try {
+      config();
+    } catch (error) {
+      thrown = error as Error;
+    }
+    expect(thrown?.message).toMatch(/OPENCODE_AGENT_PERMISSIONS/);
+    expect(thrown?.message).not.toContain("dney");
+  });
+
+  it("names the offending index when a later rule carries the typo", () => {
+    setEnv(
+      "OPENCODE_AGENT_PERMISSIONS",
+      '[{"action":"a","resource":"*","effect":"deny"},{"action":"b","resource":"*","effect":"maybe"}]',
+    );
+    expect(() => config()).toThrow(/OPENCODE_AGENT_PERMISSIONS\[1\]\.effect/);
+  });
+
+  it("accepts the three documented effects case-insensitively and normalises them", () => {
+    setEnv(
+      "OPENCODE_AGENT_PERMISSIONS",
+      '[{"action":"a","resource":"*","effect":"ALLOW"},{"action":"b","resource":"*","effect":"Ask"},' +
+        '{"action":"c","resource":"*","effect":"deny"}]',
+    );
+    expect(config().agentPermissions).toEqual([
+      { action: "a", resource: "*", effect: "allow" },
+      { action: "b", resource: "*", effect: "ask" },
+      { action: "c", resource: "*", effect: "deny" },
+    ]);
   });
 });
 
@@ -564,6 +606,39 @@ describe("OPENCODE_BODY_TIMEOUT_MS (SEC-14)", () => {
     setEnv("OPENCODE_BODY_TIMEOUT_MS", "5m");
     expect(config().bodyTimeoutMs).toBe(300_000);
     expect(warn).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("OPENCODE_DRAIN_MS", () => {
+  it("defaults to the shared DEFAULT_DRAIN_MS bound", () => {
+    setEnv("OPENCODE_DRAIN_MS", undefined);
+    expect(DEFAULT_DRAIN_MS).toBe(10_000);
+    expect(config().drainMs).toBe(DEFAULT_DRAIN_MS);
+  });
+
+  it("reads the configured drain bound and accepts 0", () => {
+    setEnv("OPENCODE_DRAIN_MS", "2500");
+    expect(config().drainMs).toBe(2500);
+    // `0` closes the HTTP server immediately instead of waiting for the default
+    // ten seconds.
+    setEnv("OPENCODE_DRAIN_MS", "0");
+    expect(config().drainMs).toBe(0);
+  });
+
+  it("clamps a value outside the documented [0, 600000] range", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      setEnv("OPENCODE_DRAIN_MS", "-1");
+      expect(config().drainMs).toBe(0);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("OPENCODE_DRAIN_MS"));
+
+      warn.mockClear();
+      setEnv("OPENCODE_DRAIN_MS", "900000");
+      expect(config().drainMs).toBe(600_000);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("OPENCODE_DRAIN_MS"));
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 

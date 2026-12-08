@@ -33,6 +33,13 @@ interface CompletionBody {
   x_opencode: Record<string, unknown>;
 }
 
+/** A streamed `text_completion` chunk, including the terminal-frame extension. */
+interface StreamChunk {
+  choices: CompletionChoice[];
+  usage?: Record<string, unknown> | null;
+  x_opencode?: Record<string, unknown>;
+}
+
 function textScript(request: InternalRequest): CompletionEvent[] {
   return [
     {
@@ -137,6 +144,41 @@ describe("POST /v1/completions (non-streaming)", () => {
     expect(captured[0]?.serviceTier).toBe("flex");
     expect(body.x_opencode["unapplied"]).toEqual(["temperature", "top_p", "service_tier"]);
     await app.close();
+  });
+
+  it("reports x_opencode.cost on the buffered body (P-22)", async () => {
+    // The orchestrator accumulates `session.step.ended.cost` and puts the total
+    // on the collected result; the scripted collector in
+    // `test/helpers/context.ts` does not aggregate it, so the field is attached
+    // here to exercise the adapter in isolation.
+    const ctx = createTestContext({ script: textScript });
+    const collect = ctx.completion.collect;
+    ctx.completion.collect = async (request, deps, options) =>
+      Object.assign(await collect(request, deps, options), { cost: 0.25 });
+    const app = await buildCompletionServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "Say hello" },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect((response.json() as CompletionBody).x_opencode["cost"]).toBe(0.25);
+
+    const plainCtx = createTestContext({ script: textScript });
+    const plainApp = await buildCompletionServer(plainCtx);
+    const plain = await plainApp.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "Say hello" },
+    });
+    expect((plain.json() as CompletionBody).x_opencode["cost"]).toBeUndefined();
+
+    await app.close();
+    await plainApp.close();
   });
 
   it("rejects every field that changes the response shape with 400 unsupported_parameter", async () => {
@@ -554,5 +596,73 @@ describe("POST /v1/completions (streaming)", () => {
     expect(parseSse(response.body).some((frame) => frame.data === "[DONE]")).toBe(false);
 
     await app.close();
+  });
+
+  it("reports x_opencode.unapplied on the streamed finish chunk", async () => {
+    // P-16: `docs/API.md` promises `unapplied` on every response, but the
+    // streamed finish chunk carried no `x_opencode` while the buffered body did.
+    const ctx = createTestContext({ script: textScript });
+    const app = await buildCompletionServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "Say hello", temperature: 0.2, stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const chunks = parseSseJson<StreamChunk>(response.body).map((frame) => frame.json);
+    const finish = chunks.find((chunk) => chunk.choices[0]?.finish_reason === "stop");
+    expect(finish?.x_opencode).toEqual({ unapplied: ["temperature"] });
+    // Only the terminal chunk carries the extension.
+    expect(chunks[0]?.x_opencode).toBeUndefined();
+
+    await app.close();
+  });
+
+  it("reports x_opencode.cost on the streamed finish chunk (P-22)", async () => {
+    const ctx = createTestContext({
+      script: (request: InternalRequest): CompletionEvent[] => [
+        ...textScript(request).slice(0, -1),
+        {
+          kind: "end",
+          finishReason: "stop",
+          usage: { ...EMPTY_USAGE, inputTokens: 12, outputTokens: 4, totalTokens: 16 },
+          messageId: "msg_cmpl",
+          cost: 0.25,
+        },
+      ],
+    });
+    const app = await buildCompletionServer(ctx);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "Say hello", stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const chunks = parseSseJson<StreamChunk>(response.body).map((frame) => frame.json);
+    const finish = chunks.find((chunk) => chunk.choices[0]?.finish_reason === "stop");
+    expect(finish?.x_opencode).toEqual({ cost: 0.25 });
+
+    // A turn with no reported cost keeps exactly its previous frame shape.
+    const plainCtx = createTestContext({ script: textScript });
+    const plainApp = await buildCompletionServer(plainCtx);
+    const plain = await plainApp.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "Say hello", stream: true },
+    });
+    const plainFinish = parseSseJson<StreamChunk>(plain.body)
+      .map((frame) => frame.json)
+      .find((chunk) => chunk.choices[0]?.finish_reason === "stop");
+    expect(plainFinish?.x_opencode).toBeUndefined();
+
+    await app.close();
+    await plainApp.close();
   });
 });

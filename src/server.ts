@@ -7,6 +7,7 @@ import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { registerOpenAiChatRoutes } from "./adapter/openai/chat.js";
 import { registerOpenAiCompletionRoutes } from "./adapter/openai/completions.js";
 import { registerOpenAiEmbeddingRoutes } from "./adapter/openai/embeddings.js";
+import { registerOpenAiInputTokenRoutes } from "./adapter/openai/inputTokens.js";
 import { registerOpenAiModelRoutes } from "./adapter/openai/models.js";
 import { registerOpenAiResponsesRoutes } from "./adapter/openai/responses.js";
 import { registerAnthropicCountTokenRoutes } from "./adapter/anthropic/countTokens.js";
@@ -305,6 +306,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   registerOpenAiModelRoutes(app, ctx);
   registerOpenAiChatRoutes(app, ctx);
   registerOpenAiResponsesRoutes(app, ctx);
+  registerOpenAiInputTokenRoutes(app, ctx);
   registerOpenAiCompletionRoutes(app, ctx);
   registerOpenAiEmbeddingRoutes(app, ctx);
 
@@ -317,6 +319,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     endpoints: [
       "POST /v1/chat/completions",
       "POST /v1/responses",
+      "POST /v1/responses/input_tokens",
       "POST /v1/completions",
       "POST /v1/messages",
       "POST /v1/messages/count_tokens",

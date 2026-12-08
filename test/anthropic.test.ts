@@ -64,8 +64,14 @@ interface StreamFrame {
     text?: string;
   };
   usage?: Record<string, number>;
-  message?: { id?: string; model?: string; role?: string; usage?: Record<string, number> };
-  x_opencode?: { interrupted?: boolean };
+  message?: {
+    id?: string;
+    model?: string;
+    role?: string;
+    usage?: Record<string, number>;
+    x_opencode?: { unapplied?: string[] };
+  };
+  x_opencode?: { interrupted?: boolean; unapplied?: string[]; cost?: number };
 }
 
 function usage(inputTokens: number, outputTokens: number, reasoningTokens = 0): Usage {
@@ -139,6 +145,9 @@ describe("POST /v1/messages", () => {
       reused_session: false,
       native_tool_calls: 0,
       interrupted: false,
+      // `max_tokens` is required by the Anthropic API and cannot be applied by
+      // the OpenCode agent loop, so it is always named as unapplied.
+      unapplied: ["max_tokens"],
     });
     // The Anthropic spec has no `object` field.
     expect((body as unknown as Record<string, unknown>)["object"]).toBeUndefined();
@@ -449,6 +458,34 @@ describe("POST /v1/messages", () => {
       fixture.closeAllConnections();
       await new Promise<void>((resolve) => fixture.close(() => resolve()));
     }
+  });
+
+  it("accepts a data: URI in an image source.url (P-14)", async () => {
+    // README.md documents `source.url` as "a `data:` URI or an `http(s)://`
+    // URL". Every url source used to be handed to the remote resolver, whose
+    // scheme allow-list rejects `data:` with 400 invalid_attachment.
+    const capture: { request?: InternalRequest } = {};
+    const { app } = await serverWith({
+      onRun: (request) => {
+        capture.request = request;
+      },
+    });
+
+    const response = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 64,
+      messages: [
+        {
+          role: "user",
+          content: [{ type: "image", source: { type: "url", url: `data:image/png;base64,${PNG_1X1}` } }],
+        },
+      ],
+    });
+
+    expect(response.statusCode).toBe(200);
+    const attachments = capture.request?.messages[0]?.attachments ?? [];
+    expect(attachments.map((attachment) => attachment.mime)).toEqual(["image/png"]);
+    expect(attachments[0]?.data).toBe(PNG_1X1);
   });
 
   it("turns scripted tool calls into tool_use blocks with parsed input", async () => {
@@ -2019,5 +2056,79 @@ describe("empty message content (COR-05)", () => {
       messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "done" }] }],
     });
     expect(toolResult.statusCode).toBe(200);
+  });
+});
+
+describe("the ignored generation knobs on /v1/messages (P-16)", () => {
+  it("names the knobs it cannot apply on the buffered payload", async () => {
+    const { app } = await serverWith({ script: (request) => defaultScript(request) });
+
+    const response = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 128,
+      temperature: 0.4,
+      top_p: 0.9,
+      messages: [{ role: "user", content: "hi" }],
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = JSON.parse(response.body) as AnthropicResponseBody;
+    expect(body.x_opencode["unapplied"]).toEqual(["temperature", "top_p", "max_tokens"]);
+  });
+
+  it("names them on the message_start frame of a streamed turn", async () => {
+    const { app } = await serverWith({ script: (request) => defaultScript(request) });
+
+    const response = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 128,
+      temperature: 0.4,
+      stream: true,
+      messages: [{ role: "user", content: "hi" }],
+    });
+
+    expect(response.statusCode).toBe(200);
+    const frames = parseSse(response.body).map((frame) => JSON.parse(frame.data) as StreamFrame);
+    const start = frames.find((frame) => frame.type === "message_start");
+    expect(start?.message?.x_opencode?.unapplied).toEqual(["temperature", "max_tokens"]);
+  });
+
+  it("reports the provider cost on the buffered payload and the closing frame", async () => {
+    const withCost = (request: InternalRequest): CompletionEvent[] => [
+      ...defaultScript(request).slice(0, -1),
+      {
+        kind: "end",
+        finishReason: "stop",
+        usage: usage(12, 4),
+        messageId: "msg_test",
+        cost: 0.125,
+      },
+    ];
+    const { app } = await serverWith({ script: withCost });
+
+    const buffered = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 128,
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect((JSON.parse(buffered.body) as AnthropicResponseBody).x_opencode["cost"]).toBe(0.125);
+
+    const streamed = await post(app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 128,
+      stream: true,
+      messages: [{ role: "user", content: "hi" }],
+    });
+    const frames = parseSse(streamed.body).map((frame) => JSON.parse(frame.data) as StreamFrame);
+    const delta = frames.find((frame) => frame.type === "message_delta");
+    expect(delta?.x_opencode?.cost).toBe(0.125);
+    // A turn with no reported cost adds nothing.
+    const plain = await serverWith({ script: (request) => defaultScript(request) });
+    const noCost = await post(plain.app, "/v1/messages", {
+      model: MODEL,
+      max_tokens: 128,
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect((JSON.parse(noCost.body) as AnthropicResponseBody).x_opencode["cost"]).toBeUndefined();
   });
 });

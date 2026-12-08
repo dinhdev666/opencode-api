@@ -201,5 +201,19 @@ export type CompletionEvent =
   | { kind: "tool_calls"; calls: ToolCall[] }
   | { kind: "native_tool"; activity: NativeToolActivity }
   | { kind: "usage"; usage: Usage }
-  | { kind: "end"; finishReason: FinishReason; usage: Usage; messageId: string; rawFinish?: string }
+  | {
+      kind: "end";
+      finishReason: FinishReason;
+      usage: Usage;
+      messageId: string;
+      rawFinish?: string;
+      /**
+       * Provider-reported cost of the turn, when the upstream reported one.
+       *
+       * Summed across the steps of one turn; absent when every step omitted it
+       * or reported zero, so a surface can add `x_opencode.cost` only when the
+       * number is real instead of publishing a misleading `0`.
+       */
+      cost?: number;
+    }
   | { kind: "error"; error: import("../errors.js").ApiError };

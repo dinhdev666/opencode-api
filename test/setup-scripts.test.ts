@@ -31,6 +31,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { parse as parseEnv } from "dotenv";
 import { afterEach, describe, expect, it } from "vitest";
+import { VERSION } from "../src/version.js";
 
 const REPO_ROOT = process.cwd();
 const DEFAULT_API_KEY = "sk-dummy-123";
@@ -281,4 +282,53 @@ describe("I-05 smoke bounds a stream that stalls after the response head", () =>
     },
     30_000,
   );
+});
+
+// ------------------------------------------------------------------- P-20 ---
+
+describe("P-20 the repository gate and the release tag", () => {
+  const packageJson = JSON.parse(readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as {
+    version?: unknown;
+    scripts?: Record<string, string>;
+  };
+
+  it("exposes the whole merge gate as `pnpm verify`", () => {
+    expect(packageJson.scripts?.["verify"]).toBe(
+      "pnpm typecheck && pnpm build && pnpm test && pnpm smoke:dist && pnpm audit --prod",
+    );
+  });
+
+  it("keeps package.json.version equal to the version the gateway reports", () => {
+    // docs/CONFIGURATION.md, /health and the publish workflow all read one of
+    // these two; a release that bumps only one publishes an image reporting the
+    // previous version.
+    expect(packageJson.version).toBe(VERSION);
+  });
+
+  it("ignores every .env.* file while keeping the shipped template", () => {
+    const lines = readFileSync(path.join(REPO_ROOT, ".gitignore"), "utf8")
+      .split(/\r?\n/)
+      .map((line) => line.trim());
+    expect(lines).toContain(".env.*");
+    // A negation only works after the ignore it re-includes, so `.env.example`
+    // must be re-included *below* `.env.*` — otherwise the template that
+    // `pnpm setup` copies is untracked.
+    expect(lines.indexOf("!.env.example")).toBeGreaterThan(lines.indexOf(".env.*"));
+  });
+
+  it("lists the dist smoke test and the production audit in the pull request template", () => {
+    const template = readFileSync(path.join(REPO_ROOT, ".github", "PULL_REQUEST_TEMPLATE.md"), "utf8");
+    expect(template).toContain("`pnpm smoke:dist`");
+    expect(template).toContain("`pnpm audit --prod`");
+  });
+
+  it("checks the pushed tag against package.json.version before publishing", () => {
+    const workflow = readFileSync(path.join(REPO_ROOT, ".github", "workflows", "publish.yml"), "utf8");
+    // Only the tag's syntax used to be validated, so `v2.0.0` published an image
+    // reporting 1.0.0. The comparison is a plain shell step: no new action may
+    // be introduced into a workflow that holds a Docker Hub token.
+    expect(workflow).toContain("name: Check the tag against package.json");
+    expect(workflow).toContain("require('./package.json')");
+    expect(workflow).toContain('"v$version" != "$TAG"');
+  });
 });

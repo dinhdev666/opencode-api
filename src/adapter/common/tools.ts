@@ -585,6 +585,16 @@ export function normaliseArguments(args: unknown): string {
 export function renderTranscript(messages: InternalMessage[]): string {
   if (messages.length === 0) return "";
   const blocks: string[] = [];
+  /**
+   * Tool call id → name, collected from the assistant turns seen so far.
+   *
+   * OpenAI's `role: "tool"` message and the Responses `function_call_output`
+   * identify their call through `tool_call_id` / `call_id` only, and the
+   * Responses adapter has no `name` to set. Without this map the model sees
+   * anonymous, out-of-order results whenever calls are answered in a different
+   * order than they were issued.
+   */
+  const nameByCallId = new Map<string, string>();
   for (const message of messages) {
     switch (message.role) {
       case "system":
@@ -600,6 +610,7 @@ export function renderTranscript(messages: InternalMessage[]): string {
         break;
       }
       case "assistant": {
+        for (const call of message.toolCalls ?? []) nameByCallId.set(call.id, call.name);
         const calls = (message.toolCalls ?? [])
           .map((call) => `[assistant tool call] ${call.name}(${call.arguments})`)
           .join("\n");
@@ -607,9 +618,14 @@ export function renderTranscript(messages: InternalMessage[]): string {
         blocks.push(`[assistant]\n${body}`);
         break;
       }
-      case "tool":
-        blocks.push(`[tool result${message.name ? ` for ${message.name}` : ""}]\n${message.text}`);
+      case "tool": {
+        // The explicit name stays authoritative; the call map only fills the gap
+        // a client leaves when it echoes the id alone.
+        const answered = message.toolCallId === undefined ? undefined : nameByCallId.get(message.toolCallId);
+        const name = message.name ?? answered;
+        blocks.push(`[tool result${name ? ` for ${name}` : ""}]\n${message.text}`);
         break;
+      }
       default:
         blocks.push(`[${String(message.role)}]\n${message.text}`);
     }

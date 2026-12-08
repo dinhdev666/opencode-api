@@ -8,7 +8,7 @@
  * Public API surfaces consume `runCompletion` and only translate the resulting
  * event stream into their own wire format.
  */
-import { resolveVariant, type VariantDecision } from "../adapter/common/reasoning.js";
+import { DEFAULT_VARIANT, resolveVariant, type VariantDecision } from "../adapter/common/reasoning.js";
 import { createToolBridge, renderTranscript, type ToolBridge } from "../adapter/common/tools.js";
 import { EMPTY_USAGE, addUsage, toUsage } from "../adapter/common/usage.js";
 import type { Config } from "../config.js";
@@ -94,6 +94,8 @@ export interface CollectedCompletion {
   reusedSession: boolean;
   nativeTools: NativeToolActivity[];
   note?: string;
+  /** Provider-reported cost of the turn, when the upstream reported one. */
+  cost?: number;
 }
 
 /**
@@ -324,6 +326,7 @@ export async function collectCompletion(
         result.finishReason = event.finishReason;
         result.usage = event.usage;
         result.messageId = event.messageId || result.messageId;
+        if (event.cost !== undefined) result.cost = event.cost;
         break;
       case "error":
         throw event.error;
@@ -388,7 +391,11 @@ async function prepare(
           model: {
             providerID: resolved.providerID,
             id: resolved.modelID,
-            ...(decision.variant ? { variant: decision.variant } : {}),
+            // `default` is the implicit provider default and is never advertised
+            // by the catalogue (`docs/ARCHITECTURE.md` §2), so sending it would
+            // name a variant the upstream never offered. Omitting the field is
+            // how "use the provider default" is expressed on the wire.
+            ...(decision.variant && decision.variant !== DEFAULT_VARIANT ? { variant: decision.variant } : {}),
           },
           agent,
           title: deriveTitle(request.messages),
@@ -580,6 +587,9 @@ async function* execute(
       if (usage.reasoningTokens > 0) {
         metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "reasoning" }, usage.reasoningTokens);
       }
+      // Spend the provider reported for the steps that ran. A failed turn still
+      // cost the provider, so this is recorded on the same paths as the tokens.
+      if (totalCost > 0) metrics.cost.inc({ model: prepared.resolved.canonical }, totalCost);
     };
     let messageId = "";
     let finishReason: FinishReason = "stop";
@@ -587,6 +597,30 @@ async function* execute(
     let sawText = false;
     let stepCount = 0;
     let bridgedToolCalls = 0;
+    /** Provider cost summed over the steps of this turn, when reported. */
+    let totalCost = 0;
+    /**
+     * Text of the *current step* that has already been delivered as a delta.
+     *
+     * `session.text.ended` carries the text of one step, not of the turn, so it
+     * is reconciled against this per-step figure rather than against the whole
+     * answer: a step that delivered no deltas contributes its snapshot through
+     * the delta channel, and a step whose snapshot is longer than its deltas
+     * contributes only the unseen tail. Treating the step snapshot as cumulative
+     * turn text emitted `ab` + `efg` where the answer was `abcdefg`, and the
+     * `stop` filter — which only sees what the delta channel emits — never saw a
+     * delimiter that straddled the boundary.
+     */
+    let stepText = "";
+    let stepReasoning = "";
+    /**
+     * Bridged tool calls this step already delivered through the delta channel.
+     *
+     * The dedup used to be a turn-scoped `bridgedToolCalls === 0`, so an envelope
+     * recovered from a later step was discarded while its body was still stripped
+     * from the text: the call vanished and the turn still reported `tool_calls`.
+     */
+    let stepCalls = 0;
     // Both deadlines are anchored at `turnFloor`, not at "after the prompt
     // returned": `OPENCODE_REQUEST_TIMEOUT_MS` is documented as the wall-clock
     // budget for one turn, so a slow prompt must not buy a second full budget.
@@ -697,12 +731,22 @@ async function* execute(
       switch (event.type) {
         case "session.step.started": {
           stepCount += 1;
+          // Per-step reconciliation state: `session.text.ended` and
+          // `session.reasoning.ended` are step-scoped frames.
+          stepText = "";
+          stepReasoning = "";
+          stepCalls = 0;
           refreshFirstTokenDeadline();
           if (messageId === "" && typeof data["assistantMessageID"] === "string") {
             messageId = data["assistantMessageID"];
           }
           if (config.agentMaxSteps !== undefined && stepCount > config.agentMaxSteps) {
             log.warn({ sessionId, stepCount }, "agent step budget exhausted; ending the turn");
+            // A budget cut-off is not a finished answer: without this the turn
+            // was recorded and returned as a normal `stop`, so a truncated reply
+            // looked complete to the client, the metrics and the session cache —
+            // the same defect class already fixed for `session.execution.interrupted`.
+            finishReason = "length";
             await safeInterrupt(client, sessionId, log);
             yield* finalise();
             return;
@@ -720,15 +764,18 @@ async function* execute(
             const forwarded = filter.push(delta);
             if (forwarded) {
               collectedText.push(forwarded);
+              stepText += forwarded;
               yield { kind: "text_delta", text: forwarded, ordinal };
             }
             const drained = filter.drainCalls();
             if (drained.length > 0) {
               bridgedToolCalls += drained.length;
+              stepCalls += drained.length;
               yield { kind: "tool_calls", calls: drained };
             }
           } else {
             collectedText.push(delta);
+            stepText += delta;
             yield { kind: "text_delta", text: delta, ordinal };
           }
           break;
@@ -739,25 +786,41 @@ async function* execute(
           const ordinal = numberValue(data["ordinal"]);
           // The consolidated step text is the *raw* upstream text, so on a
           // bridged turn it still contains the `[[OPENCODE_TOOL_CALL]]` envelope
-          // that the deltas above were filtered for. Yielding it verbatim made
-          // every consumer's "adopt only when longer" rule fire (raw text =
-          // filtered text + envelope) and leaked the internal marker into
-          // `content` next to the parsed `tool_calls`. Filter it through the
-          // same turn-scoped bridge so both paths compare like with like.
+          // that the deltas above were filtered for. Filter it through the same
+          // turn-scoped bridge so both paths compare like with like.
           const parsed = bridge.active ? bridge.parse(raw) : undefined;
-          // A step that delivered its text only through this frame never went
-          // through the filter, so its calls would be lost with the envelope.
-          // Deltas already drained theirs, hence the `bridgedToolCalls` guard.
-          if (parsed !== undefined && bridgedToolCalls === 0 && parsed.calls.length > 0) {
-            bridgedToolCalls += parsed.calls.length;
-            yield { kind: "tool_calls", calls: parsed.calls };
+          const snapshot = parsed === undefined ? raw : parsed.text;
+          // A call this step has not already delivered through the delta channel.
+          // A step that delivered its whole envelope through `session.text.ended`
+          // contributes it here; a step whose calls the delta channel already
+          // drained contributes nothing.
+          const fresh = (parsed?.calls ?? []).slice(stepCalls);
+          if (fresh.length > 0) {
+            bridgedToolCalls += fresh.length;
+            stepCalls += fresh.length;
+            yield { kind: "tool_calls", calls: fresh };
           }
-          yield {
-            kind: "text_end",
-            text: parsed === undefined ? raw : parsed.text,
-            ordinal,
-            ...(messageId !== "" ? { messageId } : {}),
-          };
+          const unseen = unseenStepText(snapshot, stepText);
+          if (unseen.length > 0) {
+            // Emitted through the delta channel, exactly like a provider delta, so
+            // the stop filter, the bridge filter and every streamed surface treat
+            // it identically to the buffered route.
+            collectedText.push(unseen);
+            stepText += unseen;
+            yield { kind: "text_delta", text: unseen, ordinal };
+          }
+          if (collectedText.length > 0) {
+            // The turn-level snapshot is what every surface adopts when it is
+            // longer than what it has already seen. Here it is by construction
+            // equal, so this frame is a no-op for a consumer and keeps the
+            // documented "consolidated text_end" identity available.
+            yield {
+              kind: "text_end",
+              text: collectedText.join(""),
+              ordinal,
+              ...(messageId !== "" ? { messageId } : {}),
+            };
+          }
           break;
         }
 
@@ -767,6 +830,7 @@ async function* execute(
           sawText = true;
           refreshFirstTokenDeadline();
           collectedReasoning.push(delta);
+          stepReasoning += delta;
           if (prepared.decision.reasoningEnabled) {
             yield { kind: "reasoning_delta", text: delta, ordinal: numberValue(data["ordinal"]) };
           }
@@ -774,10 +838,23 @@ async function* execute(
         }
 
         case "session.reasoning.ended": {
-          if (prepared.decision.reasoningEnabled) {
+          const snapshot = typeof data["text"] === "string" ? data["text"] : "";
+          const unseen = unseenStepText(snapshot, stepReasoning);
+          if (unseen.length > 0) {
+            // Same rule as the text channel: a thinking summary that arrived only
+            // through the consolidated event must reach the surfaces that key on
+            // reasoning deltas, and a step snapshot must never be mistaken for the
+            // turn's cumulative reasoning.
+            collectedReasoning.push(unseen);
+            stepReasoning += unseen;
+            if (prepared.decision.reasoningEnabled) {
+              yield { kind: "reasoning_delta", text: unseen, ordinal: numberValue(data["ordinal"]) };
+            }
+          }
+          if (prepared.decision.reasoningEnabled && collectedReasoning.length > 0) {
             yield {
               kind: "reasoning_end",
-              text: typeof data["text"] === "string" ? data["text"] : "",
+              text: collectedReasoning.join(""),
               ordinal: numberValue(data["ordinal"]),
               ...(messageId !== "" ? { messageId } : {}),
             };
@@ -842,6 +919,7 @@ async function* execute(
           usage = addUsage(usage, toUsage(data["tokens"] as never));
           finishReason = mapFinish(data["finish"] as OpencodeFinish | undefined);
           rawFinish = typeof data["rawFinish"] === "string" ? data["rawFinish"] : undefined;
+          totalCost += numberValue(data["cost"]);
           yield { kind: "usage", usage };
           const nativeToolFinished = finishReason === "tool_calls";
           // A bridged turn may only end on the first step when a bridged tool
@@ -978,6 +1056,7 @@ async function* execute(
           usage,
           messageId,
           ...(rawFinish ? { rawFinish } : {}),
+          ...(totalCost > 0 ? { cost: totalCost } : {}),
         };
       }
     }
@@ -1160,11 +1239,17 @@ function modalityFor(kind: Attachment["kind"]): string | undefined {
       return "audio";
     case "video":
       return "video";
-    case "document":
-      return "pdf";
     case "text":
       return "text";
+    case "document":
+    case "binary":
     default:
+      // `capabilities.input` only ever lists text, image, audio and video
+      // (`docs/ARCHITECTURE.md` §2), so there is no value a `document` could be
+      // compared against. Mapping it to `"pdf"` made every PDF fail with
+      // `400 unsupported_modality` before a session existed, although the
+      // `document` block is documented as supported. The attachment is forwarded
+      // and a provider that cannot read it answers for itself.
       return undefined;
   }
 }
@@ -1268,6 +1353,22 @@ async function safeInterrupt(client: OpencodeClient, sessionId: string, log: Log
 
 function numberValue(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+/**
+ * The part of a step-scoped consolidated snapshot the delta channel has not seen.
+ *
+ * `session.text.ended` / `session.reasoning.ended` describe one step, so their
+ * `text` field must be reconciled against what *that step* already delivered —
+ * not against the whole turn. An empty `seen` means the step produced no deltas
+ * and the snapshot is its entire contribution; a snapshot that does not extend
+ * what was delivered is ignored rather than trusted, because replacing the answer
+ * with it would corrupt a turn whose deltas came from a different step.
+ */
+function unseenStepText(snapshot: string, seen: string): string {
+  if (snapshot.length <= seen.length) return "";
+  if (seen.length === 0) return snapshot;
+  return snapshot.startsWith(seen) ? snapshot.slice(seen.length) : "";
 }
 
 function stringValue(value: unknown): string {

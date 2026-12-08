@@ -142,3 +142,36 @@ export function metricsPublicWarning(config: {
     "Set OPENCODE_METRICS_TOKEN (or bind HOST=127.0.0.1) unless the endpoint really is public."
   );
 }
+
+/**
+ * Warning printed when `OPENCODE_TRUST_PROXY` lets a caller pick `request.ip` on
+ * a host reachable from the network.
+ *
+ * `true` trusts every hop and a positive hop count trusts the immediate peer, so
+ * a caller that connects directly can prepend its own `x-forwarded-for` entry
+ * and have it resolved as the client address. That address is the identity the
+ * anonymous (`OPENCODE_ALLOW_NO_AUTH=true`) and failed-authentication rate-limit
+ * buckets use, so a rotating header mints a fresh bucket per request and both
+ * limiters stop applying. The gateway does not refuse to start — a hop count can
+ * be correct behind a proxy that overwrites the header — but the operator is told
+ * that the supported form is the IP/CIDR allow-list, which resolves an address
+ * only through a declared proxy.
+ *
+ * A CIDR list, `false`, `0` and a loopback bind are silent.
+ */
+export function trustProxyWarning(config: {
+  host: string;
+  trustProxy: boolean | number | readonly string[];
+}): string | undefined {
+  if (isLoopbackHost(config.host)) return undefined;
+  const trustsHops = config.trustProxy === true || (typeof config.trustProxy === "number" && config.trustProxy > 0);
+  if (!trustsHops) return undefined;
+  const form = config.trustProxy === true ? "true (every hop)" : `a hop count of ${config.trustProxy}`;
+  return (
+    `OPENCODE_TRUST_PROXY is ${form} while HOST=${config.host}, which is reachable from the network.\n` +
+    "A caller that connects directly can prepend its own x-forwarded-for entry, which then becomes request.ip — " +
+    "the identity the anonymous and failed-auth rate-limit buckets use.\n" +
+    "Set OPENCODE_TRUST_PROXY to the IP/CIDR list of your proxies (for example 10.0.0.0/8) so an address is only " +
+    "resolved through a declared proxy."
+  );
+}

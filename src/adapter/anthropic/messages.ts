@@ -21,7 +21,9 @@ import { ApiError, toAnthropicError, toApiError } from "../../errors.js";
 import { createDisconnectSignal } from "../../http/disconnect.js";
 import { SseWriter } from "../../http/sse.js";
 import {
+  assertEncodedSourceValid,
   createMediaBudget,
+  describeUrl,
   resolveAttachments,
   type MediaBudget,
   type MediaSource,
@@ -300,6 +302,32 @@ export interface AnthropicOpenCodeExtension {
   native_tool_calls: number;
   /** True when the turn was cancelled (the upstream reported `cancelled`). */
   interrupted: boolean;
+  /**
+   * Generation knobs the caller supplied that the agent loop owns.
+   *
+   * The Anthropic surface accepts `temperature`, `top_p`, `max_tokens` and
+   * `service_tier` for client compatibility and cannot apply any of them, so
+   * they are named here instead of being dropped silently — the same guarantee
+   * the OpenAI surfaces give through `x_opencode.unapplied`. Omitted when empty.
+   */
+  unapplied?: string[];
+  /** Spend the provider reported for the turn; omitted when it reported none. */
+  cost?: number;
+}
+
+/**
+ * The generation knobs of this request the gateway cannot apply.
+ *
+ * Read from the normalised request rather than the raw body so the buffered and
+ * the streamed path agree by construction.
+ */
+function unappliedGenerationKnobs(request: InternalRequest): string[] {
+  const unapplied: string[] = [];
+  if (request.temperature !== undefined) unapplied.push("temperature");
+  if (request.topP !== undefined) unapplied.push("top_p");
+  if (request.maxTokens !== undefined) unapplied.push("max_tokens");
+  if (request.serviceTier !== undefined) unapplied.push("service_tier");
+  return unapplied;
 }
 
 export interface AnthropicMessageResponse {
@@ -488,10 +516,31 @@ function withToolError(label: boolean, text: string): string {
   return text.length > 0 ? `[tool error]\n${text}` : "[tool error]";
 }
 
+/**
+ * Render a `url` source as a prompt hint without copying its credentials.
+ *
+ * `describeUrl()` keeps host plus pathname only, dropping the `user:password@`
+ * userinfo and the query string a signed URL carries: the download never sends
+ * either, so echoing them into the prompt would leak a secret the request never
+ * used (P-07). Only an `http(s)` URL has such an authority — a `data:` URI's
+ * "pathname" is its whole payload — and a URL the parser rejects has no usable
+ * hint at all, so both fall back to the block type alone.
+ */
+function urlPlaceholderHint(url: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return "";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+  return describeUrl(parsed);
+}
+
 /** The placeholder text a media block contributes when its bytes are not sent. */
 function mediaPlaceholder(block: MediaBlock): string {
   const source = block.source;
-  const hint = source.type === "url" ? source.url : (source.media_type ?? "");
+  const hint = source.type === "url" ? urlPlaceholderHint(source.url) : (source.media_type ?? "");
   return `[${block.type}${hint.length > 0 ? `: ${hint}` : ""}]`;
 }
 
@@ -504,7 +553,13 @@ function mediaPlaceholder(block: MediaBlock): string {
 function mediaSourceOf(block: MediaBlock): MediaSource | undefined {
   const source = block.source;
   if (source.type === "base64") return { base64: source.data, mime: source.media_type };
-  if (source.type === "url") return { url: source.url };
+  if (source.type === "url") {
+    // README.md documents `source.url` as "a `data:` URI or an `http(s)://`
+    // URL". The remote resolver only accepts http(s), so a data URI is routed to
+    // the inline path instead of being rejected as an unsupported scheme (P-14).
+    if (/^data:/i.test(source.url)) return { dataUri: source.url };
+    return { url: source.url };
+  }
   return undefined;
 }
 
@@ -547,6 +602,14 @@ async function resolveBlockMedia(
     blocks.map((block) => mediaPlaceholder(block)),
   );
 
+  // One attachment may use the whole request budget (the aggregate is enforced
+  // by `resolveAttachments()`), but the count path needs the same per-item bound
+  // to decide an encoded payload's fate without decoding it (P-19).
+  const limitBytes = Math.min(
+    options.ctx.config.maxAttachmentBytes,
+    options.budget?.maxBytes ?? options.ctx.config.maxAttachmentBytes,
+  );
+
   // One callback per scheduled fetch, in declaration order: it fills the slot the
   // block owns once the pool has resolved that source.
   const pending: Array<(value: Attachment | string) => void> = [];
@@ -561,9 +624,15 @@ async function resolveBlockMedia(
       );
       return;
     }
-    if (options.resolveMedia === false) return;
     const source = mediaSourceOf(block);
     if (source === undefined) return;
+    if (options.resolveMedia === false) {
+      // `count_tokens` never fetches or decodes media, but it must refuse the
+      // encoded payloads `/v1/messages` refuses (P-19): the shape and the
+      // encoded-length bound are checked here without a decode.
+      assertEncodedSourceValid(source, "messages", limitBytes);
+      return;
+    }
     pending.push(assign);
     sources.push(source);
   };
@@ -1123,6 +1192,7 @@ export function renderAnthropicMessage(
 
   const id = newMessageId();
   const content: AnthropicContentBlock[] = [];
+  const unapplied = unappliedGenerationKnobs(request);
 
   if (collected.reasoning.length > 0 && reasoningRequested(request, collected.reasoningEnabled)) {
     content.push({
@@ -1161,6 +1231,8 @@ export function renderAnthropicMessage(
       // `cancelled` is not a normal finish: the answer is incomplete, and the
       // caller needs to be able to tell that from a complete `end_turn`.
       interrupted: collected.finishReason === "cancelled",
+      ...(unapplied.length > 0 ? { unapplied } : {}),
+      ...(collected.cost !== undefined ? { cost: collected.cost } : {}),
     },
   };
 }
@@ -1204,6 +1276,9 @@ async function streamAnthropicMessage(
     let reasoningEnabled = request.reasoning?.enabled === true && request.reasoning.disabled !== true;
     let finishReason: FinishReason = "stop";
     let usage: Usage = { ...EMPTY_USAGE };
+    /** Provider cost of the turn, when the terminal event carried one. */
+    let cost: number | undefined;
+    const unapplied = unappliedGenerationKnobs(request);
     const calls: ToolCall[] = [];
     const stopFilter = new StopSequenceFilter(request.stop ?? []);
     // The streamed twins of `CollectedCompletion.text` / `.reasoning`: the
@@ -1333,6 +1408,10 @@ async function streamAnthropicMessage(
                     cache_creation_input_tokens: 0,
                     cache_read_input_tokens: 0,
                   },
+                  // Reported here as well as on the closing `message_delta`, so a
+                  // streamed caller can detect an ignored generation knob without
+                  // waiting for the turn to end (`docs/API.md`).
+                  ...(unapplied.length > 0 ? { x_opencode: { unapplied } } : {}),
                 },
               },
               "message_start",
@@ -1386,6 +1465,7 @@ async function streamAnthropicMessage(
           case "end": {
             finishReason = event.finishReason;
             usage = event.usage;
+            if (event.cost !== undefined) cost = event.cost;
             break;
           }
           case "error": {
@@ -1483,8 +1563,18 @@ async function streamAnthropicMessage(
           cache_creation_input_tokens: usage.cacheWriteTokens,
         },
         // `cancelled` keeps `end_turn` but is flagged, so a client can tell an
-        // interrupted answer from a complete one.
-        ...(finishReason === "cancelled" ? { x_opencode: { interrupted: true } } : {}),
+        // interrupted answer from a complete one. The ignored generation knobs
+        // and the provider cost travel on the same closing frame, which is where
+        // a streamed Anthropic client can read them.
+        ...(finishReason === "cancelled" || unapplied.length > 0 || cost !== undefined
+          ? {
+              x_opencode: {
+                ...(finishReason === "cancelled" ? { interrupted: true } : {}),
+                ...(unapplied.length > 0 ? { unapplied } : {}),
+                ...(cost !== undefined ? { cost } : {}),
+              },
+            }
+          : {}),
       },
       "message_delta",
     );

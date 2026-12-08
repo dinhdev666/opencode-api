@@ -30,12 +30,14 @@ import type { CollectedCompletion } from "../../upstream/completion.js";
 import type { ResolvedModel } from "../../upstream/models.js";
 import {
   assertHonouredParameters,
+  completionCost,
   headerValue,
   mapFinishReason,
   normaliseNullFields,
   openAiUsage,
   openCodeExtension,
   StopSequenceFilter,
+  streamOpenCodeExtension,
   truncateAtStopSequences,
   unappliedParameters,
 } from "./chat.js";
@@ -158,6 +160,7 @@ export function registerOpenAiCompletionRoutes(app: FastifyInstance, ctx: AppCon
       await streamCompletion(ctx, internal, reply, {
         includeUsage: body.stream_options?.include_usage === true,
         signal: abort.signal,
+        unapplied,
       });
       return reply;
     } finally {
@@ -238,6 +241,11 @@ function completionBody(collected: CollectedCompletion, unapplied: readonly stri
 interface StreamOptions {
   includeUsage: boolean;
   signal: AbortSignal;
+  /**
+   * Generation knobs the caller supplied that the gateway could not apply; the
+   * terminal chunk reports them through `x_opencode.unapplied` (P-16).
+   */
+  unapplied: readonly string[];
 }
 
 async function streamCompletion(
@@ -256,6 +264,8 @@ async function streamCompletion(
   let finishReason: FinishReason = "stop";
   let failure: ApiError | undefined;
   let usage: Usage = { ...EMPTY_USAGE };
+  // Per-turn spend, reported by the orchestrator on the terminal event (P-22).
+  let cost: number | undefined;
   // Length of the visible text produced so far. It gates the "adopt a
   // consolidated `text_end` only when it is longer" rule below, exactly like
   // `collectCompletion()` and the other streamed surfaces.
@@ -322,6 +332,7 @@ async function streamCompletion(
           finishReason = event.finishReason;
           if (event.finishReason === "error") failure = failedTurnError();
           usage = event.usage;
+          cost = completionCost(event);
           break;
 
         case "error":
@@ -351,7 +362,14 @@ async function streamCompletion(
     if (tail.length > 0) ensure().send(chunk(tail, null));
 
     const active = ensure();
-    active.send(chunk("", mapFinishReason(finishReason)));
+    const extension = streamOpenCodeExtension(options.unapplied, cost);
+    // P-16/P-22: the terminal chunk names the ignored generation knobs and the
+    // per-turn cost, exactly like the buffered body; a turn that has neither
+    // keeps its previous frame shape.
+    active.send({
+      ...chunk("", mapFinishReason(finishReason)),
+      ...(extension === undefined ? {} : { x_opencode: extension }),
+    });
     if (options.includeUsage) {
       active.send({ ...base, choices: [], usage: openAiUsage(usage) });
     }

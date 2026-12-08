@@ -11,6 +11,15 @@ export interface Metrics {
   readonly upstreamRequests: Counter<"operation" | "outcome">;
   readonly upstreamDuration: Histogram<"operation">;
   readonly tokens: Counter<"model" | "direction">;
+  /**
+   * Spend the upstream provider reported, summed by model.
+   *
+   * A counter, not a histogram: cost is a monotonic amount and the file already
+   * uses counters for additive quantities (`tokens_total`), while a histogram
+   * would need currency-specific buckets and expose `_sum`/`_count` instead of
+   * the plain total an operator wants to alert on.
+   */
+  readonly cost: Counter<"model">;
   readonly completions: Counter<"surface" | "model" | "stream" | "finish_reason" | "error_code">;
   readonly activeStreams: Gauge<"surface">;
   readonly upstreamRestarts: Counter<"reason">;
@@ -67,6 +76,13 @@ export function createMetrics(options: { enabled: boolean; prefix?: string } = {
     name: `${prefix}tokens_total`,
     help: "Model tokens reported by the upstream provider.",
     labelNames: ["model", "direction"] as const,
+    registers: [registry],
+  });
+
+  const cost = new Counter({
+    name: `${prefix}cost_total`,
+    help: "Model spend reported by the upstream provider, summed by model.",
+    labelNames: ["model"] as const,
     registers: [registry],
   });
 
@@ -132,6 +148,7 @@ export function createMetrics(options: { enabled: boolean; prefix?: string } = {
     upstreamRequests,
     upstreamDuration,
     tokens,
+    cost,
     completions,
     activeStreams,
     upstreamRestarts,

@@ -45,14 +45,27 @@ afterEach(async () => {
  * `run` optionally replaces the scripted runner, which lets a test throw from
  * inside the completion stream itself. `configure` runs before `ready()` so a
  * test can attach hooks (for example to simulate socket backpressure).
+ * `collect` optionally replaces the buffered runner, which lets a test report a
+ * collected field the scripted helper does not carry (the per-turn `cost`, P-22).
  */
 async function makeApp(
   options: TestContextOptions = {},
   run?: CompletionRunner["run"],
   configure?: (app: FastifyInstance) => void,
+  collect?: CompletionRunner["collect"],
 ): Promise<FastifyInstance> {
   const base = createTestContext(options);
-  const ctx: AppContext = run === undefined ? base : { ...base, completion: { ...base.completion, run } };
+  const ctx: AppContext =
+    run === undefined && collect === undefined
+      ? base
+      : {
+          ...base,
+          completion: {
+            ...base.completion,
+            ...(run === undefined ? {} : { run }),
+            ...(collect === undefined ? {} : { collect }),
+          },
+        };
   const app = Fastify({ requestTimeout: 0, connectionTimeout: 0 });
 
   app.addHook("preHandler", requireApiKey(ctx.config, createRateLimiters(ctx.config)));
@@ -119,6 +132,8 @@ interface ResponsePayload {
     native_tool_calls: unknown[];
     interrupted: boolean;
     unapplied?: string[];
+    /** Per-turn spend the orchestrator accumulated (P-22). */
+    cost?: number;
   };
 }
 
@@ -562,6 +577,62 @@ describe("POST /v1/responses (non-streaming)", () => {
     expect(plain.statusCode).toBe(200);
     const plainCreated = frames(plain.payload)[0]?.json["response"] as ResponsePayload;
     expect(plainCreated.x_opencode.unapplied).toBeUndefined();
+  });
+
+  it("reports x_opencode.cost on the buffered response (P-22)", async () => {
+    // The orchestrator accumulates `session.step.ended.cost`; the scripted
+    // collector in `test/helpers/context.ts` does not aggregate it, so the field
+    // is attached here to exercise the adapter in isolation.
+    const base = createTestContext();
+    const collect: CompletionRunner["collect"] = async (request, deps, options) =>
+      Object.assign(await base.completion.collect(request, deps, options), { cost: 0.25 });
+    const app = await makeApp({}, undefined, undefined, collect);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Say hello." },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect((response.json() as ResponsePayload).x_opencode.cost).toBe(0.25);
+
+    // A turn that reported no cost adds nothing to the extension.
+    const plainApp = await makeApp();
+    const plain = await plainApp.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Say hello." },
+    });
+    expect((plain.json() as ResponsePayload).x_opencode.cost).toBeUndefined();
+  });
+
+  it("reports x_opencode.cost on the terminal streamed frame (P-22)", async () => {
+    const app = await makeApp({
+      script: (request: InternalRequest): CompletionEvent[] => [
+        ...defaultScript(request).slice(0, -1),
+        {
+          kind: "end",
+          finishReason: "stop",
+          usage: { ...EMPTY_USAGE, inputTokens: 12, outputTokens: 4, totalTokens: 16 },
+          messageId: "msg_test",
+          cost: 0.25,
+        },
+      ],
+    });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers: AUTH,
+      payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Say hello.", stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const completed = frames(response.payload).at(-1)?.json["response"] as ResponsePayload;
+    expect(completed.x_opencode.cost).toBe(0.25);
   });
 
   it("rejects every field that changes the response shape with 400 unsupported_parameter", async () => {

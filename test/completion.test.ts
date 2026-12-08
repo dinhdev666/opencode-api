@@ -1815,3 +1815,127 @@ describe("turn-scoped event handling", () => {
     expect(second.finishReason).toBe("stop");
   });
 });
+
+describe("audit pass 2026-12-08", () => {
+  const DOCUMENT = {
+    data: Buffer.from("%PDF-1.4 fake").toString("base64"),
+    mime: "application/pdf",
+    kind: "document" as const,
+    name: "report.pdf",
+  };
+
+  it("forwards a PDF attachment instead of rejecting the model as pdf-blind", async () => {
+    // `capabilities.input` only lists text/image/audio/video, so gating a
+    // `document` on the modality string "pdf" rejected every PDF with
+    // `400 unsupported_modality` before a session existed.
+    const { deps, promptCalls } = harness(() => simpleTurn("read"));
+    const result = await collectCompletion(
+      request({ messages: [{ role: "user", text: "summarise", attachments: [DOCUMENT] }] }),
+      deps,
+    );
+
+    expect(result.text).toBe("read");
+    const files = (promptCalls[0]?.files ?? []) as Array<{ uri: string; name?: string }>;
+    expect(files).toHaveLength(1);
+    expect(files[0]?.name).toBe("report.pdf");
+    expect(files[0]?.uri.startsWith("data:application/pdf;base64,")).toBe(true);
+  });
+
+  it("reports the agent step budget as a non-stop finish reason", async () => {
+    // A budget cut-off used to be recorded and returned as a normal `stop`, so a
+    // truncated answer looked complete to the client, the metrics and the cache.
+    const { deps } = harness(
+      () => [
+        event("session.step.started", { assistantMessageID: "msg_s1", agent: "build" }),
+        event("session.text.delta", { assistantMessageID: "msg_s1", ordinal: 0, delta: "partial" }),
+        event("session.step.ended", { assistantMessageID: "msg_s1", finish: "tool-calls" }),
+        event("session.step.started", { assistantMessageID: "msg_s2", agent: "build" }),
+        event("session.text.delta", { assistantMessageID: "msg_s2", ordinal: 0, delta: "more" }),
+        event("session.step.ended", { assistantMessageID: "msg_s2", finish: "stop" }),
+        event("session.execution.succeeded", { assistantMessageID: "msg_s2" }),
+      ],
+      { agentMaxSteps: 1 },
+    );
+
+    const result = await collectCompletion(request(), deps);
+    expect(result.finishReason).toBe("length");
+    expect(result.text).toBe("partial");
+  });
+
+  it("reconciles each step's consolidated text against that step's deltas", async () => {
+    // `session.text.ended` is step-scoped, so two delta-less steps must not be
+    // spliced as if the second snapshot were cumulative: the turn is "ab"+"cdefg",
+    // never "ab"+"efg".
+    const turn = () => [
+      event("session.step.started", { assistantMessageID: "msg_s1", agent: "build" }),
+      event("session.text.ended", { assistantMessageID: "msg_s1", ordinal: 0, text: "ab" }),
+      event("session.step.ended", { assistantMessageID: "msg_s1", finish: "tool-calls" }),
+      event("session.step.started", { assistantMessageID: "msg_s2", agent: "build" }),
+      event("session.text.ended", { assistantMessageID: "msg_s2", ordinal: 0, text: "cdefg" }),
+      event("session.step.ended", { assistantMessageID: "msg_s2", finish: "stop" }),
+      event("session.execution.succeeded", { assistantMessageID: "msg_s2" }),
+    ];
+
+    const collected = await collectCompletion(request(), harness(turn).deps);
+    expect(collected.text).toBe("abcdefg");
+
+    const deltas: string[] = [];
+    const snapshots: string[] = [];
+    for await (const item of runCompletion(request({ stream: true }), harness(turn).deps)) {
+      if (item.kind === "text_delta") deltas.push(item.text);
+      if (item.kind === "text_end") snapshots.push(item.text);
+    }
+    expect(deltas.join("")).toBe("abcdefg");
+    // Every `text_end` is the turn text produced so far, so a consumer that
+    // adopts a longer snapshot never rewrites what it already streamed.
+    expect(snapshots.at(-1)).toBe("abcdefg");
+    expect(snapshots.every((snapshot) => "abcdefg".startsWith(snapshot))).toBe(true);
+  });
+
+  it("keeps the second consolidated tool call of one turn", async () => {
+    // The duplicate guard was turn-scoped (`bridgedToolCalls === 0`) while the
+    // frame is step-scoped, so a later step's envelope was parsed, discarded and
+    // stripped from the text: the call vanished silently.
+    const weather = `${TOOL_CALL_OPEN}{"name":"get_weather","arguments":{"city":"Hanoi"}}${TOOL_CALL_CLOSE}`;
+    const clock = `${TOOL_CALL_OPEN}{"name":"get_time","arguments":{"zone":"ICT"}}${TOOL_CALL_CLOSE}`;
+    const tools: ToolDefinition[] = [
+      { name: "get_weather", description: "weather", parameters: { type: "object" } },
+      { name: "get_time", description: "time", parameters: { type: "object" } },
+    ];
+    const { deps } = harness(() => [
+      event("session.step.started", { assistantMessageID: "msg_s1", agent: "build" }),
+      event("session.text.ended", { assistantMessageID: "msg_s1", ordinal: 0, text: weather }),
+      event("session.step.ended", { assistantMessageID: "msg_s1", finish: "tool-calls" }),
+      event("session.step.started", { assistantMessageID: "msg_s2", agent: "build" }),
+      event("session.text.ended", { assistantMessageID: "msg_s2", ordinal: 0, text: clock }),
+      event("session.step.ended", { assistantMessageID: "msg_s2", finish: "stop" }),
+      event("session.execution.succeeded", { assistantMessageID: "msg_s2" }),
+    ]);
+
+    const result = await collectCompletion(request({ tools, toolChoice: "auto" }), deps);
+    expect(result.calls.map((call) => call.name)).toEqual(["get_weather", "get_time"]);
+    expect(result.finishReason).toBe("tool_calls");
+  });
+
+  it("never sends the implicit default variant upstream", async () => {
+    const { deps, createSessionCalls } = harness(() => simpleTurn("ok"));
+    await collectCompletion(request({ model: "opencode/seaglass-alpha-free#default" }), deps);
+    const model = createSessionCalls[0]?.["model"] as { variant?: string } | undefined;
+    expect(model?.variant).toBeUndefined();
+  });
+
+  it("sums the provider cost of every step onto the terminal event", async () => {
+    const { deps } = harness(() => [
+      event("session.step.started", { assistantMessageID: "msg_s1", agent: "build" }),
+      event("session.text.delta", { assistantMessageID: "msg_s1", ordinal: 0, delta: "one" }),
+      event("session.step.ended", { assistantMessageID: "msg_s1", finish: "tool-calls", cost: 0.0012 }),
+      event("session.step.started", { assistantMessageID: "msg_s2", agent: "build" }),
+      event("session.text.delta", { assistantMessageID: "msg_s2", ordinal: 0, delta: "two" }),
+      event("session.step.ended", { assistantMessageID: "msg_s2", finish: "stop", cost: 0.002 }),
+      event("session.execution.succeeded", { assistantMessageID: "msg_s2" }),
+    ]);
+
+    const result = await collectCompletion(request(), deps);
+    expect(result.cost).toBeCloseTo(0.0032, 6);
+  });
+});

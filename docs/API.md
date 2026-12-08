@@ -23,7 +23,7 @@ operational; it is summarised at the end of this document and in the README.
 
 | Name | Kind | Meaning |
 | --- | --- | --- |
-| `x_opencode` | response field | Non-standard object carried by every buffered completion payload and by the `response` object of the `/v1/responses` SSE events (`response.created`, `response.in_progress`, `response.completed`, `response.incomplete`, `response.failed`): `session_id`, `agent`, `variant`, `reused_session`, `interrupted`, and `native_tool_calls` (an array on the OpenAI surfaces, a count on the Anthropic surface) plus `reasoning: {enabled, note}` on the two OpenAI completion surfaces (`/v1/chat/completions`, `/v1/completions`). `unapplied` (array) names the generation knobs the request supplied that the gateway recorded but could not apply, in the fixed order `temperature, top_p, presence_penalty, frequency_penalty, seed, logit_bias, max_tokens, max_completion_tokens, max_output_tokens, service_tier`; the key is omitted when none were supplied. `interrupted` is `true` on a cancelled turn (the orchestrator gave up on it), `false` otherwise. The Anthropic streamed sequence and the two OpenAI streamed sequences do not carry `x_opencode`; one exception: the Anthropic `message_delta` of a cancelled turn carries `x_opencode: {"interrupted": true}`, because the stop reason alone cannot express the interruption. |
+| `x_opencode` | response field | Non-standard object carried by every buffered completion payload and by the `response` object of the `/v1/responses` SSE events (`response.created`, `response.in_progress`, `response.completed`, `response.incomplete`, `response.failed`): `session_id`, `agent`, `variant`, `reused_session`, `interrupted`, and `native_tool_calls` (an array on the OpenAI surfaces, a count on the Anthropic surface) plus `reasoning: {enabled, note}` on the two OpenAI completion surfaces (`/v1/chat/completions`, `/v1/completions`). `unapplied` (array) names the generation knobs the request supplied that the gateway recorded but could not apply, in the fixed order `temperature, top_p, presence_penalty, frequency_penalty, seed, logit_bias, max_tokens, max_completion_tokens, max_output_tokens, service_tier`; the key is omitted when none were supplied. `cost` (number) is the spend the upstream provider reported for the turn, summed over its steps, and is omitted when no step reported a positive value. `interrupted` is `true` on a cancelled turn (the orchestrator gave up on it), `false` otherwise. The two OpenAI streamed sequences carry `x_opencode` on their **terminal chunk only** (the finish/usage chunk, or the closing `response.completed` / `response.incomplete` / `response.failed` object), and the Anthropic streamed sequence carries it on `message_start` (the ignored knobs) and on `message_delta` (the ignored knobs, the provider cost and `interrupted`), because the stop reason alone cannot express an interruption. |
 | `x-conversation-id` | request header | Explicit sticky-session key. Requests carrying the same value reuse the same upstream OpenCode session only while the model, agent, variant, tool set, permission profile and message prefix all still match. |
 | `x-opencode-agent` | request header | Run this request with a specific OpenCode agent instead of `OPENCODE_AGENT`. |
 | `x-request-id` | request/response header | Caller-supplied correlation id, echoed on every response (JSON and SSE). Accepted when it matches `[A-Za-z0-9._:-]{1,128}`; anything else is replaced by a generated id. The same value is used as the request id in the gateway logs. |
@@ -57,8 +57,11 @@ with a `retry-after` header once that budget is spent.
 > * The generation knobs OpenCode's agent loop owns — `temperature`, `top_p`,
 >   `presence_penalty`, `frequency_penalty`, `seed`, `logit_bias`, `max_tokens`,
 >   `max_completion_tokens`, `max_output_tokens`, `service_tier` — are accepted
->   and recorded for client compatibility but cannot be applied. Every response
->   names them in `x_opencode.unapplied`, so a caller can detect it instead of
+>   and recorded for client compatibility but cannot be applied. The OpenAI
+>   surfaces name them in `x_opencode.unapplied` on the buffered body and on the
+>   terminal chunk of a streamed response; `/v1/messages` names the knobs it
+>   accepts and cannot apply (`temperature`, `top_p`, `max_tokens`,
+>   `service_tier`) in the same field, so a caller can detect it instead of
 >   guessing.
 > * Token accounting is normalised per surface. `prompt_tokens` /
 >   `input_tokens` on the OpenAI surfaces is the **whole** prompt: the upstream
@@ -162,6 +165,9 @@ with a `retry-after` header once that budget is spent.
   alongside it (read from `Config.reasoningField`, so two gateways in one process
   cannot share the setting).
 * `finish_reason` is `stop`, `length`, `tool_calls` or `content_filter`. A turn
+  stopped by `OPENCODE_AGENT_MAX_STEPS` reports `length`: the budget is a
+  gateway-imposed cut-off, not a completed answer, and it is counted as such in
+  `completions_total`. A turn
   the upstream ended with `error` is a failure, not a completion: the buffered
   form answers `502 api_error` / `upstream_error`, and the streamed form ends
   with the error frame below instead of a finish chunk or `[DONE]`. A turn the
@@ -508,7 +514,47 @@ curl http://127.0.0.1:20123/v1/responses \
   -d '{"model":"opencode/deepseek-v4.1-flash-free","instructions":"Be concise.","input":"Say hello."}'
 ```
 
-## 3. `POST /v1/completions`
+## 3. `POST /v1/responses/input_tokens`
+
+Estimates the input size of a Responses request without running it — the OpenAI
+counterpart of `POST /v1/messages/count_tokens`. The model is still resolved, so
+an unknown model returns `404 model_not_found`; the request body accepts the
+text-bearing subset of `/v1/responses` (`model`, `input`, `instructions`,
+`tools`).
+
+### Response
+
+```json
+{
+  "object": "response.input_tokens",
+  "input_tokens": 42,
+  "x_opencode": { "estimated": true, "method": "mixed" }
+}
+```
+
+The number is an **approximation** for the same reason `count_tokens` is:
+OpenCode exposes no tokenizer endpoint. Every text part of every input item,
+the `instructions`, the `arguments` of a replayed `function_call`, the `output`
+of a `function_call_output`, the `summary` of a reasoning item and each tool
+declaration are counted with one token per CJK character and
+`characters / 4` for the rest, plus a small per-item overhead, and never less
+than `1`. `x_opencode.estimated` marks it as an estimate.
+
+### Errors
+
+The OpenAI error shape: `400 invalid_request` (a body that fails the schema,
+with `param` naming the field) and `404 model_not_found`.
+
+### curl
+
+```bash
+curl http://127.0.0.1:20123/v1/responses/input_tokens \
+  -H "Authorization: Bearer $OPENCODE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"opencode/deepseek-v4.1-flash-free","input":"Say hello."}'
+```
+
+## 4. `POST /v1/completions`
 
 Legacy OpenAI Completions. The prompt is normalised into a single user turn and
 served by the same orchestrator as the chat surface; the adapter only translates
@@ -591,7 +637,7 @@ curl http://127.0.0.1:20123/v1/completions \
   -d '{"model":"opencode/deepseek-v4.1-flash-free","prompt":"Say hello in one short sentence."}'
 ```
 
-## 4. `POST /v1/messages`
+## 5. `POST /v1/messages`
 
 Anthropic Messages API.
 
@@ -607,7 +653,7 @@ Anthropic Messages API.
 | `audio` block (extension) | `{source:{type:"base64",media_type,data}}` | — | Non-standard; base64 sources only. |
 | `video` block (extension) | `{source}` | — | Non-standard; base64 or url sources. |
 | `tool_use` block | `{id,name,input}` | — | Assistant messages only; `input` is serialised to the argument string. |
-| `tool_result` block | `{tool_use_id, content?, is_error?}` | — | User messages only. `content` is a string or `text`/`image`/`document` blocks. Inline-text documents are folded into the tool text; `image`/`document` bytes are resolved like any other media and attached to the enclosing user turn, leaving a `[image: <mime>]` / `[document: <mime>]` marker in the tool text. `is_error: true` prefixes the tool text with `[tool error]`. |
+| `tool_result` block | `{tool_use_id, content?, is_error?}` | — | User messages only. `content` is a string or `text`/`image`/`document` blocks. Inline-text documents are folded into the tool text; `image`/`document` bytes are resolved like any other media and attached to the enclosing user turn, leaving a `[image: <mime>]` / `[document: <mime>]` marker in the tool text (for a `url` source the marker names `<host><pathname>` — never the userinfo or the query string, which can carry a signed credential — and falls back to `[<type>]` when the URL is unparseable or not `http(s)`). `is_error: true` prefixes the tool text with `[tool error]`. |
 | `thinking` / `redacted_thinking` blocks | — | — | Accepted for multi-turn replay compatibility and ignored: the gateway cannot store provider-side thinking state. |
 | `max_tokens` | integer ≥ 1 | — | Required by the Anthropic schema and validated (zero and negative values are `400 invalid_request` with `param: "max_tokens"`); the upper bound is recorded but not enforced upstream (the OpenCode agent owns the generation budget), so a reply can exceed it. |
 | `stop_sequences` | array of string | *(none)* | Honoured on this surface, on both paths: the visible text is truncated at the first match, `stop_reason` becomes `stop_sequence` and `stop_sequence` names the matched entry. Empty strings are dropped. Bounded, because the streamed filter scans every declared sequence on every delta: at most **16 entries**, each at most **256 characters**, **1024 characters** in total; past that the request is `400 invalid_request` with `param: "stop_sequences"`. Only assistant text is matched — never `thinking` output or tool arguments. Generation upstream is **not** interrupted, so `usage.output_tokens` still counts the whole turn and the sticky session is not disturbed. |
@@ -675,6 +721,14 @@ Anthropic Messages API.
 * A turn the upstream reports as cancelled keeps `stop_reason: "end_turn"` but
   sets `x_opencode.interrupted: true`; the streamed form carries
   `x_opencode: {"interrupted": true}` on the final `message_delta`.
+* `x_opencode.unapplied` lists the generation knobs this surface accepts and
+  cannot apply (`temperature`, `top_p`, `max_tokens`, `service_tier`; the order is
+  fixed and the key is omitted when none were supplied). `max_tokens` is required
+  by the Anthropic API, so it appears on almost every response. The streamed form
+  carries the list on `message_start` and on the closing `message_delta`.
+* `x_opencode.cost` is the spend the upstream provider reported for the turn,
+  summed over its agent steps; the key is omitted when no step reported a positive
+  value. The streamed form carries it on the closing `message_delta`.
 * Bridged tool calls become `tool_use` blocks `{type:"tool_use",id,name,input}`
   where `input` is the parsed arguments object (an empty object when the
   arguments are not a JSON object).
@@ -800,7 +854,7 @@ curl http://127.0.0.1:20123/v1/messages \
   }'
 ```
 
-## 5. `POST /v1/messages/count_tokens`
+## 6. `POST /v1/messages/count_tokens`
 
 Estimates the prompt size of a Messages request without running it. The body is
 the same as `POST /v1/messages` except that `max_tokens` is optional. The model
@@ -826,6 +880,10 @@ JSON schemas, plus a small per-message overhead, and never reports less than
 `1`. Media blocks are not downloaded for this endpoint: an inline `base64` block
 is charged `ceil(decodedBytes / 750)` bytes-per-token, while a `url` block
 contributes only a short placeholder because its size is unknown.
+The encoded shape of every media source is validated even though no bytes are
+decoded, so an empty payload, a non-base64 alphabet, a length that cannot decode
+or a payload past `OPENCODE_MAX_ATTACHMENT_BYTES` answers the same `400`
+(`invalid_attachment` / `attachment_too_large`) `/v1/messages` would.
 `x_opencode.method` is `"mixed+media"` when inline media was present and
 `"mixed"` otherwise. The `x_opencode` object marks the value as an estimate so
 callers can decide whether it is accurate enough.
@@ -844,7 +902,7 @@ curl http://127.0.0.1:20123/v1/messages/count_tokens \
   -d '{"model":"opencode/deepseek-v4.1-flash-free","messages":[{"role":"user","content":"Count these tokens."}]}'
 ```
 
-## 6. `POST /v1/embeddings`
+## 7. `POST /v1/embeddings`
 
 Always answers `501`, with no model resolution and no upstream call:
 
@@ -872,7 +930,7 @@ curl -i http://127.0.0.1:20123/v1/embeddings \
   -d '{"model":"text-embedding-3-small","input":"hello"}'
 ```
 
-## 7. `GET /v1/models`
+## 8. `GET /v1/models`
 
 Returns every model the OpenCode server exposes, sorted by canonical id. The
 non-OpenAI fields are gateway extensions placed next to the standard keys.
@@ -931,7 +989,7 @@ curl "http://127.0.0.1:20123/v1/models" -H "Authorization: Bearer $OPENCODE_API_
 curl "http://127.0.0.1:20123/v1/models?refresh=true" -H "Authorization: Bearer $OPENCODE_API_KEY"
 ```
 
-## 8. `GET /v1/models/{id}` and `GET /v1/models/*`
+## 9. `GET /v1/models/{id}` and `GET /v1/models/*`
 
 Returns one entry in exactly the same shape as a member of the list.
 
@@ -973,6 +1031,7 @@ Unknown ids return `404`:
   "endpoints": [
     "POST /v1/chat/completions",
     "POST /v1/responses",
+    "POST /v1/responses/input_tokens",
     "POST /v1/completions",
     "POST /v1/messages",
     "POST /v1/messages/count_tokens",
@@ -1005,7 +1064,7 @@ These are not model surfaces; they report or control gateway state.
 | `GET` | `/healthz` | public | Minimal liveness alias `{status:"ok", service, version}`. |
 | `GET` | `/metrics` | key or `OPENCODE_METRICS_TOKEN`, unless `OPENCODE_METRICS_PUBLIC=true` **and** no token is configured | Prometheus text exposition (`opencode_api_*`). `404 metrics_disabled` when `OPENCODE_METRICS_ENABLED=false`. |
 | `GET` | `/admin/status` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Service version, uptime, a config subset, upstream status (URL/pid/last error/`stderrTail` — the last 50 stderr lines of the supervised server, with any `server password` value redacted), catalogue counts and session-cache counts. |
-| `GET` | `/admin/config` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | The effective configuration, with `auth.apiKeyCount`, `auth.usingDefaultApiKey` and `upstream.passwordConfigured` instead of the secrets themselves. `upstream.url`, timeouts, media limits, session settings and reasoning defaults are included. |
+| `GET` | `/admin/config` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | The effective configuration, with `auth.apiKeyCount`, `auth.adminKeyCount`, `auth.usingDefaultApiKey`, `auth.metricsTokenConfigured` and `upstream.passwordConfigured` instead of the secrets themselves. `host`/`port`, both body and drain budgets, `rateLimit.rpm`/`burst`, `trustProxy`, the upstream url/timeouts/log cap/restart cooldown, the agent settings, the media limits, the session settings and the reasoning defaults are included. |
 | `POST` | `/admin/models/refresh` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Forces a catalogue reload and returns `{refreshedAt, models, providers, agents}`. |
 | `GET` | `/admin/sessions` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Every cached sticky session: key, session id, model, agent, variant, delivered/reused counts, `busy`, timestamps. |
 | `DELETE` | `/admin/sessions` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Drops every cached session; returns `{cleared}`. |
@@ -1036,6 +1095,7 @@ body; a request that never finishes is disconnected. It does not apply to a
 | `upstream_requests_total` | counter | `operation`, `outcome` |
 | `upstream_request_duration_seconds` | histogram | `operation` |
 | `tokens_total` | counter | `model`, `direction` |
+| `cost_total` | counter | `model` |
 | `completions_total` | counter | `surface`, `model`, `stream`, `finish_reason`, `error_code` |
 | `active_streams` | gauge | `surface` |
 | `upstream_restarts_total` | counter | `reason` ∈ `initial` \| `stale` \| `invalidated` \| `restart` |

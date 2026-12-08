@@ -182,6 +182,7 @@ When nothing is found the request fails with:
 | --- | --- | --- |
 | `POST` | `/v1/chat/completions` | OpenAI Chat Completions: streaming and non-streaming, tools, images, `reasoning_effort`. |
 | `POST` | `/v1/responses` | OpenAI Responses API with its typed SSE event sequence. |
+| `POST` | `/v1/responses/input_tokens` | Estimate the input tokens of a Responses request without running it. |
 | `POST` | `/v1/completions` | Legacy OpenAI completions: a prompt string (an array prompt requires `n: 1`) mapped to one user turn, streamed or buffered. |
 | `POST` | `/v1/messages` | Anthropic Messages: streaming and non-streaming, `thinking`, `tool_use`. |
 | `POST` | `/v1/messages/count_tokens` | Anthropic token-count estimate for a Messages body. |
@@ -292,6 +293,9 @@ layer recognises):
 Whatever the MIME category, the selected model must advertise it in
 `capabilities.input` (`GET /v1/models`). Asking an image-blind model for an
 image returns `400 unsupported_modality` before anything is sent upstream.
+`capabilities.input` only lists `text`, `image`, `audio` and `video`, so a
+document (PDF) carries no modality to check: it is forwarded as an attachment and
+a provider that cannot read it answers for itself.
 
 Limits:
 
@@ -484,6 +488,7 @@ model_disabled`. Query `GET /v1/models` instead of guessing.
 | `OPENCODE_ADMIN_API_KEYS` | *(unset)* | Operator keys accepted on `/admin/*`; when set, general API keys are rejected there. |
 | `OPENCODE_METRICS_TOKEN` | *(unset)* | Dedicated scrape token for `GET /metrics`; configuring it keeps that endpoint authenticated even with `OPENCODE_METRICS_PUBLIC=true`. |
 | `OPENCODE_BODY_TIMEOUT_MS` | `300000` | Wall-clock budget for receiving one request body; a streaming response is never cut short by it. |
+| `OPENCODE_DRAIN_MS` | `10000` | Graceful HTTP drain bound during shutdown; when it expires the remaining connections are force-closed so a hung stream cannot keep the upstream child alive. |
 | `OPENCODE_RATE_LIMIT_RPM` | `0` (disabled) | Per-minute request budget per API key; `0` turns rate limiting off. |
 | `OPENCODE_RATE_LIMIT_BURST` | `0` | Burst capacity allowed on top of the per-minute budget; `0` derives `max(1, ceil(rpm/6))`. The limiter is off only when `OPENCODE_RATE_LIMIT_RPM=0`. |
 | `OPENCODE_CORS_ORIGINS` | *(empty)* | Browser origins allowed to call the gateway; `*` allows every origin. |
@@ -527,7 +532,7 @@ Every variable, with types, defaults and security notes:
 * **`GET /metrics`** — Prometheus text format from `prom-client`, prefix
   `opencode_api_`: `http_requests_total`, `http_request_duration_seconds`,
   `upstream_requests_total`, `upstream_request_duration_seconds`,
-  `tokens_total`, `completions_total`, `active_streams`, `upstream_restarts_total`,
+  `tokens_total`, `cost_total`, `completions_total`, `active_streams`, `upstream_restarts_total`,
   `session_cache_entries`, `event_stream_connected`, `event_stream_reconnects_total`,
   `event_frames_dropped_total`, `rate_limit_rejections_total`, plus process
   defaults. Requires a key unless `OPENCODE_METRICS_PUBLIC=true` is set **and** no
@@ -699,6 +704,7 @@ Actions), because the workflow pushes to an account it authenticates as:
 | `pnpm test:integration` | Integration tests against a live gateway/upstream. |
 | `pnpm test:all` | Unit **and** integration tests. Refuses to start (exit 1) unless `OPENCODE_API_URL` and `OPENCODE_API_KEY` are set, because the integration suite skips itself without them. |
 | `pnpm lint:commits` | Lint the latest commit message against `commitlint.config.mjs`. |
+| `pnpm verify` | The whole merge gate in one command: `typecheck`, `build`, `test`, `smoke:dist`, `audit --prod`. |
 | `pnpm smoke` | Run `scripts/smoke.mjs` against a running gateway. |
 | `pnpm smoke:dist` | Start the already-built `dist/index.js` on a scratch port, probe `/health` and shut it down again (run `pnpm build` first). This is the only check that exercises the emitted output as it ships, and the step the CI `Verify` job runs. |
 
@@ -785,7 +791,7 @@ condensed version for AI coding agents.
 Before opening a pull request:
 
 ```bash
-pnpm typecheck && pnpm build && pnpm test && pnpm lint:commits
+pnpm verify && pnpm lint:commits
 ```
 
 ## Author

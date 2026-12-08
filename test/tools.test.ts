@@ -502,6 +502,33 @@ describe("transcript rendering", () => {
     expect(transcript).toContain("earlier part of this conversation");
   });
 
+  it("labels an unnamed tool result with the call it answers", () => {
+    // P-11: OpenAI's `role: "tool"` message and the Responses
+    // `function_call_output` identify their call through `tool_call_id` /
+    // `call_id` only, and the Responses adapter cannot set `name` at all. With
+    // parallel results the model therefore saw anonymous, out-of-order turns it
+    // could not attribute to a call. The transcript recovers the name from the
+    // assistant turn that declared the call.
+    const transcript = renderTranscript([
+      {
+        role: "assistant",
+        text: "",
+        toolCalls: [
+          { id: "call_a", name: "get_weather", arguments: '{"city":"Hanoi"}' },
+          { id: "call_b", name: "get_time", arguments: '{"zone":"ICT"}' },
+        ],
+      },
+      { role: "tool", text: "22C", toolCallId: "call_b" },
+      { role: "tool", text: "sunny", toolCallId: "call_a" },
+      // An explicit name stays authoritative when the client sends one.
+      { role: "tool", text: "night", toolCallId: "call_b", name: "renamed_tool" },
+    ]);
+
+    expect(transcript).toContain("[tool result for get_time]\n22C");
+    expect(transcript).toContain("[tool result for get_weather]\nsunny");
+    expect(transcript).toContain("[tool result for renamed_tool]\nnight");
+  });
+
   it("notes attachments instead of inlining their bytes", () => {
     const transcript = renderTranscript([
       {
