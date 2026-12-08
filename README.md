@@ -657,6 +657,33 @@ the non-root `node` user (uid/gid 1000) — so the mounted directories must be
 writable by UID 1000. CI builds the image on every pull request
 (`.github/workflows/ci.yml`, job "Docker image") and validates this compose file.
 
+### Published images
+
+Releases are cut by tag. Create the tag `v1.0.0` (on a commit CI has already
+verified on `main`) and `.github/workflows/publish.yml` builds the same
+`Dockerfile` for `linux/amd64` and `linux/arm64`, pushes it to Docker Hub and
+then pulls it back to probe `/health`:
+
+```bash
+docker pull "$DOCKERHUB_USERNAME/opencode-api:1.0.0"
+docker pull "$DOCKERHUB_USERNAME/opencode-api:latest"
+```
+
+`1.0.0` is the version from the tag and `latest` points at the same image. A
+prerelease tag such as `v2.0.0-rc.1` publishes `2.0.0-rc.1` and leaves `latest`
+untouched; a tag that is not `vMAJOR.MINOR.PATCH` fails the run instead of
+publishing anything. Only a tag starts this workflow — no branch push can
+overwrite a published release — and nothing is published before the image is
+built and verified, so a failing build leaves the registry alone.
+
+Two repository secrets are required (Settings → Secrets and variables →
+Actions), because the workflow pushes to an account it authenticates as:
+
+| Secret | Value |
+| --- | --- |
+| `DOCKERHUB_USERNAME` | Docker Hub account; it is also the image namespace |
+| `DOCKERHUB_TOKEN` | Docker Hub access token with **Read & Write** permission |
+
 ## Development
 
 | Script | What it does |
