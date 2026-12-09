@@ -102,6 +102,20 @@ export function describeUrl(url: URL): string {
 }
 
 /**
+ * Short, credential-free description of a raw `Location` header.
+ *
+ * The value is not a `URL` (it is logged precisely when it failed to parse), so
+ * the userinfo and the query string are removed textually before the head is
+ * kept: a signed URL's credential travels in the query and a proxy password in
+ * the userinfo, and both used to reach the log verbatim.
+ */
+function describeLocationHeader(value: string): string {
+  const withoutUserinfo = value.replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/?#]*@/, "$1");
+  const withoutQuery = withoutUserinfo.split(/[?#]/)[0] ?? "";
+  return withoutQuery.length > 200 ? `${withoutQuery.slice(0, 200)}…` : withoutQuery;
+}
+
+/**
  * Short, non-reflective description of a transport failure for the server log.
  *
  * `error.message` is deliberately not used: it embeds the remote body of a
@@ -397,8 +411,10 @@ export async function resolveAttachments(
   throwIfAborted(options.signal, field);
   const budget =
     options.budget ?? createMediaBudget({ maxCount: config.maxAttachments, maxBytes: config.maxAttachmentBytes });
-  // One attachment may still use the whole request budget; the aggregate is
-  // enforced by admission below, not by shrinking this per-item read bound.
+  // One attachment may still use the whole request budget: shrinking this read
+  // bound to what is *left* turned a payload the budget cannot fit into a hard
+  // `attachment_too_large` failure instead of an omission, so the aggregate is
+  // enforced by admission (charged as each download settles) instead.
   const limitBytes = Math.min(config.maxAttachmentBytes, budget.maxBytes);
 
   const controller = new AbortController();
@@ -434,14 +450,10 @@ export async function resolveAttachments(
 
       if (decision.kind === "omitted") {
         recordOmission(nextAdmit, decision.reason);
-      } else if (budget.admit(retainedBytes(decision.attachment))) {
-        // `drain()` walks indexes in order, so this array stays ordered.
-        attachments.push(decision.attachment);
       } else {
-        // The slot claimed for this source is given back: nothing was retained
-        // for it, so a later source may still use it.
-        budget.releaseSlot();
-        recordOmission(nextAdmit, "bytes");
+        // Already charged by the worker that resolved it; `drain()` walks indexes
+        // in order, so this array stays ordered.
+        attachments.push(decision.attachment);
       }
       nextAdmit += 1;
     }
@@ -485,7 +497,19 @@ export async function resolveAttachments(
         // must be checked before this decode as well as up front.
         throwIfAborted(controller.signal, field);
         const attachment = await resolveSource(source, config, field, limitBytes, controller.signal);
-        decisions.set(index, { kind: "resolved", attachment });
+        // Admitted as soon as the download settles, not when the ordered ledger
+        // reaches this index: while the head of the list is stalled, deferring the
+        // charge let every remaining source download in full (measured 16x the
+        // byte budget of network traffic and 4.4x its retained memory) before all
+        // but one were dropped. The accepted set can therefore depend on which
+        // download finishes first, which is the trade-off for bounding the
+        // aggregate to one budget.
+        if (!budget.admit(retainedBytes(attachment))) {
+          budget.releaseSlot();
+          decisions.set(index, { kind: "omitted", reason: "bytes" });
+        } else {
+          decisions.set(index, { kind: "resolved", attachment });
+        }
         drain();
       } catch (error) {
         budget.releaseSlot();
@@ -777,7 +801,10 @@ async function resolveUrl(
       } catch {
         logMediaDebug(
           config,
-          { field, url: describeUrl(current), location },
+          // The raw header used to be logged: a `Location` may carry a
+          // `user:password@` component or a signed query string, which is exactly
+          // what `describeUrl()` exists to keep out of the log.
+          { field, url: describeUrl(current), location: describeLocationHeader(location) },
           "attachment redirect returned an invalid location",
         );
         throw ApiError.badRequest("Attachment redirect returned an invalid location.", {
@@ -956,7 +983,10 @@ async function lookupAddressesWithin(
   });
 
   try {
-    const lookup = lookupAddresses(hostname);
+    // The attempt only starts once it owns a global resolver slot; a queued
+    // attempt is cancelled by its request signal instead of running after the
+    // request it belongs to has been answered.
+    const lookup = withLookupSlot(signal, () => lookupAddresses(hostname));
     // A rejection of the losing promise must not surface as an unhandled
     // rejection once the race has settled.
     lookup.catch(() => undefined);
@@ -965,6 +995,51 @@ async function lookupAddressesWithin(
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/**
+ * Process-wide ceiling on in-flight `getaddrinfo` calls.
+ *
+ * `dns.lookup()` runs on the shared libuv threadpool (four threads by default),
+ * which also serves every `open`, `readlink` and `stat` this module performs, and
+ * a per-request pool does not bound the process: N concurrent requests each
+ * looked up their sources in parallel, and the lookups kept running after the
+ * request that started them was already answered. The queue makes the resolver
+ * work a bounded resource; a queued lookup can be cancelled by its request
+ * signal before it ever starts.
+ */
+const MAX_INFLIGHT_LOOKUPS = 8;
+
+/** Lookups currently executing a `getaddrinfo` call. */
+let inflightLookups = 0;
+/** Resolvers waiting for a free lookup slot, oldest first. */
+const lookupWaiters: Array<() => void> = [];
+
+/** Run `task` once a global lookup slot is free, or reject when `signal` aborts. */
+async function withLookupSlot<T>(signal: AbortSignal, task: () => Promise<T>): Promise<T> {
+  if (signal.aborted) throw signal.reason ?? new Error("media fetch aborted");
+  while (inflightLookups >= MAX_INFLIGHT_LOOKUPS) {
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = (): void => {
+        const index = lookupWaiters.indexOf(admit);
+        if (index >= 0) lookupWaiters.splice(index, 1);
+        reject(signal.reason ?? new Error("media fetch aborted"));
+      };
+      const admit = (): void => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      lookupWaiters.push(admit);
+    });
+  }
+  inflightLookups += 1;
+  try {
+    return await task();
+  } finally {
+    inflightLookups -= 1;
+    lookupWaiters.shift()?.();
   }
 }
 
@@ -1174,6 +1249,20 @@ async function resolveLocalFile(
     }
 
     handle = await fsp.open(realPath, fsConstants.O_RDONLY | OPEN_NOFOLLOW);
+    // The path checks above are lexical and `O_NOFOLLOW` only protects the final
+    // component, so a directory *inside* an allowed root that is swapped for a
+    // symlink between `realpath()` and this open redirected the read outside the
+    // roots while the attachment still reported the harmless in-root path. On
+    // Linux the descriptor's own path (the dentry the kernel actually opened)
+    // settles the question; platforms without `/proc/self/fd` keep the existing
+    // name-based checks.
+    const openedPath = await openedPathOf(handle);
+    if (openedPath !== undefined && !isWithinRoots(openedPath, roots)) {
+      throw ApiError.badRequest("Attachment path is outside the allowed roots.", {
+        code: "attachment_path_forbidden",
+        param: field,
+      });
+    }
     const stats = await handle.stat();
     if (openedIdentity !== undefined && (stats.dev !== openedIdentity.dev || stats.ino !== openedIdentity.ino)) {
       throw ApiError.badRequest(`Attachment path changed while it was being opened: ${requested}`, {
@@ -1213,6 +1302,27 @@ async function resolveLocalFile(
   const name = source.name ?? path.basename(realPath);
   const mime = sniffOrDeclare(buffer, source.mime, name);
   return toAttachment(buffer, mime, name, field, realPath);
+}
+
+/**
+ * Path the kernel actually opened for `handle`, where the platform exposes it.
+ *
+ * `/proc/self/fd/N` resolves to the dentry path, so a symlinked or swapped
+ * intermediate directory shows up as the real target rather than the name the
+ * caller asked for. A file unlinked after the open keeps its path with a
+ * `" (deleted)"` suffix, which is stripped: the bytes are the same file, and the
+ * containment test still applies to where it lived. Every other platform returns
+ * `undefined` and keeps the name-based checks.
+ */
+async function openedPathOf(handle: FileHandle): Promise<string | undefined> {
+  if (process.platform !== "linux") return undefined;
+  try {
+    const target = await fsp.readlink(`/proc/self/fd/${handle.fd}`);
+    if (target.length === 0) return undefined;
+    return target.endsWith(" (deleted)") ? target.slice(0, -" (deleted)".length) : target;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -1296,6 +1406,15 @@ function assertEncodedWithinLimit(payload: string, field: string, limitBytes: nu
 const BASE64_ALPHABET = /^[A-Za-z0-9+/=_\-\s]*$/;
 /** A base64 payload may only end in at most two `=` padding characters. */
 const BASE64_PADDING = /^[A-Za-z0-9+/_\-\s]*={0,2}\s*$/;
+/**
+ * Any character `Buffer.from(value, "base64")` ignores.
+ *
+ * Used to skip the whitespace-stripping copy for the common payload that has no
+ * line wrapping at all; the two anchored patterns above stay the authority on the
+ * shape, because they run in the engine rather than a per-character JavaScript
+ * loop (a hand-written validator measured slower on a 20 MiB payload).
+ */
+const BASE64_WHITESPACE = /\s/;
 
 /**
  * Reject a payload that is not a base64 encoding, without decoding it.
@@ -1316,7 +1435,11 @@ const BASE64_PADDING = /^[A-Za-z0-9+/_\-\s]*={0,2}\s*$/;
  * refuse the same shapes.
  */
 function assertBase64Shape(payload: string, field: string): void {
-  if (payload.trim().length === 0) {
+  // Callers hand over a whitespace-stripped payload, so the copy is only made for
+  // a payload that still carries line wrapping: the shape walk used to strip a
+  // second time (and `trim()` a 20 MiB string) on every call.
+  const cleaned = BASE64_WHITESPACE.test(payload) ? stripBase64Whitespace(payload) : payload;
+  if (cleaned.length === 0) {
     throw ApiError.badRequest("Attachment payload is empty.", { code: "invalid_attachment", param: field });
   }
   if (!BASE64_ALPHABET.test(payload) || !BASE64_PADDING.test(payload)) {
@@ -1325,7 +1448,6 @@ function assertBase64Shape(payload: string, field: string): void {
       param: field,
     });
   }
-  const cleaned = stripBase64Whitespace(payload);
   const remainder = cleaned.length % 4;
   if (remainder === 1 || (cleaned.endsWith("=") && remainder !== 0)) {
     throw ApiError.badRequest("Attachment payload is not valid base64.", {

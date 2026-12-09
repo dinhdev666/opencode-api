@@ -2,9 +2,9 @@
 
 > **This document is a layered record.** Sections 1–5 and the addenda below
 > describe each audit and the remediation pass that followed, in their own
-> numbers. The **last addendum** ("audit-and-fix pass of 2026-12-09") is the
-> authoritative current state: where any earlier count or line reference disagrees
-> with it, the last addendum is correct.
+> numbers. The **last addendum** ("security-and-performance pass of 2026-12-09")
+> is the authoritative current state: where any earlier count or line reference
+> disagrees with it, the last addendum is correct.
 
 * **Date of audit:** 2026-12-02 (Asia/Saigon, UTC+07:00)
 * **Auditor:** independent adversarial verifier (did not write the code)
@@ -627,3 +627,81 @@ of an already ordered omission list, `~` expansion for local `path` sources (it
 moves the local-file trust boundary and deserves focused review), the percent-decoding
 parity of `count_tokens`, the upstream-unreachable feature set (`logprobs`,
 embeddings, audio, `previous_response_id`) and the pending Dependabot bumps.
+
+### Addendum — security-and-performance pass of 2026-12-09
+
+A sixth pass was run against `5bf8976` with security and performance as the
+focus: four read-only workstreams (HTTP/auth/config security, media/SSRF security,
+adapter/common performance, upstream/completion performance). Every performance
+claim was measured on the development host before and after the change, and every
+regression test was shown to fail against the pre-fix tree. The accepted set is
+the one `IMPROVEMENT_PROPOSALS.md` carried during the pass, and that file was
+removed once each item was implemented and covered. This addendum is the
+authoritative **current** state.
+
+| Command | Result |
+| --- | --- |
+| `pnpm typecheck` | **PASS** — `tsc -p tsconfig.json --noEmit`, exit 0 |
+| `pnpm build` | **PASS** — tsc emit into `dist/` |
+| `pnpm test` | **PASS** — 49 files, 1 071 passed, 3 skipped (platform-only) |
+| `pnpm smoke:dist` | **PASS** — `dist/index.js answered /health with version 1.0.0`, then a clean SIGTERM shutdown |
+| `pnpm audit --prod` | **PASS** — `No known vulnerabilities found` |
+
+Numbers quoted earlier in this document that have since changed:
+
+* The unit suite is **49 files / 1 074 tests** (1 071 passed, 3 skipped), up from
+  46 files / 1 023. New files: `test/security-6.test.ts`,
+  `test/perf-6.test.ts`, `test/events-watchdog-6.test.ts`.
+* Media attachments are charged to the per-request byte budget when a download
+  **settles** (not when the ordered ledger reaches its index), so the accepted set
+  can differ between two runs of the same oversized request.
+
+Security fixes, each with a regression test that fails without the fix:
+
+* An unauthenticated caller could make the gateway buffer and JSON-parse up to
+  `bodyLimitBytes` on the public probes (`POST /health` with 60 MiB was parsed and
+  answered `404`); a declared body on `/`, `/health`, `/ready` or `/healthz` is now
+  refused with `400` before parsing.
+* A malformed request target never reached either rate limiter (200 × `GET /%FF`
+  answered `400` after the failed-auth bucket was drained); router-rejected targets
+  are now charged to the always-on bucket.
+* `OPENCODE_METRICS_PUBLIC=true` with the default `OPENCODE_RATE_LIMIT_RPM=0` made
+  `/metrics` completely unthrottled (500 anonymous scrapes, all `200`); an
+  anonymous public scrape is now charged to an always-on 60 rpm / burst 10 bucket.
+* An unusable `Authorization` value skipped the `x-api-key` fallback, so an
+  intermediary-injected `Basic` header locked out clients that sent a correct
+  `x-api-key`; only the unusable value falls through now.
+* DNS lookups fanned out process-wide (80 concurrent `getaddrinfo` calls outlived
+  the requests that started them); a process-wide semaphore of 8 bounds them.
+* The attachment byte budget bounded the ledger, not memory: 16 × 8 MiB sources
+  with a stalled head downloaded **16× the budget** and retained ~430 MiB. Charging
+  on completion measured **3× the budget** and a 100 MiB peak.
+* A raw redirect `Location` header (proxy password, signed query) reached the debug
+  log; it is stripped of userinfo and query before logging.
+* On Linux the opened descriptor's own path is re-checked against the allowed file
+  roots, closing the intermediate-directory swap that `realpath()` + `O_NOFOLLOW`
+  could not see.
+
+Performance fixes, with the measured before/after on the development host:
+
+* `estimateTokens()`: 2 MiB ASCII 11.36 ms → 3.10 ms (3.7×); 1 M CJK 5.91 ms →
+  3.11 ms. `count_tokens` no longer tokenises the replayed transcript a second time
+  (8 000-message body: 124.9 ms → ~62 ms).
+* `repairTrailingCommas()`: a 16 MiB unparsable model output took 572 ms; the
+  comma-free fast path plus an array join measured 48.8 ms (11.7×).
+* Base64 shape validation strips whitespace once instead of three times (predicate
+  equivalence proven by 500 000 fuzzed payloads and an exhaustive short-input
+  sweep).
+* SSE frame construction: 100 000 frames 18.1 ms → 11.8 ms; `mediaPartCount()`
+  counts instead of allocating a filtered array (14× at 100 000 parts).
+* `text_end`/`reasoning_end` reuse a cached join instead of re-joining the answer
+  per step (3.5 MiB answer over 200 snapshots: 43.7 ms → ~0).
+* The event-stream idle watchdog is one timer refreshed per read instead of a
+  promise race per chunk (13.35 µs → ~1 µs per frame when the upstream flushes one
+  frame per segment).
+
+Deliberately not changed, with the reasoning, is recorded in the "Found and
+deliberately not changed" section of the proposals file that accompanied this
+pass: hard links out of an allowed root, chunk-level byte charging, incremental
+session hashing and persistence, the cached tool-bridge rendering, the 1 s
+cold-start catalogue retry and the dependency bumps.

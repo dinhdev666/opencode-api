@@ -1076,9 +1076,12 @@ rejected request answers `429` with `error.code: "rate_limit_exceeded"` and a
 `retry-after` header in seconds. Failed authentication has its own always-on
 bucket (at least 60 attempts per minute per client address) plus a much higher
 global ceiling over every address, and also answers `429` once either is spent.
-`/health`, `/ready`, `/healthz` and `/` are never rate limited; `/metrics` is
-charged to the same bucket as any other route, so an anonymous scrape loop is
-throttled too.
+`/health`, `/ready`, `/healthz` and `/` are never rate limited (and reject a
+request body with `400`, so nothing is buffered for an unauthenticated caller);
+`/metrics` is charged to the same bucket as any other route, and an anonymous
+public `/metrics` (`OPENCODE_METRICS_PUBLIC=true`, no `OPENCODE_METRICS_TOKEN`) is
+charged to an always-on 60 rpm / burst 10 bucket even when
+`OPENCODE_RATE_LIMIT_RPM=0`, so an anonymous scrape loop is throttled too.
 
 `OPENCODE_BODY_TIMEOUT_MS` bounds how long a caller may take to send the request
 body; a request that never finishes is disconnected. It does not apply to a
