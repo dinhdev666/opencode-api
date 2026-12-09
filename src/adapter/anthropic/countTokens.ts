@@ -20,7 +20,7 @@ import type { AppContext } from "../../context.js";
 import type { InternalRequest } from "../../types/internal.js";
 import { createToolBridge } from "../common/tools.js";
 import { estimateConversationTokens, estimateTokens } from "../common/usage.js";
-import { renderPromptSections } from "../../upstream/completion.js";
+import { renderPromptPreamble } from "../../upstream/completion.js";
 import {
   estimateMediaTokens,
   parseAnthropicCountTokensBody,
@@ -65,13 +65,16 @@ export function estimateRequestTokens(request: InternalRequest): number {
   // a blank line around every entry.
   const bridge = createToolBridge(request.tools, request.toolChoice);
   const overheadTokens = bridge.active ? request.tools.length * TOOL_OVERHEAD_TOKENS : 0;
-  const promptTokens = renderPromptSections(request.messages, bridge, request.responseFormat).reduce(
+  // Only the sections the message list cannot express: the conversation above is
+  // already charged from `parts`, so adding the replayed transcript would scan
+  // every message a second time and count the history twice.
+  const preambleTokens = renderPromptPreamble(request.messages, bridge, request.responseFormat).reduce(
     (total, section) => total + estimateTokens(section),
     0,
   );
 
   // Counts are documented as "at least one token", never zero.
-  return Math.max(1, conversationTokens + overheadTokens + promptTokens);
+  return Math.max(1, conversationTokens + overheadTokens + preambleTokens);
 }
 
 export function registerAnthropicCountTokenRoutes(app: FastifyInstance, ctx: AppContext): void {

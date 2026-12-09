@@ -12,11 +12,11 @@ import { registerOpenAiModelRoutes } from "./adapter/openai/models.js";
 import { registerOpenAiResponsesRoutes } from "./adapter/openai/responses.js";
 import { registerAnthropicCountTokenRoutes } from "./adapter/anthropic/countTokens.js";
 import { registerAnthropicMessageRoutes } from "./adapter/anthropic/messages.js";
-import { classifyPath, requireApiKey } from "./auth.js";
+import { classifyPath, isPublicPath, requireApiKey } from "./auth.js";
 import type { AppContext } from "./context.js";
 import type { Config } from "./config.js";
 import { ApiError, toAnthropicError, toApiError, toOpenAiError } from "./errors.js";
-import { createRateLimiters, requireRateLimit, wasAuthRateLimited } from "./http/rateLimit.js";
+import { chargeFailedAuth, createRateLimiters, requireRateLimit, wasAuthRateLimited } from "./http/rateLimit.js";
 import { applyRequestTimeout, armBodyDeadline, clearBodyDeadline } from "./http/timeout.js";
 import { registerAdminRoutes } from "./routes/admin.js";
 import { registerHealthRoutes } from "./routes/health.js";
@@ -139,11 +139,20 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
         error.statusCode !== undefined && error.statusCode >= 400 && error.statusCode < 500
           ? error.statusCode
           : 400;
-      const apiError = new ApiError(status, "invalid_request_error", "The request could not be processed.", {
+      let apiError = new ApiError(status, "invalid_request_error", "The request could not be processed.", {
         // The framework code stays branchable; the framework message (which
         // quotes the raw target) does not become part of the error contract.
         code: error.code ?? "invalid_request",
       });
+      // A target the router rejected never runs an `onRequest` hook, so neither
+      // limiter saw it: a malformed-URL flood was answered `400` for free even
+      // after the always-on failed-auth bucket was drained. Charge it here, and
+      // let the throttle's own `429` win once the budget is spent.
+      try {
+        chargeFailedAuth(limiters, request);
+      } catch (charge) {
+        if (charge instanceof ApiError) apiError = charge;
+      }
       try {
         armBodyDeadline(request, reply, ctx.config);
       } catch {
@@ -165,7 +174,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
       } catch {
         /* never fail the rejection over metrics */
       }
-      request.log.debug({ code: error.code }, "request rejected before routing");
+      request.log.debug({ code: apiError.code }, "request rejected before routing");
       // The generic reply type of a `frameworkErrors` callback has no route
       // schema to infer a payload from, so the shape is asserted here just like
       // the `FastifyInstance` cast below.
@@ -201,6 +210,20 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   // deadline at all, holding a socket and its buffers for free.
   app.addHook("onRequest", async (request, reply) => {
     armBodyDeadline(request, reply, ctx.config);
+    // The public probes are exempt from authentication *and* from the rate
+    // limiter, and none of them reads a body. Without this, an unauthenticated
+    // caller could still make the gateway buffer and JSON-parse up to
+    // `bodyLimitBytes` (64 MiB by default) per request — `POST /health` with a
+    // 60 MiB body was received, parsed and answered `404`, while the same flood on
+    // a private path was throttled at the authenticator.
+    if (!isPublicPath(classifyPath(request))) return;
+    const declaredLength = request.headers["content-length"];
+    const declaresBody =
+      request.headers["transfer-encoding"] !== undefined ||
+      (typeof declaredLength === "string" && Number(declaredLength) > 0);
+    if (declaresBody) {
+      throw ApiError.badRequest("This endpoint does not accept a request body.", { code: "invalid_request" });
+    }
   });
 
   // Every response — JSON, error and SSE alike — carries the request id.

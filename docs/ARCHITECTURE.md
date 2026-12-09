@@ -172,11 +172,14 @@ interrupts the session and fails the turn with `503 event_stream_lost` instead o
 returning a silently truncated answer. A half-open socket
 never rejects `read()`, so every read is bounded by an idle watchdog (three
 documented heartbeats, overridable through `EventHubOptions.idleTimeoutMs` in
-tests); the connect phase alone is bounded by the same watchdog, so an upstream
+tests); the connect phase alone is bounded by the same duration, so an upstream
 that accepts the socket and never writes a response head cannot park the hub
-indefinitely. That connect timer is cleared as soon as the response head arrives:
-the deadline must never fire against a stream that is actively sending
-heartbeats. Expiry fails the connection so the loop reconnects. Half-received
+indefinitely. That connect timer is cleared as soon as the response head arrives,
+and the read loop then keeps **one** watchdog timer for the whole attempt,
+refreshed before every `read()` (a per-read promise race cost two promises and a
+timer per chunk — 12 µs of a 13 µs frame when the upstream flushes one frame per
+segment). Expiry cancels the reader, which settles the pending read immediately,
+and fails the connection so the loop reconnects with `reason="idle"`. Half-received
 frame text is assembled in a buffer capped at 1 MiB; a chunk that crosses the cap
 without a blank line drops the partial frame (unusable either way), increments
 `event_frames_dropped_total{reason="malformed"}` and starts the next frame from a
@@ -637,18 +640,31 @@ A local file is read through **one** handle: `realpath` → roots check →
 bytes cannot come from a path that was swapped after the check. Windows exposes no
 `O_NOFOLLOW`, so there the final component is `lstat`-checked for a symlink or
 junction before the open and the opened handle's `dev`/`ino` are compared with the
-pre-open `lstat`, refusing the read on any mismatch. `ENOENT`/`ENOTDIR` map to 400
-`attachment_not_found` and `EACCES`/`EPERM`/`ELOOP`/`EISDIR`/`EBUSY` to 400
-`invalid_attachment`; hard links inside a root and a swapped parent directory
-remain outside the guarantee.
+pre-open `lstat`, refusing the read on any mismatch. On Linux the opened
+descriptor's own path (`/proc/self/fd/N`, i.e. the dentry the kernel opened) is
+then re-checked against the roots, so a directory inside a root that is swapped
+for a symlink between `realpath()` and the open cannot redirect the read outside
+it. `ENOENT`/`ENOTDIR` map to 400 `attachment_not_found` and
+`EACCES`/`EPERM`/`ELOOP`/`EISDIR`/`EBUSY` to 400 `invalid_attachment`; hard links
+inside a root (and the name-based window on platforms without `/proc/self/fd`)
+remain outside the guarantee, so an allowed root must contain no untrusted
+writers.
 
 Attachment caps are enforced **before** anything is fetched. Each request creates
 one `MediaBudget` (from `config.maxAttachments` and `config.maxAttachmentBytes`)
 and every adapter resolves its media against it: the count slot is claimed
 synchronously, so a burst of blocks cannot all take the last slot, and a source
 the budget cannot fit is reported through `OmittedAttachment` /
-`formatOmissionNote` instead of being downloaded. Downloads run in a bounded pool
-(4 by default, 8 maximum); an already-aborted caller is refused before any source
+`formatOmissionNote` instead of being downloaded. Bytes are charged **when a
+download settles**, not when the ordered ledger reaches its index: deferring the
+charge let every remaining source download in full behind one stalled head
+(measured 16x the request budget in network traffic and memory), while charging on
+completion keeps retained bytes at one budget. The accepted attachment list is
+still emitted in declaration order, but *which* sources are accepted can depend on
+which download finishes first once the combined budget is exceeded. The pool is
+bounded (4 by default, 8 maximum) and in-flight bytes are therefore bounded by
+`poolSize × maxAttachmentBytes` transiently; an already-aborted caller is refused
+before any source
 — inline ones included — is decoded, and the first hard failure aborts the
 request-level controller, which is also chained to the caller's disconnect signal — without
 that, a rejected `Promise.all` left its siblings running to

@@ -129,10 +129,13 @@ function readApiKey(request: FastifyRequest): string | undefined {
       const decoded = Buffer.from(value, "base64").toString("utf8");
       const separator = decoded.indexOf(":");
       // The documented form is `base64(<key>:)`: a non-empty username and an
-      // empty password. A colon-less value or a password is not a credential.
-      if (separator <= 0) return undefined;
-      if (separator !== decoded.length - 1) return undefined;
-      return decoded.slice(0, separator);
+      // empty password. A colon-less value or a password is not a credential from
+      // this transport — but it must not *shadow* the other one either: an
+      // intermediary that injects a foreign `Authorization` header used to make a
+      // correct `x-api-key` unusable, because the early return skipped it. An
+      // unusable value now falls through to `x-api-key`, and the credential is
+      // still verified against the same digest list.
+      if (separator > 0 && separator === decoded.length - 1) return decoded.slice(0, separator);
     }
   }
 

@@ -156,6 +156,10 @@ const AUTH_GLOBAL_RATE_LIMIT_BURST = 600;
 /** Bucket identity of the global failed-authentication ceiling. */
 const AUTH_GLOBAL_BUCKET = bucketKey("auth", "global");
 
+/** Anonymous `/metrics` floor: 60 scrapes/minute, burst 10, per client address. */
+const METRICS_RATE_LIMIT_RPM = 60;
+const METRICS_RATE_LIMIT_BURST = 10;
+
 /**
  * Identity a request is bucketed on.
  *
@@ -219,6 +223,16 @@ export interface RateLimiters {
    * full lockout nor left unbounded.
    */
   readonly authGlobal: TokenBucketLimiter;
+  /**
+   * Always-on bucket for an anonymous `/metrics` scrape.
+   *
+   * `OPENCODE_METRICS_PUBLIC=true` with the default `OPENCODE_RATE_LIMIT_RPM=0`
+   * made the scrape endpoint completely unthrottled, because the request limiter
+   * is disabled by configuration. The documented behaviour is that an anonymous
+   * scrape loop is throttled too, so this bucket is charged whenever the endpoint
+   * is public and no token is configured.
+   */
+  readonly metrics: TokenBucketLimiter;
 }
 
 export function createRateLimiters(config: Config, now?: () => number): RateLimiters {
@@ -238,6 +252,7 @@ export function createRateLimiters(config: Config, now?: () => number): RateLimi
       burst: Math.max(derivedBurst(AUTH_GLOBAL_RATE_LIMIT_RPM), AUTH_GLOBAL_RATE_LIMIT_BURST),
       ...clock,
     }),
+    metrics: new TokenBucketLimiter({ rpm: METRICS_RATE_LIMIT_RPM, burst: METRICS_RATE_LIMIT_BURST, ...clock }),
   };
 }
 
@@ -314,23 +329,33 @@ export function chargeFailedAuth(limiters: RateLimiters, request: FastifyRequest
 export function requireRateLimit(config: Config, limiters: RateLimiters, onReject?: (scope: "api" | "admin") => void) {
   const keySet = configuredKeySet(config);
   return async function rateLimit(request: FastifyRequest, _reply: FastifyReply): Promise<void> {
-    if (!limiters.api.enabled) return;
     // The matched route, so an encoded spelling of an admin path is charged to
     // the admin bucket exactly like the plain one (see `classifyPath`).
     const path = classifyPath(request);
     if (isPublicPath(path) || request.method === "OPTIONS") return;
 
+    // `/metrics` stays charged even when the request limiter is disabled, but only
+    // while the endpoint is anonymous: a configured token makes the scraper
+    // accountable, and a credential-less deployment must not turn a public endpoint
+    // into free CPU.
+    const anonymousMetrics =
+      !limiters.api.enabled && path === "/metrics" && config.metricsPublic && config.metricsToken === undefined;
+    if (!limiters.api.enabled && !anonymousMetrics) return;
+
     const scope = path === "/admin" || path.startsWith("/admin/") ? "admin" : "api";
-    const limiter = scope === "admin" ? limiters.admin : limiters.api;
-    const retryAfterMs = limiter.take(bucketKey(scope, bucketIdentity(request, keySet)));
+    const limiter = anonymousMetrics ? limiters.metrics : scope === "admin" ? limiters.admin : limiters.api;
+    const retryAfterMs = limiter.take(bucketKey(anonymousMetrics ? "metrics" : scope, bucketIdentity(request, keySet)));
     if (retryAfterMs === undefined) return;
 
     onReject?.(scope);
     throw new ApiError(
       429,
       "rate_limit_error",
-      `Rate limit exceeded: at most ${config.rateLimitRpm} requests per minute per API key. ` +
-        `Retry in ${Math.ceil(retryAfterMs / 1000)}s.`,
+      anonymousMetrics
+        ? `Rate limit exceeded: at most ${METRICS_RATE_LIMIT_RPM} anonymous scrapes per minute per client address. ` +
+            `Retry in ${Math.ceil(retryAfterMs / 1000)}s.`
+        : `Rate limit exceeded: at most ${config.rateLimitRpm} requests per minute per API key. ` +
+            `Retry in ${Math.ceil(retryAfterMs / 1000)}s.`,
       { code: "rate_limit_exceeded", retryAfterMs },
     );
   };

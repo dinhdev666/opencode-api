@@ -120,7 +120,15 @@ export class SseWriter {
     const payload = typeof data === "string" ? data : JSON.stringify(data);
     let frame = "";
     if (event) frame += `event: ${sanitiseEventName(event)}\n`;
-    for (const line of splitSseLines(payload)) frame += `data: ${line}\n`;
+    // One line is the answer for every JSON frame (a JSON body cannot carry a raw
+    // newline), and the split plus its array are the slowest way to ask. The test
+    // covers a lone CR as well as LF, so a payload that does need splitting still
+    // takes the exact path it did before.
+    if (NEEDS_SPLIT.test(payload)) {
+      for (const line of splitSseLines(payload)) frame += `data: ${line}\n`;
+    } else {
+      frame += `data: ${payload}\n`;
+    }
     frame += "\n";
     this.#write(frame);
   }
@@ -252,6 +260,8 @@ export class SseWriter {
  * into the stream. Splitting (rather than rejecting) keeps a multi-line payload
  * byte-identical to the historical `\n`-only behaviour.
  */
+const NEEDS_SPLIT = /[\r\n]/;
+
 function splitSseLines(payload: string): string[] {
   return payload.split(/\r\n|\r|\n/);
 }
