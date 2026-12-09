@@ -1147,9 +1147,11 @@ describe("POST /v1/responses (non-streaming)", () => {
     expect(response.statusCode).toBe(400);
     const body = response.json() as { error: { code: string; param: string } };
     expect(body.error.code).toBe("invalid_request");
-    // The outer `string | array` union reports the failure at `input`, not at the
-    // offending item index: zod collapses the per-item issue into the union.
-    expect(body.error.param).toBe("input");
+    // The message names the item and the field, and `param` is the same path: a
+    // union member used to collapse every per-item issue into `param: "input"`,
+    // which identified neither.
+    expect(body.error.param).toBe("input.0.type");
+    expect((body.error as { message?: string }).message).toMatch(/input\.0/);
   });
 });
 

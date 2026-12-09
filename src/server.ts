@@ -3,7 +3,7 @@
  */
 import { randomUUID } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
-import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { registerOpenAiChatRoutes } from "./adapter/openai/chat.js";
 import { registerOpenAiCompletionRoutes } from "./adapter/openai/completions.js";
 import { registerOpenAiEmbeddingRoutes } from "./adapter/openai/embeddings.js";
@@ -30,6 +30,25 @@ import { SERVICE_NAME, VERSION } from "./version.js";
  * answered with the OpenAI error shape, like every other unmatched route.
  */
 const ANTHROPIC_SURFACE_PATHS: ReadonlySet<string> = new Set(["/v1/messages", "/v1/messages/count_tokens"]);
+
+/**
+ * True when a request target the router never matched belongs to the Anthropic
+ * surface.
+ *
+ * `classifyPath()` reads the matched route and falls back to the raw path, so for
+ * `/v1/messages/%FF` — a path Fastify rejects as a bad URL — the exact-set
+ * comparison in `isAnthropicSurface()` misses and the rejection used the OpenAI
+ * envelope. A canonical target that starts the surface's path segment is the
+ * Anthropic surface; `/v1/messagesfoo` is not, and keeps the OpenAI shape.
+ */
+function isAnthropicTarget(rawUrl: string | undefined): boolean {
+  if (typeof rawUrl !== "string") return false;
+  const path = rawUrl.split("?")[0] ?? "";
+  for (const surface of ANTHROPIC_SURFACE_PATHS) {
+    if (path === surface || path.startsWith(`${surface}/`)) return true;
+  }
+  return false;
+}
 
 function isAnthropicSurface(request: FastifyRequest): boolean {
   // `classifyPath` prefers the matched route, so an encoded spelling of
@@ -107,6 +126,56 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     loggerInstance: ctx.log,
     bodyLimit: ctx.config.bodyLimitBytes,
     trustProxy: fastifyTrustProxy(ctx.config.trustProxy),
+    // A malformed request target is rejected by the router *before* any
+    // `onRequest` hook runs. Without this option Fastify answers its own raw
+    // envelope (`{"error":"Bad Request","code":"FST_ERR_BAD_URL",…}`), so the
+    // response lost `x-request-id`, CORS headers and the surface error shape, the
+    // failed-auth limiter was never charged, no metric was observed, and — because
+    // the body deadline is armed in the first hook — a caller could dribble a body
+    // on a bad-URL connection forever. `frameworkErrors` runs inside a real
+    // request/reply context, so the rest of the pipeline can be applied here.
+    frameworkErrors: (error, request, reply) => {
+      const status =
+        error.statusCode !== undefined && error.statusCode >= 400 && error.statusCode < 500
+          ? error.statusCode
+          : 400;
+      const apiError = new ApiError(status, "invalid_request_error", "The request could not be processed.", {
+        // The framework code stays branchable; the framework message (which
+        // quotes the raw target) does not become part of the error contract.
+        code: error.code ?? "invalid_request",
+      });
+      try {
+        armBodyDeadline(request, reply, ctx.config);
+      } catch {
+        /* the request context is minimal here; never fail the rejection itself */
+      }
+      reply.header("x-request-id", request.id);
+      try {
+        applyCorsHeaders(request, reply);
+      } catch {
+        /* header attachment is best effort on this path */
+      }
+      // No `onResponse` hook runs for a request the router rejected, so the
+      // request counter/duration would simply not exist for it: a malformed-URL
+      // flood was invisible in `/metrics`. `route` uses the same `unmatched`
+      // sentinel the hook uses, so the label set stays bounded.
+      try {
+        const labels = { method: request.method, route: "unmatched", status: String(apiError.status) };
+        ctx.metrics.httpRequests.inc(labels);
+      } catch {
+        /* never fail the rejection over metrics */
+      }
+      request.log.debug({ code: error.code }, "request rejected before routing");
+      // The generic reply type of a `frameworkErrors` callback has no route
+      // schema to infer a payload from, so the shape is asserted here just like
+      // the `FastifyInstance` cast below.
+      const send = reply as unknown as {
+        status(code: number): { send(payload: unknown): FastifyInstance };
+      };
+      return send
+        .status(apiError.status)
+        .send(isAnthropicSurface(request) || isAnthropicTarget(request.raw.url) ? toAnthropicError(apiError) : toOpenAiError(apiError));
+    },
     // Correlate gateway logs with the caller's own trace id when it sends one.
     genReqId: (raw) => resolveRequestId(raw.headers),
     // Upstream calls are long; never let Fastify cut a streaming response short.
@@ -176,20 +245,32 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     "x-stainless-runtime-version",
   ].join(", ");
 
+  /**
+   * Attach the CORS headers for an allowed origin.
+   *
+   * Shared with the `frameworkErrors` handler below: a malformed request target
+   * is rejected by the router before any `onRequest` hook runs, so without this
+   * the browser-facing headers of that rejection were missing entirely.
+   */
+  const applyCorsHeaders = (request: FastifyRequest, reply: FastifyReply): void => {
+    const origin = request.headers.origin;
+    if (typeof origin !== "string" || origin.length === 0) return;
+    if (!allowAnyOrigin && !allowedOrigins.has(origin)) return;
+    reply.header("access-control-allow-origin", allowAnyOrigin ? "*" : origin);
+    reply.header("access-control-allow-headers", ALLOWED_REQUEST_HEADERS);
+    reply.header("access-control-allow-methods", "GET, POST, DELETE, OPTIONS");
+    reply.header("access-control-max-age", "86400");
+    // `x-request-id` is set on every response; without this a browser cannot
+    // read it, although the reference documents it as the correlation id.
+    reply.header("access-control-expose-headers", "x-request-id");
+    // Append, never overwrite: another hook may already have set `vary`.
+    reply.header("vary", appendVary(reply.getHeader("vary"), "origin"));
+  };
+
   app.addHook("onRequest", async (request, reply) => {
     const origin = request.headers.origin;
     if (typeof origin !== "string" || origin.length === 0) return;
-    if (allowAnyOrigin || allowedOrigins.has(origin)) {
-      reply.header("access-control-allow-origin", allowAnyOrigin ? "*" : origin);
-      reply.header("access-control-allow-headers", ALLOWED_REQUEST_HEADERS);
-      reply.header("access-control-allow-methods", "GET, POST, DELETE, OPTIONS");
-      reply.header("access-control-max-age", "86400");
-      // `x-request-id` is set on every response; without this a browser cannot
-      // read it, although the reference documents it as the correlation id.
-      reply.header("access-control-expose-headers", "x-request-id");
-      // Append, never overwrite: another hook may already have set `vary`.
-      reply.header("vary", appendVary(reply.getHeader("vary"), "origin"));
-    }
+    applyCorsHeaders(request, reply);
     if (request.method === "OPTIONS") {
       // A disallowed origin still gets 204 without the CORS headers, so the
       // browser blocks the response and never sends the real request. No

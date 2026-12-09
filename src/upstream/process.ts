@@ -702,6 +702,12 @@ export class UpstreamProcess {
       // keeps a child that cannot serve requests.
       this.#lastError =
         probe === "unauthorized" ? unauthorizedMessage(remembered.url) : `Re-probe failed for ${remembered.url}`;
+      // The replacement this branch is about to spawn exists because a request
+      // timed out (the only caller of `reprobe()`) and the re-verification then
+      // failed — the documented `stale` class. Without the flag `#nextStartReason()`
+      // counted it as `restart`, making a timeout-driven replacement
+      // indistinguishable from an operator restart on `/admin/upstream/restart`.
+      this.#stalePending = true;
       const child = this.#child;
       this.#child = undefined;
       this.#forgetChildEndpoint();

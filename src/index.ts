@@ -57,7 +57,11 @@ async function main(): Promise<void> {
 
   // Fail closed on the quickstart that would otherwise be reachable from the
   // network with a credential published in the repository.
-  const defaultKeyExposure = defaultKeyExposureError(config);
+  const defaultKeyExposure = defaultKeyExposureError({
+    ...config,
+    adminApiKeys: config.adminApiKeys,
+    ...(config.metricsToken === undefined ? {} : { metricsToken: config.metricsToken }),
+  });
   if (defaultKeyExposure !== undefined) {
     log.error({ host: config.host, usingDefaultApiKey: true }, "refusing to start with the published default API key");
     process.stderr.write(`\n${defaultKeyExposure}\n\n`);

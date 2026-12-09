@@ -43,6 +43,15 @@ import { EMPTY_USAGE } from "../../types/internal.js";
 import { reasoningFromEffort, reasoningFromThinking } from "../common/reasoning.js";
 import { normaliseStopSequences } from "../common/stop.js";
 
+/**
+ * Payload of a base64 `data:` URI, or `undefined` for any other URL.
+ *
+ * Schemes are case-insensitive, which is why this is not a `startsWith`, and
+ * `count_tokens` needs the payload to charge the bytes `/v1/messages` will
+ * attach.
+ */
+const DATA_URI_PAYLOAD = /^data:[^,]*;base64,([\s\S]*)$/i;
+
 /** Metrics label used by this surface. */
 export const ANTHROPIC_MESSAGES_SURFACE = "anthropic.messages";
 
@@ -215,8 +224,10 @@ const anthropicMessageBaseSchema = z.object({
   max_tokens: z.number().int().min(1),
   system: systemSchema.optional(),
   stream: z.boolean().optional(),
-  temperature: z.number().optional(),
-  top_p: z.number().optional(),
+  // The real Messages API accepts `[0, 1]` and answers `400 invalid_request_error`
+  // outside it; an unbounded value used to run as a normal completion.
+  temperature: z.number().min(0).max(1).optional(),
+  top_p: z.number().min(0).max(1).optional(),
   /** Accepted and ignored: OpenCode has no top-k sampler control. */
   top_k: z.number().optional(),
   stop_sequences: z.array(z.string()).optional(),
@@ -909,6 +920,10 @@ export async function toInternalRequest(
   if (body.temperature !== undefined) request.temperature = body.temperature;
   if (body.top_p !== undefined) request.topP = body.top_p;
   if (body.max_tokens !== undefined) request.maxTokens = body.max_tokens;
+  // `unappliedGenerationKnobs()` reports `service_tier` and the OpenAI chat
+  // adapter records it; without this assignment the documented entry could never
+  // appear on this surface.
+  if (body.service_tier !== undefined) request.serviceTier = body.service_tier;
   // `normaliseStopSequences()` drops an empty entry — one would match at
   // position 0 and truncate every turn — and bounds the entry count, the length
   // of one entry and the combined size, because the streamed filter scans every
@@ -951,13 +966,21 @@ export function base64DecodedBytes(payload: string): number {
  * `count_tokens` deliberately does not do. Instead every inline `base64` source
  * is charged `ceil(decodedBytes / 750)` — a documented per-byte constant — so a
  * large image no longer collapses to a ~5-token placeholder and the estimate
- * stays usable for pre-flight context checks. `url` sources remain placeholders
- * because their size is unknown.
+ * stays usable for pre-flight context checks. A `url` source stays a placeholder
+ * because its size is unknown, *unless* it is a base64 `data:` URI: those bytes
+ * are in the request, `/v1/messages` attaches them, and the two spellings of the
+ * same image used to differ by an order of magnitude (213 vs 10 tokens).
  */
 export function estimateMediaTokens(body: AnthropicRequestInput): number {
   let bytes = 0;
   const addSource = (source: MediaBlock["source"]): void => {
-    if (source.type === "base64") bytes += base64DecodedBytes(source.data);
+    if (source.type === "base64") {
+      bytes += base64DecodedBytes(source.data);
+      return;
+    }
+    if (source.type !== "url") return;
+    const dataUri = DATA_URI_PAYLOAD.exec(source.url);
+    if (dataUri?.[1] !== undefined) bytes += base64DecodedBytes(dataUri[1]);
   };
 
   for (const message of body.messages) {

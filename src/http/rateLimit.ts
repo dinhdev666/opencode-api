@@ -177,17 +177,24 @@ function bucketIdentity(request: FastifyRequest, keySet: ReadonlySet<string>): s
 }
 
 /**
- * A `Set` view of `Config.apiKeys` for the hot-path membership test.
+ * A `Set` view of every accepted credential for the hot-path membership test.
  *
  * `Config` objects are immutable in practice and long-lived, so the set is built
- * once per configuration instead of scanning the array on every request.
+ * once per configuration instead of scanning the arrays on every request.
+ *
+ * `OPENCODE_ADMIN_API_KEYS` and `OPENCODE_METRICS_TOKEN` are accepted credentials
+ * too: leaving them out made a dedicated admin key fall back to the `ip:` bucket,
+ * so two operators behind one NAT shared one admin bucket while a single key
+ * multiplied its quota by rotating source addresses. The documentation calls this
+ * a per-key bucket.
  */
 const keySets = new WeakMap<Config, ReadonlySet<string>>();
 
 function configuredKeySet(config: Config): ReadonlySet<string> {
   const memo = keySets.get(config);
   if (memo !== undefined) return memo;
-  const set = new Set(config.apiKeys);
+  const set = new Set<string>([...config.apiKeys, ...config.adminApiKeys]);
+  if (config.metricsToken !== undefined) set.add(config.metricsToken);
   keySets.set(config, set);
   return set;
 }

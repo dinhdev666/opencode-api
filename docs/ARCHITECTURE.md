@@ -78,8 +78,12 @@ opencode serve --hostname 127.0.0.1 --port <port>
   answer keeps the previous catalogue and rewrites its timestamp so the retry is
   not paid on every request, but that retention is **bounded**: once
   `OPENCODE_MODEL_CACHE_TTL_MS` has elapsed since the *first* empty answer, the
-  retained catalogue is dropped and the real (empty) answer is served, so `/ready`
-  and `/v1/models` cannot report models the upstream no longer offers forever.
+  retained catalogue is replaced by the real (empty) answer, so `/v1/models` and
+  `resolve()` cannot report models the upstream no longer offers forever. That
+  cached-but-empty state is not "ready": `/ready` additionally requires at least
+  one model, so a gateway whose upstream stopped serving models leaves the load
+  balancer instead of receiving traffic that would every time answer
+  `404 model_not_found`.
 * Re-verified against **opencode 2.4.3** (2026-12-02): spawn/readiness output,
   `/api/model`, `/api/provider`, `/api/agent` and the model ids are unchanged
   from 2.3.2; only the cold-start timing above differs in practice.
@@ -114,7 +118,7 @@ server normalises attachments to `{data, mime, source}` internally.
 with no agent prompt and no tools (≈100 input tokens) but it does not stream, has
 no multi-turn memory and accepts no attachments. `OpencodeClient.generate()` wraps
 it as an escape hatch, but the gateway does not use it on any request path:
-`count_tokens` returns the mixed estimate documented in `docs/API.md` §5 (one
+`count_tokens` returns the mixed estimate documented in `docs/API.md` §6 (one
 token per CJK character, `characters / 4` for the rest) instead, because a real
 count would cost a provider round trip per call.
 
@@ -286,7 +290,7 @@ class EventHub        { start(); stop(); ensureConnected(timeoutMs); subscribe(s
 class ModelRegistry   { catalog(force?); list(); agents(); providers(); find(name); resolve(name);
                         variantsOf(info); supportsInput(info, modality) }
 class SessionStore    { acquire(input): AcquireResult; commit(key, sessionId, input);
-                        deriveKey(input): string; hashMessages(messages): string; sessionHashStats(): { passes: number; hashed: number };
+                        deriveKey(input): string; hashMessages(messages): string; sessionHashStats: { serialisedCharacters: number };
                         release(key, sessionId?, keep?); invalidate(key, reason, sessionId?);
                         clear(); sweep(now?); list(); size(); startSweeper(intervalMs?); stop(); onEvict(handler) }
 runCompletion(request, deps, options?): AsyncGenerator<CompletionEvent>

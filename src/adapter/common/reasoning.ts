@@ -162,10 +162,16 @@ export function resolveVariant(input: ResolveVariantInput): VariantDecision {
 
   if (input.explicitVariant !== undefined && input.explicitVariant !== "") {
     if (available.includes(input.explicitVariant)) {
+      const effort = normaliseEffort(input.explicitVariant);
       return {
         variant: input.explicitVariant,
-        reasoningEnabled: wantsReasoning || input.mode === "always",
-        effort: normaliseEffort(input.explicitVariant),
+        // `reasoningVariants()` excludes `none` because a variant that disables
+        // thinking must never be reported as surfacing it; the explicit branch
+        // needed the same guard. `none` *is* sent upstream, so the model cannot
+        // think while every surface published `x_opencode.reasoning.enabled: true`
+        // and the Responses stream waited for an item that never arrived.
+        reasoningEnabled: effort !== "none" && (wantsReasoning || input.mode === "always"),
+        effort,
         available,
         note: `variant '${input.explicitVariant}' requested through the model name`,
       };

@@ -152,6 +152,34 @@ export function sniffMime(buffer: Buffer, fallback?: string): string {
 }
 
 /**
+ * True when `buffer` starts with a complete, plausible GIF header.
+ *
+ * Guards a three-byte ASCII signature for the same reason `isPlausibleBmp()` guards
+ * `BM`: a plain text file whose first letters are "GIF" used to be advertised as
+ * `image/gif`, and a text-only model then answered `400 unsupported_modality` for
+ * a document it could have read.
+ */
+function isPlausibleGif(buffer: Buffer): boolean {
+  const header = buffer.subarray(0, 6).toString("latin1");
+  return header === "GIF87a" || header === "GIF89a";
+}
+
+/**
+ * True when `buffer` starts with a plausible ID3v2 tag.
+ *
+ * `ID3` + version 2–4 + a flags byte in the reserved bits' range; three ASCII
+ * bytes alone are not a magic number, and "ID3 tags describe an MP3." was
+ * advertised as `audio/mpeg`.
+ */
+function isPlausibleId3(buffer: Buffer): boolean {
+  if (buffer.subarray(0, 3).toString("latin1") !== "ID3") return false;
+  const majorVersion = buffer[3] ?? 0;
+  const revision = buffer[4] ?? 0;
+  const flags = buffer[5] ?? 0;
+  return majorVersion >= 2 && majorVersion <= 4 && revision <= 0xff && (flags & 0xf0) === 0;
+}
+
+/**
  * True when `buffer` starts with a BMP header the image decoders would accept.
  *
  * Guards the two-byte `BM` signature: a text payload that merely starts with
@@ -167,6 +195,24 @@ function isPlausibleBmp(buffer: Buffer): boolean {
   return pixelOffset >= 14 && pixelOffset <= buffer.length;
 }
 
+/**
+ * ISO-BMFF brands that denote a HEIF still image.
+ *
+ * `heic`/`heix` are the original HEVC-coded still brands, `hevc`/`hevx` the
+ * scalable variants, `heim`/`heis` the multiview ones, `mif1` the generic HEIF
+ * container and `msf1` the HEIF image sequence.
+ */
+const HEIF_IMAGE_BRANDS: ReadonlySet<string> = new Set([
+  "heic",
+  "heix",
+  "hevc",
+  "hevx",
+  "heim",
+  "heis",
+  "mif1",
+  "msf1",
+]);
+
 function detectFromMagic(buffer: Buffer): string | undefined {
   if (buffer.length < 4) return undefined;
 
@@ -177,7 +223,7 @@ function detectFromMagic(buffer: Buffer): string | undefined {
 
   if (startsWith([0x89, 0x50, 0x4e, 0x47])) return "image/png";
   if (startsWith([0xff, 0xd8, 0xff])) return "image/jpeg";
-  if (ascii(0, 3) === "GIF") return "image/gif";
+  if (isPlausibleGif(buffer)) return "image/gif";
   if (ascii(0, 4) === "RIFF" && ascii(8, 4) === "WEBP") return "image/webp";
   // A two-byte `BM` signature is far too weak: any text starting with "BM"
   // matched. A real BMP carries two zero reserved fields, a plausible file-size
@@ -189,11 +235,14 @@ function detectFromMagic(buffer: Buffer): string | undefined {
     if (brand.startsWith("qt")) return "video/quicktime";
     if (brand.startsWith("avif") || brand.startsWith("avis")) return "image/avif";
     if (brand.startsWith("M4A")) return "audio/mp4";
-    if (brand.startsWith("heic") || brand.startsWith("heix") || brand.startsWith("mif1")) return "image/heic";
+    // Every HEIF image brand, not just three spellings: `hevc`/`hevx`/`msf1`/
+    // `heim`/`heis` used to fall through to the `video/mp4` catch-all, so a real
+    // HEIC image was relabelled as video and an image-only model rejected it.
+    if (HEIF_IMAGE_BRANDS.has(brand)) return "image/heic";
     return "video/mp4";
   }
   if (ascii(0, 4) === "%PDF") return "application/pdf";
-  if (ascii(0, 3) === "ID3" || startsWith([0xff, 0xfb]) || startsWith([0xff, 0xf3])) return "audio/mpeg";
+  if (isPlausibleId3(buffer) || startsWith([0xff, 0xfb]) || startsWith([0xff, 0xf3])) return "audio/mpeg";
   if (ascii(0, 4) === "RIFF" && ascii(8, 4) === "WAVE") return "audio/wav";
   if (ascii(0, 4) === "OggS") return "audio/ogg";
   if (ascii(0, 4) === "fLaC") return "audio/flac";

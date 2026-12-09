@@ -276,7 +276,16 @@ export class EventHub {
           signal: controller.signal,
         });
       } catch (error) {
-        if (connectTimedOut) throw new Error(`event stream connect timed out after ${this.#idleTimeoutMs} ms`);
+        if (connectTimedOut) {
+          // The connect timer *is* the idle watchdog (it bounds a server that
+          // accepts the socket and never writes the head), so the documented
+          // `reason="idle"` series must count it. Leaving `#dropReason` unset
+          // classified it as `"ended"`, which is defined as "the stream ended",
+          // and an upstream that never answers was invisible to an operator
+          // filtering the idle series.
+          if (this.#isCurrentLoop(generation)) this.#dropReason = "idle";
+          throw new Error(`event stream connect timed out after ${this.#idleTimeoutMs} ms`);
+        }
         throw error;
       } finally {
         // The head arrived (or the attempt failed): reading is bounded per chunk

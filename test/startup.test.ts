@@ -183,7 +183,7 @@ describe("entry point ordering (COR-10)", () => {
 
   it("refuses to start before the informational default-key note", () => {
     const source = fs.readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
-    const refusal = source.indexOf("defaultKeyExposureError(config)");
+    const refusal = source.indexOf("defaultKeyExposureError({");
     const listen = source.indexOf("await app.listen(");
 
     expect(refusal).toBeGreaterThan(-1);

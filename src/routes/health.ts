@@ -46,11 +46,18 @@ export function registerHealthRoutes(app: FastifyInstance, ctx: AppContext): voi
     // gate the probe.
     const eventStreamRequired = ctx.events.started;
     const eventStreamReady = !eventStreamRequired || ctx.events.connected;
-    const ready = status.ready && catalog !== undefined && eventStreamReady;
+    // "A model catalogue is already cached" means one a caller can actually use.
+    // Past its retention window `ModelRegistry` caches the *empty* answer it last
+    // received, and probing only for `catalog !== undefined` then reported
+    // `200 {status:"ready", models: 0}` for a gateway on which every completion
+    // answers `404 model_not_found` — the exact state a readiness probe exists to
+    // keep out of rotation.
+    const hasUsableCatalog = catalog !== undefined && catalog.models.length > 0;
+    const ready = status.ready && hasUsableCatalog && eventStreamReady;
 
     if (!ready) {
       request.log.debug(
-        { upstreamReady: status.ready, hasCatalog: catalog !== undefined, eventStreamReady },
+        { upstreamReady: status.ready, hasCatalog: hasUsableCatalog, eventStreamReady },
         "readiness probe: cached state is not ready",
       );
       return reply.status(503).send({
@@ -63,7 +70,7 @@ export function registerHealthRoutes(app: FastifyInstance, ctx: AppContext): voi
           url: status.url ?? null,
           models: catalog?.models.length ?? 0,
           event_stream: ctx.events.connected,
-          error: readinessError(status.ready, catalog !== undefined, eventStreamReady),
+          error: readinessError(status.ready, hasUsableCatalog, eventStreamReady),
         },
       });
     }
