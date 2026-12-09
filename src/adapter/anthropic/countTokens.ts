@@ -20,6 +20,7 @@ import type { AppContext } from "../../context.js";
 import type { InternalRequest } from "../../types/internal.js";
 import { createToolBridge } from "../common/tools.js";
 import { estimateConversationTokens, estimateTokens } from "../common/usage.js";
+import { renderPromptSections } from "../../upstream/completion.js";
 import {
   estimateMediaTokens,
   parseAnthropicCountTokensBody,
@@ -34,9 +35,10 @@ const TOOL_OVERHEAD_TOKENS = 4;
  * Estimate the prompt size of a normalised Anthropic request.
  *
  * The conversation contributes one part per message (with the per-part overhead
- * built into `estimateConversationTokens`), then every tool declaration
- * contributes its name, description and JSON Schema, plus the tool-bridge
- * instructions that `buildPrompt` prepends for the real turn.
+ * built into `estimateConversationTokens`), then the sections `buildPrompt`
+ * prepends — the tool-bridge instructions, the rendered response format and the
+ * replayed transcript — are charged through `renderPromptSections()`, so the
+ * estimate describes the prompt the gateway will really send.
  */
 export function estimateRequestTokens(request: InternalRequest): number {
   const parts: string[] = [];
@@ -55,19 +57,21 @@ export function estimateRequestTokens(request: InternalRequest): number {
   // `## Available tools` schema block reach the prompt. Charging the schemas
   // regardless made a tool-less turn look 11 tokens more expensive than the
   // identical request without `tools`.
+  //
+  // `bridge.instructions` already renders every tool (name, description and JSON
+  // Schema), so charging the per-tool text as well counted each schema twice —
+  // a tool with a 60-property schema reported roughly double its real prompt
+  // cost. The per-tool overhead survives, because the bridge adds a heading and
+  // a blank line around every entry.
   const bridge = createToolBridge(request.tools, request.toolChoice);
-  const toolTokens = bridge.active
-    ? request.tools.reduce(
-        (total, tool) =>
-          total + estimateTokens(`${tool.name}\n${tool.description ?? ""}\n${JSON.stringify(tool.parameters)}`) +
-          TOOL_OVERHEAD_TOKENS,
-        0,
-      )
-    : 0;
-  const bridgeTokens = estimateTokens(bridge.instructions);
+  const overheadTokens = bridge.active ? request.tools.length * TOOL_OVERHEAD_TOKENS : 0;
+  const promptTokens = renderPromptSections(request.messages, bridge, request.responseFormat).reduce(
+    (total, section) => total + estimateTokens(section),
+    0,
+  );
 
   // Counts are documented as "at least one token", never zero.
-  return Math.max(1, conversationTokens + toolTokens + bridgeTokens);
+  return Math.max(1, conversationTokens + overheadTokens + promptTokens);
 }
 
 export function registerAnthropicCountTokenRoutes(app: FastifyInstance, ctx: AppContext): void {

@@ -48,6 +48,7 @@ import { EMPTY_USAGE } from "../common/usage.js";
 import {
   assertHonouredParameters,
   assertMediaRole,
+  audioMime,
   completionCost,
   hasRenderableContent,
   rejectUnsupported,
@@ -89,7 +90,16 @@ const outputTextPart = z.object({ type: z.literal("output_text"), text: z.string
 const summaryTextPart = z.object({ type: z.literal("summary_text"), text: z.string() }).passthrough();
 const refusalPart = z.object({ type: z.literal("refusal"), refusal: z.string() }).passthrough();
 const inputImagePart = z
-  .object({ type: z.literal("input_image"), image_url: mediaUrl, detail: z.string().optional() })
+  .object({
+    type: z.literal("input_image"),
+    // OpenAI accepts `image_url` *or* a File-API `file_id`. The field has to be
+    // declared for the documented `unsupported_file_reference` answer below: an
+    // undeclared `file_id` failed the union and surfaced as a generic malformed
+    // body, which an SDK cannot distinguish from its own bug.
+    image_url: mediaUrl.optional(),
+    file_id: z.string().optional(),
+    detail: z.string().optional(),
+  })
   .passthrough();
 const inputFilePart = z
   .object({
@@ -239,8 +249,11 @@ const responsesRequest = z
     // `ModelRegistry.resolve()` and answer 404 instead of 400.
     model: z.string().min(1),
     // The real API requires at least one input item: an empty array used to run
-    // the upstream turn with an empty prompt and answer 200.
-    input: z.union([z.string().trim().min(1), z.array(inputItem).min(1)]),
+    // the upstream turn with an empty prompt and answer 200. The items themselves
+    // are validated after parsing (see `parseInput`): as a union member their
+    // failures collapse into one `param: "input"`, which named neither the item
+    // nor the field and made a malformed long `input` array untriageable.
+    input: z.union([z.string().trim().min(1), z.array(z.unknown()).min(1)]),
     instructions: z.string().optional(),
     stream: z.boolean().optional(),
     max_output_tokens: z.number().optional(),
@@ -259,6 +272,14 @@ const responsesRequest = z
     include: z.array(z.string()).optional(),
     service_tier: z.string().optional(),
     top_logprobs: z.number().optional(),
+    // Declared so `.strip()` cannot swallow them: each one changes what the model
+    // answers (a stored conversation to continue, a stored prompt template, or
+    // queued/asynchronous execution), and the gateway can honour none of them.
+    // Accepting them silently produced a `200 status:"completed"` run built only
+    // from the literal `input`, which the caller could not detect.
+    background: z.boolean().optional(),
+    prompt: z.unknown().optional(),
+    conversation: z.union([z.string(), z.record(z.string(), z.unknown())]).optional(),
     // Accepted for schema compatibility only; every one of them is rejected with
     // `unsupported_parameter` because the gateway cannot honour it.
     logprobs: z.boolean().optional(),
@@ -282,8 +303,55 @@ const responsesRequest = z
   })
   .strip();
 
-type ResponsesRequest = z.infer<typeof responsesRequest>;
+type RawResponsesRequest = z.infer<typeof responsesRequest>;
 type InputItem = z.infer<typeof inputItem>;
+/**
+ * The parsed request, with `input` narrowed to validated items.
+ *
+ * `responsesRequest` deliberately accepts `unknown[]` for `input` and
+ * `validateInput()` replaces it, so every consumer below sees a real `InputItem`
+ * while a malformed element still names its own path in the 400.
+ */
+type ResponsesRequest = Omit<RawResponsesRequest, "input"> & { input: string | InputItem[] };
+
+/**
+ * The most specific issue behind a zod union failure.
+ *
+ * `input` is a union of `string` and `InputItem[]`, so the issue zod reports at
+ * the top level is the union root whose message ("Invalid input") names neither
+ * the item nor the field. Descending `errors` reaches the leaf a caller can act
+ * on; the path is prefixed with the union's own path so it stays absolute.
+ */
+function deepestIssue(issue: z.core.$ZodIssue | undefined): z.core.$ZodIssue | undefined {
+  if (issue === undefined) return undefined;
+  const nested = (issue as { errors?: z.core.$ZodIssue[][] }).errors;
+  if (!Array.isArray(nested)) return issue;
+  for (const branch of nested) {
+    const leaf = deepestIssue(branch[0]);
+    if (leaf === undefined) continue;
+    return leaf.path.length > 0 ? leaf : { ...leaf, path: issue.path };
+  }
+  return issue;
+}
+
+/** Validate every `input` item individually, so the 400 names its own path. */
+function validateInput(body: RawResponsesRequest): ResponsesRequest {
+  if (typeof body.input === "string") return { ...body, input: body.input };
+  const items: InputItem[] = [];
+  for (const [index, raw] of body.input.entries()) {
+    const parsed = inputItem.safeParse(raw);
+    if (!parsed.success) {
+      const issue = deepestIssue(parsed.error.issues[0]);
+      const suffix = issue !== undefined && issue.path.length > 0 ? `.${issue.path.join(".")}` : "";
+      throw ApiError.badRequest(`${issue?.message ?? "Invalid input"} (at input.${index}${suffix})`, {
+        code: "invalid_request",
+        param: `input.${index}${suffix}`,
+      });
+    }
+    items.push(parsed.data);
+  }
+  return { ...body, input: items };
+}
 type ContentPart = z.infer<typeof contentPart>;
 
 /**
@@ -313,6 +381,9 @@ const NULL_MEANS_UNSET_FIELDS: ReadonlySet<string> = new Set([
   "include",
   "service_tier",
   "top_logprobs",
+  "background",
+  "prompt",
+  "conversation",
   "logprobs",
   "presence_penalty",
   "frequency_penalty",
@@ -523,6 +594,17 @@ function assertSupportedRequest(body: ResponsesRequest): void {
   if (body.safety_identifier !== undefined) {
     rejectUnsupported("safety_identifier", "the gateway runs no provider-side safety screening");
   }
+  // Same condition as `previous_response_id`: no store, so a referenced
+  // conversation or prompt template cannot be read back.
+  if (body.conversation !== undefined) {
+    rejectUnsupported("conversation", "the gateway keeps no conversation store; resend the full `input`");
+  }
+  if (body.prompt !== undefined) {
+    rejectUnsupported("prompt", "the gateway keeps no stored prompt templates; send the instructions inline");
+  }
+  if (body.background === true) {
+    rejectUnsupported("background", "the gateway answers every request synchronously and keeps no response store");
+  }
 }
 
 /**
@@ -570,7 +652,7 @@ export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppCont
           { code: "unsupported_parameter", param: "tool_choice" },
         );
       }
-      const issue = parsed.error.issues[0];
+      const issue = deepestIssue(parsed.error.issues[0]);
       const param = issue !== undefined && issue.path.length > 0 ? issue.path.join(".") : undefined;
       throw ApiError.badRequest(issue?.message ?? "Invalid request body.", {
         code: "invalid_request",
@@ -578,7 +660,7 @@ export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppCont
       });
     }
 
-    const body = parsed.data;
+    const body = validateInput(parsed.data);
     assertSupportedRequest(body);
     assertInputMediaRoles(body.input);
     // The response is created here: `created_at` is a property of the response,
@@ -676,11 +758,19 @@ async function prepare(
     );
   }
 
-  const tools: ToolDefinition[] = (body.tools ?? []).map((tool) => ({
-    name: tool.name,
-    parameters: tool.parameters ?? { type: "object", properties: {} },
-    ...(tool.description !== undefined ? { description: tool.description } : {}),
-  }));
+  const tools: ToolDefinition[] = (body.tools ?? []).map((tool) => {
+    // `strict: true` promises server-enforced conformance the gateway cannot
+    // provide (the schema only reaches the prompt), so it is rejected instead of
+    // disappearing — the same policy as `text.format.strict`.
+    if (tool.strict === true) {
+      rejectUnsupported("tools.strict", "the gateway cannot enforce a tool schema");
+    }
+    return {
+      name: tool.name,
+      parameters: tool.parameters ?? { type: "object", properties: {} },
+      ...(tool.description !== undefined ? { description: tool.description } : {}),
+    };
+  });
 
   const choice = mapToolChoice(body.tool_choice);
   const reasoning = reasoningFromEffort(body.reasoning?.effort, "reasoning.effort");
@@ -846,10 +936,21 @@ function messageDraft(
       case "refusal":
         text.push(part.refusal);
         break;
-      case "input_image":
+      case "input_image": {
         assertImageDetail(part.detail);
+        // Same rule as `input_file`: the gateway has no Files API, so a
+        // `file_id`-only image gets the documented `unsupported_file_reference`
+        // instead of the generic malformed-body error an undeclared field used to
+        // produce.
+        if (part.file_id !== undefined && part.image_url === undefined) {
+          throw ApiError.badRequest(
+            "`file_id` references are not supported: send `image_url` as a data URI or an `http(s)` URL.",
+            { code: "unsupported_file_reference", param: "input" },
+          );
+        }
         media.push(urlSource(urlOf(part.image_url)));
         break;
+      }
       case "input_file": {
         if (part.file_id !== undefined && part.file_data === undefined && part.file_url === undefined) {
           throw ApiError.badRequest(
@@ -881,8 +982,11 @@ function messageDraft(
         break;
       }
       case "input_audio": {
-        const format = part.input_audio.format;
-        const source: MediaSource = { mime: format.includes("/") ? format : `audio/${format.toLowerCase()}` };
+        // Same normalisation as `/v1/chat/completions`: the two surfaces accept
+        // the same `wav`/`mp3` enum, so building the MIME locally produced
+        // `audio/mp3`/`audio/m4a` (not IANA types) for every payload sniffing
+        // could not correct.
+        const source: MediaSource = { mime: audioMime(part.input_audio.format) };
         if (isDataUri(part.input_audio.data)) source.dataUri = part.input_audio.data;
         else source.base64 = part.input_audio.data;
         media.push(source);
@@ -932,13 +1036,11 @@ function mediaPlaceholder(part: MediaContentPart): string {
     hint === undefined ? `[${kind}]` : `[${kind}: ${hint}]`;
   switch (part.type) {
     case "input_image":
-      return marker("image", mimeOfDataUri(urlOf(part.image_url)));
+      return marker("image", part.image_url === undefined ? undefined : mimeOfDataUri(urlOf(part.image_url)));
     case "input_file":
       return marker("document", mimeOfDataUri(part.file_data));
-    case "input_audio": {
-      const format = part.input_audio.format;
-      return marker("audio", format.includes("/") ? format : `audio/${format.toLowerCase()}`);
-    }
+    case "input_audio":
+      return marker("audio", audioMime(part.input_audio.format));
     case "video_url":
       return marker("video", mimeOfDataUri(urlOf(part.video_url)));
   }
@@ -953,12 +1055,22 @@ function assertImageDetail(detail: string | undefined): void {
   });
 }
 
-function urlOf(value: string | { url: string }): string {
+/**
+ * Read a `url` field that may be a string or a `{url}` object.
+ *
+ * `undefined` is tolerated here because `input_image` now declares an optional
+ * `image_url` (so a `file_id`-only part reaches its documented rejection instead
+ * of failing the union); the resulting empty source is refused by the same
+ * "has no source" check `input_file` uses.
+ */
+function urlOf(value: string | { url: string } | undefined): string {
+  if (value === undefined) return "";
   return typeof value === "string" ? value : value.url;
 }
 
+/** URI schemes are case-insensitive, so `DATA:` is an inline payload too. */
 function isDataUri(value: string): boolean {
-  return value.startsWith("data:");
+  return /^data:/i.test(value);
 }
 
 /**

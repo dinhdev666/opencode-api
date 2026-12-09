@@ -191,7 +191,7 @@ When nothing is found the request fails with:
 | `GET` | `/v1/models/{id}` | One model by bare id (`GET /v1/models/big-pickle`). |
 | `GET` | `/v1/models/*` | One model by `provider/model`, for ids that contain a slash (`GET /v1/models/opencode/big-pickle`). |
 | `GET` | `/health` | Liveness plus upstream readiness snapshot (public). |
-| `GET` | `/ready` | Readiness from cached state: `200` only when an upstream server is resolved and a model catalog is already cached (public, never calls upstream). |
+| `GET` | `/ready` | Readiness from cached state: `200` only when an upstream server is resolved and a cached model catalog holds at least one model (public, never calls upstream). |
 | `GET` | `/healthz` | Minimal liveness alias (public). |
 | `GET` | `/metrics` | Prometheus exposition (requires a key unless `OPENCODE_METRICS_PUBLIC=true` is set **and** no `OPENCODE_METRICS_TOKEN` is configured). |
 | `GET` | `/admin/status` | Config, upstream, catalog and session-cache snapshot. |
@@ -525,7 +525,8 @@ Every variable, with types, defaults and security notes:
 * **`GET /health`** — liveness plus `upstream.ready` and `upstream.source`
   (`env`, `spawned`, `discovered`). Public, like `/ready` and `/healthz`.
 * **`GET /ready`** — `200` only when an upstream endpoint is resolved and a model
-  catalog is already **cached**; `503` with `upstream.error` otherwise. It never
+  catalog with at least one model is already **cached**; `503` with
+  `upstream.error` otherwise. It never
   calls upstream, so an anonymous probe cannot trigger work: force a refresh with
   the authenticated `POST /admin/models/refresh`. Use it for container readiness
   and load-balancer gating.
@@ -661,6 +662,13 @@ Node runtime, and runs as
 the non-root `node` user (uid/gid 1000) — so the mounted directories must be
 writable by UID 1000. CI builds the image on every pull request
 (`.github/workflows/ci.yml`, job "Docker image") and validates this compose file.
+
+Because that `HEALTHCHECK` probes `/ready`, a container reports `unhealthy` until
+the gateway has a resolved upstream (the mounted CLI or `OPENCODE_SERVER_URL`) and
+a cached model catalogue — which is exactly what a deployment without the CLI
+cannot reach. Run such a container with the liveness endpoint `GET /health` (for
+example `--health-cmd` or an orchestrator probe override) and treat readiness as
+unavailable on purpose.
 
 ### Published images
 

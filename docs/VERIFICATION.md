@@ -1,10 +1,10 @@
 # OpenCode API — independent verification report
 
-> **This document is a layered record.** Sections 1–5 and the first two addenda
-> below describe the 2026-12-02 audit and the remediation passes that followed, in
-> their own numbers. The **last addendum** ("current state after the
-> audit-and-fix pass of 2026-12-05") is the authoritative current state: where any
-> earlier count or line reference disagrees with it, the last addendum is correct.
+> **This document is a layered record.** Sections 1–5 and the addenda below
+> describe each audit and the remediation pass that followed, in their own
+> numbers. The **last addendum** ("audit-and-fix pass of 2026-12-09") is the
+> authoritative current state: where any earlier count or line reference disagrees
+> with it, the last addendum is correct.
 
 * **Date of audit:** 2026-12-02 (Asia/Saigon, UTC+07:00)
 * **Auditor:** independent adversarial verifier (did not write the code)
@@ -533,3 +533,97 @@ features (`logprobs`, embeddings, audio, `previous_response_id`), the Responses
 function-call announcement latency, and the pending Dependabot bumps (vitest 5,
 TypeScript 7, `@types/node` 26, `node:26-bookworm-slim`, which needs the Dockerfile to
 install pnpm without Corepack first).
+
+### Addendum — audit-and-fix pass of 2026-12-09
+
+A fifth audit was run against `300cda5` (seven read-only workstreams: the upstream
+layer, the completion orchestrator, the OpenAI adapters, the Anthropic surface, the
+HTTP/auth/configuration layer, media resolution, and documentation/CI/packaging).
+Every candidate was re-verified against the source in this working tree before it
+was accepted; the accepted set is the one `IMPROVEMENT_PROPOSALS.md` carried during
+the pass, and that file was removed once each item was implemented and covered.
+This addendum is the authoritative **current** state.
+
+| Command | Result |
+| --- | --- |
+| `pnpm typecheck` | **PASS** — `tsc -p tsconfig.json --noEmit`, exit 0 |
+| `pnpm build` | **PASS** — tsc emit into `dist/` |
+| `pnpm test` | **PASS** — see the number recorded below |
+| `pnpm smoke:dist` | **PASS** — `dist/index.js answered /health with version 1.0.0`, then a clean SIGTERM shutdown |
+| `pnpm audit --prod` | **PASS** — `No known vulnerabilities found` |
+
+Numbers quoted earlier in this document that have since changed:
+
+* The unit suite is **47 files / 1 034 tests** (1 021 passed, 13 skipped for
+  platform reasons), up from 39 files / 960 passed. New files:
+  `test/upstream-catalogue-regressions.test.ts`, `test/openai-regressions-5.test.ts`,
+  `test/anthropic-regressions-5.test.ts`, `test/http-regressions-5.test.ts`,
+  `test/config-regressions-5.test.ts`, `test/media-regressions-5.test.ts`,
+  `test/docs-regressions-5.test.ts`.
+* `src/` still has **41** modules, and `src/config.ts` still reads **54** environment
+  variables; every one is documented in `docs/CONFIGURATION.md` and appears in
+  `.env.example`. The timer-backed settings now have a documented upper bound of
+  `2 147 483 647` ms (`MAX_TIMER_MS`), because Node coerces a larger `setTimeout`
+  delay to one millisecond.
+* `/ready` now requires the cached model catalogue to hold **at least one model**:
+  the registry keeps the empty answer it last received past its retention window,
+  and probing only for "a catalogue object exists" reported a ready gateway on which
+  every completion answers `404 model_not_found`.
+
+Fixed in this pass, each with a regression test that failed before the change:
+
+* **Upstream / persistence** — the documented `type` discriminator of an upstream
+  error body was ignored (only `_tag` was read), so a provider `429` reached callers
+  as the undocumented `http_429`; `listAgents`/`listProviders`/`getMessages` returned
+  a non-array `data` payload typed as an array and crashed `/admin/models/refresh`
+  with a bare `TypeError` (HTTP 500); a connect-phase watchdog expiry was counted as
+  `reason="ended"` instead of `"idle"`; a replacement spawned after a failed
+  re-probe was counted `reason="restart"` instead of `"stale"`; the frozen
+  `sessionHashStats` contract in `docs/ARCHITECTURE.md` named a callable the module
+  never exported.
+* **Completion orchestrator** — tokens and provider cost reported by a *completed*
+  step were dropped on every failure exit (timeouts, stream gap, queue overflow,
+  caller abort, `session.execution.failed`, failed `session.idle`, abandoned
+  generator), although the step was already billed; an explicit `#none` variant
+  reported `reasoningEnabled: true` while every surface published
+  `x_opencode.reasoning.enabled: true`.
+* **OpenAI surfaces** — `GET /v1/models/{id}` answered `400 model_disabled` for a
+  model `GET /v1/models` had just listed; `tools[].strict: true` was accepted and
+  silently dropped on both completion surfaces; `/v1/responses` silently ignored
+  `conversation`, `prompt` and `background`; the same `input_audio` format produced
+  `audio/mp3` on `/v1/responses` and `audio/mpeg` on `/v1/chat/completions`; a
+  malformed `input` item always reported `param: "input"`; a `file_id`-only
+  `input_image` reported a malformed body instead of `unsupported_file_reference`.
+* **Anthropic surface** — `service_tier` was never recorded, so the documented
+  `x_opencode.unapplied` entry was unreachable; `count_tokens` charged every tool
+  schema twice (the bridge instructions already render it) and ignored the rendered
+  response format, the replayed transcript and inline media sent as a `data:` URI;
+  `temperature`/`top_p` were accepted outside `[0, 1]`.
+* **HTTP / configuration / security** — malformed request targets bypassed the whole
+  pipeline (no `x-request-id`, no CORS, no surface error shape, no access log, no
+  metrics series, no failed-auth charge, and an unbounded half-open body since the
+  body deadline is armed in a hook the router never reached); a documented-legal
+  timer value above `2^31−1` silently became a 1 ms deadline and destroyed healthy
+  requests; the published default key was only detected in `OPENCODE_API_KEYS`, so
+  `sk-dummy-123` as an admin key or metrics token started a reachable gateway
+  silently; admin/metrics credentials fell back to the `ip:` rate-limit bucket
+  instead of their own.
+* **Media** — HEIF image brands other than three spellings sniffed as `video/mp4`;
+  three-byte ASCII `GIF`/`ID3` prefixes overrode a correct declared type (the `BM`
+  bug class, unfixed for these two); `MediaBudget.admit(NaN)` disabled the request
+  byte cap permanently; a legal uppercase `DATA:` URI was rejected and the three
+  adapters disagreed about detecting it.
+* **Infrastructure** — CI re-listed the five `pnpm verify` steps by hand and never
+  ran the documented command; a branch push triggered no CI at all; the image's
+  readiness contract was not stated in the README; the verification preamble named
+  the wrong "last addendum"; three reference-document sentences described the code
+  inaccurately.
+
+Deliberately not changed (with the reasoning) is recorded in the "Found and
+deliberately not changed" section of the proposals file that accompanied this pass:
+the registry's retention of the empty catalogue itself (only its readiness
+consequence is fixed), the allocation-free rewrite of `base64DecodedBytes`, the sort
+of an already ordered omission list, `~` expansion for local `path` sources (it
+moves the local-file trust boundary and deserves focused review), the percent-decoding
+parity of `count_tokens`, the upstream-unreachable feature set (`logprobs`,
+embeddings, audio, `previous_response_id`) and the pending Dependabot bumps.

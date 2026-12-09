@@ -191,6 +191,18 @@ function parseStrictInt(raw: string): number | undefined {
   return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
+/**
+ * Largest delay `setTimeout` can represent.
+ *
+ * Node clamps anything above it to **1 ms** (with a `TimeoutOverflowWarning`), so
+ * a timer-backed setting such as `OPENCODE_BODY_TIMEOUT_MS=2592000000` ("30 days"
+ * — the obvious spelling of "effectively unlimited") used to accept the value and
+ * then destroy every connection whose body was not complete within a
+ * millisecond. The documented range is therefore bounded here rather than only in
+ * prose.
+ */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
 function envInt(name: string, fallback: number, min = Number.NEGATIVE_INFINITY, max = Number.POSITIVE_INFINITY): number {
   const raw = env(name);
   if (raw === undefined) return fallback;
@@ -575,7 +587,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     // Bounds receiving the body itself, which the preHandler socket timeout
     // cannot: that timer only starts once the body has been parsed. 5 minutes
     // is generous for a 64 MiB upload and short enough to bound a slow drip.
-    bodyTimeoutMs: envInt("OPENCODE_BODY_TIMEOUT_MS", 300_000, 1000),
+    bodyTimeoutMs: envInt("OPENCODE_BODY_TIMEOUT_MS", 300_000, 1000, MAX_TIMER_MS),
     drainMs: envInt("OPENCODE_DRAIN_MS", DEFAULT_DRAIN_MS, 0, 600_000),
     trustProxy: parseTrustProxy(),
 
@@ -596,10 +608,10 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     upstreamHost: envStr("OPENCODE_INTERNAL_HOST", "127.0.0.1"),
     upstreamPort: envInt("OPENCODE_INTERNAL_PORT", 20124, 1, 65_535),
     upstreamExtraArgs: Object.freeze(envList("OPENCODE_SERVER_ARGS")),
-    upstreamStartTimeoutMs: envInt("OPENCODE_START_TIMEOUT_MS", 30_000, 1000),
-    upstreamRequestTimeoutMs: envInt("OPENCODE_REQUEST_TIMEOUT_MS", 600_000, 1000),
-    upstreamFirstTokenTimeoutMs: envInt("OPENCODE_FIRST_TOKEN_TIMEOUT_MS", 180_000, 1000),
-    upstreamLogMaxBytes: envInt("OPENCODE_UPSTREAM_LOG_MAX_BYTES", 32 * 1024 * 1024, 0),
+    upstreamStartTimeoutMs: envInt("OPENCODE_START_TIMEOUT_MS", 30_000, 1000, MAX_TIMER_MS),
+    upstreamRequestTimeoutMs: envInt("OPENCODE_REQUEST_TIMEOUT_MS", 600_000, 1000, MAX_TIMER_MS),
+    upstreamFirstTokenTimeoutMs: envInt("OPENCODE_FIRST_TOKEN_TIMEOUT_MS", 180_000, 1000, MAX_TIMER_MS),
+    upstreamLogMaxBytes: envInt("OPENCODE_UPSTREAM_LOG_MAX_BYTES", 32 * 1024 * 1024, 0, Number.MAX_SAFE_INTEGER),
     upstreamRestartCooldownMs: envInt("OPENCODE_UPSTREAM_RESTART_COOLDOWN_MS", 5_000, 0, 3_600_000),
 
     workdir,
@@ -618,11 +630,11 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
 
     dataDir,
     sessionCacheEnabled: envBool("OPENCODE_SESSION_CACHE", true),
-    sessionTtlMs: envInt("OPENCODE_SESSION_TTL_MS", 30 * 60_000, 1000),
-    sessionMaxEntries: envInt("OPENCODE_SESSION_MAX", 500, 1),
+    sessionTtlMs: envInt("OPENCODE_SESSION_TTL_MS", 30 * 60_000, 1000, MAX_TIMER_MS),
+    sessionMaxEntries: envInt("OPENCODE_SESSION_MAX", 500, 1, Number.MAX_SAFE_INTEGER),
     sessionPersist: envBool("OPENCODE_SESSION_PERSIST", false),
 
-    modelCacheTtlMs: envInt("OPENCODE_MODEL_CACHE_TTL_MS", 300_000, 1000),
+    modelCacheTtlMs: envInt("OPENCODE_MODEL_CACHE_TTL_MS", 300_000, 1000, MAX_TIMER_MS),
     modelAliases: parseAliases(),
 
     allowLocalFiles: envBool("OPENCODE_ALLOW_LOCAL_FILES", false),
@@ -634,7 +646,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     allowPrivateMediaUrls: envBool("OPENCODE_ALLOW_PRIVATE_MEDIA_URLS", false),
     maxAttachmentBytes: envInt("OPENCODE_MAX_ATTACHMENT_BYTES", 20 * 1024 * 1024, 1, 512 * 1024 * 1024),
     maxAttachments: envInt("OPENCODE_MAX_ATTACHMENTS", 16, 1, 1_000),
-    mediaFetchTimeoutMs: envInt("OPENCODE_MEDIA_FETCH_TIMEOUT_MS", 15_000, 100),
+    mediaFetchTimeoutMs: envInt("OPENCODE_MEDIA_FETCH_TIMEOUT_MS", 15_000, 100, MAX_TIMER_MS),
 
     reasoningDefault: ((): Config["reasoningDefault"] =>
       envEnum("OPENCODE_REASONING_DEFAULT", REASONING_DEFAULTS, "on-request"))(),

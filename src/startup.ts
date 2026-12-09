@@ -77,17 +77,30 @@ export function isLoopbackHost(host: string): boolean {
  *
  * `undefined` means "start normally": the bind host is loopback, authentication
  * is disabled on purpose, or a real key is configured.
+ *
+ * The published key is refused on **every** credential tier, not only
+ * `OPENCODE_API_KEYS`: `OPENCODE_ADMIN_API_KEYS` and `OPENCODE_METRICS_TOKEN` are
+ * accepted credentials too, so a deployment whose only `sk-dummy-123` was the
+ * admin key used to start a reachable gateway whose restart, session-clear and
+ * metrics surfaces were open to anyone who read the repository.
  */
 export function defaultKeyExposureError(config: {
   host: string;
   usingDefaultApiKey: boolean;
   allowNoAuth: boolean;
+  adminApiKeys?: readonly string[];
+  metricsToken?: string;
 }): string | undefined {
-  if (!config.usingDefaultApiKey || config.allowNoAuth) return undefined;
+  const exposedTier =
+    (config.usingDefaultApiKey ? "OPENCODE_API_KEYS" : undefined) ??
+    (config.adminApiKeys?.includes(DEFAULT_API_KEY) === true ? "OPENCODE_ADMIN_API_KEYS" : undefined) ??
+    (config.metricsToken === DEFAULT_API_KEY ? "OPENCODE_METRICS_TOKEN" : undefined);
+  if (exposedTier === undefined || config.allowNoAuth) return undefined;
   if (isLoopbackHost(config.host)) return undefined;
   return (
     `Refusing to start: HOST=${config.host} is reachable from the network and the gateway still accepts the ` +
-    `built-in default API key "${DEFAULT_API_KEY}", which is published with the project.\n` +
+    `built-in default API key "${DEFAULT_API_KEY}", which is published with the project ` +
+    `(configured through ${exposedTier}).\n` +
     "Set OPENCODE_API_KEYS to a secret value (see .env.example), or bind HOST=127.0.0.1, " +
     "or set OPENCODE_ALLOW_NO_AUTH=true on a trusted host."
   );

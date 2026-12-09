@@ -105,6 +105,11 @@ const toolSchema = z.object({
     name: z.string().min(1),
     description: z.string().optional(),
     parameters: z.unknown().optional(),
+    // Declared, not stripped: `strict: true` promises server-enforced schema
+    // conformance the gateway cannot provide (the schema only reaches the prompt),
+    // so it is rejected instead of disappearing without a trace — the same policy
+    // `response_format.json_schema.strict` already follows.
+    strict: z.boolean().optional(),
   }),
 });
 
@@ -790,6 +795,9 @@ function toResponseFormat(format: ChatRequest["response_format"]): ResponseForma
 }
 
 function toToolDefinition(tool: z.infer<typeof toolSchema>): ToolDefinition {
+  if (tool.function.strict === true) {
+    rejectUnsupported("tools.function.strict", "the gateway cannot enforce a tool schema");
+  }
   const parameters = isRecord(tool.function.parameters) ? tool.function.parameters : { type: "object", properties: {} };
   const definition: ToolDefinition = { name: tool.function.name, parameters };
   if (tool.function.description !== undefined) definition.description = tool.function.description;
@@ -807,7 +815,7 @@ function fileSource(file: ChatFile): MediaSource {
   const name = file.filename;
   const data = file.file_data;
   if (data !== undefined && data.length > 0) {
-    if (data.startsWith("data:")) return withName({ dataUri: data }, name);
+    if (/^data:/i.test(data)) return withName({ dataUri: data }, name);
     return withName(file.mime_type !== undefined ? { base64: data, mime: file.mime_type } : { base64: data }, name);
   }
   if (file.url !== undefined && file.url.length > 0) return withName(mediaUrlSource(file.url), name);
@@ -837,7 +845,7 @@ function documentSource(document: Record<string, unknown>): MediaSource {
   const mimePatch = mime !== undefined ? { mime } : {};
 
   if (data !== undefined) {
-    return data.startsWith("data:")
+    return /^data:/i.test(data)
       ? withName({ dataUri: data }, name)
       : withName({ base64: data, ...mimePatch }, name);
   }
@@ -861,11 +869,21 @@ function withName(source: MediaSource, name: string | undefined): MediaSource {
 
 /** `url` fields may carry a data URI, which must not be sent through the URL path. */
 function mediaUrlSource(url: string, extra: Partial<MediaSource> = {}): MediaSource {
-  return url.startsWith("data:") ? { dataUri: url, ...extra } : { url, ...extra };
+  // A URI scheme is case-insensitive (RFC 3986 §3.1), so `DATA:` is the same
+  // scheme as `data:`: a lowercase-only test sent a valid inline payload down the
+  // remote-URL path, which answered "Unsupported attachment URL protocol: data:".
+  return /^data:/i.test(url) ? { dataUri: url, ...extra } : { url, ...extra };
 }
 
-/** OpenAI audio formats are short names (`wav`, `mp3`) or full MIME types. */
-function audioMime(format: string | undefined): string {
+/**
+ * OpenAI audio formats are short names (`wav`, `mp3`) or full MIME types.
+ *
+ * Exported so `/v1/responses` uses the same normalisation as
+ * `/v1/chat/completions`: the two surfaces accept the same enum, so
+ * `format: "mp3"` used to become `audio/mpeg` on one and `audio/mp3` on the
+ * other, and the wrong value reached the upstream attachment.
+ */
+export function audioMime(format: string | undefined): string {
   if (format === undefined || format.trim() === "") return "audio/wav";
   const token = format.trim().toLowerCase();
   if (token.includes("/")) return token;

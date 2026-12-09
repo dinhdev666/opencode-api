@@ -2,7 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # A branch push gets the same feedback as a pull request, so a feature branch
+    # cannot accumulate a broken build until the PR is opened. `main` is excluded
+    # because its own push run would duplicate the pull-request run.
+    branches-ignore: [main]
   pull_request:
     branches: [main]
 
@@ -74,9 +77,27 @@ jobs:
             from="$PUSH_BEFORE_SHA"
             to="$PUSH_HEAD_SHA"
           else
-            # No usable base revision - the first push of a branch. `--to`
-            # without `--from` lints every commit reachable from that revision.
-            echo "No usable base revision; linting the whole history."
+            # No usable base revision: the first push of a branch. Lint only the
+            # commits that push introduces, never the whole history — history
+            # already on `main` was gated when it landed, and third-party
+            # Dependabot messages are not this repository's to reformat.
+            base=""
+            for candidate in origin/main main; do
+              if git rev-parse --verify --quiet "$candidate" >/dev/null; then
+                base="$(git merge-base "$candidate" "$PUSH_HEAD_SHA" || true)"
+                [ -n "$base" ] && break
+              fi
+            done
+            if [ -z "$base" ]; then
+              # Last resort: the pushed commit itself, not its ancestors.
+              base="$(git rev-parse "$PUSH_HEAD_SHA^" 2>/dev/null || true)"
+            fi
+            if [ -n "$base" ]; then
+              echo "No push base; linting the commits introduced since $base"
+              pnpm exec commitlint --from "$base" --to "$PUSH_HEAD_SHA" --verbose
+              exit 0
+            fi
+            echo "No usable base revision; linting the pushed commit only."
             pnpm exec commitlint --to "$PUSH_HEAD_SHA" --verbose
             exit 0
           fi
@@ -121,26 +142,17 @@ jobs:
       - name: Install the dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Typecheck
-        run: pnpm typecheck
+      # The documented merge gate, run as the one command `README.md`, `AGENTS.md`
+      # and `CONTRIBUTING.md` name: typecheck, build, unit tests, a probe of the
+      # emitted `dist/` and `audit --prod`. Re-listing the steps by hand let CI and
+      # the documented command drift apart with nothing to catch it.
+      - name: The documented merge gate (pnpm verify)
+        run: pnpm verify
 
-      - name: Build
-        run: pnpm build
-
-      - name: Test
-        run: pnpm test
-
-      # `pnpm test` runs the TypeScript sources through vitest, so nothing above
-      # proves that the emitted `dist/` actually boots. Start it and probe /health.
-      - name: Smoke the built output
-        run: pnpm smoke:dist
-
-      - name: Audit the production dependencies
-        run: pnpm audit --prod
-
-      # The step above is the merge gate (`--prod` covers what ships). This one
-      # reports advisories in the dev toolchain too, without blocking: a
-      # vulnerable vitest or commitlint is worth seeing but not worth a red PR.
+      # The `audit --prod` inside `verify` is the merge gate (`--prod` covers what
+      # ships). This one reports advisories in the dev toolchain too, without
+      # blocking: a vulnerable vitest or commitlint is worth seeing, not worth a
+      # red pull request.
       - name: Audit all dependencies (informational)
         continue-on-error: true
         run: pnpm audit
@@ -178,14 +190,10 @@ jobs:
       - name: Install the dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Typecheck
-        run: pnpm typecheck
-
-      - name: Build
-        run: pnpm build
-
-      - name: Test
-        run: pnpm test
+      # Same single command as the Ubuntu matrix, so the Windows job cannot drift
+      # from the documented gate either.
+      - name: The documented merge gate (pnpm verify)
+        run: pnpm verify
 
   # The README documents a Docker deployment; nothing verified the Dockerfile
   # until this job existed, so a broken image could merge unnoticed. Building is

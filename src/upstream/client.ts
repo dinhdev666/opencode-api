@@ -45,6 +45,15 @@ export interface OpencodeClientOptions {
 
 interface UpstreamErrorEnvelope {
   _tag?: string;
+  /**
+   * Error discriminator, in the spelling `docs/ARCHITECTURE.md` §2.5 documents.
+   *
+   * The upstream has used both `_tag` and `type` for the same field; reading only
+   * `_tag` made a documented `{"type":"provider.free-limit", …}` fall through to
+   * the `http_429` placeholder, so `fromUpstreamError()`'s type-driven branches
+   * were unreachable from the HTTP path.
+   */
+  type?: string;
   message?: string;
   field?: string;
   status?: number;
@@ -155,7 +164,7 @@ export class OpencodeClient {
         outcome = `http_${response.status}`;
         const parsed = safeParse<UpstreamErrorEnvelope>(text);
         throw fromUpstreamError({
-          type: parsed?._tag ?? `http_${response.status}`,
+          type: parsed?._tag ?? parsed?.type ?? `http_${response.status}`,
           message: parsed?.message ?? text.slice(0, 500) ?? response.statusText,
           status: response.status,
           // Bounded to the same 500 characters as the message: the whole body
@@ -243,7 +252,7 @@ export class OpencodeClient {
       operation: "provider.list",
       timeoutMs: this.#catalogueTimeoutMs,
     });
-    return response.data ?? [];
+    return requireDataList<OpencodeProviderInfo>(response);
   }
 
   async listAgents(): Promise<OpencodeAgentInfo[]> {
@@ -251,7 +260,7 @@ export class OpencodeClient {
       operation: "agent.list",
       timeoutMs: this.#catalogueTimeoutMs,
     });
-    return response.data ?? [];
+    return requireDataList<OpencodeAgentInfo>(response);
   }
 
   async createSession(
@@ -272,7 +281,7 @@ export class OpencodeClient {
       `/api/session/${encodeURIComponent(sessionId)}`,
       { operation: "session.get" },
     );
-    return response.data;
+    return requireData<OpencodeSessionInfo>(response);
   }
 
   async getMessages(sessionId: string): Promise<OpencodeMessage[]> {
@@ -280,7 +289,7 @@ export class OpencodeClient {
       `/api/session/${encodeURIComponent(sessionId)}/message`,
       { operation: "session.messages" },
     );
-    return response.data ?? [];
+    return requireDataList<OpencodeMessage>(response);
   }
 
   async prompt(
@@ -404,6 +413,20 @@ function requireData<T extends object>(response: { data?: unknown }): T {
     });
   }
   return data as T;
+}
+
+/**
+ * Read a `{ data: [...] }` envelope and require an actual array.
+ *
+ * `response.data ?? []` returned a non-array payload (for example `{"data":{}}`)
+ * typed as an array: `ModelRegistry` stored it as `catalog.agents` and
+ * `/admin/models/refresh` then called `.map()` on an object, which escaped as a
+ * bare `TypeError` → HTTP 500 outside the `ApiError` taxonomy. `listModels()`
+ * already defended against the shape; every list accessor now does.
+ */
+function requireDataList<T>(response: { data?: unknown }): T[] {
+  const data = response.data;
+  return Array.isArray(data) ? (data as T[]) : [];
 }
 
 /**

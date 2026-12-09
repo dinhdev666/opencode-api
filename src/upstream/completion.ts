@@ -514,6 +514,38 @@ async function* execute(
   let outcomeSettled = false;
   /** True when the generator is unwinding through a throw, not an abandonment. */
   let threw = false;
+  /**
+   * Token and spend accumulators of the turn.
+   *
+   * Declared outside the `try` that follows so the `finally` can publish the
+   * usage of a turn that was abandoned without a throw (`tokensRecorded` makes
+   * the publication idempotent across `finalise()` and the failure exits).
+   */
+  let usage: Usage = { ...EMPTY_USAGE };
+  let totalCost = 0;
+  let tokensRecorded = false;
+  /**
+   * Publish the accumulated token counts.
+   *
+   * Called by `finalise()`, by every failure exit (through
+   * `recordTokenUsageThenError`) and by the `finally` for an abandoned turn: a
+   * step that burned tokens and then failed still cost the provider, so its
+   * usage must reach `tokens_total` instead of disappearing with the error.
+   * `tokensRecorded` keeps the publication idempotent, because `finalise()` can
+   * itself be interrupted by a consumer that stops iterating.
+   */
+  const recordTokenUsage = (): void => {
+    if (tokensRecorded) return;
+    tokensRecorded = true;
+    metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "input" }, usage.inputTokens);
+    metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "output" }, usage.outputTokens);
+    if (usage.reasoningTokens > 0) {
+      metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "reasoning" }, usage.reasoningTokens);
+    }
+    // Spend the provider reported for the steps that ran. A failed turn still
+    // cost the provider, so this is recorded on the same paths as the tokens.
+    if (totalCost > 0) metrics.cost.inc({ model: prepared.resolved.canonical }, totalCost);
+  };
 
   try {
     if (!(await events.ensureConnected(5_000))) {
@@ -573,23 +605,21 @@ async function* execute(
      * payload every surface copies out.
      */
     const toolNames = new Map<string, string>();
-    let usage: Usage = { ...EMPTY_USAGE };
+    tokensRecorded = false;
     /**
-     * Publish the accumulated token counts.
+     * Publish the usage of a turn that ends in an error.
      *
-     * Called by `finalise()` and by the failed-step path: a step that burned
-     * tokens and then failed still cost the provider, so its usage must reach
-     * `tokens_total` instead of disappearing with the error.
+     * `finalise()` is the only other caller, so every failure exit used to drop
+     * the tokens and the provider cost a *completed* step had already reported:
+     * a step that burns tokens and then fails was still billed, and the
+     * `session.step.failed` branch honoured that while the timeout, gap, overflow
+     * and abort exits did not. The call sits before the `yield` on purpose — a
+     * consumer that stops iterating closes the generator at the error event, so a
+     * call placed after it would be skipped.
      */
-    const recordTokenUsage = (): void => {
-      metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "input" }, usage.inputTokens);
-      metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "output" }, usage.outputTokens);
-      if (usage.reasoningTokens > 0) {
-        metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "reasoning" }, usage.reasoningTokens);
-      }
-      // Spend the provider reported for the steps that ran. A failed turn still
-      // cost the provider, so this is recorded on the same paths as the tokens.
-      if (totalCost > 0) metrics.cost.inc({ model: prepared.resolved.canonical }, totalCost);
+    const recordTokenUsageThenError = (error: ApiError): void => {
+      if (!tokensRecorded) recordTokenUsage();
+      recordError(error);
     };
     let messageId = "";
     let finishReason: FinishReason = "stop";
@@ -598,7 +628,6 @@ async function* execute(
     let stepCount = 0;
     let bridgedToolCalls = 0;
     /** Provider cost summed over the steps of this turn, when reported. */
-    let totalCost = 0;
     /**
      * Text of the *current step* that has already been delivered as a delta.
      *
@@ -657,7 +686,7 @@ async function* execute(
           const error = ApiError.unavailable("OpenCode event stream reconnected mid-turn; the response may be incomplete.", {
             code: "event_stream_lost",
           });
-          recordError(error);
+          recordTokenUsageThenError(error);
           yield { kind: "error", error };
           return;
         }
@@ -665,14 +694,14 @@ async function* execute(
       if (remaining <= 0 && queue.pending === 0) {
         await safeInterrupt(client, sessionId, log);
         const error = ApiError.timeout("OpenCode did not finish the request in time.");
-        recordError(error);
+        recordTokenUsageThenError(error);
         yield { kind: "error", error };
         return;
       }
       if (!sawText && Date.now() > firstTokenDeadline && queue.pending === 0) {
         await safeInterrupt(client, sessionId, log);
         const error = ApiError.timeout("OpenCode produced no output before the first-token timeout.");
-        recordError(error);
+        recordTokenUsageThenError(error);
         yield { kind: "error", error };
         return;
       }
@@ -688,14 +717,14 @@ async function* execute(
         const error = ApiError.unavailable("OpenCode event queue overflowed; the response may be incomplete.", {
           code: "event_stream_lost",
         });
-        recordError(error);
+        recordTokenUsageThenError(error);
         yield { kind: "error", error };
         return;
       }
       if (next === "aborted") {
         await safeInterrupt(client, sessionId, log);
         const error = new ApiError(499, "timeout_error", "Client disconnected.");
-        recordError(error);
+        recordTokenUsageThenError(error);
         yield { kind: "error", error };
         return;
       }
@@ -936,16 +965,15 @@ async function* execute(
 
         case "session.step.failed": {
           usage = addUsage(usage, toUsage(data["tokens"] as never));
-          recordTokenUsage();
           const error = structuredError(data["error"]);
-          recordError(error);
+          recordTokenUsageThenError(error);
           yield { kind: "error", error };
           return;
         }
 
         case "session.execution.failed": {
           const error = structuredError(data["error"]);
-          recordError(error);
+          recordTokenUsageThenError(error);
           yield { kind: "error", error };
           return;
         }
@@ -968,7 +996,7 @@ async function* execute(
           const outcome = event.type === "session.idle" ? stringValue(data["outcome"]) : "";
           if (outcome === "failed") {
             const error = structuredError(data["error"]);
-            recordError(error);
+            recordTokenUsageThenError(error);
             yield { kind: "error", error };
             return;
           }
@@ -1016,7 +1044,11 @@ async function* execute(
         }
 
         recordOutcome(finishReason);
-        recordTokenUsage();
+        // `sessionSettled` is only set after the `end` event below, and a
+        // consumer that stops while this generator is yielding an earlier event
+        // reaches `finally` without it — so guard the counters here as well as
+        // in the `finally`, otherwise one completed turn can be counted twice.
+        if (!tokensRecorded) recordTokenUsage();
 
         if (config.sessionCacheEnabled) {
           sessions.commit(key, sessionId, {
@@ -1073,7 +1105,9 @@ async function* execute(
       // The consumer stopped iterating (a client disconnect the surfaces handled
       // without unwinding this generator). Release the slot *and* count the turn:
       // `docs/ARCHITECTURE.md` §4.3 promises an outcome for every exit, and an
-      // abandoned turn used to be invisible in `completions_total`.
+      // abandoned turn used to be invisible in `completions_total`. Its tokens
+      // must be visible for the same reason: the steps that ran were billed.
+      if (!tokensRecorded) recordTokenUsage();
       recordOutcome("cancelled");
     }
     // The record is only cleared by `finalise()` when the turn completed. On any
@@ -1111,25 +1145,12 @@ function buildPrompt(
   responseFormat: ResponseFormat | undefined,
   config: Config,
 ): { text: string; files: OpencodePromptFileAttachment[] } {
-  const sections: string[] = [];
-  if (bridge.active) sections.push(bridge.instructions);
-  const formatSection = renderResponseFormat(responseFormat);
-  if (formatSection) sections.push(formatSection);
-
+  const sections = renderPromptSections(pending, bridge, responseFormat);
   const messages = [...pending];
   const current = messages.pop();
 
-  if (messages.length > 0) {
-    sections.push(renderTranscript(messages));
-  }
-
   if (current && (current.role === "user" || current.role === "system" || current.role === "developer")) {
     sections.push(current.text);
-  } else if (current) {
-    // A trailing assistant or tool turn is a continuation request: replay it as
-    // history and ask for the next assistant message.
-    sections.push(renderTranscript([current]));
-    sections.push("Produce the next assistant message.");
   }
 
   const { files, omitted } = collectAttachments(pending, config);
@@ -1144,6 +1165,35 @@ function buildPrompt(
 
   const text = sections.filter((section) => section.trim().length > 0).join("\n\n");
   return { text: text.length > 0 ? text : "Continue.", files };
+}
+
+/**
+ * Sections `buildPrompt()` prepends to the prompt, in prompt order.
+ *
+ * Exported so `POST /v1/messages/count_tokens` can size the prompt the gateway
+ * will really send: the tool bridge, the rendered response format and the
+ * replayed transcript are all part of it, and an estimate that ignored them
+ * under-reported a `json_schema` by the size of the whole schema.
+ */
+export function renderPromptSections(
+  pending: InternalMessage[],
+  bridge: ToolBridge,
+  responseFormat: ResponseFormat | undefined,
+): string[] {
+  const sections: string[] = [];
+  if (bridge.active) sections.push(bridge.instructions);
+  const formatSection = renderResponseFormat(responseFormat);
+  if (formatSection) sections.push(formatSection);
+
+  const messages = [...pending];
+  const current = messages.pop();
+  if (messages.length > 0) sections.push(renderTranscript(messages));
+  if (current && (current.role === "assistant" || current.role === "tool")) {
+    // A trailing assistant or tool turn is replayed as history by `buildPrompt`.
+    sections.push(renderTranscript([current]));
+    sections.push("Produce the next assistant message.");
+  }
+  return sections;
 }
 
 /**

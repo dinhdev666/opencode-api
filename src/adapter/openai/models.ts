@@ -91,6 +91,16 @@ async function lookupModel(ctx: AppContext, rawId: string): Promise<OpenAiModelE
     info = resolved.info;
   } catch (error) {
     if (error instanceof ApiError && error.status === 404) throw modelNotFound(id);
+    // `GET /v1/models` lists a disabled catalogue entry (`enabled: false`) and
+    // documents this endpoint as "one entry in exactly the same shape as a member
+    // of the list". `resolve()` refuses to *run* a disabled model, so the lookup
+    // used to answer `400 model_disabled` for a model the list had just offered.
+    // Render the entry; the completion surfaces keep refusing it.
+    if (error instanceof ApiError && error.code === "model_disabled") {
+      const listed = await ctx.models.find(id);
+      if (listed === undefined) throw modelNotFound(id);
+      return modelEntry(listed, unixSeconds());
+    }
     throw error;
   }
   if (!info) throw modelNotFound(id);

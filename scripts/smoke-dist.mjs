@@ -133,10 +133,18 @@ if (healthError !== undefined) {
   process.exitCode = 1;
   console.error(`smoke: ${healthError instanceof Error ? healthError.message : String(healthError)}`);
 }
+// Windows has no POSIX signals: `child.kill("SIGTERM")` terminates the process
+// through the OS, so Node reports `signal: "SIGTERM", code: null` and the gateway's
+// own drain handler never runs. That is the documented platform behaviour, not a
+// failed shutdown — the bound here is the point of the check — so it is accepted
+// on Windows only. Everywhere else a death by SIGTERM means the handler did not
+// run, which is exactly the failure I-04 exists to catch.
+const terminatedByWindowsSignal = process.platform === "win32" && outcome.signal === "SIGTERM" && outcome.code === null;
+
 if (outcome.timedOut) {
   process.exitCode = 1;
   console.error(`smoke: the gateway did not exit within ${shutdownTimeoutMs} ms after SIGTERM`);
-} else if (outcome.code !== 0) {
+} else if (outcome.code !== 0 && !terminatedByWindowsSignal) {
   process.exitCode = 1;
   console.error(
     `smoke: the gateway exited with ${outcome.signal !== null ? `signal ${outcome.signal}` : `code ${outcome.code}`} after SIGTERM`,

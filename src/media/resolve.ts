@@ -233,6 +233,11 @@ class RequestMediaBudget implements MediaBudget {
   }
 
   admit(bytes: number): boolean {
+    // `Math.max(0, Math.trunc(NaN))` is `NaN`, every comparison against it is
+    // false, and `#usedBytes` then stays `NaN` — which admits every later
+    // attachment. The constructor already refuses a `NaN` *limit* for exactly this
+    // reason; the argument needs the same guard.
+    if (!Number.isFinite(bytes)) return false;
     const size = Math.max(0, Math.trunc(bytes));
     if (this.#usedBytes + size > this.maxBytes) return false;
     this.#usedBytes += size;
@@ -298,7 +303,9 @@ const DEFAULT_MEDIA_CONCURRENCY = 4;
 /** Hard ceiling for the pool, whatever a caller asks for. */
 const MAX_MEDIA_CONCURRENCY = 8;
 
-const DATA_URI_PATTERN = /^data:([^,]*?),(.*)$/s;
+// A URI scheme is case-insensitive (RFC 3986 §3.1): `DATA:` is the same scheme as
+// `data:`, so a legal uppercase inline payload used to be rejected as malformed.
+const DATA_URI_PATTERN = /^data:([^,]*?),(.*)$/is;
 
 /**
  * The `;base64` data-URI parameter.
@@ -655,11 +662,12 @@ async function resolveUrl(
   let current = parseHttpUrl(source.url, field);
 
   const controller = new AbortController();
-  const deadline = Date.now() + config.mediaFetchTimeoutMs;
-  const timer = setTimeout(
-    () => controller.abort(new MediaFetchTimeoutError(config.mediaFetchTimeoutMs)),
-    config.mediaFetchTimeoutMs,
-  );
+  // `config` clamps this to Node's timer limit, but the resolver is also called
+  // with hand-built configurations: anything above `2^31-1` would be coerced to a
+  // **1 ms** delay by `setTimeout`, aborting every download immediately.
+  const fetchTimeoutMs = Math.min(config.mediaFetchTimeoutMs, 2 ** 31 - 1);
+  const deadline = Date.now() + fetchTimeoutMs;
+  const timer = setTimeout(() => controller.abort(new MediaFetchTimeoutError(fetchTimeoutMs)), fetchTimeoutMs);
   const onAbort = (): void => controller.abort(signal?.reason);
   // `AbortSignal.abort()` is already aborted, and an already-aborted signal never
   // fires its listeners: without this branch an aborted caller still downloaded
