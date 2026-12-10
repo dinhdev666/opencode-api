@@ -136,6 +136,16 @@ export class SessionStore {
    */
   #saving = false;
   #onEvict?: (sessionId: string) => void;
+  /**
+   * Sessions evicted before an `onEvict` handler was attached.
+   *
+   * `#load()` trims an over-cap or expired persisted file during construction,
+   * which is before the host can call `onEvict()`. Those ids used to be dropped
+   * silently, so the upstream sessions they named were never deleted and
+   * accumulated on a pinned instance. They are queued here and delivered as soon
+   * as the handler arrives.
+   */
+  readonly #pendingEvictions: string[] = [];
 
   constructor(config: Config, log: Logger, metrics: Metrics) {
     this.#config = config;
@@ -147,6 +157,12 @@ export class SessionStore {
 
   onEvict(handler: (sessionId: string) => void): void {
     this.#onEvict = handler;
+    // Deliver anything the load-time trim already dropped. Draining the queue
+    // through `#notifyEvict` keeps one delivery path and one error policy.
+    while (this.#pendingEvictions.length > 0) {
+      const sessionId = this.#pendingEvictions.shift();
+      if (sessionId !== undefined) this.#notifyEvict(sessionId);
+    }
   }
 
   startSweeper(intervalMs = 60_000): void {
@@ -504,8 +520,15 @@ export class SessionStore {
   }
 
   #notifyEvict(sessionId: string): void {
+    if (this.#onEvict === undefined) {
+      // No handler yet (the constructor's load-time trim). Queue the id so the
+      // upstream session is still deleted once `onEvict()` is wired up, instead
+      // of leaking it for the life of the process.
+      this.#pendingEvictions.push(sessionId);
+      return;
+    }
     try {
-      this.#onEvict?.(sessionId);
+      this.#onEvict(sessionId);
     } catch {
       /* eviction hooks must not break request handling */
     }

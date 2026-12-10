@@ -580,6 +580,55 @@ describe("SessionStore", () => {
     }
   });
 
+  it("delivers evictions performed during the load-time trim", () => {
+    // `#load()` trims an over-cap persisted file during construction, i.e. before
+    // the host can call `onEvict()`. Those ids used to be dropped silently, so the
+    // upstream session they named was never deleted and accumulated on a pinned
+    // instance.
+    const now = Date.now();
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sessions-"));
+    tempDirs.push(dataDir);
+    const config = testConfig({ sessionPersist: true, dataDir, sessionMaxEntries: 1 });
+    const record = (key: string, sessionId: string, at: number): Record<string, unknown> => ({
+      key,
+      sessionId,
+      model: "opencode/big-pickle",
+      agent: "build",
+      permissionProfile: "default",
+      prefixHash: hashMessages([USER_1]),
+      deliveredCount: 1,
+      createdAt: at,
+      lastUsedAt: at,
+      busy: false,
+      reusedCount: 0,
+    });
+    fs.writeFileSync(
+      path.join(dataDir, "sessions.json"),
+      JSON.stringify({
+        version: 1,
+        fingerprint: config.instanceId,
+        records: {
+          "k-1:ses_old": record("k-1", "ses_old", now),
+          "k-2:ses_keep": record("k-2", "ses_keep", now + 1),
+        },
+      }),
+      "utf8",
+    );
+
+    const capped = new SessionStore(config, createLogger(config), createMetrics({ enabled: false }));
+    const evicted: string[] = [];
+    capped.onEvict((sessionId) => evicted.push(sessionId));
+    try {
+      // The cap of 1 forced a trim during construction, and attaching the handler
+      // afterwards must still deliver it.
+      expect(capped.size()).toBe(1);
+      expect(evicted).toHaveLength(1);
+      expect(evicted[0]).toMatch(/^ses_/);
+    } finally {
+      capped.stop();
+    }
+  });
+
   it("does not traverse the cache to answer size() or to pre-check eviction", () => {
     const sessions = store({ sessionMaxEntries: 500 });
     sessions.commit("k", "ses_1", { ...BASE_INPUT, messages: [USER_1] });

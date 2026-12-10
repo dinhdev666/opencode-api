@@ -723,8 +723,9 @@ export class UpstreamProcess {
 
     if (this.#config.upstreamAutostart) {
       assertNotStopped();
+      let spawned: SpawnResult | undefined;
       try {
-        const spawned = await this.#spawn();
+        spawned = await this.#spawn();
         assertNotStopped();
         this.#endpoint = spawned.endpoint;
         this.#reprobe = false;
@@ -743,6 +744,24 @@ export class UpstreamProcess {
         return spawned.endpoint;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        if (spawned !== undefined) {
+          // `#spawn()` succeeded and only the `assertNotStopped()` after it threw:
+          // a `stop()` that swept `#liveChildren` *before* this child was adopted
+          // has already run, so nothing else will ever kill it. Without this the
+          // server kept listening on its internal port for the life of the
+          // process, and the caller was told "spawn failed" for a stop.
+          this.#log.debug(
+            { pid: spawned.endpoint.pid },
+            "discarding the child of a start that lost the race with stop()",
+          );
+          try {
+            spawned.child.kill("SIGKILL");
+          } catch {
+            /* already gone */
+          }
+          this.#releaseExitHookIfIdle();
+          throw error;
+        }
         failures.push(`spawn failed: ${message}`);
         const delayMs = this.#armStartBackoff();
         this.#log.warn(
@@ -757,7 +776,23 @@ export class UpstreamProcess {
     // afterwards.
     assertNotStopped();
 
-    const discovered = await this.#discoverService();
+    // Discovery carries the same backoff contract as the two paths above: without
+    // arming it here a rejecting `discover` left `#startFailures` untouched, so
+    // `resolve()` cleared `#starting` and the *next* request re-ran the whole
+    // resolve — spawn attempt plus the endpoint probe — on every call.
+    let discovered: UpstreamEndpoint | undefined;
+    try {
+      discovered = await this.#discoverService();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      failures.push(`service discovery failed: ${message}`);
+      const delayMs = this.#armStartBackoff();
+      this.#log.warn(
+        { err: message, failures: this.#startFailures, retryInMs: delayMs },
+        "OpenCode service discovery failed",
+      );
+    }
+
     if (discovered) {
       assertNotStopped();
       this.#endpoint = discovered;
@@ -967,15 +1002,18 @@ export class UpstreamProcess {
      *
      * The child appends for its whole lifetime and the same ten port names are
      * reused across gateway restarts, so an unbounded file grows forever. The
-     * replaced stream is destroyed rather than ended: its buffered tail belongs
-     * to the file being discarded, and a late flush would only append it again
-     * (the old descriptor was opened with `O_APPEND`).
+     * replaced stream is *ended* rather than destroyed: `destroy()` drops whatever
+     * `write()` had buffered, so the newest output — the tail an operator reads
+     * after a crash — was the part most likely to be lost on every rotation.
+     * `end()` flushes first. Nothing is appended to a discarded file: the old
+     * descriptor is opened with `O_APPEND`, but by the time `end()` completes the
+     * stream is closed and `logStream` already points at the replacement.
      */
     const rotateLog = (): void => {
       const previous = logStream;
       logStream = openLogStream("w");
       logBytes = 0;
-      previous.destroy();
+      previous.end();
     };
 
     /** Append already-redacted text, rotating first when it would cross the cap. */
