@@ -69,7 +69,7 @@ curl http://127.0.0.1:20123/health
 {
   "status": "ok",
   "service": "opencode-api",
-  "version": "1.0.1",
+  "version": "1.0.0",
   "uptimeSeconds": 3,
   "upstream": { "ready": true, "source": "spawned" }
 }
@@ -768,7 +768,7 @@ plus a non-empty `GET /v1/models` before the job passes.
 
 ### Published images
 
-Releases are cut by tag. Create the tag `v1.0.1` (on a commit CI has already
+Releases are cut by tag. Create the tag `v1.0.0` (on a commit CI has already
 verified on `main`) and `.github/workflows/publish.yml` builds the same
 `Dockerfile` for `linux/amd64` and `linux/arm64`, pushes it to Docker Hub and
 then pulls the published image back, boots it with nothing but an API key, and
@@ -777,16 +777,29 @@ success — the release gate a broken image used to pass while its every
 completion answered `503 upstream_unavailable`:
 
 ```bash
-docker pull "$DOCKERHUB_USERNAME/opencode-api:1.0.1"
+docker pull "$DOCKERHUB_USERNAME/opencode-api:1.0.0"
 docker pull "$DOCKERHUB_USERNAME/opencode-api:latest"
 ```
 
-`1.0.1` is the version from the tag and `latest` points at the same image. A
+`1.0.0` is the version from the tag and `latest` points at the same image. A
 prerelease tag such as `v2.0.0-rc.1` publishes `2.0.0-rc.1` and leaves `latest`
 untouched; a tag that is not `vMAJOR.MINOR.PATCH` fails the run instead of
 publishing anything. Only a tag starts this workflow — no branch push can
 overwrite a published release — and nothing is published before the image is
 built and verified, so a failing build leaves the registry alone.
+
+A tag that has already published an **unusable** image is repaired by moving it
+to the fixed commit:
+
+```bash
+git tag --force v1.0.0 <fixed-commit> && git push origin refs/tags/v1.0.0 --force
+```
+
+The workflow rebuilds from that commit and replaces `1.0.0` and `latest` in
+place, so an existing `docker pull` of either tag gets the fixed image. The
+version constants in `package.json` and `src/version.ts` must still match the
+tag (the workflow refuses a mismatch), and this is the only reason to move a
+published tag: the verification above is what makes the replacement safe.
 
 Two repository secrets are required (Settings → Secrets and variables →
 Actions), because the workflow pushes to an account it authenticates as:

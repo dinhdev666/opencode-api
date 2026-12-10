@@ -1,10 +1,12 @@
 name: Publish image
 
-# Release by tag: create `v1.0.1` on the commit you want to ship and this
+# Release by tag: create `v1.0.0` on the commit you want to ship and this
 # workflow builds the Dockerfile and pushes
-# `<DOCKERHUB_USERNAME>/opencode-api:1.0.1`, moving the `latest` tag to the same
+# `<DOCKERHUB_USERNAME>/opencode-api:1.0.0`, moving the `latest` tag to the same
 # image. Nothing else triggers a publish — no branch push can overwrite a
-# published release.
+# published release. A tag moved to a fixed commit re-publishes that version and
+# replaces its image tags in place, which is how an unusable release is repaired;
+# `package.json` must still carry the same version or the check below fails.
 #
 # Required repository secrets (Settings -> Secrets and variables -> Actions):
 #   DOCKERHUB_USERNAME  Docker Hub account; it is also the image namespace

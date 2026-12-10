@@ -757,9 +757,12 @@ What changed:
   default upstream**, assert `opencode --version` inside it (amd64, and the
   published arm64 layers under QEMU in `publish.yml`), then require
   `GET /ready` → `2xx` within 60 s and a non-empty `GET /v1/models`.
-* The version is bumped to **1.0.1** so the fix can be released: the publish
-  workflow refuses a tag that does not match `package.json`, and moving `latest`
-  needs a new tag.
+* The fix reaches Docker Hub under the existing **1.0.0** version: the broken
+  release is replaced by moving the `v1.0.0` tag to the fixed commit, so
+  `package.json` / `src/version.ts` stay at `1.0.0` (the publish workflow refuses
+  a tag that does not match them) and `opencode-api:1.0.0` plus `:latest` are
+  rebuilt and overwritten in place instead of leaving a known-bad image behind a
+  moved `latest`.
 * `test/docker-deployment.test.ts` pins all of the above as text.
 
 Evidence, all on the development host (Docker 29.10.1; Apple Silicon, so the
