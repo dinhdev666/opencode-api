@@ -173,7 +173,11 @@ function envOptStr(name: string): string | undefined {
  * an operator can put secrets in the wrong variable.
  */
 function warnInvalidEnv(name: string, fallback?: number | string | boolean): void {
-  const suffix = fallback === undefined ? "" : `; using the default (${String(fallback)})`;
+  // "the default" would be wrong for a setting whose unparsable-value fallback
+  // deliberately differs from its documented default (see `envInt`'s
+  // `invalidFallback`): the message names the effective value, which is what an
+  // operator needs to know either way.
+  const suffix = fallback === undefined ? "" : `; using ${String(fallback)} instead`;
   console.warn(`opencode-api: ignoring invalid value for ${name}${suffix}`);
 }
 
@@ -203,7 +207,21 @@ function parseStrictInt(raw: string): number | undefined {
  */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
-function envInt(name: string, fallback: number, min = Number.NEGATIVE_INFINITY, max = Number.POSITIVE_INFINITY): number {
+function envInt(
+  name: string,
+  fallback: number,
+  min = Number.NEGATIVE_INFINITY,
+  max = Number.POSITIVE_INFINITY,
+  /**
+   * Value used when the setting is present but unparsable.
+   *
+   * Defaults to `fallback`, which is right for an ordinary setting. It exists for
+   * variables whose fallback is not a safe stand-in: `OPENCODE_RATE_LIMIT_RPM`'s
+   * `0` disables the limiter, so a typo would turn the control off rather than
+   * leave it at a working value.
+   */
+  invalidFallback = fallback,
+): number {
   const raw = env(name);
   if (raw === undefined) return fallback;
   const parsed = parseStrictInt(raw);
@@ -217,8 +235,8 @@ function envInt(name: string, fallback: number, min = Number.NEGATIVE_INFINITY, 
       console.warn(`opencode-api: clamping ${name} to the documented range [${min}, ${max}]`);
       return numeric > 0 ? max : min;
     }
-    warnInvalidEnv(name, fallback);
-    return fallback;
+    warnInvalidEnv(name, invalidFallback);
+    return invalidFallback;
   }
   if (parsed < min || parsed > max) {
     // Clamping used to be silent, so an operator who wrote `PORT=70000` never
@@ -597,7 +615,14 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     allowNoAuth: envBool("OPENCODE_ALLOW_NO_AUTH", false),
     metricsPublic: envBool("OPENCODE_METRICS_PUBLIC", false),
     metricsToken: envOptStr("OPENCODE_METRICS_TOKEN"),
-    rateLimitRpm: envInt("OPENCODE_RATE_LIMIT_RPM", 0, 0, MAX_RATE_LIMIT_RPM),
+    // The fallback here is not the `0` default on purpose. `0` means "limiter
+    // disabled", so a typo (`60rpm`, `1o0`) used to warn and then silently switch
+    // a security control *off* — the opposite of what the operator asked for. An
+    // unparsable value falls back to a working limit instead, which is visible
+    // (requests start being rejected) and fixable.
+    rateLimitRpm: envInt("OPENCODE_RATE_LIMIT_RPM", 0, 0, MAX_RATE_LIMIT_RPM, 60),
+    // Burst `0` derives `max(1, ceil(rpm / 6))` from the effective rpm, so it is a
+    // meaningful fallback and needs no override.
     rateLimitBurst: envInt("OPENCODE_RATE_LIMIT_BURST", 0, 0, MAX_RATE_LIMIT_RPM),
     corsOrigins: Object.freeze(envList("OPENCODE_CORS_ORIGINS")),
 

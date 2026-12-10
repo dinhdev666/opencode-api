@@ -7,7 +7,7 @@
  * `status`, `enabled`) that make the catalogue directly usable by clients.
  */
 import type { FastifyInstance, FastifyReply } from "fastify";
-import { EFFORT_ORDER, normaliseEffort, supportsReasoning, type Effort } from "../common/reasoning.js";
+import { EFFORT_ORDER, normaliseEffort, type Effort } from "../common/reasoning.js";
 import type { AppContext } from "../../context.js";
 import { ApiError } from "../../errors.js";
 import type { OpencodeModelInfo } from "../../types/opencode.js";
@@ -123,10 +123,20 @@ function modelEntry(info: OpencodeModelInfo, now: number): OpenAiModelEntry {
   // `supported: false` promises an empty ladder; a model whose only variant is
   // `none` cannot reason, so listing that variant as an effort (and naming it the
   // default) contradicted the documented shape.
-  const supported = supportsReasoning(variants);
-  const efforts = supported
-    ? EFFORT_ORDER.filter((effort) => variants.some((variant) => normaliseEffort(variant) === effort))
-    : [];
+  //
+  // One normalisation per variant, not one per (effort, variant) pair:
+  // `normaliseEffort()` trims, lowercases and strips separators with a regex, so
+  // the previous `EFFORT_ORDER.filter((effort) => variants.some(…))` re-normalised
+  // every variant up to seven times per rendered model. `default` is not an effort
+  // and `none` means "thinking disabled", so both are skipped — exactly what
+  // `supportsReasoning()` does internally.
+  const normalised = new Set<Effort>();
+  for (const variant of variants) {
+    const effort = normaliseEffort(variant);
+    if (effort !== undefined && effort !== "none") normalised.add(effort);
+  }
+  const supported = normalised.size > 0;
+  const efforts = supported ? EFFORT_ORDER.filter((effort) => normalised.has(effort)) : [];
 
   return {
     id: `${info.providerID}/${info.modelID}`,

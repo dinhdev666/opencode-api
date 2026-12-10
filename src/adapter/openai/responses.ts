@@ -543,6 +543,17 @@ interface Prepared {
   echo: ResponseEcho;
   /** True when the caller explicitly asked for reasoning output. */
   reasoningRequested: boolean;
+  /**
+   * Creation instant of the response, in Unix seconds.
+   *
+   * Captured once at the top of the route and carried here so both paths report
+   * the same `created_at`: the streamed path used to stamp its own value after
+   * model resolution, session creation and every attachment download, so the
+   * same request answered a *later* creation time when it was retried with
+   * `stream: true` (the gap could be the whole media-fetch budget). One response
+   * object per turn means one creation instant, whichever way it is read.
+   */
+  createdAt: number;
 }
 
 /**
@@ -676,7 +687,7 @@ export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppCont
       // orchestrator needs the canonical id plus any `#variant` suffix; the raw
       // caller string is never forwarded or echoed.
       const resolved = await ctx.models.resolve(body.model);
-      const prepared = await prepare(body, resolved, request, ctx, abort.signal);
+      const prepared = await prepare(body, resolved, request, ctx, abort.signal, createdAt);
 
       if (body.stream === true) {
         await streamResponse(prepared, reply, ctx, abort.signal);
@@ -725,6 +736,7 @@ async function prepare(
   request: FastifyRequest,
   ctx: AppContext,
   signal: AbortSignal,
+  createdAt: number,
 ): Promise<Prepared> {
   const messages: InternalMessage[] = [];
   if (body.instructions !== undefined && body.instructions.length > 0) {
@@ -824,7 +836,7 @@ async function prepare(
     unapplied: unappliedParameters(body),
   };
 
-  return { request: internal, echo, reasoningRequested: reasoning?.enabled === true };
+  return { request: internal, echo, reasoningRequested: reasoning?.enabled === true, createdAt };
 }
 
 /** Map the `input` array onto internal messages, preserving order. */
@@ -1422,7 +1434,11 @@ async function streamResponse(
   };
   const state: StreamState = {
     id: newId("resp"),
-    createdAt: unixSeconds(),
+    // The route's instant, not a second `unixSeconds()` call here: this function
+    // runs after model resolution, session creation and every attachment
+    // download, so stamping again made the streamed `created_at` later than the
+    // buffered one for the same request.
+    createdAt: prepared.createdAt,
     sessionId: "",
     agent: prepared.request.agent ?? "",
     variant: null,

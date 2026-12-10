@@ -544,6 +544,25 @@ describe("resolveAttachment", () => {
       ).rejects.toMatchObject({ code: "remote_media_disabled" });
     });
 
+    it("returns the exact bytes when the declared length matches", async () => {
+      // `collectBounded` copies straight into one `content-length`-sized
+      // allocation on this path instead of building a chunk list and then paying
+      // `Buffer.concat()` for a second full copy. The payload must be identical.
+      const attachment = await resolveAttachment({ url: `${baseUrl}/small` }, config({ allowPrivateMediaUrls: true }));
+      expect(attachment.size).toBe(1_000);
+      expect(Buffer.from(attachment.data, "base64")).toEqual(Buffer.alloc(1_000, 3));
+    });
+
+    it("accepts a chunked body with no declared length", async () => {
+      // The common case the fast path must not break: no `content-length`, so the
+      // chunk list is used exactly as before.
+      const attachment = await resolveAttachment(
+        { url: `${baseUrl}/no-type` },
+        config({ allowPrivateMediaUrls: true }),
+      );
+      expect(Buffer.from(attachment.data, "base64")).toEqual(PNG_BUFFER);
+    });
+
     it("reports a failed download", async () => {
       await expect(
         resolveAttachment({ url: `${baseUrl}/missing.png` }, config({ allowPrivateMediaUrls: true })),
@@ -1401,6 +1420,15 @@ describe("host and path guards", () => {
     expect(isPrivateHost("127.1")).toBe(true);
     expect(isPrivateHost("0")).toBe(true);
     expect(isPrivateHost("8.8.8.8.")).toBe(false);
+
+    // The absolute form of a DNS name may carry more than one trailing dot, and
+    // the WHATWG parser preserves the spelling: stripping exactly one let
+    // `localhost..` past every name-based rule.
+    expect(isPrivateHost("localhost..")).toBe(true);
+    expect(isPrivateHost("printer.local...")).toBe(true);
+    expect(isPrivateHost("db.internal..")).toBe(true);
+    expect(isPrivateHost("127.0.0.1..")).toBe(true);
+    expect(isPrivateHost("api.openai.com..")).toBe(false);
 
     // IPv6 is classified from the expanded groups, not a textual prefix.
     expect(isPrivateHost("fd00::1")).toBe(true);

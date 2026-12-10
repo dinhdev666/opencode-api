@@ -14,6 +14,7 @@ import { createRateLimiters } from "../src/http/rateLimit.js";
 import type { AppContext, CompletionRunner } from "../src/context.js";
 import { ApiError, toApiError, toOpenAiError } from "../src/errors.js";
 import { EMPTY_USAGE, type CompletionEvent, type InternalRequest, type Usage } from "../src/types/internal.js";
+import { ModelRegistry } from "../src/upstream/models.js";
 import { createTestContext, defaultScript, parseSse, type TestContextOptions } from "./helpers/context.js";
 
 /** 1x1 transparent PNG. */
@@ -1657,6 +1658,77 @@ describe("POST /v1/responses (streaming)", () => {
       expect(buffered.statusCode).toBe(200);
       expect((buffered.json() as ResponsePayload).created_at).toBe(BASE_MS / 1000);
     } finally {
+      now.mockRestore();
+    }
+  });
+
+  it("reports the same created_at whether the turn is streamed or buffered", async () => {
+    // `created_at` is a property of the response, so the two ways of reading the
+    // same response must agree. The route captures the instant before model
+    // resolution; the turn runs afterwards. The streamed path used to stamp its
+    // own `unixSeconds()` when the stream opened — after model resolution, session
+    // creation and every attachment download — and so answered a later creation
+    // time than the buffered body did for the same request.
+    const BASE_MS = 1_700_000_000_000;
+    const TURN_MS = 30_000;
+    const now = vi.spyOn(Date, "now").mockReturnValue(BASE_MS);
+    // Captured before spying: calling through `ModelRegistry.prototype` inside the
+    // mock would recurse into the spy.
+    const realResolve = ModelRegistry.prototype.resolve;
+    const resolve = vi
+      .spyOn(ModelRegistry.prototype, "resolve")
+      .mockImplementation(async function (this: ModelRegistry, model: string) {
+        const resolved = await realResolve.call(this, model);
+        // Model resolution is the first thing the route does after capturing
+        // `created_at`, so this lands the jump at the start of the turn on both
+        // paths — the window whose length used to leak into the streamed value.
+        now.mockReturnValue(BASE_MS + TURN_MS);
+        return resolved;
+      });
+
+    try {
+      const bufferedApp = await makeApp();
+      const buffered = await bufferedApp.inject({
+        method: "POST",
+        url: "/v1/responses",
+        headers: AUTH,
+        payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Hi." },
+      });
+      expect(buffered.statusCode).toBe(200);
+      const bufferedCreatedAt = (buffered.json() as ResponsePayload).created_at;
+
+      // Rewind: the buffered turn advanced the clock, and the next request has to
+      // start from the same base for the two paths to be comparable.
+      now.mockReturnValue(BASE_MS);
+
+      const usage = { ...EMPTY_USAGE, inputTokens: 1, outputTokens: 1, totalTokens: 2 };
+      const streamApp = await makeApp({}, async function* (request: InternalRequest): AsyncGenerator<CompletionEvent> {
+        yield {
+          kind: "start",
+          sessionId: "ses_parity_s",
+          messageId: "msg_parity_s",
+          model: request.model,
+          agent: "build",
+          reusedSession: false,
+          reasoningEnabled: false,
+        };
+        yield { kind: "text_delta", text: "Hello", ordinal: 0 };
+        yield { kind: "end", finishReason: "stop", usage, messageId: "msg_parity_s" };
+      });
+      const streamed = await streamApp.inject({
+        method: "POST",
+        url: "/v1/responses",
+        headers: AUTH,
+        payload: { model: "opencode/deepseek-v4.1-flash-free", input: "Hi.", stream: true },
+      });
+      expect(streamed.statusCode).toBe(200);
+      const final = frames(streamed.payload).at(-1)?.json["response"] as ResponsePayload;
+
+      // The response was created before the turn ran, on both paths.
+      expect(bufferedCreatedAt).toBe(BASE_MS / 1000);
+      expect(final.created_at).toBe(bufferedCreatedAt);
+    } finally {
+      resolve.mockRestore();
       now.mockRestore();
     }
   });
