@@ -108,9 +108,10 @@ export class OpencodeClient {
     const timeoutMs = options.timeoutMs ?? this.#config.upstreamRequestTimeoutMs;
 
     const controller = new AbortController();
-    let timedOut = false;
     const timer = setTimeout(() => {
-      timedOut = true;
+      // The controller's own state is the timeout marker: it is observable by
+      // `controller.signal.aborted` after the body read fails, which a separate
+      // boolean could not distinguish from a caller-driven abort.
       controller.abort(new Error("upstream timeout"));
     }, timeoutMs);
     // `AbortSignal.any()` instead of a listener on `options.signal`: a caller
@@ -197,14 +198,20 @@ export class OpencodeClient {
         throw error;
       }
       const reason = error instanceof Error ? error.message : String(error);
-      const aborted = options.signal?.aborted === true;
-      outcome = aborted ? "aborted" : timedOut ? "timeout" : "network_error";
+      // The two aborts are not interchangeable. `controller` is armed by this
+      // client's own deadline and stays armed while the body is read, so it — not
+      // the caller's signal — is the authoritative timeout marker. Reading the
+      // caller's signal first reported our own deadline as a client disconnect
+      // whenever the two raced, and a caller that disconnected mid-body reached
+      // the `markStale()` branch below because undici's `AbortError` is not an
+      // `ApiError`: the shared child was killed for one caller's disconnect,
+      // which `docs/ARCHITECTURE.md` §4.3 reserves for a network error or a 401.
+      const timedOutByUs = controller.signal.aborted;
+      const abortedByCaller = !timedOutByUs && options.signal?.aborted === true;
+      outcome = timedOutByUs ? "timeout" : abortedByCaller ? "aborted" : "network_error";
       this.#metrics.upstreamRequests.inc({ operation: options.operation, outcome });
       this.#log.debug({ err: reason, operation: options.operation, outcome }, "upstream request failed");
-      if (aborted) {
-        throw new ApiError(499, "timeout_error", "Client closed the request.", { cause: error });
-      }
-      if (timedOut) {
+      if (timedOutByUs) {
         // The abort came from this client's own timer, not from the caller, so
         // this is a gateway timeout (504), not an unreachable upstream (503).
         // A timeout only means the endpoint must be re-verified: killing the
@@ -215,6 +222,11 @@ export class OpencodeClient {
           code: "upstream_timeout",
           cause: error,
         });
+      }
+      if (abortedByCaller) {
+        // The caller went away: no upstream failure to act on, so the endpoint is
+        // left untouched and the turn is reported as the 499 the surfaces expect.
+        throw new ApiError(499, "timeout_error", "Client closed the request.", { cause: error });
       }
       this.#process.markStale(`Upstream request failed: ${reason}`);
       throw ApiError.unavailable(`Could not reach the OpenCode server: ${reason}`, {

@@ -193,6 +193,32 @@ async function countingUpstream(options: { resolveDelayMs?: number } = {}): Prom
   return { item, requests: () => requests };
 }
 
+/**
+ * A real HTTP listener that sends a response head plus a partial body and then
+ * stalls, so the pending read sits inside the body window rather than before the
+ * head. That is the window the timeout timer stays armed for; `hangingUpstream`
+ * never sends a head and therefore cannot reach it.
+ */
+async function stallingUpstream(
+  options: { responseTimeoutMs: number; requestTimeoutMs: number },
+): Promise<FakeUpstream> {
+  const server = http.createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "application/json" });
+    // A prefix, so the client is mid-body when it hangs. Never `end()`.
+    response.write('{"data":{"id":"ses_partial"');
+  });
+  server.setTimeout(options.responseTimeoutMs);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const item = stubUpstream(`http://127.0.0.1:${port}`, options.requestTimeoutMs);
+  item.close = async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  };
+  open.push(item);
+  return item;
+}
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -283,6 +309,60 @@ describe("OpencodeClient", () => {
     const requests = await metricValues(upstream, "opencode_api_upstream_requests_total");
     expect(requests.map((value) => value.labels?.["outcome"])).toEqual(["aborted", "aborted"]);
     expect(requests.map((value) => value.labels?.["operation"])).toEqual(["session.create", "session.prompt"]);
+  });
+
+  it("reports a timeout that fires during the body read as a 504", async () => {
+    // The timeout window must cover the whole request, not just the head: the
+    // timer stays armed while `response.text()` runs, and `hangingUpstream` never
+    // sends a head, so this branch had no coverage at all before.
+    const upstream = await stallingUpstream({ responseTimeoutMs: 60_000, requestTimeoutMs: 150 });
+
+    await expect(upstream.client.request("/api/model", { operation: "test" })).rejects.toMatchObject({
+      status: 504,
+      kind: "timeout_error",
+      code: "upstream_timeout",
+    });
+
+    const requests = await metricValues(upstream, "opencode_api_upstream_requests_total");
+    expect(requests.map((value) => value.labels?.["outcome"])).toEqual(["timeout"]);
+    // A timeout re-probes the endpoint; it must not discard the shared child.
+    expect(upstream.reprobe).toHaveLength(1);
+    expect(upstream.stale).toHaveLength(0);
+  });
+
+  it("keeps the gateway's own timeout when the caller aborts during the body read", async () => {
+    // Both signals are set by the time the read rejects. The gateway's deadline
+    // is the authoritative one: reporting "the client closed the request" while
+    // the gateway itself gave up sends the caller the wrong status and hides the
+    // timeout from `upstream_requests_total{outcome="timeout"}`.
+    const upstream = await stallingUpstream({ responseTimeoutMs: 60_000, requestTimeoutMs: 150 });
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 500);
+
+    await expect(
+      upstream.client.request("/api/model", { operation: "test", signal: controller.signal }),
+    ).rejects.toMatchObject({ status: 504, code: "upstream_timeout" });
+
+    const requests = await metricValues(upstream, "opencode_api_upstream_requests_total");
+    expect(requests.map((value) => value.labels?.["outcome"])).toEqual(["timeout"]);
+    expect(upstream.reprobe).toHaveLength(1);
+    expect(upstream.stale).toHaveLength(0);
+  });
+
+  it("does not mark the upstream stale when the caller disconnects mid-body", async () => {
+    // A caller disconnect is not an upstream failure: `markStale()` would kill
+    // the child shared with every concurrent turn.
+    const upstream = await stallingUpstream({ responseTimeoutMs: 60_000, requestTimeoutMs: 60_000 });
+    const controller = new AbortController();
+    const pending = upstream.client.request("/api/model", { operation: "test", signal: controller.signal });
+    setTimeout(() => controller.abort(), 40);
+
+    await expect(pending).rejects.toMatchObject({ status: 499, kind: "timeout_error" });
+
+    const requests = await metricValues(upstream, "opencode_api_upstream_requests_total");
+    expect(requests.map((value) => value.labels?.["outcome"])).toEqual(["aborted"]);
+    expect(upstream.stale).toHaveLength(0);
+    expect(upstream.reprobe).toHaveLength(0);
   });
 
   it("rejects a 2xx body that is empty or not a JSON object", async () => {
