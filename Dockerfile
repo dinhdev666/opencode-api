@@ -9,10 +9,13 @@
 #
 #   docker run -p 20123:20123 -e OPENCODE_API_KEYS=<secret> opencode-api:latest
 #
-# `OPENCODE_API_KEYS` is required: the image binds `HOST=0.0.0.0`, and the
-# gateway refuses to start while it still accepts the built-in development key
-# `sk-dummy-123` on a network-reachable interface. Set a secret of your own or
-# `OPENCODE_ALLOW_NO_AUTH=true` on a host only trusted clients can reach.
+# `OPENCODE_API_KEYS` is strongly recommended, not required: the image binds
+# `HOST=0.0.0.0`, so a container that still accepts the built-in development key
+# `sk-dummy-123` is reachable from the network with a credential published in
+# this repository. That combination is reported at `error` level and on stderr,
+# but the gateway **starts anyway** rather than crash-looping a fresh
+# deployment. Set a secret of your own, or `OPENCODE_ALLOW_NO_AUTH=true` on a
+# host only trusted clients can reach.
 #
 # Two overrides remain supported: `OPENCODE_BIN` points at a different CLI binary
 # (for example one bind-mounted into the container), and `OPENCODE_SERVER_URL`
