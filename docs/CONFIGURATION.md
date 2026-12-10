@@ -28,7 +28,7 @@ variable. (Discovery and the spawned CLI read the variables listed in
 | `OPENCODE_DRAIN_MS` | integer 0–600000 | `10000` (10 s) | Graceful HTTP drain bound used during shutdown. Fastify's `close()` waits for in-flight requests, so when the deadline expires the remaining connections are force-closed and the stop hooks run anyway; `0` closes them immediately. | A long drain lets an in-flight SSE turn finish but delays process exit and the upstream stop; a supervisor that restarts the gateway should keep it short. |
 | `OPENCODE_BODY_TIMEOUT_MS` | integer ≥ 1000 | `300000` (5 min) | Wall-clock budget for receiving one request body. A caller that opens a connection and never finishes sending is disconnected when it expires. Only body receipt is bounded; a `stream: true` response is never cut short by it. | Bounds how long a caller can hold a connection and its body buffers (`OPENCODE_MAX_BODY_BYTES` each) without completing a request. Lower it if your clients never upload large media. |
 | `OPENCODE_CORS_ORIGINS` | CSV list | *(empty)* | Allowed browser origins; `*` allows all. An allowed origin receives `access-control-allow-headers` covering this gateway's headers plus the ones the official OpenAI and Anthropic SDKs send (`openai-organization`, `openai-project`, `x-stainless-*`, `anthropic-dangerous-direct-browser-access`), and `access-control-expose-headers: x-request-id`. | `*` lets any web page call the gateway with a user's key. Prefer an explicit list. |
-| `OPENCODE_RATE_LIMIT_RPM` | integer ≥ 0 | `0` | Sustained requests per minute allowed per authenticated API key; `0` disables this limiter. `/admin/*` uses its own separate bucket, and `/metrics` is charged to the per-key bucket like any other route. An **anonymous** `/metrics` (`OPENCODE_METRICS_PUBLIC=true` with no `OPENCODE_METRICS_TOKEN`) is charged to an always-on 60 rpm / burst 10 bucket per client address even when this variable is `0`, so a public scrape endpoint is never free CPU. Failed authentication is throttled by a bucket that is always active (at least 60 failed attempts per minute per client address) plus a much higher global ceiling over all addresses, independently of this variable. | Bounds how many paid upstream turns one key can trigger. A rejected request answers `429 rate_limit_error` (`code: rate_limit_exceeded`) with a `retry-after` header. |
+| `OPENCODE_RATE_LIMIT_RPM` | integer ≥ 0 | `0` | Sustained requests per minute allowed per authenticated API key; `0` disables this limiter. `/admin/*` uses its own separate bucket, and `/metrics` is charged to the per-key bucket like any other route. An **anonymous** `/metrics` (`OPENCODE_METRICS_PUBLIC=true` with no `OPENCODE_METRICS_TOKEN`) is charged to an always-on 60 rpm / burst 10 bucket per client address even when this variable is `0`, so a public scrape endpoint is never free CPU. Failed authentication is throttled by a bucket that is always active (at least 60 failed attempts per minute per client address) plus a much higher global ceiling over all addresses, independently of this variable. An unparsable value falls back to **60**, not to `0`, so a typo cannot disable the limiter. | Bounds how many paid upstream turns one key can trigger. A rejected request answers `429 rate_limit_error` (`code: rate_limit_exceeded`) with a `retry-after` header. |
 | `OPENCODE_RATE_LIMIT_BURST` | integer ≥ 0 | `0` | Token-bucket capacity per API key; `0` derives `max(1, ceil(rpm / 6))`. Ignored when `OPENCODE_RATE_LIMIT_RPM=0`. | A large burst allows that many concurrent turns per key before throttling starts. |
 
 ## Authentication
@@ -169,16 +169,11 @@ The gateway exits with code 1 (before it listens) when:
 3. `OPENCODE_API_KEYS` / `OPENCODE_API_KEY` is set but yields no usable key
    (`OPENCODE_API_KEYS=","`), because silently falling back to the published
    default key would leave the operator believing a secret is configured;
-4. the published built-in key `sk-dummy-123` is still among the accepted keys
-   while `HOST` is **not** a loopback address. A gateway reachable from the
-   network and accepting a key printed in this repository is the one combination
-   that must never start silently; set a real key (or, for a throwaway trusted
-   network, `OPENCODE_ALLOW_NO_AUTH=true`).
-5. `OPENCODE_ADMIN_API_KEYS` is set but yields no usable key
+4. `OPENCODE_ADMIN_API_KEYS` is set but yields no usable key
    (`OPENCODE_ADMIN_API_KEYS=","`), for the same reason as item 3: an operator
    who configured the tier must not silently fall back to accepting general keys
    on `/admin/*`;
-6. `OPENCODE_SERVER_URL` embeds credentials (`http://user:pass@host:port`). It
+5. `OPENCODE_SERVER_URL` embeds credentials (`http://user:pass@host:port`). It
    cannot work — Node refuses a request whose URL carries userinfo — and the
    password would otherwise reach `/admin/config`, `/admin/status` and every
    caller-visible failure message. Set `OPENCODE_SERVER_PASSWORD` instead.
@@ -189,6 +184,14 @@ built-in development key `sk-dummy-123` and logs a warning. The same warning is
 logged when the published key is configured explicitly — including the
 `.env.example` default that `pnpm setup` copies — because in that case the port is
 just as unprotected.
+
+The published key on a **network-reachable** host (any `HOST` that is not
+loopback, which includes the container image's `0.0.0.0`) is reported at `error`
+level and on stderr naming the credential tier that accepts it, but it is
+deliberately **never fatal**: a container started with no environment comes up
+on the default key instead of crash-looping. Treat it as an alert to act on, not
+as a startup gate.
+
 Every variable is otherwise clamped to its documented bounds, and an unrecognised
 boolean, integer, reasoning default or log level falls back to the default with a
 warning naming the variable.

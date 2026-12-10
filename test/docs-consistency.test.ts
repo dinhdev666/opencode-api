@@ -321,3 +321,32 @@ describe("the documented fallbacks and error rows (D1-D3)", () => {
     }
   });
 });
+
+describe("the published-default-key exposure is documented as advisory", () => {
+  // `src/startup.ts` reports a network-reachable bind that still accepts
+  // `sk-dummy-123`, and `src/index.ts` logs it at `error` level — but startup is
+  // deliberately never refused, because the container image binds `0.0.0.0` and
+  // a fresh `docker run` with no environment has to come up. Documentation that
+  // claims otherwise sends an operator to size a crash-loop alert on a condition
+  // that never fires.
+  it("does not list the built-in key as a fatal startup condition", () => {
+    const validation = read("docs/CONFIGURATION.md");
+    const start = validation.indexOf("## Startup validation");
+    expect(start, "docs/CONFIGURATION.md has no '## Startup validation' section").toBeGreaterThanOrEqual(0);
+    const end = validation.indexOf("\n## ", start + 1);
+    const section = end < 0 ? validation.slice(start) : validation.slice(start, end);
+
+    // The list must not claim the built-in key stops startup.
+    expect(section).not.toMatch(/`sk-dummy-123`[\s\S]{0,300}?(?:must never start|exits with code 1|refuses to start)/);
+    // And it must say so explicitly, so the advisory nature is not just implied.
+    expect(section).toMatch(/never fatal/i);
+  });
+
+  it("keeps the Dockerfile header honest about the requirement", () => {
+    const dockerfile = read("Dockerfile");
+    // "required" was the old wording; the image boots on the published key.
+    expect(dockerfile).not.toMatch(/`OPENCODE_API_KEYS` is required/);
+    expect(dockerfile).not.toMatch(/refuses to start while it still accepts/);
+    expect(dockerfile).toContain("starts anyway");
+  });
+});
