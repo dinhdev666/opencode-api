@@ -51,6 +51,16 @@ export function testConfig(overrides: Partial<Config> = {}): Config {
 }
 
 /** Model catalogue mirroring a default OpenCode 2.3.2 installation. */
+/**
+ * Release timestamp every default catalogue entry reports.
+ *
+ * A fixed value, not `0`: `releasedSeconds()` falls back to the current second
+ * when upstream reports no release time, so a `created` derived from the clock
+ * made two renders of the same fixture differ whenever the requests straddled a
+ * second boundary. `test/regressions.test.ts` covers that fallback explicitly.
+ */
+const DEFAULT_RELEASED_MS = 1_792_195_200_000;
+
 export function defaultModels(): OpencodeModelInfo[] {
   const make = (
     id: string,
@@ -67,7 +77,7 @@ export function defaultModels(): OpencodeModelInfo[] {
     name,
     capabilities: { tools: true, input, output: ["text"], temperature: true },
     variants: variants.map((variant) => ({ id: variant })),
-    time: { released: 0 },
+    time: { released: DEFAULT_RELEASED_MS },
     cost: [],
     status: "active",
     enabled: true,

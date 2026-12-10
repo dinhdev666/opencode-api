@@ -7,7 +7,7 @@
  * server or network access is involved.
  */
 import type { FastifyInstance } from "fastify";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { buildServer } from "../src/server.js";
 import type { InternalRequest } from "../src/types/internal.js";
@@ -74,6 +74,28 @@ describe("O1 models: GET /v1/models/{id} renders a disabled catalogue entry", ()
     });
     expect(completion.statusCode).toBe(400);
     expect((completion.json() as OpenAiError).error.code).toBe("model_disabled");
+  });
+
+  it("stays identical when the two requests straddle a second boundary", async () => {
+    // `created` is derived from the request clock when upstream reports no release
+    // time, so the comparison above used to fail whenever the list request and the
+    // single-entry request landed in different seconds. The default fixture pins a
+    // release time; this pins that the two renders cannot drift apart again.
+    const app = await makeApp();
+    let now = 1_792_195_200_500;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const list = await app.inject({ method: "GET", url: "/v1/models", headers: AUTH });
+      now += 1_000;
+      const single = await app.inject({ method: "GET", url: "/v1/models/big-pickle", headers: AUTH });
+      const listed = (list.json() as { data: Array<Record<string, unknown>> }).data.find(
+        (entry) => entry["id"] === "opencode/big-pickle",
+      );
+      expect(single.json()).toEqual(listed);
+      expect((single.json() as Record<string, unknown>)["created"]).toBe(1_792_195_200);
+    } finally {
+      clock.mockRestore();
+    }
   });
 });
 

@@ -68,6 +68,22 @@ describe("GET /v1/models timestamps", () => {
     expect(body.data[0]?.created).toBe(1_700_000_000);
     await app.close();
   });
+
+  it("falls back to the current second when upstream reports no release time", async () => {
+    // `time.released: 0` means "upstream did not say": the adapter must answer the
+    // request time, not the epoch. Asserted as a range so the test does not depend
+    // on where the clock is when it runs; the default fixture pins a release time
+    // precisely so that comparing two renders of it stays deterministic.
+    const before = Math.floor(Date.now() / 1000);
+    const ctx = createTestContext({ models: modelWithReleased(0) });
+    const app = await buildServer(ctx);
+    const response = await app.inject({ method: "GET", url: "/v1/models", headers: AUTH });
+    const after = Math.floor(Date.now() / 1000);
+    const body = response.json() as { data: Array<{ created: number }> };
+    expect(body.data[0]?.created).toBeGreaterThanOrEqual(before);
+    expect(body.data[0]?.created).toBeLessThanOrEqual(after);
+    await app.close();
+  });
 });
 
 describe("unknown model handling", () => {
