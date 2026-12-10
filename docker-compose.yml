@@ -1,14 +1,17 @@
 # OpenCode API — single-service compose file.
 #
-#   cp .env.example .env     # then set OPENCODE_API_KEYS
+#   pnpm setup -- --random   # writes .env with a strong OPENCODE_API_KEYS value
 #   docker compose up --build
 #
-# The image does NOT contain the OpenCode CLI. Uncomment the `opencode` mount
-# below (or set OPENCODE_SERVER_URL) so the gateway can reach an upstream
-# `opencode serve`; otherwise completions fail with 503 upstream_unavailable.
+# The image is self-contained: it bundles the OpenCode CLI 2.x that the gateway
+# supervises, so nothing has to be mounted into the container. Set
+# OPENCODE_SERVER_URL (plus OPENCODE_SERVER_PASSWORD) in .env instead to use an
+# `opencode serve` that runs elsewhere; that path ignores the bundled CLI.
 #
-#   Linux/macOS:  - "$(command -v opencode):/usr/local/bin/opencode:ro"
-#   Windows:      - "C:/Users/<you>/AppData/Roaming/npm/node_modules/@opencode/cli/bin/opencode.exe:/usr/local/bin/opencode:ro"
+# OPENCODE_API_KEYS must hold your own secret. The image binds 0.0.0.0 and the
+# gateway refuses to start while the published development key `sk-dummy-123` —
+# which `.env.example` ships — is still accepted on a network-reachable
+# interface.
 
 services:
   opencode-api:
@@ -27,7 +30,8 @@ services:
       PORT: "20123"
       OPENCODE_DATA_DIR: /data
       OPENCODE_WORKDIR: /workspace
-      # Where the mounted CLI binary appears inside the container.
+      # Where the bundled CLI lives inside the image. Override it to run a
+      # different build, e.g. one bind-mounted from the host.
       OPENCODE_BIN: /usr/local/bin/opencode
       # Log as JSON lines, since a container has no TTY.
       OPENCODE_LOG_PRETTY: "false"
@@ -39,14 +43,14 @@ services:
       # Directory OpenCode hands to its agents. This is the sandbox root; do not
       # point it at a source checkout you care about.
       - ${OPENCODE_WORKDIR:-./workspace}:/workspace
-      # REQUIRED for the private-server mode — uncomment and fix the host path:
-      # - "${OPENCODE_BIN_HOST:-/usr/local/bin/opencode}:/usr/local/bin/opencode:ro"
     # The container runs as uid/gid 1000 (`node`). Make sure the two host
     # directories above are writable by that user:
     #   mkdir -p .opencode-api workspace && sudo chown -R 1000:1000 .opencode-api workspace
     # Readiness, not liveness: /health answers 200 without an upstream, so a
     # compose deployment would route traffic to a gateway whose completions all
-    # fail.
+    # fail. The bundled CLI reaches readiness within seconds, so this passes on
+    # the default configuration; only an unreachable OPENCODE_SERVER_URL leaves
+    # the container `unhealthy`.
     healthcheck:
       test:
         - CMD
@@ -55,7 +59,7 @@ services:
         - "fetch('http://127.0.0.1:20123/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
       interval: 30s
       timeout: 5s
-      start_period: 10s
+      start_period: 20s
       retries: 3
     # Long-running model turns: keep the gateway reachable while a request is
     # streaming.

@@ -222,19 +222,27 @@ jobs:
           cp .env.example .env
           docker compose config --quiet
 
-      # The image does not contain the OpenCode CLI, so the container is started
-      # with OPENCODE_AUTOSTART=false: /health must answer without any upstream
-      # being reachable. `-p 127.0.0.1:0:20123` lets Docker choose a free host
-      # port, which is then read back with `docker port`, so this never
-      # conflicts with a gateway already listening on the runner.
-      - name: Run the image and probe /health
+      # The image has to be a complete deployment, not just a running process:
+      # it bundles the OpenCode CLI that the gateway spawns, so `/ready` must turn
+      # 200 with nothing mounted and nothing else configured. Probing only
+      # `/health` (or only the liveness endpoint) passed on an image whose every
+      # completion answered `503 upstream_unavailable`, which is exactly how the
+      # published image shipped unusable to a VPS or Railway.
+      #
+      # `-p 127.0.0.1:0:20123` lets Docker choose a free host port, which is then
+      # read back with `docker port`, so this never conflicts with a gateway
+      # already listening on the runner.
+      - name: Run the image and probe readiness
         run: |
           set -euo pipefail
+
+          # The bundled CLI is on `PATH` and runs as the unprivileged `node` user
+          # on the target architecture, not just inside the build stage.
+          docker run --rm opencode-api:ci opencode --version
 
           container_id="$(docker run --detach --rm \
             --name opencode-api-ci \
             -p 127.0.0.1:0:20123 \
-            --env OPENCODE_AUTOSTART=false \
             --env OPENCODE_API_KEYS=ci-docker-smoke-key \
             opencode-api:ci)"
 
@@ -247,26 +255,42 @@ jobs:
 
           probing="$(docker port "$container_id" 20123/tcp)"
           port="${probing##*:}"
-          echo "Probing http://127.0.0.1:${port}/health"
+          echo "Probing http://127.0.0.1:${port}/ready"
 
-          healthy="false"
-          for _ in $(seq 1 30); do
+          ready="false"
+          for _ in $(seq 1 60); do
             if [ "$(docker inspect --format '{{.State.Running}}' "$container_id")" != "true" ]; then
-              echo "::error::the gateway container exited before answering /health"
+              echo "::error::the gateway container exited before answering /ready"
               docker logs "$container_id" || true
               exit 1
             fi
             if curl --fail --silent --show-error --max-time 2 \
-              "http://127.0.0.1:${port}/health" >/dev/null; then
-              healthy="true"
+              "http://127.0.0.1:${port}/ready" >/dev/null; then
+              ready="true"
               break
             fi
             sleep 1
           done
 
-          if [ "$healthy" != "true" ]; then
-            echo "::error::/health did not answer within 30 s"
+          if [ "$ready" != "true" ]; then
+            echo "::error::/ready did not answer within 60 s"
+            # `:error::` only takes one line; the status body and the log explain
+            # why readiness never arrived.
+            curl --silent "http://127.0.0.1:${port}/ready" || true
+            echo
             docker logs "$container_id" || true
             exit 1
           fi
-          echo "The image answers /health."
+
+          # Readiness alone would still pass with an empty catalogue; the model
+          # list is what a caller actually needs.
+          curl --fail --silent --show-error --max-time 5 \
+            -H "Authorization: Bearer ci-docker-smoke-key" \
+            "http://127.0.0.1:${port}/v1/models" > /tmp/models.json
+          if ! grep -q '"id"' /tmp/models.json; then
+            echo "::error::GET /v1/models returned no model"
+            cat /tmp/models.json || true
+            docker logs "$container_id" || true
+            exit 1
+          fi
+          echo "The image answers /ready and lists models."

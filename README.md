@@ -69,7 +69,7 @@ curl http://127.0.0.1:20123/health
 {
   "status": "ok",
   "service": "opencode-api",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "uptimeSeconds": 3,
   "upstream": { "ready": true, "source": "spawned" }
 }
@@ -621,31 +621,89 @@ Every variable, with types, defaults and security notes:
 
 ## Docker usage
 
-The image contains the gateway only. The OpenCode CLI is **not** bundled: mount
-the binary (or a directory containing it) and point `OPENCODE_BIN` at it.
+The released image is self-contained: it carries the gateway **and** the OpenCode
+CLI 2.x the gateway supervises, so a deployment needs nothing but a caller
+credential:
 
 ```bash
-docker build -t opencode-api .
-
 docker run --rm -p 20123:20123 \
-  --env-file .env \
-  -e HOST=0.0.0.0 -e PORT=20123 \
-  -e OPENCODE_BIN=/usr/local/bin/opencode \
+  -e OPENCODE_API_KEYS="$(openssl rand -hex 32)" \
   -v "$PWD/.opencode-api:/data" \
   -v "$PWD/workspace:/workspace" \
-  -v "$(command -v opencode):/usr/local/bin/opencode:ro" \
-  opencode-api
+  opencode-api:latest
 ```
 
-`docker compose` is preconfigured; add the CLI mount shown in the comments of
-[docker-compose.yml](docker-compose.yml):
+Bundling the CLI is what makes the image usable on a platform such as Railway,
+where a host binary cannot be bind-mounted into the container. A build without
+it (`OPENCODE_BIN` pointing at a mounted binary, or `OPENCODE_SERVER_URL`) remains
+supported — see "Using an OpenCode server elsewhere" below.
+
+`OPENCODE_API_KEYS` is mandatory. The image binds `HOST=0.0.0.0` and the gateway
+refuses to start while it still accepts the development key `sk-dummy-123` that
+ships with the project:
+
+```
+Refusing to start: HOST=0.0.0.0 is reachable from the network and the gateway
+still accepts the built-in default API key "sk-dummy-123" ...
+```
+
+A container that exits immediately with that line in its log is missing the
+variable, not broken. Set your own secret, or `OPENCODE_ALLOW_NO_AUTH=true` on a
+host only trusted clients can reach.
+
+`HOST` and `PORT` are ordinary environment variables, so a platform that injects
+its own `PORT` (Railway does, and uses that same value for its healthcheck) is
+honoured: the gateway listens on it and the baked `HEALTHCHECK` probes it. The
+published mapping must match, though — `-p 20123:20123` reaches nothing if you
+also set `PORT=9000`; use `-p 9000:9000` or `-p 20123:9000`.
+
+Two traps come from passing a **host** `.env` to `docker run --env-file .env`:
+
+* `.env.example` ships `HOST=127.0.0.1`, and a real environment variable
+  overrides the image's `HOST=0.0.0.0`. The container then listens on its own
+  loopback and the published port refuses every connection. Keep `HOST=0.0.0.0`
+  in the container (the compose file sets it explicitly, which is why compose is
+  the supported file-based flow).
+* `.env.example` also ships `OPENCODE_API_KEYS=sk-dummy-123`, so the guard below
+  applies to it as well. Run `pnpm setup -- --random` before copying it.
+
+### Deploying to Railway, Fly.io or a VPS
+
+1. Deploy `opencode-api:latest` as a Docker-image service. The image entry point
+   is `node dist/index.js`; nothing else has to be installed or mounted.
+2. Set `OPENCODE_API_KEYS` to a secret of your own.
+3. Point the platform's healthcheck path at `/ready` (Railway: service settings →
+   *Healthcheck Path*). With the bundled CLI the gateway reaches readiness within
+   seconds of a cold start, with no bind mount and no provider credential — the
+   model catalogue comes from the bundled CLI rather than from the network.
+4. Attach a volume at `/data` (gateway state, upstream logs, optional session
+   cache) and, if agent state should survive a redeploy, one at `/workspace`.
+   Both directories are owned by uid/gid 1000 (`node`) in the image, and a
+   platform volume created for them inherits that ownership. A **bind mount** from
+   the host does not: make it writable by UID 1000 first, or the gateway cannot
+   create `<dataDir>/logs` and stays unready —
+
+   ```bash
+   mkdir -p .opencode-api workspace && sudo chown -R 1000:1000 .opencode-api workspace
+   ```
+5. Give the platform more shutdown grace than `OPENCODE_DRAIN_MS` (10 s by
+   default). Railway's `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` defaults to `0`,
+   which SIGKILLs the container before the gateway can drain an in-flight
+   stream; set it above `OPENCODE_DRAIN_MS`.
+6. Pass the provider credentials the OpenCode CLI uses (for example
+   `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or an OpenCode subscription) as
+   platform variables. The spawned `opencode serve` inherits the container
+   environment, so no extra wiring is needed. Without them the gateway is ready
+   and lists the CLI's models, but a completion answers the upstream's
+   `provider` error — for example `429` with `code: provider.free-limit`.
+   Credentials given as environment variables survive a redeploy; state written
+   by `opencode auth login` lives in the container's `HOME` and does not, so
+   mount a volume at `/home/node` too if you authenticate that way.
+
+`docker compose` is preconfigured:
 
 ```bash
-cp .env.example .env
-# Replace the published default before the container can start: HOST=0.0.0.0 is
-# not a loopback address, so the gateway refuses to start while
-# OPENCODE_API_KEYS is still sk-dummy-123.
-pnpm setup -- --random
+pnpm setup -- --random   # writes .env with a strong OPENCODE_API_KEYS value
 docker compose up --build
 ```
 
@@ -655,34 +713,75 @@ The compose file maps `20123:20123`, reads `.env`, mounts
 `OPENCODE_DATA_DIR=/data`, `OPENCODE_WORKDIR=/workspace` and
 `OPENCODE_BIN=/usr/local/bin/opencode`.
 
-The image itself is built from `node:22-bookworm-slim`, declares `/data` and
+### Using an OpenCode server elsewhere
+
+Set `OPENCODE_SERVER_URL` (and `OPENCODE_SERVER_PASSWORD`) in the environment to
+talk to an `opencode serve` that runs outside the container. Add
+`OPENCODE_AUTOSTART=false` to skip the bundled CLI entirely. Such a deployment
+has no upstream until that server answers, so the container stays `unhealthy`
+until it does.
+
+### Using a different CLI build
+
+`OPENCODE_BIN` still wins over the bundled binary:
+
+```bash
+docker run --rm -p 20123:20123 \
+  -e OPENCODE_API_KEYS="$YOUR_KEY" \
+  -e OPENCODE_BIN=/usr/local/bin/opencode \
+  -v "$(command -v opencode):/usr/local/bin/opencode:ro" \
+  opencode-api
+```
+
+### Building the image
+
+```bash
+docker build -t opencode-api .                                  # bundles CLI 2.4.3
+docker build --build-arg OPENCODE_CLI_VERSION=2.5.1 -t opencode-api:2.5.1 .
+docker buildx build --platform linux/amd64,linux/arm64 -t opencode-api .
+```
+
+The default CLI version is the release the upstream contract was verified
+against (see `docs/ARCHITECTURE.md` §2). The `cli` stage installs the wrapper and
+keeps only the platform binary the postinstall selected, dropping npm's glibc,
+musl and non-AVX2 "baseline" duplicates — about 250 MB each.
+
+### What the image guarantees
+
+The image is built from `node:22-bookworm-slim`, declares `/data` and
 `/workspace` as volumes, defaults `HOST=0.0.0.0` and `PORT=20123`, ships a
 `HEALTHCHECK` that probes `/ready` (readiness, not liveness) with the bundled
-Node runtime, and runs as
-the non-root `node` user (uid/gid 1000) — so the mounted directories must be
-writable by UID 1000. CI builds the image on every pull request
-(`.github/workflows/ci.yml`, job "Docker image") and validates this compose file.
+Node runtime, and runs as the non-root `node` user (uid/gid 1000) — so the
+mounted directories must be writable by UID 1000.
 
 Because that `HEALTHCHECK` probes `/ready`, a container reports `unhealthy` until
-the gateway has a resolved upstream (the mounted CLI or `OPENCODE_SERVER_URL`) and
-a cached model catalogue — which is exactly what a deployment without the CLI
-cannot reach. Run such a container with the liveness endpoint `GET /health` (for
-example `--health-cmd` or an orchestrator probe override) and treat readiness as
-unavailable on purpose.
+the gateway has a resolved upstream and a cached model catalogue. That is the
+intended signal: `/health` answers `200` for a gateway whose every completion
+would fail, so a platform that only checks liveness happily routes traffic into a
+dead deployment. With the bundled CLI the probe passes a few seconds after a cold
+start; a deployment that points `OPENCODE_SERVER_URL` at a server that never
+answers, or that unsets the upstream on purpose, can silence it with
+`--no-healthcheck` (Compose: `healthcheck: { disable: true }`) and watch
+`GET /health` instead. CI builds the image on every pull request
+(`.github/workflows/ci.yml`, job "Docker image"), boots it and requires `/ready`
+plus a non-empty `GET /v1/models` before the job passes.
 
 ### Published images
 
-Releases are cut by tag. Create the tag `v1.0.0` (on a commit CI has already
+Releases are cut by tag. Create the tag `v1.0.1` (on a commit CI has already
 verified on `main`) and `.github/workflows/publish.yml` builds the same
 `Dockerfile` for `linux/amd64` and `linux/arm64`, pushes it to Docker Hub and
-then pulls it back to probe `/health`:
+then pulls the published image back, boots it with nothing but an API key, and
+requires `GET /ready` plus a non-empty `GET /v1/models` before it reports
+success — the release gate a broken image used to pass while its every
+completion answered `503 upstream_unavailable`:
 
 ```bash
-docker pull "$DOCKERHUB_USERNAME/opencode-api:1.0.0"
+docker pull "$DOCKERHUB_USERNAME/opencode-api:1.0.1"
 docker pull "$DOCKERHUB_USERNAME/opencode-api:latest"
 ```
 
-`1.0.0` is the version from the tag and `latest` points at the same image. A
+`1.0.1` is the version from the tag and `latest` points at the same image. A
 prerelease tag such as `v2.0.0-rc.1` publishes `2.0.0-rc.1` and leaves `latest`
 untouched; a tag that is not `vMAJOR.MINOR.PATCH` fails the run instead of
 publishing anything. Only a tag starts this workflow — no branch push can
@@ -769,6 +868,9 @@ opencode-api/                 # package name; the project is "OpenCode API"
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | Startup logs "using the built-in default API key" | No `.env`, or `OPENCODE_API_KEYS` is unset | Expected. The gateway accepts `sk-dummy-123`. Run `pnpm setup` to write `.env`, or set `OPENCODE_API_KEYS` to your own secret. |
+| The container exits after a second and its log ends with `Refusing to start: HOST=…` | The image binds `HOST=0.0.0.0` and `OPENCODE_API_KEYS` is unset (or still `sk-dummy-123` from `.env.example`) | Working as designed: a reachable port must not accept the key published with the project. Set `OPENCODE_API_KEYS` (Railway: service → Variables) or `OPENCODE_ALLOW_NO_AUTH=true` on a host only trusted clients can reach. |
+| The container runs but every request answers `503 upstream_unavailable`, and `docker ps` shows `(unhealthy)` | The gateway has no usable OpenCode upstream: `OPENCODE_BIN` points at a binary that is not there, or `OPENCODE_SERVER_URL` is unreachable | Images built from this `Dockerfile` bundle the CLI, so check `GET /admin/status` → `upstream.binary` and `upstream.stderrTail`, and `<$OPENCODE_DATA_DIR>/logs/opencode-*.log`. For an external server, verify `OPENCODE_SERVER_URL`/`OPENCODE_SERVER_PASSWORD`. |
+| Railway marks the deployment failed after the healthcheck timeout | A healthcheck path is configured but nothing ever answers `2xx` there | Point the path at `/ready`, set `OPENCODE_API_KEYS`, and make sure the service listens on Railway's injected `PORT` (the image does; do not pin `PORT` to `20123` unless the target port matches). |
 | `OpenCode CLI executable not found` (`503 upstream_unavailable`) | The binary is not on `PATH` and `OPENCODE_BIN` is unset | Install the OpenCode CLI 2.x, or set `OPENCODE_BIN` to its absolute path. Check `GET /admin/status` → `upstream.binary`. |
 | `503 upstream_unavailable` when `OPENCODE_SERVER_URL` is set | That server is not reachable or rejects the probe | Verify the URL and set `OPENCODE_SERVER_PASSWORD`; `curl -u opencode:<password> <url>/api/model`. |
 | `502 upstream_error` mentioning "rejected the request" | The gateway's upstream credential is wrong | Refresh `OPENCODE_SERVER_PASSWORD`, or unset `OPENCODE_SERVER_URL` to let the gateway spawn its own server. |

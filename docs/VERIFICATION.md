@@ -2,7 +2,7 @@
 
 > **This document is a layered record.** Sections 1–5 and the addenda below
 > describe each audit and the remediation pass that followed, in their own
-> numbers. The **last addendum** ("security-and-performance pass of 2026-12-09")
+> numbers. The **last addendum** ("container deployment fix of 2026-12-10")
 > is the authoritative current state: where any earlier count or line reference
 > disagrees with it, the last addendum is correct.
 
@@ -705,3 +705,80 @@ deliberately not changed" section of the proposals file that accompanied this
 pass: hard links out of an allowed root, chunk-level byte charging, incremental
 session hashing and persistence, the cached tool-bridge rendering, the 1 s
 cold-start catalogue retry and the dependency bumps.
+
+### Addendum — container deployment fix of 2026-12-10
+
+A seventh pass started from an operator report rather than from the code: the
+image published on Docker Hub from tag `v1.0.0` (== `main` at the time) could not
+be used after deploying it to a VPS or to a platform such as Railway. The defect
+was reproduced against the published artifact and the fix was verified on the
+rebuilt image for both published architectures. This addendum is the
+authoritative **current** state.
+
+What was wrong:
+
+* **The image contained no OpenCode CLI.** The gateway exists to supervise
+  `opencode serve`, and the Dockerfile documented mounting a host binary instead.
+  On a platform where nothing can be bind-mounted, every surface failed:
+  `GET /v1/models` and `POST /v1/chat/completions` answered
+  `503 upstream_unavailable` ("no running OpenCode background service was
+  found"), `/ready` answered `503 "model catalogue is not cached"`, and the
+  container went `unhealthy` once its start period ran out (10 s + 3 × 30 s
+  retries) because its `HEALTHCHECK` probes `/ready`.
+* **The release gate could not see it.** `.github/workflows/publish.yml` pulled
+  the published image back and started it with `OPENCODE_AUTOSTART=false` — the
+  one configuration in which a missing CLI cannot show up — and then probed
+  `/health`, which answers `200` for a gateway whose every completion fails. CI's
+  `Docker image` job did the same. A broken release therefore passed.
+* **Nothing explained the first failures an operator meets.** Running the image
+  with no environment exits `1` from the fail-closed guard (`HOST=0.0.0.0` plus
+  the published `sk-dummy-123`). That behaviour is deliberate and stays; the
+  documentation did not connect it to the container workflow. The same
+  documentation also handed out two ways to make the published port answer
+  nothing: `docker run --env-file .env` with `.env.example`'s
+  `HOST=127.0.0.1` overrides the image bind, and `-p 20123:20123` stops matching
+  once a platform injects its own `PORT`. A host **bind mount** of a root-owned
+  directory is a third: the gateway cannot create `<dataDir>/logs` and stays
+  unready.
+
+What changed:
+
+* `Dockerfile` installs `@opencode/cli` (pinned by `OPENCODE_CLI_VERSION`,
+  default `2.4.3` — the release the upstream contract is verified against) in a
+  `opencode-cli` stage, keeps only the platform binary the postinstall selected
+  (npm installs the glibc, musl and non-AVX2 builds for the target
+  architecture), copies the result into the runtime stage, links it into `PATH`
+  and sets `OPENCODE_BIN=/usr/local/bin/opencode`. `OPENCODE_BIN` and
+  `OPENCODE_SERVER_URL` still override it.
+* `docker-compose.yml`, `README.md` (Docker usage, a Railway/Fly/VPS checklist,
+  troubleshooting rows) and `docs/CONFIGURATION.md` describe the image as it now
+  is.
+* `ci.yml` and `publish.yml` boot the image with **nothing mounted and the
+  default upstream**, assert `opencode --version` inside it (amd64, and the
+  published arm64 layers under QEMU in `publish.yml`), then require
+  `GET /ready` → `2xx` within 60 s and a non-empty `GET /v1/models`.
+* The version is bumped to **1.0.1** so the fix can be released: the publish
+  workflow refuses a tag that does not match `package.json`, and moving `latest`
+  needs a new tag.
+* `test/docker-deployment.test.ts` pins all of the above as text.
+
+Evidence, all on the development host (Docker 29.10.1; Apple Silicon, so the
+amd64 results are under QEMU emulation):
+
+| Command | Result |
+| --- | --- |
+| Pre-fix image, `docker run -e OPENCODE_API_KEYS=… opencode-api:local` | **FAIL (the reported defect)** — `/v1/models` and `/v1/chat/completions` `503 upstream_unavailable`, `/ready` `503 "model catalogue is not cached"`, `docker ps` `(unhealthy)` after 30 s |
+| `docker build -t opencode-api:ci .` (arm64) | **PASS** — 783 MB uncompressed / ~216 MB compressed, `opencode v2.4.3` executed in the CLI stage; only `@opencode/cli-linux-arm64` survives the prune |
+| `docker buildx build --platform linux/amd64` | **PASS** — four platform packages installed, `cli-linux-x64-baseline`, `-baseline-musl` and `-musl` pruned, `opencode v2.4.3` executed under emulation |
+| `docker run … -e OPENCODE_API_KEYS=… opencode-api:ci` (arm64) + `GET /ready` | **PASS** — `200 {"status":"ready",…"models":11,"event_stream":true}` within ~2 s, container `(healthy)` |
+| amd64 image under emulation + `GET /ready` | **PASS** — `200 {"status":"ready",…"models":13}` after 6 s, container `(healthy)` |
+| arm64 image with `--network none` and `PORT=8080` | **PASS** — in-container `GET /ready` `200`, `HEALTHCHECK` `healthy`: readiness needs no egress and honours an injected `PORT` |
+| `docker run opencode-api:ci` with no environment | **PASS (by design)** — exit `1` with `Refusing to start: HOST=0.0.0.0 …` and the two documented remedies |
+| `pnpm typecheck` / `pnpm build` | **PASS** — exit 0 |
+| `pnpm test` | **PASS** — 50 files, 1 081 passed, 3 skipped (new file: `test/docker-deployment.test.ts`, 10 tests) |
+| `docker compose config --quiet` | **PASS** — after the compose rewrite |
+
+Evidence that the new gate fails without the fix: the pre-fix image satisfies
+every assertion the old `publish.yml` step made (`docker run` with
+`OPENCODE_AUTOSTART=false`, `GET /health` → `200`) and fails every assertion the
+new one makes.

@@ -1,8 +1,8 @@
 name: Publish image
 
-# Release by tag: create `v1.0.0` on the commit you want to ship and this
+# Release by tag: create `v1.0.1` on the commit you want to ship and this
 # workflow builds the Dockerfile and pushes
-# `<DOCKERHUB_USERNAME>/opencode-api:1.0.0`, moving the `latest` tag to the same
+# `<DOCKERHUB_USERNAME>/opencode-api:1.0.1`, moving the `latest` tag to the same
 # image. Nothing else triggers a publish — no branch push can overwrite a
 # published release.
 #
@@ -150,19 +150,31 @@ jobs:
           provenance: true
 
       # The push above only proves that the registry accepted the layers. Pull
-      # the published amd64 image back and boot it, so a manifest or entry-point
-      # mistake in the pushed artifact is caught here instead of by a user.
-      # `OPENCODE_AUTOSTART=false` because the image ships no OpenCode CLI.
+      # the published amd64 image back and boot it **exactly as a user would**,
+      # so a manifest, entry-point, bundled-CLI or permission mistake in the
+      # pushed artifact is caught here instead of by a user. Probing only
+      # `/health` used to pass on an image whose every completion answered
+      # `503 upstream_unavailable` because it shipped no OpenCode CLI — that is
+      # how a release reached Docker Hub unusable on a VPS or Railway.
       - name: Verify the published image
         env:
           IMAGE_REF: ${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
 
+          # The bundled CLI must be present, executable by the unprivileged
+          # runtime user, and built for this image's architecture.
+          docker run --rm "$IMAGE_REF" opencode --version
+
+          # The arm64 leg is built under QEMU and is never selected by this amd64
+          # runner, so its bundled CLI is exercised explicitly: a build that
+          # packaged the wrong architecture must not ship unverified. QEMU is
+          # registered above for exactly this kind of emulated run.
+          docker run --rm --platform linux/arm64 "$IMAGE_REF" opencode --version
+
           container_id="$(docker run --detach --rm \
             --name opencode-api-publish \
             -p 127.0.0.1:0:20123 \
-            --env OPENCODE_AUTOSTART=false \
             --env OPENCODE_API_KEYS=publish-smoke-key \
             "$IMAGE_REF")"
 
@@ -174,26 +186,40 @@ jobs:
 
           probing="$(docker port "$container_id" 20123/tcp)"
           port="${probing##*:}"
-          echo "Probing http://127.0.0.1:${port}/health on $IMAGE_REF"
+          echo "Probing http://127.0.0.1:${port}/ready on $IMAGE_REF"
 
-          healthy="false"
-          for _ in $(seq 1 30); do
+          ready="false"
+          for _ in $(seq 1 60); do
             if [ "$(docker inspect --format '{{.State.Running}}' "$container_id")" != "true" ]; then
-              echo "::error::the published image exited before answering /health"
+              echo "::error::the published image exited before answering /ready"
               docker logs "$container_id" || true
               exit 1
             fi
             if curl --fail --silent --show-error --max-time 2 \
-              "http://127.0.0.1:${port}/health" >/dev/null; then
-              healthy="true"
+              "http://127.0.0.1:${port}/ready" >/dev/null; then
+              ready="true"
               break
             fi
             sleep 1
           done
 
-          if [ "$healthy" != "true" ]; then
-            echo "::error::/health did not answer within 30 s on the published image"
+          if [ "$ready" != "true" ]; then
+            echo "::error::/ready did not answer within 60 s on the published image"
+            curl --silent "http://127.0.0.1:${port}/ready" || true
+            echo
             docker logs "$container_id" || true
             exit 1
           fi
-          echo "$IMAGE_REF answers /health."
+
+          # A ready gateway with an empty catalogue still cannot serve a caller,
+          # so the model list is part of the release gate.
+          curl --fail --silent --show-error --max-time 5 \
+            -H "Authorization: Bearer publish-smoke-key" \
+            "http://127.0.0.1:${port}/v1/models" > /tmp/models.json
+          if ! grep -q '"id"' /tmp/models.json; then
+            echo "::error::GET /v1/models returned no model on the published image"
+            cat /tmp/models.json || true
+            docker logs "$container_id" || true
+            exit 1
+          fi
+          echo "$IMAGE_REF answers /ready and lists models."

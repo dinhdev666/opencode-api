@@ -1,7 +1,7 @@
 {
   "name": "opencode-api",
   "displayName": "OpenCode API",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "OpenCode API — an OpenAI- and Anthropic-compatible REST gateway in front of the OpenCode CLI model runtime.",
   "author": "Phạm Văn Định",

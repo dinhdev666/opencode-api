@@ -3,15 +3,56 @@
 # ---------------------------------------------------------------------------
 # OpenCode API container image.
 #
-# IMPORTANT: this image does NOT contain the OpenCode CLI. The gateway talks to
-# `opencode serve`, which must be provided at runtime:
-#   * mount a binary into the container and set OPENCODE_BIN to its path, e.g.
-#       -v /usr/local/bin/opencode:/usr/local/bin/opencode:ro \
-#       -e OPENCODE_BIN=/usr/local/bin/opencode
-#   * or point OPENCODE_SERVER_URL at an OpenCode server running elsewhere.
-# Without one of those the gateway starts but every completion fails with
-# `503 upstream_unavailable`.
+# This image is self-contained: it ships the gateway (`dist/`) *and* the OpenCode
+# CLI 2.x it supervises, so a plain deployment works on a VPS or on a platform
+# such as Railway where a host binary cannot be bind-mounted:
+#
+#   docker run -p 20123:20123 -e OPENCODE_API_KEYS=<secret> opencode-api:latest
+#
+# `OPENCODE_API_KEYS` is required: the image binds `HOST=0.0.0.0`, and the
+# gateway refuses to start while it still accepts the built-in development key
+# `sk-dummy-123` on a network-reachable interface. Set a secret of your own or
+# `OPENCODE_ALLOW_NO_AUTH=true` on a host only trusted clients can reach.
+#
+# Two overrides remain supported: `OPENCODE_BIN` points at a different CLI binary
+# (for example one bind-mounted into the container), and `OPENCODE_SERVER_URL`
+# plus `OPENCODE_SERVER_PASSWORD` use an `opencode serve` that runs elsewhere.
 # ---------------------------------------------------------------------------
+
+# ------------------------------------------------------------------- cli ---
+# The OpenCode CLI, installed in its own stage.
+#
+# It is a platform-specific native binary (~250 MB), so keeping it out of the
+# application build stage means an application change reuses this layer instead
+# of downloading the CLI again. `npm install` runs on the *target* platform under
+# buildx, so the linux/amd64 and linux/arm64 images each get their own binary.
+#
+# The default version is one of the releases the gateway's upstream contract was
+# verified against (README "The upstream connection works" / docs/ARCHITECTURE.md
+# §2 list 2.3.2 and 2.4.3). Pin a different 2.x release with
+# `--build-arg OPENCODE_CLI_VERSION=2.x.y`.
+FROM node:22-bookworm-slim AS opencode-cli
+ARG OPENCODE_CLI_VERSION=2.4.3
+RUN set -eux; \
+    npm install --global --no-fund --no-audit "@opencode/cli@${OPENCODE_CLI_VERSION}"; \
+    npm cache clean --force; \
+    # The wrapper's optional dependencies declare only `os`/`cpu`, so npm installs
+    # every compatible build for the target architecture — two on arm64 (glibc and
+    # musl) and four on amd64 (glibc, musl, and their non-AVX2 "baseline"
+    # variants), each a ~250 MB native binary. The postinstall links the one build
+    # that matches this platform onto `bin/opencode.exe`; the rest are dead weight.
+    # Keep only the package the linked binary actually came from (a hardlink, so
+    # the same device+inode; a copy is kept if postinstall copied instead).
+    chosen="$(stat -c '%d:%i' /usr/local/lib/node_modules/@opencode/cli/bin/opencode.exe)"; \
+    for dir in /usr/local/lib/node_modules/@opencode/cli/node_modules/@opencode/*; do \
+      binary="${dir}/bin/opencode"; \
+      if [ -f "$binary" ] && [ "$(stat -c '%d:%i' "$binary")" = "$chosen" ]; then continue; fi; \
+      rm -rf "$dir"; \
+    done; \
+    # Prove the binary runs on this platform and architecture during the build
+    # instead of at the first completion, and prove the prune above did not remove
+    # the one build that matters. This is the build's own guard for both.
+    opencode --version
 
 # ------------------------------------------------------------------ build ---
 FROM node:22-bookworm-slim AS build
@@ -41,6 +82,13 @@ ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=20123
 
+# The bundled OpenCode CLI. Copied as the `@opencode/*` tree a global npm install
+# produces, then linked into PATH exactly as npm would, so
+# `findOpencodeBinary()` resolves it without any configuration.
+COPY --from=opencode-cli /usr/local/lib/node_modules/@opencode /usr/local/lib/node_modules/@opencode
+RUN ln -s ../lib/node_modules/@opencode/cli/bin/opencode.exe /usr/local/bin/opencode \
+ && ln -s ../lib/node_modules/@opencode/cli/bin/opencode.exe /usr/local/bin/opencode2
+
 # The runtime never needs a package manager, so corepack is not enabled here and
 # nothing is installed. Copy the built app, owned by the unprivileged user that
 # Debian's node image already provides (uid/gid 1000).
@@ -55,7 +103,8 @@ RUN mkdir -p /data /workspace && chown -R node:node /data /workspace
 VOLUME ["/data", "/workspace"]
 
 ENV OPENCODE_DATA_DIR=/data \
-    OPENCODE_WORKDIR=/workspace
+    OPENCODE_WORKDIR=/workspace \
+    OPENCODE_BIN=/usr/local/bin/opencode
 
 USER node
 
@@ -63,9 +112,13 @@ EXPOSE 20123
 
 # Probe the readiness endpoint: /health is liveness only, so it answers 200 even
 # when the upstream is unreachable and an orchestrator would keep routing
-# traffic into a gateway whose completions all fail. Uses
-# `node -e` rather than wget/curl so no extra packages are needed.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+# traffic into a gateway whose completions all fail. With the bundled CLI the
+# default configuration reaches readiness within seconds and without network
+# access or provider credentials, so this passes out of the box; a deployment
+# that points `OPENCODE_SERVER_URL` at an unreachable server is reported
+# `unhealthy` on purpose. Uses `node -e` rather than wget/curl so no extra
+# packages are needed.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD ["node", "-e", "fetch(`http://127.0.0.1:${process.env.PORT ?? 20123}/ready`).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
 
 CMD ["node", "dist/index.js"]
