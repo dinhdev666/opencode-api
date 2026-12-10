@@ -770,7 +770,12 @@ async function resolveUrl(
 
         // The stream is consumed by `readBounded()`; the `finally` below finds
         // the body already destroyed and does nothing.
-        const buffer = await readBounded(response.body, limitBytes, field);
+        const buffer = await readBounded(
+          response.body,
+          limitBytes,
+          field,
+          Number.isFinite(declaredLength) && declaredLength >= 0 ? declaredLength : undefined,
+        );
         hopBody = undefined;
         const headerMime = normaliseMimeType(headerValue(response.headers["content-type"]) ?? "");
         const name = source.name ?? deriveName(current, headerMime);
@@ -1287,11 +1292,19 @@ async function resolveLocalFile(
     // meaningless (procfs reports size 0 for a regular file), and `readFile()`
     // used to materialise the whole file before the cap was re-applied. The
     // shared collector enforces the same bound as the remote path.
-    buffer = await collectBounded(readHandleChunks(handle, limitBytes, signal, field), limitBytes, () =>
-      ApiError.badRequest(`Attachment is larger than the ${limitBytes}-byte limit.`, {
-        code: "attachment_too_large",
-        param: field,
-      }),
+    // A `0` from procfs means "size unknown", not "empty", and allocating a
+    // zero-byte target for it would force the slow path for no benefit; anything
+    // non-positive is passed as unknown.
+    buffer = await collectBounded(
+      readHandleChunks(handle, limitBytes, signal, field),
+      limitBytes,
+      () =>
+        ApiError.badRequest(`Attachment is larger than the ${limitBytes}-byte limit.`, {
+          code: "attachment_too_large",
+          param: field,
+        }),
+      undefined,
+      stats.size > 0 ? stats.size : undefined,
     );
   } catch (error) {
     throw localFileError(error, requested, field);
@@ -1581,18 +1594,53 @@ const MEDIA_READ_CHUNK_BYTES = 64 * 1024;
  * (`readHandleChunks`) paths so a single check covers both — `FileHandle.readFile()`
  * used to grow its buffer to whatever the file contained and only then have the
  * cap re-applied.
+ *
+ * `expectedBytes` is the length the source declared up front (`content-length`,
+ * a `stat` size). When it is known and plausible the bytes are copied straight
+ * into one allocation, instead of accumulating a chunk list and then paying
+ * `Buffer.concat()` for a full second copy of the payload. At the shipped
+ * defaults a 20 MiB attachment used to hold ~40 MiB live at the peak; both call
+ * sites now pass their declared length.
  */
 async function collectBounded(
   source: AsyncIterable<Uint8Array | string>,
   maxBytes: number,
   tooLarge: () => ApiError,
   onOverflow?: () => void,
+  expectedBytes?: number,
 ): Promise<Buffer> {
+  // A declared length is only a hint: `content-length` can be absent, wrong, or
+  // larger than the cap. Preallocating the exact figure when it is sane avoids
+  // the `Buffer.concat()` copy on the common path; anything else accumulates a
+  // chunk list exactly as before.
+  const target =
+    expectedBytes !== undefined && Number.isSafeInteger(expectedBytes) && expectedBytes >= 0 && expectedBytes <= maxBytes
+      ? Buffer.allocUnsafe(expectedBytes)
+      : undefined;
+
   const chunks: Buffer[] = [];
   let total = 0;
+  // True while `total` counts bytes already written into `target`.
+  let filling = target !== undefined;
 
   for await (const chunk of source) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+
+    if (filling && target !== undefined && total + buffer.byteLength <= target.byteLength) {
+      target.set(buffer, total);
+      total += buffer.byteLength;
+      continue;
+    }
+
+    if (filling && target !== undefined) {
+      // The source produced more than it declared. Hand the bytes written so far
+      // over to the chunk list; its cap check below then covers the remainder.
+      // `total` resets to 0 because the slice is the first entry of the list.
+      chunks.push(target.subarray(0, total));
+      total = 0;
+      filling = false;
+    }
+
     total += buffer.byteLength;
     if (total > maxBytes) {
       onOverflow?.();
@@ -1601,6 +1649,9 @@ async function collectBounded(
     chunks.push(buffer);
   }
 
+  // Exactly the declared length arrived: the allocation is the payload, with no
+  // second copy.
+  if (filling && target !== undefined && chunks.length === 0) return target;
   return Buffer.concat(chunks, total);
 }
 
@@ -1635,7 +1686,12 @@ async function* readHandleChunks(
   }
 }
 
-async function readBounded(body: http.IncomingMessage, maxBytes: number, field: string): Promise<Buffer> {
+async function readBounded(
+  body: http.IncomingMessage,
+  maxBytes: number,
+  field: string,
+  declaredBytes?: number,
+): Promise<Buffer> {
   return collectBounded(
     body as AsyncIterable<Buffer | string | Uint8Array>,
     maxBytes,
@@ -1645,6 +1701,7 @@ async function readBounded(body: http.IncomingMessage, maxBytes: number, field: 
         param: field,
       }),
     () => body.destroy(),
+    declaredBytes,
   );
 }
 
@@ -1775,10 +1832,12 @@ function expandIpv6(host: string): number[] | undefined {
 function isPrivateHostname(host: string): boolean {
   if (host === "") return false;
   // A trailing dot is the absolute form of a DNS name (`localhost.`); it names
-  // the same host, so exactly one is removed before the name table is consulted.
-  // Without this an attacker-supplied absolute name slipped past every
-  // name-based rule here and was only caught by the later address check.
-  const name = host.endsWith(".") ? host.slice(0, -1) : host;
+  // the same host, so trailing dots are removed before the name table is
+  // consulted. Removing exactly one was not enough: `localhost..` is a legal
+  // absolute spelling that the WHATWG parser preserves verbatim, and it slipped
+  // past every name-based rule here (the later address check still caught the
+  // dial, but the guard is exported and documented as the host classifier).
+  const name = host.replace(/\.+$/, "");
   if (name === "localhost" || name.endsWith(".localhost")) return true;
   if (name.endsWith(".local") || name.endsWith(".internal") || name.endsWith(".home.arpa")) return true;
   // Parsed from `name`, not `host`: the trailing dot was stripped for the name

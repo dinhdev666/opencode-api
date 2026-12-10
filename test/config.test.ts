@@ -481,6 +481,22 @@ describe("OPENCODE_METRICS_TOKEN and the rate-limit variables (A2, A10)", () => 
     }
   });
 
+  it("does not let a typo disable the limiter (S-01)", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      // `0` means "limiter disabled", so falling back to the documented default
+      // on an unparsable value switched the control *off* for an operator who
+      // had clearly asked for a limit. A working fallback is used instead.
+      setEnv("OPENCODE_RATE_LIMIT_RPM", "60rpm");
+      const resolved = config();
+      expect(resolved.rateLimitRpm).toBeGreaterThan(0);
+      expect(createRateLimiters(resolved).api.enabled).toBe(true);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("OPENCODE_RATE_LIMIT_RPM"));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("warns when an integer is clamped to its documented range (S-02)", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     try {
