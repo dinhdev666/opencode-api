@@ -1420,7 +1420,10 @@ async function streamResponse(
   ctx: AppContext,
   signal: AbortSignal,
 ): Promise<void> {
-  const writer = new SseWriter(reply);
+  const writer = new SseWriter(reply, {
+    heartbeatMs: ctx.config.sseHeartbeatMs,
+    drainTimeoutMs: ctx.config.sseDrainTimeoutMs,
+  });
   // A writer that closed on a drain-deadline expiry must end the upstream turn
   // too: the reader is gone, so continuing to consume provider quota only bills
   // frames into a closed socket.
@@ -1825,9 +1828,15 @@ async function pipeEvents(
           // Without this frame a client accumulating `response.output_text.delta`
           // renders a truncated (or, for a `text_end`-only turn, entirely empty)
           // answer while `response.output_text.done` carries the full text.
+          //
+          // The suffix is *appended* to the accumulation rather than replacing it
+          // with the snapshot: the final payload is the text built from the delta
+          // channel, so a snapshot that is not an extension of the deltas can no
+          // longer make the client-accumulated answer disagree with
+          // `response.output_text.done` (docs/ARCHITECTURE.md §4.3).
           const delta = event.text.slice(state.textLength);
-          state.textParts = [event.text];
-          state.textLength = event.text.length;
+          state.textParts.push(delta);
+          state.textLength += delta.length;
           emitFrame(writer, state, "response.output_text.delta", (sequence) => ({
             type: "response.output_text.delta",
             sequence_number: sequence,

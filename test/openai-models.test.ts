@@ -367,6 +367,130 @@ describe("ModelRegistry catalogue retention after an empty answer", () => {
     expect(await reg.list()).toEqual([]);
   });
 });
+describe("OPENCODE_ALLOWED_MODELS", () => {
+  function registry(overrides: Partial<ReturnType<typeof testConfig>> = {}): ModelRegistry {
+    const config = testConfig({ modelCacheTtlMs: 60_000, ...overrides });
+    return new ModelRegistry(
+      {
+        listModels: async () => defaultModels(),
+        listProviders: async () => [],
+        listAgents: async () => [],
+      } as unknown as OpencodeClient,
+      config,
+      createLogger(config),
+    );
+  }
+
+  it("resolves a model on the list and rejects one that is not with 400 model_disabled", async () => {
+    const reg = registry({ allowedModels: ["opencode/big-pickle"] });
+
+    const resolved = await reg.resolve("opencode/big-pickle");
+    expect(resolved.modelID).toBe("big-pickle");
+
+    // The existing `model_disabled` shape is reused: a surface renders it as a
+    // 400 naming `model`, and it is raised before any session is created.
+    await expect(reg.resolve("opencode/seaglass-alpha-free")).rejects.toMatchObject({
+      status: 400,
+      code: "model_disabled",
+      param: "model",
+    });
+  });
+
+  it("accepts a bare id and an alias that is on the list", async () => {
+    const reg = registry({
+      allowedModels: ["big-pickle", "gpt-4o"],
+      modelAliases: { "gpt-4o": "opencode/big-pickle", claude: "opencode/seaglass-alpha-free" },
+    });
+
+    expect((await reg.resolve("big-pickle")).canonical).toBe("opencode/big-pickle");
+    // The alias name itself is on the list, so the alias resolves.
+    expect((await reg.resolve("gpt-4o")).canonical).toBe("opencode/big-pickle");
+    // Naming an alias also permits the model it resolves to, so the listing and
+    // `resolve()` agree about what this deployment serves.
+    expect((await reg.resolve("opencode/big-pickle")).canonical).toBe("opencode/big-pickle");
+    // An alias the list does not name (and whose target is not listed) stays out.
+    await expect(reg.resolve("claude")).rejects.toMatchObject({ code: "model_disabled", param: "model" });
+  });
+
+  it("allows every model when the list is empty", async () => {
+    const reg = registry({ allowedModels: [] });
+    expect((await reg.resolve("opencode/seaglass-alpha-free")).modelID).toBe("seaglass-alpha-free");
+  });
+
+  it("lists only the allowed set and refuses the rest before the runner runs", async () => {
+    const runs: string[] = [];
+    const ctx = createTestContext({
+      config: {
+        allowedModels: ["opencode/big-pickle"],
+        modelAliases: { "gpt-4o": "opencode/big-pickle" },
+      },
+      onRun: (request) => runs.push(request.model),
+    });
+    const app = await buildServer(ctx);
+
+    const list = await app.inject({ method: "GET", url: "/v1/models", headers: AUTH });
+    expect(list.statusCode).toBe(200);
+    expect((list.json() as { data: ModelEntry[] }).data.map((entry) => entry.id)).toEqual([
+      "opencode/big-pickle",
+    ]);
+
+    const allowed = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: "opencode/big-pickle", messages: [{ role: "user", content: "Hi" }] },
+    });
+    expect(allowed.statusCode).toBe(200);
+
+    const aliased = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: "gpt-4o", messages: [{ role: "user", content: "Hi" }] },
+    });
+    expect(aliased.statusCode).toBe(200);
+    expect(runs).toHaveLength(2);
+
+    const rejected = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: "opencode/seaglass-alpha-free", messages: [{ role: "user", content: "Hi" }] },
+    });
+    expect(rejected.statusCode).toBe(400);
+    const body = rejected.json() as { error: { type: string; code: string; param: string } };
+    expect(body.error.type).toBe("invalid_request_error");
+    expect(body.error.code).toBe("model_disabled");
+    expect(body.error.param).toBe("model");
+    // Resolution refuses the model before the completion runner is reached, so a
+    // rejected request creates no upstream session and costs nothing.
+    expect(runs).toHaveLength(2);
+
+    await app.close();
+  });
+
+  it("answers 404 for a model the listing does not show", async () => {
+    const ctx = createTestContext({ config: { allowedModels: ["opencode/big-pickle"] } });
+    const app = await buildServer(ctx);
+
+    const allowed = await app.inject({ method: "GET", url: "/v1/models/big-pickle", headers: AUTH });
+    expect(allowed.statusCode).toBe(200);
+    expect((allowed.json() as ModelEntry).id).toBe("opencode/big-pickle");
+
+    // `GET /v1/models/{id}` promises "one entry in exactly the same shape as a
+    // member of the list", so a filtered model must not be rendered here either.
+    const filtered = await app.inject({
+      method: "GET",
+      url: "/v1/models/opencode/seaglass-alpha-free",
+      headers: AUTH,
+    });
+    expect(filtered.statusCode).toBe(404);
+    expect((filtered.json() as { error: { code: string } }).error.code).toBe("model_not_found");
+
+    await app.close();
+  });
+});
+
 describe("GET /v1/models/:id", () => {
   it("returns a single entry with the full capability block for a bare id", async () => {
     const app = await buildServer(createTestContext());

@@ -16,7 +16,13 @@ import { classifyPath, isPublicPath, requireApiKey } from "./auth.js";
 import type { AppContext } from "./context.js";
 import type { Config } from "./config.js";
 import { ApiError, toAnthropicError, toApiError, toOpenAiError } from "./errors.js";
-import { chargeFailedAuth, createRateLimiters, requireRateLimit, wasAuthRateLimited } from "./http/rateLimit.js";
+import {
+  chargeFailedAuth,
+  createRateLimiters,
+  requireRateLimit,
+  wasAuthRateLimited,
+  type RateLimitScope,
+} from "./http/rateLimit.js";
 import { applyRequestTimeout, armBodyDeadline, clearBodyDeadline } from "./http/timeout.js";
 import { registerAdminRoutes } from "./routes/admin.js";
 import { registerHealthRoutes } from "./routes/health.js";
@@ -119,6 +125,44 @@ function fastifyTrustProxy(
 }
 
 export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
+  /**
+   * Replies whose HTTP metrics have already been recorded.
+   *
+   * Every request must be accounted for exactly once. Fastify runs the
+   * `onResponse` hook when the response finishes, but a response whose socket is
+   * destroyed first — a client that disconnects, an SSE stream the writer kills
+   * on its drain deadline — never emits `finish`/`error`, so the `close` fallback
+   * below covers that exit. Both exits share this guard, so a request that does
+   * finish is never counted twice.
+   */
+  const accountedReplies = new WeakSet<FastifyReply>();
+
+  /** Record the counter and the duration histogram for one request exactly once. */
+  const recordRequestMetrics = (
+    reply: FastifyReply,
+    labels: { method: string; route: string; status: string },
+  ): void => {
+    if (accountedReplies.has(reply)) return;
+    accountedReplies.add(reply);
+    try {
+      ctx.metrics.httpRequests.inc(labels);
+      const elapsed = reply.elapsedTime;
+      if (Number.isFinite(elapsed)) ctx.metrics.httpDuration.observe(labels, elapsed / 1000);
+    } catch {
+      // Never fail a response over metrics. The `close` fallback runs outside a
+      // request context, where a throw would become an uncaught exception.
+    }
+  };
+
+  /**
+   * Status for a request whose socket died before the response ended.
+   *
+   * A head that was already written carries the real status; without one the
+   * caller never got a response, which is the documented `499`.
+   */
+  const closeStatus = (reply: FastifyReply): string =>
+    reply.raw.headersSent ? String(reply.raw.statusCode) : "499";
+
   // Fastify parameterises `FastifyInstance` by the logger type; casting keeps
   // every route module on the default `FastifyInstance` type without leaking
   // pino's concrete `Logger` through the whole codebase.
@@ -164,16 +208,20 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
       } catch {
         /* header attachment is best effort on this path */
       }
-      // No `onResponse` hook runs for a request the router rejected, so the
-      // request counter/duration would simply not exist for it: a malformed-URL
-      // flood was invisible in `/metrics`. `route` uses the same `unmatched`
-      // sentinel the hook uses, so the label set stays bounded.
-      try {
-        const labels = { method: request.method, route: "unmatched", status: String(apiError.status) };
-        ctx.metrics.httpRequests.inc(labels);
-      } catch {
-        /* never fail the rejection over metrics */
+      // Mirror the error handler's `retry-after`: `docs/API.md` promises the
+      // header on every gateway 429, and this path renders its own response
+      // instead of going through `setErrorHandler`.
+      if (apiError.retryAfterMs !== undefined && apiError.retryAfterMs > 0) {
+        reply.header("retry-after", String(Math.ceil(apiError.retryAfterMs / 1000)));
       }
+      // No `onResponse` hook runs for a request the router rejected, so both the
+      // counter and the duration observation are recorded here. `route` uses the
+      // same `unmatched` sentinel the hook uses, so the label set stays bounded.
+      recordRequestMetrics(reply, {
+        method: request.method,
+        route: "unmatched",
+        status: String(apiError.status),
+      });
       request.log.debug({ code: apiError.code }, "request rejected before routing");
       // The generic reply type of a `frameworkErrors` callback has no route
       // schema to infer a payload from, so the shape is asserted here just like
@@ -200,14 +248,33 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     forceCloseConnections: "idle",
   }) as unknown as FastifyInstance;
 
+  // ------------------------------------------------------------- metrics ---
+  // Fastify runs `onResponse` from the raw response's `finish`/`error` listeners,
+  // so a response whose socket is destroyed before `end()` was never counted: a
+  // client disconnect, an SSE stream the writer kills on its drain deadline and
+  // every router rejection were invisible in `/metrics`. This `close` fallback
+  // records that exit instead. It is the first `onRequest` hook so the listener
+  // is armed before any rejecting hook can answer, and `recordRequestMetrics`
+  // makes the two exits mutually exclusive so nothing is counted twice.
+  app.addHook("onRequest", async (request, reply) => {
+    reply.raw.once("close", () => {
+      recordRequestMetrics(reply, {
+        method: request.method,
+        route: request.routeOptions?.url ?? "unmatched",
+        status: closeStatus(reply),
+      });
+    });
+  });
+
   // ------------------------------------------------------------- timeout ---
   // Body receipt is bounded before Fastify reads a single byte. This has to be an
-  // `onRequest` hook, and the *first* one: Fastify runs `preParsing` only when no
-  // earlier hook ended the request (`runPreParsing()` returns as soon as
-  // `reply.sent` is true), and both authentication and the rate limiter reject
-  // from `onRequest` below. Arming later left an anonymous caller's incomplete
-  // body — the slow-dribble case `OPENCODE_BODY_TIMEOUT_MS` documents — with no
-  // deadline at all, holding a socket and its buffers for free.
+  // `onRequest` hook ahead of every hook that can reject a request: Fastify runs
+  // `preParsing` only when no earlier hook ended the request (`runPreParsing()`
+  // returns as soon as `reply.sent` is true), and both authentication and the
+  // rate limiter reject from `onRequest` below. Arming later left an anonymous
+  // caller's incomplete body — the slow-dribble case `OPENCODE_BODY_TIMEOUT_MS`
+  // documents — with no deadline at all, holding a socket and its buffers for
+  // free.
   app.addHook("onRequest", async (request, reply) => {
     armBodyDeadline(request, reply, ctx.config);
     // The public probes are exempt from authentication *and* from the rate
@@ -304,8 +371,13 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
 
   // ---------------------------------------------------------------- auth ---
   // The limiter pair is built first because the authenticator charges the
-  // failed-authentication bucket on its rejection path.
-  const limiters = createRateLimiters(ctx.config);
+  // failed-authentication bucket on its rejection path. `recordRateLimitRejection`
+  // is wired into the limiter set so the auth throttle — which is only reachable
+  // from `requireApiKey()` and from the framework rejection path — is metered too.
+  const recordRateLimitRejection = (scope: RateLimitScope): void => {
+    ctx.metrics.rateLimitRejections.inc({ scope });
+  };
+  const limiters = createRateLimiters(ctx.config, undefined, recordRateLimitRejection);
 
   // `onRequest`, not `preHandler`: Fastify parses the body between `preParsing`
   // and `preHandler`, so a `preHandler` authenticator lets an anonymous caller
@@ -317,12 +389,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   // Beside `requireApiKey`, and for the same reason an `onRequest` hook: the
   // limiter charges the caller before any body is read, and `/admin/*` has a
   // separate bucket.
-  app.addHook(
-    "onRequest",
-    requireRateLimit(ctx.config, limiters, (scope) => {
-      ctx.metrics.rateLimitRejections.inc({ scope });
-    }),
-  );
+  app.addHook("onRequest", requireRateLimit(ctx.config, limiters, recordRateLimitRejection));
 
   // Buffered routes get a bounded socket timeout; streaming routes stay
   // unbounded so a long SSE answer is never cut off. This must stay a
@@ -334,17 +401,18 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   });
 
   // ------------------------------------------------------------- metrics ---
+  // The normal exit. The `close` fallback attached in the first `onRequest` hook
+  // covers the sockets that die before this one can run.
   app.addHook("onResponse", async (request, reply) => {
     // Never use the raw request URL as a label: prom-client keeps one series per
     // label set forever, so an anonymous caller hitting random paths could grow
     // the process heap without bound. Unmatched requests share one sentinel.
     const route = request.routeOptions?.url ?? "unmatched";
-    const labels = { method: request.method, route, status: String(reply.statusCode) };
-    ctx.metrics.httpRequests.inc(labels);
-    const elapsed = reply.elapsedTime;
-    if (Number.isFinite(elapsed)) {
-      ctx.metrics.httpDuration.observe(labels, elapsed / 1000);
-    }
+    recordRequestMetrics(reply, {
+      method: request.method,
+      route,
+      status: String(reply.statusCode),
+    });
   });
 
   // --------------------------------------------------------------- errors ---
@@ -440,6 +508,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
       "POST /admin/models/refresh",
       "GET  /admin/sessions",
       "DELETE /admin/sessions",
+      "DELETE /admin/sessions/{key}",
       "POST /admin/upstream/restart",
     ],
   }));

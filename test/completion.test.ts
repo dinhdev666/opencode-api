@@ -859,6 +859,101 @@ describe("collectCompletion", () => {
   });
 });
 
+/**
+ * P0 regression: the bridge filter withholds a `TOOL_CALL_OPEN`-sized lookahead
+ * on every delta, so the tail of a step is still in `#pending` when
+ * `session.text.ended` arrives. Comparing the consolidated snapshot against the
+ * short `stepText` treated that tail as an unseen suffix *and* `finalise()`
+ * flushed the same `#pending` afterwards, so a tool-declaring turn delivered the
+ * tail of its answer twice.
+ */
+describe("bridged turn text reconciliation", () => {
+  const BRIDGE_TOKENS = { input: 100, output: 5, reasoning: 0, cache: { read: 0, write: 0 } };
+  const BRIDGED: Partial<InternalRequest> = { tools: [WEATHER], toolChoice: "auto" };
+
+  /** One step that delivers `text` as a single delta plus an identical snapshot. */
+  function echoingStep(messageId: string, text: string): OpencodeEvent[] {
+    return [
+      event("session.step.started", { assistantMessageID: messageId, agent: "build" }),
+      event("session.text.delta", { assistantMessageID: messageId, ordinal: 0, delta: text }),
+      event("session.text.ended", { assistantMessageID: messageId, ordinal: 0, text }),
+      event("session.step.ended", { assistantMessageID: messageId, finish: "stop", tokens: BRIDGE_TOKENS }),
+    ];
+  }
+
+  it("delivers an 11-character answer exactly once when its delta and snapshot agree", async () => {
+    // 11 characters is shorter than the 21-character lookahead, so `push()`
+    // forwards nothing and the whole answer sat in `#pending`.
+    const turn = () => [
+      ...echoingStep("msg_a1", "Hello world"),
+      event("session.execution.succeeded", { assistantMessageID: "msg_a1" }),
+    ];
+
+    const collected = await collectCompletion(request(BRIDGED), harness(turn).deps);
+    expect(collected.text).toBe("Hello world");
+
+    const deltas: string[] = [];
+    for await (const item of runCompletion(request(BRIDGED), harness(turn).deps)) {
+      if (item.kind === "text_delta") deltas.push(item.text);
+    }
+    // The streamed channel must agree with the buffered one, exactly once.
+    expect(deltas.join("")).toBe("Hello world");
+  });
+
+  it("does not repeat the lookahead held back from a longer answer", async () => {
+    const answer = "0123456789012345678901234567890123456789";
+    const turn = () => [
+      ...echoingStep("msg_a1", answer),
+      event("session.execution.succeeded", { assistantMessageID: "msg_a1" }),
+    ];
+
+    const collected = await collectCompletion(request(BRIDGED), harness(turn).deps);
+    // The last 21 characters used to be appended a second time by `finalise()`.
+    expect(collected.text).toBe(answer);
+
+    const deltas: string[] = [];
+    for await (const item of runCompletion(request(BRIDGED), harness(turn).deps)) {
+      if (item.kind === "text_delta") deltas.push(item.text);
+    }
+    expect(deltas.join("")).toBe(answer);
+  });
+
+  it("does not compound the tail across the two steps of one turn", async () => {
+    const turn = () => [
+      ...echoingStep("msg_s1", "Hello world"),
+      ...echoingStep("msg_s2", "Second step here"),
+      event("session.execution.succeeded", { assistantMessageID: "msg_s2" }),
+    ];
+
+    const collected = await collectCompletion(request(BRIDGED), harness(turn).deps);
+    expect(collected.text).toBe("Hello worldSecond step here");
+
+    const deltas: string[] = [];
+    for await (const item of runCompletion(request(BRIDGED), harness(turn).deps)) {
+      if (item.kind === "text_delta") deltas.push(item.text);
+    }
+    expect(deltas.join("")).toBe("Hello worldSecond step here");
+  });
+
+  it("starts every step with a clean bridge filter", async () => {
+    // Step 1 ends without a `session.text.ended`, so its withheld lookahead was
+    // still in the filter when step 2 began. It was then emitted after step 2's
+    // own snapshot, reordering the turn's text.
+    const turn = () => [
+      event("session.step.started", { assistantMessageID: "msg_s1", agent: "build" }),
+      event("session.text.delta", { assistantMessageID: "msg_s1", ordinal: 0, delta: "twenty characters here" }),
+      event("session.step.ended", { assistantMessageID: "msg_s1", finish: "stop", tokens: BRIDGE_TOKENS }),
+      event("session.step.started", { assistantMessageID: "msg_s2", agent: "build" }),
+      event("session.text.ended", { assistantMessageID: "msg_s2", ordinal: 0, text: "Second step" }),
+      event("session.step.ended", { assistantMessageID: "msg_s2", finish: "stop", tokens: BRIDGE_TOKENS }),
+      event("session.execution.succeeded", { assistantMessageID: "msg_s2" }),
+    ];
+
+    const collected = await collectCompletion(request(BRIDGED), harness(turn).deps);
+    expect(collected.text).toBe("twenty characters hereSecond step");
+  });
+});
+
 describe("test helper aggregate", () => {
   it("mirrors every field collectCompletion reads", () => {
     // The helper's `aggregate()` used to drop `native_tool`, `agent`, `model` and

@@ -61,11 +61,25 @@ RUN set -eux; \
 FROM node:22-bookworm-slim AS build
 WORKDIR /app
 
-RUN corepack enable
-
-# Install with the lockfile first so the dependency layer is cached.
+# pnpm is installed through npm, pinned to the `packageManager` field, rather
+# than through `corepack enable`. Corepack is a bundled tool that Node has
+# already started removing from the distribution (it is absent from Node 25), so
+# `corepack enable` made a base-image major bump — exactly what Dependabot
+# proposes — fail with `corepack: not found` instead of with a useful error.
+# `npm install --global` works on every Node and npm version tested (npm 10, 11
+# and 12); pnpm's bin shim runs even where npm blocks the package's install
+# scripts, which npm does from version 11 on, so this does not silently produce a
+# broken pnpm. The version is read from `package.json` so CI, the workspace and
+# the image cannot disagree about it; `pnpm --version` proves the install worked
+# during the build.
+#
+# The lockfile and manifest are copied first so the dependency layer is cached.
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml* ./
-RUN pnpm install --frozen-lockfile
+RUN set -eux; \
+    pnpm_version="$(node -p "require('./package.json').packageManager.split('@').pop()")"; \
+    npm install --global --no-fund --no-audit "pnpm@${pnpm_version}"; \
+    npm cache clean --force; \
+    pnpm --version
 
 COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
@@ -92,8 +106,8 @@ COPY --from=opencode-cli /usr/local/lib/node_modules/@opencode /usr/local/lib/no
 RUN ln -s ../lib/node_modules/@opencode/cli/bin/opencode.exe /usr/local/bin/opencode \
  && ln -s ../lib/node_modules/@opencode/cli/bin/opencode.exe /usr/local/bin/opencode2
 
-# The runtime never needs a package manager, so corepack is not enabled here and
-# nothing is installed. Copy the built app, owned by the unprivileged user that
+# The runtime never needs a package manager, so no pnpm is installed here and
+# nothing is fetched. Copy the built app, owned by the unprivileged user that
 # Debian's node image already provides (uid/gid 1000).
 COPY --from=build --chown=node:node /app/node_modules ./node_modules
 COPY --from=build --chown=node:node /app/dist ./dist

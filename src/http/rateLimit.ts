@@ -203,6 +203,9 @@ function configuredKeySet(config: Config): ReadonlySet<string> {
   return set;
 }
 
+/** Bucket an `onReject` report came from. */
+export type RateLimitScope = "api" | "admin" | "metrics" | "auth" | "auth_global";
+
 /** Limiter set wired into the request lifecycle. */
 export interface RateLimiters {
   readonly api: TokenBucketLimiter;
@@ -233,9 +236,22 @@ export interface RateLimiters {
    * is public and no token is configured.
    */
   readonly metrics: TokenBucketLimiter;
+  /**
+   * Observer for every request a limiter answered with a `429`.
+   *
+   * `chargeFailedAuth()` uses it for the auth buckets, which have no other
+   * metric: that throttle is only reachable from `requireApiKey()` and from the
+   * framework rejection path, neither of which reports a scope of its own.
+   * Wired by `src/server.ts` to `rate_limit_rejections_total{scope}`.
+   */
+  readonly onReject?: (scope: RateLimitScope) => void;
 }
 
-export function createRateLimiters(config: Config, now?: () => number): RateLimiters {
+export function createRateLimiters(
+  config: Config,
+  now?: () => number,
+  onReject?: (scope: RateLimitScope) => void,
+): RateLimiters {
   const clock = now ? { now } : {};
   const options = { rpm: config.rateLimitRpm, burst: config.rateLimitBurst, ...clock };
   const authRpm = Math.max(config.rateLimitRpm, AUTH_RATE_LIMIT_MIN_RPM);
@@ -253,6 +269,7 @@ export function createRateLimiters(config: Config, now?: () => number): RateLimi
       ...clock,
     }),
     metrics: new TokenBucketLimiter({ rpm: METRICS_RATE_LIMIT_RPM, burst: METRICS_RATE_LIMIT_BURST, ...clock }),
+    ...(onReject === undefined ? {} : { onReject }),
   };
 }
 
@@ -297,6 +314,11 @@ export function chargeFailedAuth(limiters: RateLimiters, request: FastifyRequest
     const globalRetryAfterMs = limiters.authGlobal.take(AUTH_GLOBAL_BUCKET);
     if (globalRetryAfterMs === undefined) return;
     authRateLimited.add(request);
+    // Metered here, not by the caller: the throttle is the rejection, and the
+    // credential-guessing control otherwise had no series anywhere. The global
+    // ceiling reports the bucket that actually rejected, so an operator can tell
+    // a single noisy address from a deployment-wide guessing flood.
+    limiters.onReject?.("auth_global");
     const globalSeconds = Math.ceil(globalRetryAfterMs / 1000);
     throw new ApiError(
       429,
@@ -306,6 +328,7 @@ export function chargeFailedAuth(limiters: RateLimiters, request: FastifyRequest
     );
   }
   authRateLimited.add(request);
+  limiters.onReject?.("auth");
   throw new ApiError(
     429,
     "rate_limit_error",
@@ -326,7 +349,11 @@ export function chargeFailedAuth(limiters: RateLimiters, request: FastifyRequest
  * `retryAfterMs`). A request that fails authentication is charged separately, to
  * `RateLimiters.auth`, before the 401 is thrown — see `chargeFailedAuth`.
  */
-export function requireRateLimit(config: Config, limiters: RateLimiters, onReject?: (scope: "api" | "admin") => void) {
+export function requireRateLimit(
+  config: Config,
+  limiters: RateLimiters,
+  onReject?: (scope: RateLimitScope) => void,
+) {
   const keySet = configuredKeySet(config);
   return async function rateLimit(request: FastifyRequest, _reply: FastifyReply): Promise<void> {
     // The matched route, so an encoded spelling of an admin path is charged to
@@ -342,9 +369,16 @@ export function requireRateLimit(config: Config, limiters: RateLimiters, onRejec
       !limiters.api.enabled && path === "/metrics" && config.metricsPublic && config.metricsToken === undefined;
     if (!limiters.api.enabled && !anonymousMetrics) return;
 
-    const scope = path === "/admin" || path.startsWith("/admin/") ? "admin" : "api";
+    // The scope names the bucket that is consulted, not just the path: the
+    // anonymous `/metrics` bucket used to report itself as `api`, even though the
+    // api limiter was disabled and never saw the request.
+    const scope: RateLimitScope = anonymousMetrics
+      ? "metrics"
+      : path === "/admin" || path.startsWith("/admin/")
+        ? "admin"
+        : "api";
     const limiter = anonymousMetrics ? limiters.metrics : scope === "admin" ? limiters.admin : limiters.api;
-    const retryAfterMs = limiter.take(bucketKey(anonymousMetrics ? "metrics" : scope, bucketIdentity(request, keySet)));
+    const retryAfterMs = limiter.take(bucketKey(scope, bucketIdentity(request, keySet)));
     if (retryAfterMs === undefined) return;
 
     onReject?.(scope);

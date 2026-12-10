@@ -54,10 +54,22 @@ export class ModelRegistry {
   }
 
   get cached(): ModelCatalog | undefined {
-    return this.#catalog;
+    return this.#catalog === undefined ? undefined : this.#visible(this.#catalog);
   }
 
+  /**
+   * The catalogue a caller may use.
+   *
+   * `OPENCODE_ALLOWED_MODELS` is applied here as well as in `resolve()`, so a
+   * model that resolution then refuses is never offered by `GET /v1/models`
+   * (nor counted as usable by `/ready`, which reads `cached`). With no list
+   * configured the cached catalogue is returned unchanged.
+   */
   async catalog(force = false): Promise<ModelCatalog> {
+    return this.#visible(await this.#loadCatalog(force));
+  }
+
+  async #loadCatalog(force = false): Promise<ModelCatalog> {
     if (!force && this.#catalog && Date.now() - this.#catalog.fetchedAt < this.#config.modelCacheTtlMs) {
       return this.#catalog;
     }
@@ -194,9 +206,21 @@ export class ModelRegistry {
     return (await this.catalog()).providers;
   }
 
-  /** Find an exact model record by canonical id, bare id, or alias. */
+  /**
+   * Find an exact model record by canonical id, bare id, or alias.
+   *
+   * A model outside `OPENCODE_ALLOWED_MODELS` is deliberately not "found" here:
+   * `GET /v1/models/{id}` falls back to `find()` when `resolve()` refuses a
+   * disabled model, and it must not render an entry the listing filtered out.
+   */
   async find(name: string): Promise<OpencodeModelInfo | undefined> {
-    const { models } = await this.catalog();
+    const info = await this.#findRaw(name);
+    if (info === undefined) return undefined;
+    return this.#isModelAllowed(info) ? info : undefined;
+  }
+
+  async #findRaw(name: string): Promise<OpencodeModelInfo | undefined> {
+    const { models } = await this.#loadCatalog();
     const target = this.#applyAlias(name);
     const bare = target.includes("/") ? target.slice(target.indexOf("/") + 1) : target;
     return (
@@ -221,12 +245,22 @@ export class ModelRegistry {
     const base = hasVariant ? aliased.slice(0, hashIndex) : aliased;
     const variant = hasVariant ? aliased.slice(hashIndex + 1) : undefined;
 
-    const info = await this.find(base);
+    const info = await this.#findRaw(base);
     if (!info) {
       throw ApiError.notFound(
         `Model '${name}' was not found. Call GET /v1/models for the list of available models.`,
         { code: "model_not_found", param: "model" },
       );
+    }
+    // The deployment allow-list is checked on the alias-resolved record, before a
+    // variant is selected and long before a session exists, so a model this
+    // deployment refuses costs no upstream work. The existing `model_disabled`
+    // code and `param` are reused so every surface keeps one error shape.
+    if (!this.#isModelAllowed(info)) {
+      throw ApiError.badRequest(`Model '${info.modelID}' is not allowed on this deployment.`, {
+        code: "model_disabled",
+        param: "model",
+      });
     }
     if (!info.enabled) {
       throw ApiError.badRequest(`Model '${info.modelID}' is disabled in this OpenCode installation.`, {
@@ -272,6 +306,50 @@ export class ModelRegistry {
     const [provider, rest] = [name.split("/")[0], name.includes("/") ? name.slice(name.indexOf("/") + 1) : name];
     if (provider && rest && aliases[rest]) return aliases[rest] as string;
     return name;
+  }
+
+  /**
+   * The catalogue as this deployment serves it.
+   *
+   * Filtering at the boundary (never into `#catalog`) keeps the upstream answer —
+   * including the empty-answer retention clock — independent of the allow-list.
+   */
+  #visible(catalog: ModelCatalog): ModelCatalog {
+    if (this.#config.allowedModels.length === 0) return catalog;
+    const models = catalog.models.filter((model) => this.#isModelAllowed(model));
+    return models.length === catalog.models.length ? catalog : { ...catalog, models };
+  }
+
+  /**
+   * True when `OPENCODE_ALLOWED_MODELS` permits this model.
+   *
+   * An empty/unset list allows everything. An entry matches the canonical
+   * `provider/model` id, the bare model id, or an alias name in
+   * `OPENCODE_MODEL_ALIASES` that resolves to this model. Matching the alias name
+   * as well as its target keeps `GET /v1/models` and `resolve()` in agreement: a
+   * model the list names only through an alias stays listed and callable under
+   * either identifier. A variant suffix is never part of an entry: every variant
+   * of an allowed model is allowed.
+   */
+  #isModelAllowed(info: OpencodeModelInfo): boolean {
+    const allowed = this.#config.allowedModels;
+    if (allowed.length === 0) return true;
+    const identifiers = new Set<string>([`${info.providerID}/${info.modelID}`, info.modelID, info.id]);
+    for (const [alias, target] of Object.entries(this.#config.modelAliases ?? {})) {
+      if (this.#aliasTargets(target, info)) identifiers.add(alias);
+    }
+    return allowed.some((entry) => identifiers.has(entry));
+  }
+
+  /** True when an alias target names `info` (`provider/model`, `model` or `#variant`). */
+  #aliasTargets(target: string, info: OpencodeModelInfo): boolean {
+    const withoutVariant = target.includes("#") ? target.slice(0, target.lastIndexOf("#")) : target;
+    const bare = withoutVariant.includes("/")
+      ? withoutVariant.slice(withoutVariant.indexOf("/") + 1)
+      : withoutVariant;
+    return (
+      withoutVariant === `${info.providerID}/${info.modelID}` || bare === info.modelID || bare === info.id
+    );
   }
 }
 

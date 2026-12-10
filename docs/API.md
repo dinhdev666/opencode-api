@@ -1,13 +1,14 @@
 # OpenCode API — HTTP API reference
 
-The gateway exposes eight model-facing endpoints under a single origin (nine
-route spellings: the model lookup has both an `{id}` and a wildcard form). The default
+The gateway exposes nine model-facing endpoints under a single origin (ten
+route spellings: the model lookup has both an `{id}` and a wildcard form, and
+`/v1/responses` has both the run and the `input_tokens` estimate). The default
 listen address is `http://127.0.0.1:20123`.
-
 | Method | Path | Compatibility |
 | --- | --- | --- |
 | `POST` | `/v1/chat/completions` | OpenAI Chat Completions |
 | `POST` | `/v1/responses` | OpenAI Responses |
+| `POST` | `/v1/responses/input_tokens` | OpenAI Responses input-token estimate |
 | `POST` | `/v1/completions` | OpenAI legacy Completions |
 | `POST` | `/v1/messages` | Anthropic Messages |
 | `POST` | `/v1/messages/count_tokens` | Anthropic token counting |
@@ -38,11 +39,15 @@ Authentication is required on every endpoint in the table above. Send one of
 (a non-loopback bind serves with that published key and reports it at boot).
 Query-string keys (`?api_key=`) are deliberately **not** supported because request
 URLs are logged. `/`, `/health`, `/ready` and `/healthz` are exempt (and `/metrics`
-when `OPENCODE_METRICS_PUBLIC=true` and no `OPENCODE_METRICS_TOKEN` is set, which
-re-authenticates the endpoint in constant time).
+when `OPENCODE_METRICS_PUBLIC=true` and no `OPENCODE_METRICS_TOKEN` is configured;
+a configured token is what re-authenticates the endpoint, and it is compared in
+constant time).
 
-When `OPENCODE_ADMIN_API_KEYS` is configured, `/admin` and `/admin/*` accept only
-those keys; a general API key answers `401` there. Failed authentication is
+When `OPENCODE_ADMIN_API_KEYS` is configured, `/admin/*` accepts only those keys;
+a general API key answers `401` there. There is no handler at the bare `/admin`
+path, so it answers `404` like any other unmatched route. The admin key tier is
+scoped to `/admin/*`: an admin key is **not** accepted on the model routes, which
+need a key from `OPENCODE_API_KEYS`. Failed authentication is
 throttled per client address (at least 60 attempts per minute) and answers `429`
 with a `retry-after` header once that budget is spent.
 
@@ -184,7 +189,8 @@ with a `retry-after` header once that budget is spent.
 
 Headers: `content-type: text/event-stream; charset=utf-8`,
 `cache-control: no-cache, no-transform`, `x-accel-buffering: no`. A
-`: keep-alive` comment is written every 15 s. Frames carry the SSE `data:` field
+`: keep-alive` comment is written every 15 s (`OPENCODE_SSE_HEARTBEAT_MS`, clamped
+to `1000`–`600000`; `0` disables it). Frames carry the SSE `data:` field
 only — the discriminator is inside the JSON, exactly like OpenAI. Headers set by
 the gateway itself (CORS, `x-request-id`) are part of the SSE head too.
 
@@ -254,10 +260,12 @@ data: {"error":{"message":"The upstream completion ended with an error.","type":
 
 | Status | `type` | Typical `code` |
 | --- | --- | --- |
-| `400` | `invalid_request_error` | `invalid_request` (including a `tool_choice` that requires a tool but declares none), `model_disabled`, `unsupported_modality`, `unsupported_file_reference`, `invalid_attachment`, `attachment_too_large`, `attachment_download_failed`, `local_files_disabled`, `attachment_not_found`, `attachment_path_forbidden`, `remote_media_disabled`, `private_media_blocked` |
+| `400` | `invalid_request_error` | `invalid_request` (including a `tool_choice` that requires a tool but declares none), `model_disabled` (the model is disabled upstream **or** excluded by `OPENCODE_ALLOWED_MODELS`), `unsupported_modality`, `unsupported_file_reference`, `invalid_attachment`, `attachment_too_large`, `attachment_download_failed`, `local_files_disabled`, `attachment_not_found`, `attachment_path_forbidden`, `remote_media_disabled`, `private_media_blocked` |
 | `401` | `invalid_request_error` | `authentication_error` |
 | `403` | `invalid_request_error` | `permission_error` |
 | `404` | `invalid_request_error` | `model_not_found` |
+| `413` | `invalid_request_error` | `FST_ERR_CTP_BODY_TOO_LARGE` — the body exceeded `OPENCODE_MAX_BODY_BYTES` |
+| `415` | `invalid_request_error` | `FST_ERR_CTP_INVALID_MEDIA_TYPE` — the `Content-Type` is not JSON |
 | `429` | `rate_limit_error` | `provider.free-limit`, `rate_limit_error`, `rate_limit_exceeded` (the gateway's own limiter; with `retry-after` header, in seconds; mid-stream the hint travels as `retry_after_ms` in the error frame instead) |
 | `499` | `api_error` | `timeout_error` — client disconnected before the response started |
 | `501` | `invalid_request_error` | `not_implemented_error` |
@@ -835,6 +843,8 @@ Anthropic shape, selected by the request path (`/v1/messages*`):
 | `401` | `authentication_error` |
 | `403` | `permission_error` |
 | `404` | `not_found_error` |
+| `413` | `invalid_request_error` (the body exceeded `OPENCODE_MAX_BODY_BYTES`) |
+| `415` | `invalid_request_error` (the `Content-Type` is not JSON) |
 | `429` | `rate_limit_error` (with `retry-after` header; mid-stream the hint travels as `retry_after_ms` in the error frame) |
 | `502` | `api_error` |
 | `503` | `overloaded_error` (including `event_stream_lost`, a mid-turn event-stream reconnect: the message says the answer may be incomplete) |
@@ -981,6 +991,10 @@ non-OpenAI fields are gateway extensions placed next to the standard keys.
   registered, so the first `/api/model` answer can be an empty list. The gateway
   retries briefly and **never caches an empty catalogue**, so the models appear as
   soon as the provider registers them instead of failing for the whole TTL.
+* When `OPENCODE_ALLOWED_MODELS` is set, the listing is filtered to the models
+  this deployment serves. An entry matches the canonical `provider/model` id, the
+  bare id, or an alias that resolves to it; every variant of an allowed model is
+  allowed. Unset means no filtering.
 
 ### curl
 
@@ -1007,7 +1021,10 @@ curl http://127.0.0.1:20123/v1/models/deepseek-v4.1-flash-free \
   -H "Authorization: Bearer $OPENCODE_API_KEY"
 ```
 
-Unknown ids return `404`:
+Unknown ids return `404`. A model that exists upstream but is excluded by
+`OPENCODE_ALLOWED_MODELS` is also `404` here, because the listing does not show it;
+the completion surfaces answer `400 model_disabled` (`param: "model"`) for that
+same model instead:
 
 ```json
 {
@@ -1048,6 +1065,7 @@ Unknown ids return `404`:
     "POST /admin/models/refresh",
     "GET  /admin/sessions",
     "DELETE /admin/sessions",
+    "DELETE /admin/sessions/{key}",
     "POST /admin/upstream/restart"
   ]
 }
@@ -1064,10 +1082,11 @@ These are not model surfaces; they report or control gateway state.
 | `GET` | `/healthz` | public | Minimal liveness alias `{status:"ok", service, version}`. |
 | `GET` | `/metrics` | key or `OPENCODE_METRICS_TOKEN`, unless `OPENCODE_METRICS_PUBLIC=true` **and** no token is configured | Prometheus text exposition (`opencode_api_*`). `404 metrics_disabled` when `OPENCODE_METRICS_ENABLED=false`. |
 | `GET` | `/admin/status` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Service version, uptime, a config subset, upstream status (URL/pid/last error/`stderrTail` — the last 50 stderr lines of the supervised server, with any `server password` value redacted), catalogue counts and session-cache counts. |
-| `GET` | `/admin/config` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | The effective configuration, with `auth.apiKeyCount`, `auth.adminKeyCount`, `auth.usingDefaultApiKey`, `auth.metricsTokenConfigured` and `upstream.passwordConfigured` instead of the secrets themselves. `host`/`port`, both body and drain budgets, `rateLimit.rpm`/`burst`, `trustProxy`, the upstream url/timeouts/log cap/restart cooldown, the agent settings, the media limits, the session settings and the reasoning defaults are included. |
+| `GET` | `/admin/config` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | The effective configuration, with `auth.apiKeyCount`, `auth.adminKeyCount`, `auth.usingDefaultApiKey`, `auth.metricsTokenConfigured` and `upstream.passwordConfigured` instead of the secrets themselves. `host`/`port`, both body and drain budgets, `rateLimit.rpm`/`burst` (`burst` is the capacity actually enforced, i.e. `max(1, ceil(rpm / 6))` when `OPENCODE_RATE_LIMIT_BURST=0`), `trustProxy`, the upstream url/timeouts/log cap/restart cooldown, the agent settings, the media limits, the session settings and the reasoning defaults are included. |
 | `POST` | `/admin/models/refresh` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Forces a catalogue reload and returns `{refreshedAt, models, providers, agents}`. |
 | `GET` | `/admin/sessions` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Every cached sticky session: key, session id, model, agent, variant, delivered/reused counts, `busy`, timestamps. |
 | `DELETE` | `/admin/sessions` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Drops every cached session; returns `{cleared}`. |
+| `DELETE` | `/admin/sessions/{key}` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Drops one conversation's cached session, using the `key` `GET /admin/sessions` reports. Returns `{key, cleared}` where `cleared` is `1` or `0`; idempotent, so an unknown key is `200 {cleared: 0}` rather than `404`. Use this instead of the collection delete when one caller's session is stale, so every other caller's next turn still reuses its own. |
 | `POST` | `/admin/upstream/restart` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Invalidates the endpoint, stops the spawned server if there is one, and resolves a new one; returns `{url, source, pid}`. A second call inside `OPENCODE_UPSTREAM_RESTART_COOLDOWN_MS` (5 s by default) answers `429 rate_limit_exceeded` with `retry-after`. |
 
 When `OPENCODE_RATE_LIMIT_RPM` is non-zero every authenticated request is charged
@@ -1106,7 +1125,7 @@ body; a request that never finishes is disconnected. It does not apply to a
 | `event_stream_connected` | gauge | — |
 | `event_stream_reconnects_total` | counter | `reason` ∈ `idle` \| `ended` \| `rejected` |
 | `event_frames_dropped_total` | counter | `reason` ∈ `no_session` \| `no_subscriber` \| `malformed` \| `stale` |
-| `rate_limit_rejections_total` | counter | `scope` ∈ `api` \| `admin` |
+| `rate_limit_rejections_total` | counter | `scope` ∈ `api` \| `admin` \| `metrics` \| `auth` \| `auth_global` |
 
 `completions_total` counts **every** exit, including failures:
 `finish_reason` stays within the documented finish reasons (`stop`, `length`,
@@ -1137,7 +1156,12 @@ prose. Validate the reply on the client when it matters.
 
 * SSE payloads are UTF-8 JSON; a payload containing newlines is split across
   repeated `data:` lines, exactly as the OpenAI and Anthropic clients expect.
-* A comment frame `: keep-alive` is sent every 15 s on every stream.
+* A comment frame `: keep-alive` is sent every 15 s on every stream
+  (`OPENCODE_SSE_HEARTBEAT_MS`, clamped to `1000`–`600000`; `0` disables it, and a
+  value below `1000` other than `0` is clamped up). A slow reader is released
+  after `OPENCODE_SSE_DRAIN_TIMEOUT_MS` (default `5000`, clamped to
+  `0`–`600000`): the writer marks itself stalled, closes, drops later frames and
+  destroys the socket instead of queueing frames nobody will read.
 * The chat, legacy-completions, Responses and Anthropic surfaces all defer
   writing the response head until the first frame, so pre-flight failures
   (unknown model, bad body, disabled media) return a proper JSON error with an

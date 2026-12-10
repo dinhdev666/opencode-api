@@ -751,3 +751,141 @@ describe.each(SURFACE_CASES)("consolidated text_end parity — $name", (surface)
     }
   });
 });
+
+// --------------------------------------- divergent consolidated text_end ---
+
+/**
+ * Result of running one scripted turn through `/v1/responses` both ways.
+ *
+ * The streamed side is projected the way a client sees it: the answer is what
+ * the `response.output_text.delta` frames accumulate to, which must equal the
+ * `response.output_text.done` frame and the terminal response's `output_text`
+ * (`docs/ARCHITECTURE.md` §4.3: "a client that accumulates deltas and one that
+ * reads the final payload always agree").
+ */
+async function runResponsesBothWays(script: (request: InternalRequest) => CompletionEvent[]): Promise<{
+  bufferedText: string;
+  accumulatedDeltas: string;
+  doneText: string;
+  finalText: string;
+}> {
+  const ctx = createTestContext({ script });
+  const app = await buildServer(ctx);
+  try {
+    const buffered = await app.inject({
+      method: "POST",
+      url: RESPONSES.url,
+      headers: AUTH,
+      payload: RESPONSES.payload(false),
+    });
+    expect(buffered.statusCode, buffered.body).toBe(200);
+    const streamed = await app.inject({
+      method: "POST",
+      url: RESPONSES.url,
+      headers: AUTH,
+      payload: RESPONSES.payload(true),
+    });
+    expect(streamed.statusCode, streamed.body).toBe(200);
+    expect(streamed.headers["content-type"]).toContain("text/event-stream");
+
+    const frames = sseFrames(streamed.body);
+    const accumulatedDeltas = frames
+      .filter((frame) => frame.json["type"] === "response.output_text.delta")
+      .map((frame) => asText(frame.json["delta"]))
+      .join("");
+    const done = frames.find((frame) => frame.json["type"] === "response.output_text.done");
+    const terminal = frames.find((frame) =>
+      ["response.completed", "response.incomplete", "response.failed"].includes(asString(frame.json["type"], "type")),
+    );
+    expect(terminal, "the stream must end with a terminal response event").toBeDefined();
+    expect(terminal?.json["type"]).toBe("response.completed");
+    const final = asRecord(terminal?.json["response"], "terminal response");
+
+    return {
+      bufferedText: asText((buffered.json() as Record<string, unknown>)["output_text"]),
+      accumulatedDeltas,
+      doneText: asText(done?.json["text"]),
+      finalText: asText(final["output_text"]),
+    };
+  } finally {
+    await app.close();
+  }
+}
+
+/**
+ * A provider snapshot that is longer than the deltas but is *not* an extension of
+ * them.
+ *
+ * `collectCompletion()` adopts the longer snapshot, so the buffered body is
+ * `"x!! more"`. The delta channel has already delivered `"!x!!"`, so the streamed
+ * surface used to emit only the unseen suffix `"more"` and then *replace* its
+ * accumulation with the snapshot: a client summing
+ * `response.output_text.delta` rendered `"!x!!more"` while
+ * `response.output_text.done` said `"x!! more"`. The adapter now appends the
+ * suffix, so the delta accumulation and the final payload stay identical.
+ *
+ * The buffered body cannot be made to match for this shape: the four deltas are
+ * already on the wire, so no later frame can turn `"!x!!"` into `"x!! more"`. The
+ * invariant that matters — and that the surface violated — is inside the stream.
+ * The extension case below is the shape the orchestrator really emits, and there
+ * the buffered body, the deltas and the final payload all agree.
+ */
+const DIVERGENT_DELTAS = ["!", "x", "!", "!"];
+const DIVERGENT_SNAPSHOT = "x!! more";
+
+function divergentTextEndScript(request: InternalRequest): CompletionEvent[] {
+  return [
+    {
+      kind: "start",
+      sessionId: UPSTREAM_SESSION_ID,
+      messageId: UPSTREAM_MESSAGE_ID,
+      model: request.model,
+      agent: "build",
+      reusedSession: false,
+      reasoningEnabled: false,
+    },
+    ...DIVERGENT_DELTAS.map((text): CompletionEvent => ({ kind: "text_delta", text, ordinal: 0 })),
+    { kind: "text_end", text: DIVERGENT_SNAPSHOT, ordinal: 0, messageId: UPSTREAM_MESSAGE_ID },
+    { kind: "usage", usage: USAGE },
+    { kind: "end", finishReason: "stop", usage: USAGE, messageId: UPSTREAM_MESSAGE_ID },
+  ];
+}
+
+describe("divergent consolidated text_end on /v1/responses", () => {
+  it("keeps the accumulated deltas equal to its own final output_text", async () => {
+    const turn = await runResponsesBothWays(divergentTextEndScript);
+
+    // The buffered path adopts the longer snapshot (`collectCompletion`'s rule).
+    expect(turn.bufferedText).toBe(DIVERGENT_SNAPSHOT);
+    // The streamed final payload is now the text its own delta channel produced.
+    expect(turn.accumulatedDeltas).toBe("!x!!more");
+    expect(turn.finalText).toBe(turn.accumulatedDeltas);
+    expect(turn.doneText).toBe(turn.accumulatedDeltas);
+  });
+
+  it("leaves the buffered body, the deltas and the final payload equal when the snapshot extends them", async () => {
+    // The shape the orchestrator emits: a step snapshot carrying the turn's text
+    // so far, i.e. the deltas plus an unseen suffix.
+    const script = (request: InternalRequest): CompletionEvent[] => [
+      {
+        kind: "start",
+        sessionId: UPSTREAM_SESSION_ID,
+        messageId: UPSTREAM_MESSAGE_ID,
+        model: request.model,
+        agent: "build",
+        reusedSession: false,
+        reasoningEnabled: false,
+      },
+      { kind: "text_delta", text: "Hello", ordinal: 0 },
+      { kind: "text_end", text: "Hello, the whole answer!", ordinal: 0, messageId: UPSTREAM_MESSAGE_ID },
+      { kind: "usage", usage: USAGE },
+      { kind: "end", finishReason: "stop", usage: USAGE, messageId: UPSTREAM_MESSAGE_ID },
+    ];
+    const turn = await runResponsesBothWays(script);
+
+    expect(turn.bufferedText).toBe("Hello, the whole answer!");
+    expect(turn.accumulatedDeltas).toBe(turn.bufferedText);
+    expect(turn.finalText).toBe(turn.bufferedText);
+    expect(turn.doneText).toBe(turn.bufferedText);
+  });
+});

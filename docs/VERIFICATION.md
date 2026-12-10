@@ -2,7 +2,7 @@
 
 > **This document is a layered record.** Sections 1–5 and the addenda below
 > describe each audit and the remediation pass that followed, in their own
-> numbers. The **last addendum** ("container deployment fix of 2026-12-10")
+> numbers. The **last addendum** ("seventh audit-and-fix pass of 2026-12-11")
 > is the authoritative current state: where any earlier count or line reference
 > disagrees with it, the last addendum is correct.
 
@@ -776,7 +776,7 @@ amd64 results are under QEMU emulation):
 | `docker run … -e OPENCODE_API_KEYS=… opencode-api:ci` (arm64) + `GET /ready` | **PASS** — `200 {"status":"ready",…"models":11,"event_stream":true}` within ~2 s, container `(healthy)` |
 | amd64 image under emulation + `GET /ready` | **PASS** — `200 {"status":"ready",…"models":13}` after 6 s, container `(healthy)` |
 | arm64 image with `--network none` and `PORT=8080` | **PASS** — in-container `GET /ready` `200`, `HEALTHCHECK` `healthy`: readiness needs no egress and honours an injected `PORT` |
-| `docker run opencode-api:ci` with no environment | **PASS (by design)** — exit `1` with `Refusing to start: HOST=0.0.0.0 …` and the two documented remedies |
+| `docker run opencode-api:ci` with no environment | **SUPERSEDED** — this row described exit `1` with `Refusing to start: HOST=0.0.0.0 …`. The follow-up prose immediately after this table ("the published default key is no longer fatal") changed that: the gateway now starts and reports the exposure instead. |
 | `pnpm typecheck` / `pnpm build` | **PASS** — exit 0 |
 | `pnpm test` | **PASS** — 50 files, 1 081 passed, 3 skipped (new file: `test/docker-deployment.test.ts`, 10 tests) |
 | `docker compose config --quiet` | **PASS** — after the compose rewrite |
@@ -808,3 +808,99 @@ Follow-up, same day — the published default key is no longer fatal:
   `200 {"models":11,"event_stream":true}`; `GET /v1/models` with
   `Bearer sk-dummy-123` `200` (11 models); the same request without a credential
   `401`.
+
+### Addendum — seventh audit-and-fix pass of 2026-12-11
+
+An adversarial pass over the whole tree (upstream core, HTTP/config/auth, media
+and adapters, tests/docs/CI). Every finding below was reproduced by running the
+real code before it was fixed; the fixes carry regression tests that fail on the
+pre-fix tree. The full proposal set and the reasoning for the items deliberately
+**not** adopted lived in `IMPROVEMENT_PROPOSALS.md` while the pass was in
+progress, and that file is removed once the work is complete, as the workflow
+requires.
+
+Baseline at the start of the pass: `pnpm typecheck` clean, `pnpm build` clean,
+`pnpm test` 50 files / 1 095 passed / 3 skipped, `pnpm smoke:dist` clean,
+`pnpm audit --prod` clean. Final state: **52 files / 1 153 passed / 3 skipped**,
+all five gates clean, and the image rebuilt and booted.
+
+Defects fixed (each with a regression test):
+
+* **A tool-declaring turn duplicated the tail of its answer.** The bridge filter
+  holds back a `TOOL_CALL_OPEN.length - 1` lookahead, so `session.text.ended`
+  re-emitted the held characters that `finalise()` flushed again. An 11-character
+  answer arrived as `Hello worldHello world` on every surface, buffered and
+  streamed. The filter is now flushed before the step reconciliation and
+  recreated per step.
+* **A pre-prompt event-stream reconnect failed a healthy turn.** The `onReconnect`
+  subscription opens before the prompt POST, so a global reconnect during that
+  POST armed the gap and `503 event_stream_lost` was returned after 5 s while
+  interrupting a billable upstream turn. The gap now only counts once the prompt
+  was issued *and* a frame of the turn was consumed. Reproduced: 5 005 ms `503`
+  with `interrupts=1` before, 6 008 ms correct answer after.
+* **`/v1/messages/count_tokens` accepted what `/v1/messages` rejects.** `data:,`
+  and `data:text/plain,` passed `assertEncodedSourceValid()` and failed
+  `resolveAttachment()`, so `count_tokens` answered `200` for a body the real turn
+  answers `400 invalid_attachment`. The empty-payload and source-less cases are
+  now rejected in both spellings.
+* **The tool-call filter's buffered and streamed parsers disagreed.** `push()`
+  stripped a code fence preceding an envelope while `finish()` returned the held
+  suffix verbatim. Fuzzing found 1 496 mismatches in 60 000 random inputs; the two
+  paths now share one drain function (0 mismatches).
+* **`/v1/responses` could disagree with itself.** The `text_end` branch computed
+  the unseen suffix but then *replaced* the accumulation, so
+  `response.output_text.done` reported text its own `response.output_text.delta`
+  frames did not add up to. The suffix is now appended.
+* **`collectBounded` defeated its own fast path.** `expectedBytes === 0` (a
+  chunked response with no `Content-Length`) allocated a zero-length target and
+  fell through to `Buffer.concat()`, so the documented optimisation was off for
+  exactly the downloads that cannot declare a length. `0` now means unknown.
+* **Aborted, disconnected and stalled requests were invisible in `/metrics`.**
+  Fastify's `onResponse` never runs when the socket dies before `end()`, so client
+  disconnects, SSE stalls and router rejections produced no counter and no
+  duration observation — the counter and histogram disagreed. Both exits now
+  record exactly once through a shared guard. The framework path also mirrors the
+  `retry-after` header the error handler sets, which `docs/API.md` promises on
+  every gateway `429`.
+* **The failed-auth throttle was unmetered** and an anonymous `/metrics`
+  rejection was labelled `scope="api"`; the auth buckets now report `auth` /
+  `auth_global`, the metrics bucket reports `metrics`.
+* `GET /admin/config` reported `rateLimit.burst: 0` (a "derive me" sentinel) for a
+  route documented as the effective configuration, and the startup exposure log
+  hard-coded `usingDefaultApiKey: true` even on the admin-key and metrics-token
+  tiers where `Config.usingDefaultApiKey` is `false`.
+
+CI and tooling:
+
+* **The container build broke on every Node major that drops `corepack`.** Node 25
+  no longer bundles it, so Dependabot's `node:22` → `node:25` bump died with
+  `corepack: not found` before compiling anything. pnpm is now installed through
+  npm at the version `package.json` declares, which works on npm 10, 11 and 12;
+  the full Dockerfile was rebuilt with a Node 25 base to prove it.
+* **The CI matrix tested an end-of-life runtime and never the current LTS.** Node
+  20 reached end of life on 2026-04-30 and Node 24 is the Active LTS, so the
+  matrix is now `22.x`, `24.x`, `26.x` and `engines.node` is `>=22`.
+* **A Dependabot `@commitlint/config-conventional` bump crashed the commit-lint
+  job** with `RangeError: Found rules without implementation:
+  header-breaking-change`, because config v21 needs the v21 CLI. Both packages are
+  now on v21 and `test/ci-guards.test.ts` loads the config through the installed
+  CLI, so an incompatible pair fails as a test rather than as a stack trace.
+* New `test/ci-guards.test.ts` also pins the workflow SHA-pin rule the comments
+  require but nothing enforced, and that the image's Node major is one the matrix
+  covers.
+
+Documentation drift corrected: `/v1/responses/input_tokens` was missing from the
+`docs/API.md` surface table (and the headline count was wrong), `README.md`
+understated `/ready`, claimed the limiter is off for *every* route at `RPM=0`,
+and misdescribed the `/v1/completions` array-prompt rule; `.env.example` said two
+defaults are active where three are; `docs/CONFIGURATION.md` promised documented
+clamp bounds it did not state; `docs/ARCHITECTURE.md` §6 claimed a stop-sequence
+replay gets a fresh session (it reuses, because the echoed assistant turn is
+deliberately outside the compared prefix) and §4.3 listed module functions as
+class members.
+
+New capabilities: `DELETE /admin/sessions/{key}` (drop one sticky session instead
+of the global wipe), `OPENCODE_ALLOWED_MODELS` (scope a deployment to a subset of
+the catalogue, refused with the existing `400 model_disabled`), and
+`OPENCODE_SSE_HEARTBEAT_MS` / `OPENCODE_SSE_DRAIN_TIMEOUT_MS` (the 15 s heartbeat
+and 5 s drain bound were hard-coded at all four `new SseWriter()` call sites).

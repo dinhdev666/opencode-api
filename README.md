@@ -11,11 +11,12 @@ existing OpenAI or Anthropic SDK at it by changing only the base URL.
 
 ## Requirements
 
-* **Node.js >= 20.11** — the supported range is the CI matrix: Linux with Node
-  20.x and 22.x, plus Windows with Node 22.x, which exercises the
+* **Node.js >= 22** — the supported range is the CI matrix: Linux with Node
+  22.x, 24.x and 26.x, plus Windows with Node 22.x, which exercises the
   Windows-specific paths (`O_NOFOLLOW` is unavailable there, CLI discovery walks
-  `%APPDATA%`/`%LOCALAPPDATA%`). The container image ships Node 22
-  (`node:22-bookworm-slim`).
+  `%APPDATA%`/`%LOCALAPPDATA%`). Node 20.x was dropped when it reached end of
+  life on 2026-04-30. The container image ships Node 22
+  (`node:22-bookworm-slim`), the oldest release the matrix covers.
 * **pnpm** (the repository ships a `pnpm-lock.yaml`)
 * An installed **`opencode` CLI 2.x** on `PATH`, or an explicit path through
   `OPENCODE_BIN` (verified against **2.3.2** and **2.4.3**)
@@ -183,7 +184,7 @@ When nothing is found the request fails with:
 | `POST` | `/v1/chat/completions` | OpenAI Chat Completions: streaming and non-streaming, tools, images, `reasoning_effort`. |
 | `POST` | `/v1/responses` | OpenAI Responses API with its typed SSE event sequence. |
 | `POST` | `/v1/responses/input_tokens` | Estimate the input tokens of a Responses request without running it. |
-| `POST` | `/v1/completions` | Legacy OpenAI completions: a prompt string (an array prompt requires `n: 1`) mapped to one user turn, streamed or buffered. |
+| `POST` | `/v1/completions` | Legacy OpenAI completions: a prompt string, or a single-element array, mapped to one user turn, streamed or buffered. `n` must be `1`, and an array with more than one element is `400 unsupported_parameter`. |
 | `POST` | `/v1/messages` | Anthropic Messages: streaming and non-streaming, `thinking`, `tool_use`. |
 | `POST` | `/v1/messages/count_tokens` | Anthropic token-count estimate for a Messages body. |
 | `POST` | `/v1/embeddings` | Always `501` — OpenCode exposes no embedding model. |
@@ -191,7 +192,7 @@ When nothing is found the request fails with:
 | `GET` | `/v1/models/{id}` | One model by bare id (`GET /v1/models/big-pickle`). |
 | `GET` | `/v1/models/*` | One model by `provider/model`, for ids that contain a slash (`GET /v1/models/opencode/big-pickle`). |
 | `GET` | `/health` | Liveness plus upstream readiness snapshot (public). |
-| `GET` | `/ready` | Readiness from cached state: `200` only when an upstream server is resolved and a cached model catalog holds at least one model (public, never calls upstream). |
+| `GET` | `/ready` | Readiness from cached state: `200` only when an upstream server is resolved, a cached model catalog holds at least one model, and — once the upstream event stream has been started — that stream is connected (public, never calls upstream). |
 | `GET` | `/healthz` | Minimal liveness alias (public). |
 | `GET` | `/metrics` | Prometheus exposition (requires a key unless `OPENCODE_METRICS_PUBLIC=true` is set **and** no `OPENCODE_METRICS_TOKEN` is configured). |
 | `GET` | `/admin/status` | Config, upstream, catalog and session-cache snapshot. |
@@ -199,6 +200,7 @@ When nothing is found the request fails with:
 | `POST` | `/admin/models/refresh` | Force a model catalog reload. |
 | `GET` | `/admin/sessions` | List sticky sessions. |
 | `DELETE` | `/admin/sessions` | Drop every sticky session. |
+| `DELETE` | `/admin/sessions/{key}` | Drop one sticky session by the `key` the list reports (`{key, cleared}`, idempotent). |
 | `POST` | `/admin/upstream/restart` | Restart or re-resolve the upstream server. |
 | `GET` | `/` | Unauthenticated endpoint index. |
 
@@ -207,7 +209,11 @@ Request and response shapes, SSE frames and error bodies: [docs/API.md](docs/API
 ## Streaming
 
 Set `"stream": true`. Responses are `text/event-stream` with a `: keep-alive`
-comment every 15 s.
+comment every 15 s (`OPENCODE_SSE_HEARTBEAT_MS`; `0` disables it, and the value is
+clamped to `1000`–`600000`). A backpressured `drain()` wait is bounded by
+`OPENCODE_SSE_DRAIN_TIMEOUT_MS` (default `5000`, `0` = immediate); past it the
+writer stalls, closes the stream and destroys the socket instead of queueing
+frames a gone reader will never take.
 
 ```bash
 curl -N http://127.0.0.1:20123/v1/chat/completions \
@@ -476,7 +482,10 @@ OPENCODE_MODEL_ALIASES={"gpt-4o":"opencode/big-pickle","claude-3-5-sonnet":"open
 Matching is case-insensitive only on the human-readable `name`; ids are matched
 exactly. Responses always report the canonical `provider/model` id. Unknown
 models return `404 model_not_found`; disabled models return `400
-model_disabled`. Query `GET /v1/models` instead of guessing.
+model_disabled`. A model outside a configured `OPENCODE_ALLOWED_MODELS` also
+answers `400 model_disabled` (`param: model`) on the completion surfaces, while
+`GET /v1/models` lists only the allowed set (so such a model is `404` there).
+Query `GET /v1/models` instead of guessing.
 
 ## Configuration summary
 
@@ -509,6 +518,9 @@ model_disabled`. Query `GET /v1/models` instead of guessing.
 | `OPENCODE_SESSION_CACHE` | `true` | Reuse upstream sessions. |
 | `OPENCODE_SESSION_PERSIST` | `false` | Persist the session cache to `<data dir>/sessions.json`. |
 | `OPENCODE_MODEL_CACHE_TTL_MS` | `300000` | Model catalog cache lifetime. |
+| `OPENCODE_ALLOWED_MODELS` | *(empty = all)* | Model ids/aliases this deployment serves; a model outside the list answers `400 model_disabled` (`param: model`), and `GET /v1/models` lists only the allowed set. |
+| `OPENCODE_SSE_HEARTBEAT_MS` | `15000` | SSE keep-alive comment interval; `0` disables it (lower it for a proxy whose idle timeout is below 15 s). |
+| `OPENCODE_SSE_DRAIN_TIMEOUT_MS` | `5000` | Longest one backpressure `drain()` waits before the SSE writer stalls, closes itself and destroys the socket. |
 | `OPENCODE_TOOL_BRIDGE_DENY_NATIVE_TOOLS` | `true` | Deny built-in agent tools when client tools are bridged. |
 | `OPENCODE_EXPOSE_NATIVE_TOOLS` | `false` | Stream `opencode.tool_call` events. |
 | `OPENCODE_NATIVE_TOOL_EVENT` | `opencode.tool_call` | SSE event name for native tool activity. |
@@ -541,14 +553,17 @@ Every variable, with types, defaults and security notes:
   never anonymous: the token is accepted (and checked first), and a valid general
   API key is still accepted, so a scraper can be given either. While
   `OPENCODE_RATE_LIMIT_RPM` is non-zero `/metrics` is charged to the same
-  rate-limit bucket as the API routes, so an anonymous scraper cannot walk every
-  collector without limit; with the default `OPENCODE_RATE_LIMIT_RPM=0` the
-  limiter is off for every route. Only the liveness probes and `OPTIONS` stay
-  exempt.
+  rate-limit bucket as the API routes. With the default
+  `OPENCODE_RATE_LIMIT_RPM=0` the request limiter is off for every route **except**
+  the anonymous `/metrics` case: while that endpoint is public and has no token, a
+  dedicated floor of 60 scrapes per minute (burst 10) per client address still
+  applies, so a credential-less deployment cannot be walked for free. Only the
+  liveness probes and `OPTIONS` stay exempt.
 * **`/admin/*`** — `/admin/status` (config, upstream binary and URL, catalog
   counts, session count), `/admin/config` (effective configuration with API keys
   and the upstream password redacted), `/admin/models/refresh`, `/admin/sessions`
-  (list and delete-all), `/admin/upstream/restart`. Authenticated; restrict them
+  (list, delete-all, and `DELETE /admin/sessions/{key}` for a single
+  conversation), `/admin/upstream/restart`. Authenticated; restrict them
   at the proxy if you expose the gateway.
 * **Request correlation.** Send `x-request-id` (up to 128 characters from
   `A-Za-z0-9._:-`) and the gateway echoes it on the response and uses it as the
@@ -619,7 +634,9 @@ Every variable, with types, defaults and security notes:
   (`OPENCODE_TRUST_PROXY=1`) or a CIDR list.
 * **Admin routes restart the world.** `/admin/upstream/restart` kills the shared
   upstream (every in-flight turn fails) and `DELETE /admin/sessions` drops the
-  sticky cache for all callers. Set `OPENCODE_ADMIN_API_KEYS` to keep those routes
+  sticky cache for all callers. `DELETE /admin/sessions/{key}` is the targeted
+  form: it affects one conversation, so every other caller keeps its cached
+  session. Set `OPENCODE_ADMIN_API_KEYS` to keep those routes
   away from tenant keys, or restrict them at the proxy.
 
 ## Docker usage
@@ -761,8 +778,7 @@ musl and non-AVX2 "baseline" duplicates — about 250 MB each.
 
 ### What the image guarantees
 
-The image is built from `node:22-bookworm-slim`, declares `/data` and
-`/workspace` as volumes, defaults `HOST=0.0.0.0` and `PORT=20123`, ships a
+The image is built from `node:22-bookworm-slim`, declares `/data` and`/workspace` as volumes, defaults `HOST=0.0.0.0` and `PORT=20123`, ships a
 `HEALTHCHECK` that probes `/ready` (readiness, not liveness) with the bundled
 Node runtime, and runs as the non-root `node` user (uid/gid 1000) — so the
 mounted directories must be writable by UID 1000.
@@ -835,7 +851,7 @@ Actions), because the workflow pushes to an account it authenticates as:
 | `pnpm test` | Unit tests (excludes `test/integration/**`). |
 | `pnpm test:watch` | The same unit suite in watch mode. |
 | `pnpm test:integration` | Integration tests against a live gateway/upstream. |
-| `pnpm test:all` | Unit **and** integration tests. Refuses to start (exit 1) unless `OPENCODE_API_URL` and `OPENCODE_API_KEY` are set, because the integration suite skips itself without them. |
+| `pnpm test:all` | Unit **and** integration tests. Refuses to start (exit 1) unless `OPENCODE_API_URL` and `OPENCODE_API_KEY` are set, because the integration suite skips itself without them. `OPENCODE_INTEGRATION_MODEL` selects the model the live suite exercises. |
 | `pnpm lint:commits` | Lint the latest commit message against `commitlint.config.mjs`. |
 | `pnpm verify` | The whole merge gate in one command: `typecheck`, `build`, `test`, `smoke:dist`, `audit --prod`. |
 | `pnpm smoke` | Run `scripts/smoke.mjs` against a running gateway. |

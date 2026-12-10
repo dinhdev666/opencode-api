@@ -1,16 +1,46 @@
 import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { FastifyReply } from "fastify";
 import pino, { type DestinationStream } from "pino";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isAuthorized } from "../src/auth.js";
 import { DEFAULT_API_KEY, loadConfig, resetConfigCache, type Config } from "../src/config.js";
 import { DEFAULT_DRAIN_MS } from "../src/http/shutdown.js";
 import { createRateLimiters } from "../src/http/rateLimit.js";
+import type { SseWriterOptions } from "../src/http/sse.js";
 import { loggerOptions } from "../src/logger.js";
 import { buildServer } from "../src/server.js";
 import { defaultApiKeyNote, isLoopbackHost, privateMediaUrlWarning } from "../src/startup.js";
+import { EMPTY_USAGE, type CompletionEvent } from "../src/types/internal.js";
 import { createTestContext } from "./helpers/context.js";
+
+/**
+ * The SSE tuning variables are only real if the adapters hand them to
+ * `SseWriter`. This probe wraps the real class — every other behaviour is
+ * untouched — and records the options each streaming surface constructs it with,
+ * so the wiring at the four call sites is asserted instead of the parsed value.
+ */
+const sseProbe = vi.hoisted(() => ({
+  writers: [] as Array<{ heartbeatMs?: number; drainTimeoutMs?: number }>,
+  opened: 0,
+}));
+
+vi.mock("../src/http/sse.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/http/sse.js")>();
+  class ProbeSseWriter extends actual.SseWriter {
+    constructor(reply: FastifyReply, options: SseWriterOptions = {}) {
+      sseProbe.writers.push({ heartbeatMs: options.heartbeatMs, drainTimeoutMs: options.drainTimeoutMs });
+      super(reply, options);
+    }
+
+    override open(): void {
+      super.open();
+      sseProbe.opened += 1;
+    }
+  }
+  return { ...actual, SseWriter: ProbeSseWriter };
+});
 
 const KEY_VARS = ["OPENCODE_API_KEYS", "OPENCODE_API_KEY"] as const;
 
@@ -231,6 +261,23 @@ describe("OPENCODE_MODEL_ALIASES", () => {
   it("keeps an explicitly empty alias map empty instead of treating it as unset", () => {
     setEnv("OPENCODE_MODEL_ALIASES", "{}");
     expect(config().modelAliases).toEqual({});
+  });
+});
+
+describe("OPENCODE_ALLOWED_MODELS", () => {
+  it("is empty by default, so every model is served", () => {
+    setEnv("OPENCODE_ALLOWED_MODELS", undefined);
+    expect(config().allowedModels).toEqual([]);
+  });
+
+  it("parses a comma-separated list of model ids and aliases", () => {
+    setEnv("OPENCODE_ALLOWED_MODELS", " opencode/big-pickle , gpt-4o ,");
+    expect(config().allowedModels).toEqual(["opencode/big-pickle", "gpt-4o"]);
+  });
+
+  it("treats an empty value as unset, like every other list variable", () => {
+    setEnv("OPENCODE_ALLOWED_MODELS", "");
+    expect(config().allowedModels).toEqual([]);
   });
 });
 
@@ -655,6 +702,174 @@ describe("OPENCODE_DRAIN_MS", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe("OPENCODE_SSE_HEARTBEAT_MS and OPENCODE_SSE_DRAIN_TIMEOUT_MS", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    sseProbe.writers.length = 0;
+  });
+
+  it("defaults to the SseWriter defaults", () => {
+    setEnv("OPENCODE_SSE_HEARTBEAT_MS", undefined);
+    setEnv("OPENCODE_SSE_DRAIN_TIMEOUT_MS", undefined);
+    const resolved = config();
+    expect(resolved.sseHeartbeatMs).toBe(15_000);
+    expect(resolved.sseDrainTimeoutMs).toBe(5_000);
+  });
+
+  it("reads the configured values, with 0 disabling the heartbeat", () => {
+    setEnv("OPENCODE_SSE_HEARTBEAT_MS", "2500");
+    setEnv("OPENCODE_SSE_DRAIN_TIMEOUT_MS", "0");
+    const resolved = config();
+    expect(resolved.sseHeartbeatMs).toBe(2500);
+    expect(resolved.sseDrainTimeoutMs).toBe(0);
+
+    setEnv("OPENCODE_SSE_HEARTBEAT_MS", "0");
+    expect(config().sseHeartbeatMs).toBe(0);
+  });
+
+  it("clamps out-of-range values to the documented bounds", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      // The heartbeat range is "0 or 1000-600000": a sub-second interval would
+      // write comment frames in a tight loop.
+      setEnv("OPENCODE_SSE_HEARTBEAT_MS", "10");
+      expect(config().sseHeartbeatMs).toBe(1_000);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("OPENCODE_SSE_HEARTBEAT_MS"));
+
+      warn.mockClear();
+      setEnv("OPENCODE_SSE_HEARTBEAT_MS", "9000000");
+      expect(config().sseHeartbeatMs).toBe(600_000);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("OPENCODE_SSE_HEARTBEAT_MS"));
+
+      warn.mockClear();
+      setEnv("OPENCODE_SSE_DRAIN_TIMEOUT_MS", "-1");
+      expect(config().sseDrainTimeoutMs).toBe(0);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("OPENCODE_SSE_DRAIN_TIMEOUT_MS"));
+
+      warn.mockClear();
+      setEnv("OPENCODE_SSE_DRAIN_TIMEOUT_MS", "900000");
+      expect(config().sseDrainTimeoutMs).toBe(600_000);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("OPENCODE_SSE_DRAIN_TIMEOUT_MS"));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("falls back to the defaults for a value that is not a whole integer", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    setEnv("OPENCODE_SSE_HEARTBEAT_MS", "15s");
+    setEnv("OPENCODE_SSE_DRAIN_TIMEOUT_MS", "5s");
+    const resolved = config();
+    expect(resolved.sseHeartbeatMs).toBe(15_000);
+    expect(resolved.sseDrainTimeoutMs).toBe(5_000);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("OPENCODE_SSE_HEARTBEAT_MS"));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("OPENCODE_SSE_DRAIN_TIMEOUT_MS"));
+  });
+
+  it("passes the configured values to SseWriter on every streaming surface", async () => {
+    const ctx = createTestContext({ config: { sseHeartbeatMs: 4_321, sseDrainTimeoutMs: 2_345 } });
+    const app = await buildServer(ctx);
+    const headers = { authorization: "Bearer test-key" };
+    const model = "opencode/big-pickle";
+
+    const chat = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers,
+      payload: { model, messages: [{ role: "user", content: "Hi" }], stream: true },
+    });
+    const completions = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers,
+      payload: { model, prompt: "Hi", stream: true },
+    });
+    const responses = await app.inject({
+      method: "POST",
+      url: "/v1/responses",
+      headers,
+      payload: { model, input: "Hi", stream: true },
+    });
+    const messages = await app.inject({
+      method: "POST",
+      url: "/v1/messages",
+      headers,
+      payload: { model, max_tokens: 16, messages: [{ role: "user", content: "Hi" }], stream: true },
+    });
+
+    expect([chat.statusCode, completions.statusCode, responses.statusCode, messages.statusCode]).toEqual([
+      200, 200, 200, 200,
+    ]);
+    // The four adapters used to construct `new SseWriter(reply)` with no options,
+    // so neither knob could be configured without editing source.
+    expect(sseProbe.writers).toHaveLength(4);
+    for (const options of sseProbe.writers) {
+      expect(options).toEqual({ heartbeatMs: 4_321, drainTimeoutMs: 2_345 });
+    }
+
+    await app.close();
+  });
+
+  it("emits heartbeat comment frames on the configured interval", async () => {
+    // Only `setInterval`/`clearInterval` are faked, so the request pipeline keeps
+    // its real timers while the fake clock can fire the heartbeat the writer
+    // installed with the configured interval.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    sseProbe.opened = 0;
+
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const ctx = createTestContext({ config: { sseHeartbeatMs: 1_000 } });
+    // The scripted runner yields the whole turn at once, so the stream is held
+    // open by a runner that parks between the first event (which opens the
+    // writer) and the terminal one.
+    Object.assign(ctx, {
+      completion: {
+        collect: ctx.completion.collect,
+        run: async function* (): AsyncGenerator<CompletionEvent> {
+          yield {
+            kind: "start",
+            sessionId: "ses_heartbeat",
+            messageId: "msg_heartbeat",
+            model: "opencode/big-pickle",
+            agent: "build",
+            reusedSession: false,
+            reasoningEnabled: false,
+          };
+          await gate;
+          yield { kind: "end", finishReason: "stop", usage: { ...EMPTY_USAGE }, messageId: "msg_heartbeat" };
+        },
+      },
+    });
+    const app = await buildServer(ctx);
+
+    const pending = app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: { authorization: "Bearer test-key" },
+      payload: { model: "opencode/big-pickle", messages: [{ role: "user", content: "Hi" }], stream: true },
+    });
+
+    // Wait until the writer is open (the heartbeat is armed by `open()`), then
+    // fire the configured interval before the turn is allowed to finish.
+    for (let attempt = 0; attempt < 200 && sseProbe.opened === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(sseProbe.opened).toBe(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    release?.();
+
+    const response = await pending;
+    expect(response.statusCode).toBe(200);
+    expect(response.body).toContain(": keep-alive");
+    expect(sseProbe.writers[0]).toEqual({ heartbeatMs: 1_000, drainTimeoutMs: 5_000 });
+
+    await app.close();
   });
 });
 

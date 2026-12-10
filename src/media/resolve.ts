@@ -1476,20 +1476,36 @@ function assertBase64Shape(payload: string, field: string): void {
  * `count_tokens` answers without resolving media, so it used to accept
  * `data: ""`, a non-base64 alphabet or an oversized payload that `/v1/messages`
  * refuses with 400 `invalid_attachment` (P-19). The shape and the encoded-length
- * bound are the same checks the resolver applies before its decode, so a payload
- * that passes here is exactly the one the real turn would accept.
+ * bound are the same checks the resolver applies before its decode, and a source
+ * with no non-empty payload or an empty data-URI payload is refused exactly as
+ * the real turn refuses it, so a payload that passes here is exactly the one the
+ * real turn would accept (P0-3).
  *
  * A `url` source is not validated: its size is unknown until it is downloaded,
  * which the count path deliberately never does.
  */
 export function assertEncodedSourceValid(source: MediaSource, field: string, limitBytes: number): void {
+  // Mirrors the `provided` check `resolveSource()` runs before it dispatches: an
+  // absent payload (an empty `url`, an empty `base64`, an empty `dataUri`) is a
+  // source-less attachment to the real turn, so the count path must not answer
+  // 200 for it.
+  const hasPayload = [source.dataUri, source.base64, source.url, source.path].some(
+    (value) => typeof value === "string" && value.length > 0,
+  );
+  if (!hasPayload) {
+    throw ApiError.badRequest("Attachment has no source: provide dataUri, base64, url or path.", {
+      code: "invalid_attachment",
+      param: field,
+    });
+  }
+
   if (source.base64 !== undefined) {
     const payload = stripBase64Whitespace(source.base64);
     assertEncodedWithinLimit(payload, field, limitBytes);
     assertBase64Shape(payload, field);
     return;
   }
-  if (source.dataUri !== undefined && source.dataUri.length > 0) {
+  if (source.dataUri !== undefined) {
     const match = DATA_URI_PATTERN.exec(source.dataUri);
     if (!match) {
       throw ApiError.badRequest("Malformed data URI in attachment.", { code: "invalid_attachment", param: field });
@@ -1501,6 +1517,13 @@ export function assertEncodedSourceValid(source: MediaSource, field: string, lim
       assertEncodedWithinLimit(encoded, field, limitBytes);
       assertBase64Shape(encoded, field);
       return;
+    }
+    // An empty payload decodes to zero bytes, which `resolveDataUri()` refuses at
+    // `toAttachment()`; the count path never decodes, so it must refuse the same
+    // spelling here. Every `%XX` escape decodes to at least one byte, so an empty
+    // payload is exactly the zero-byte case (P0-3).
+    if (payload.length === 0) {
+      throw ApiError.badRequest("Attachment is empty.", { code: "invalid_attachment", param: field });
     }
     // A non-base64 payload of L characters decodes to at most 3L bytes, the same
     // bound `resolveDataUri()` applies before `decodeURIComponent()`.
@@ -1596,11 +1619,14 @@ const MEDIA_READ_CHUNK_BYTES = 64 * 1024;
  * cap re-applied.
  *
  * `expectedBytes` is the length the source declared up front (`content-length`,
- * a `stat` size). When it is known and plausible the bytes are copied straight
- * into one allocation, instead of accumulating a chunk list and then paying
- * `Buffer.concat()` for a full second copy of the payload. At the shipped
- * defaults a 20 MiB attachment used to hold ~40 MiB live at the peak; both call
- * sites now pass their declared length.
+ * a `stat` size). A zero or absent figure means "unknown": a chunked response
+ * carries no `content-length` and is passed as `0`, which used to preallocate
+ * `Buffer.allocUnsafe(0)` and send the first chunk down the fallback this fast
+ * path exists to avoid. When the length is known and plausible the bytes are
+ * copied straight into one allocation, instead of accumulating a chunk list and
+ * then paying `Buffer.concat()` for a full second copy of the payload. At the
+ * shipped defaults a 20 MiB attachment used to hold ~40 MiB live at the peak;
+ * both call sites now pass their declared length.
  */
 async function collectBounded(
   source: AsyncIterable<Uint8Array | string>,
@@ -1612,9 +1638,14 @@ async function collectBounded(
   // A declared length is only a hint: `content-length` can be absent, wrong, or
   // larger than the cap. Preallocating the exact figure when it is sane avoids
   // the `Buffer.concat()` copy on the common path; anything else accumulates a
-  // chunk list exactly as before.
+  // chunk list exactly as before. `0` means "unknown", not "empty": a chunked
+  // response declares nothing, so the loop must not enter the fast path only to
+  // fall straight back out of it (P1-3).
   const target =
-    expectedBytes !== undefined && Number.isSafeInteger(expectedBytes) && expectedBytes >= 0 && expectedBytes <= maxBytes
+    expectedBytes !== undefined &&
+    Number.isSafeInteger(expectedBytes) &&
+    expectedBytes > 0 &&
+    expectedBytes <= maxBytes
       ? Buffer.allocUnsafe(expectedBytes)
       : undefined;
 

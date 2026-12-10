@@ -478,12 +478,29 @@ async function* execute(
 
   const queue = new EventQueue();
   const unsubscribe = events.subscribe(sessionId, (event) => queue.push(event));
+  /**
+   * True once the prompt POST has resolved.
+   *
+   * The subscription opens *before* the prompt, so a reconnect that fires while
+   * that POST is still in flight belongs to the global stream's own lifecycle and
+   * not to this turn: nothing has been asked of the upstream yet, so no frame of
+   * this turn can have been lost.
+   */
+  let promptIssued = false;
+  /** True once a frame of this turn has been accepted off the queue. */
+  let sawFrame = false;
   // A reconnect means the frames inside the gap were dropped, so this turn can no
   // longer be trusted to reach a terminal event. Record the gap and bound the
   // wait in the loop below; the same flag decides whether the turn fails.
+  //
+  // The gap is only recorded once the turn has something to lose. An unguarded
+  // flag armed the gap on any reconnect of the global `/api/event` stream — even
+  // one that happened while `POST /api/session/{id}/prompt` was in flight — and
+  // then failed a healthy turn with `503 event_stream_lost` after the grace
+  // window although not a single frame of that turn had been delivered.
   let streamGap = false;
   const offReconnect = events.onReconnect(() => {
-    streamGap = true;
+    if (promptIssued && sawFrame) streamGap = true;
   });
   let sessionSettled = false;
 
@@ -574,6 +591,9 @@ async function* execute(
     await client.prompt(sessionId, prepared.promptText, prepared.promptFiles, {
       ...(options.signal ? { signal: options.signal } : {}),
     });
+    // From here on the upstream has been asked for a turn, so a later reconnect
+    // of the global stream may have dropped one of this turn's frames.
+    promptIssued = true;
 
     // Emitted only once the prompt was accepted. A sticky session that vanished
     // upstream makes `prompt()` throw, the caller replays on a fresh session, and
@@ -592,7 +612,10 @@ async function* execute(
       ...(prepared.decision.note ? { note: prepared.decision.note } : {}),
     };
 
-    const filter = bridge.active ? bridge.createFilter() : undefined;
+    // The bridge filter is per step: `session.text.ended` is step-scoped, so the
+    // state it holds (`#pending` lookahead, an open envelope) is flushed there and
+    // recreated on `session.step.started` below.
+    let filter = bridge.active ? bridge.createFilter() : undefined;
     const singleStep = bridge.active;
     const collectedText: string[] = [];
     const collectedReasoning: string[] = [];
@@ -776,11 +799,33 @@ async function* execute(
         log.debug({ sessionId, type: event.type }, "dropping an event frame from an earlier turn");
         continue;
       }
+      // A frame of *this* turn is now in hand, so a reconnect can have cost
+      // something: only from here is the gap worth failing the turn over. Stale
+      // frames are excluded above because they are not part of this turn.
+      sawFrame = true;
       if (eventMessageId && messageId === "") messageId = eventMessageId;
 
       switch (event.type) {
         case "session.step.started": {
           stepCount += 1;
+          // A step that ended without a `session.text.ended` frame leaves the
+          // partial-marker lookahead in the filter. Carrying it into the next step
+          // mixed one step's text into the next step's reconciliation base, so the
+          // next snapshot no longer matched its own deltas and its text was
+          // dropped. Emit what is left (it belongs to the turn) and start the new
+          // step with a clean filter.
+          if (filter) {
+            const carried = filter.finish();
+            if (carried.text) {
+              appendCollectedText(carried.text);
+              yield { kind: "text_delta", text: carried.text, ordinal: 0 };
+            }
+            if (carried.calls.length > 0) {
+              bridgedToolCalls += carried.calls.length;
+              yield { kind: "tool_calls", calls: carried.calls };
+            }
+            filter = bridge.createFilter();
+          }
           // Per-step reconciliation state: `session.text.ended` and
           // `session.reasoning.ended` are step-scoped frames.
           stepText = "";
@@ -834,6 +879,28 @@ async function* execute(
         case "session.text.ended": {
           const raw = typeof data["text"] === "string" ? data["text"] : "";
           const ordinal = numberValue(data["ordinal"]);
+          // Flush the bridge filter BEFORE reconciling. `ToolCallFilter.push()`
+          // holds back a `TOOL_CALL_OPEN.length - 1` character lookahead on every
+          // delta, so the tail of this step is still in `#pending` although it is
+          // part of the consolidated snapshot below. Emitting it here and folding
+          // it into the comparison base keeps the snapshot from being reported as
+          // an unseen suffix *and* flushed a second time by `finalise()`:
+          // `filter.finish()` clears `#pending`, so the final flush is a no-op.
+          let seen = stepText;
+          if (filter) {
+            const held = filter.finish();
+            if (held.text) {
+              appendCollectedText(held.text);
+              stepText += held.text;
+              yield { kind: "text_delta", text: held.text, ordinal };
+            }
+            if (held.calls.length > 0) {
+              bridgedToolCalls += held.calls.length;
+              stepCalls += held.calls.length;
+              yield { kind: "tool_calls", calls: held.calls };
+            }
+            seen = stepText;
+          }
           // The consolidated step text is the *raw* upstream text, so on a
           // bridged turn it still contains the `[[OPENCODE_TOOL_CALL]]` envelope
           // that the deltas above were filtered for. Filter it through the same
@@ -850,7 +917,7 @@ async function* execute(
             stepCalls += fresh.length;
             yield { kind: "tool_calls", calls: fresh };
           }
-          const unseen = unseenStepText(snapshot, stepText);
+          const unseen = unseenStepText(snapshot, seen);
           if (unseen.length > 0) {
             // Emitted through the delta channel, exactly like a provider delta, so
             // the stop filter, the bridge filter and every streamed surface treat

@@ -1158,7 +1158,10 @@ async function streamChat(
   const chunk = options.includeUsage ? { ...base, usage: null } : base;
   const stopFilter = new StopSequenceFilter(request.stop ?? []);
 
-  const writer = new SseWriter(reply);
+  const writer = new SseWriter(reply, {
+    heartbeatMs: ctx.config.sseHeartbeatMs,
+    drainTimeoutMs: ctx.config.sseDrainTimeoutMs,
+  });
   let started = false;
   let finishReason: FinishReason = "stop";
   let failure: ApiError | undefined;

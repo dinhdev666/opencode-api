@@ -19,10 +19,11 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import type { LightMyRequestResponse } from "fastify";
+import type { FastifyRequest, LightMyRequestResponse } from "fastify";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Config } from "../src/config.js";
 import { ApiError } from "../src/errors.js";
+import { chargeFailedAuth, createRateLimiters } from "../src/http/rateLimit.js";
 import {
   createMediaBudget,
   resolveAttachment,
@@ -39,6 +40,9 @@ import { createTestContext, testConfig } from "./helpers/context.js";
 const PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 const PNG_BUFFER = Buffer.from(PNG_BASE64, "base64");
+
+/** Prefix of every series the scrape endpoint exposes. */
+const SERIES_PREFIX = "opencode_api_";
 
 /** Counters for the `node:dns/promises` double (SEC5). */
 const dnsProbe = vi.hoisted(() => ({ concurrent: 0, maxConcurrent: 0 }));
@@ -594,6 +598,115 @@ describe("MED3 the opened descriptor is re-checked against the allowed roots", (
       expect(attachment.data).toBe(PNG_BASE64);
     } finally {
       await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+// --------------------------------------------------------------------- P1-5 ---
+
+const AUTH = { authorization: "Bearer test-key" };
+
+describe("P1-5 the failed-auth throttle is metered with its own scope", () => {
+  it("counts a throttled authentication attempt as scope=auth", async () => {
+    // `OPENCODE_RATE_LIMIT_RPM=0` keeps meaning "no request limiter", so the only
+    // bucket involved is the always-on failed-auth one.
+    const ctx = createTestContext({ config: { metricsEnabled: true, rateLimitRpm: 0, rateLimitBurst: 0 } });
+    const app = await buildServer(ctx);
+    try {
+      for (let index = 0; index < 11; index += 1) {
+        await app.inject({
+          method: "GET",
+          url: "/v1/models",
+          headers: { authorization: "Bearer wrong-key" },
+          remoteAddress: "198.51.100.51",
+        });
+      }
+
+      const report = await app.inject({ method: "GET", url: "/metrics", headers: AUTH });
+      expect(report.statusCode).toBe(200);
+      // Before the fix `chargeFailedAuth()` threw the 429 without touching
+      // `rate_limit_rejections_total`, so credential guessing had no series.
+      expect(report.body).toContain(`${SERIES_PREFIX}rate_limit_rejections_total{scope="auth"} 1`);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("labels an anonymous /metrics rejection with the metrics bucket, not api", async () => {
+    const ctx = createTestContext({
+      config: { metricsEnabled: true, metricsPublic: true, rateLimitRpm: 0 },
+    });
+    const app = await buildServer(ctx);
+    try {
+      let throttled = false;
+      for (let index = 0; index < 15 && !throttled; index += 1) {
+        const response = await app.inject({ method: "GET", url: "/metrics", remoteAddress: "198.51.100.61" });
+        if (response.statusCode === 429) throttled = true;
+        else expect(response.statusCode, `scrape ${index + 1}`).toBe(200);
+      }
+      expect(throttled, "expected an anonymous scrape to be throttled").toBe(true);
+
+      // A general key is a distinct bucket identity, so this scrape is allowed
+      // even though the anonymous bucket for the address is drained.
+      const report = await app.inject({ method: "GET", url: "/metrics", headers: AUTH, remoteAddress: "198.51.100.62" });
+      expect(report.statusCode).toBe(200);
+      // The dedicated anonymous bucket used to be counted as `scope="api"`.
+      expect(report.body).toContain(`${SERIES_PREFIX}rate_limit_rejections_total{scope="metrics"} 1`);
+      expect(report.body).not.toContain(`${SERIES_PREFIX}rate_limit_rejections_total{scope="api"}`);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("labels a rejection from the global failed-auth ceiling as auth_global", async () => {
+    const ctx = createTestContext({ config: { metricsEnabled: true } });
+    const limiters = createRateLimiters(ctx.config, undefined, (scope) => {
+      ctx.metrics.rateLimitRejections.inc({ scope });
+    });
+
+    // Every attempt comes from a fresh address, so the per-address bucket never
+    // rejects: only the global ceiling can, and the metric must name that bucket
+    // so an operator can tell a single noisy address from a deployment-wide flood.
+    let rejection: string | undefined;
+    for (let index = 0; index < limiters.authGlobal.burst + 50; index += 1) {
+      const attempt = { ip: `198.51.${Math.floor(index / 250)}.${index % 250}` } as unknown as FastifyRequest;
+      try {
+        chargeFailedAuth(limiters, attempt);
+      } catch (error) {
+        rejection = error instanceof Error ? error.message : String(error);
+        break;
+      }
+    }
+    expect(rejection, "the global ceiling never rejected an attempt").toMatch(/across all addresses/);
+
+    const snapshot = await ctx.metrics.rateLimitRejections.get();
+    const global = snapshot.values.find((value) => value.labels["scope"] === "auth_global");
+    expect(global?.value).toBe(1);
+    expect(snapshot.values.find((value) => value.labels["scope"] === "auth")).toBeUndefined();
+  });
+});
+
+// --------------------------------------------------------------------- P1-6 ---
+
+describe("P1-6 a framework rejection mirrors the limiter's retry-after", () => {
+  it("answers a throttled malformed target with retry-after", async () => {
+    const app = await buildServer(createTestContext());
+    try {
+      let throttled: LightMyRequestResponse | undefined;
+      for (let index = 0; index < 14 && throttled === undefined; index += 1) {
+        const response = await app.inject({ method: "GET", url: "/%FF", remoteAddress: "198.51.100.71" });
+        if (response.statusCode === 429) throttled = response;
+      }
+      if (throttled === undefined) throw new Error("expected a throttled malformed target");
+
+      // `docs/API.md` promises `retry-after` on every gateway 429. The
+      // `frameworkErrors` path rendered its own response and dropped the header
+      // the shared error handler adds.
+      expect(throttled.headers["retry-after"]).toBeDefined();
+      expect(Number(throttled.headers["retry-after"])).toBeGreaterThanOrEqual(1);
+      expect(openAiError(throttled).error.code).toBe("rate_limit_exceeded");
+    } finally {
+      await app.close();
     }
   });
 });

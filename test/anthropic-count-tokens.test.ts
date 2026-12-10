@@ -233,3 +233,62 @@ describe("POST /v1/messages/count_tokens media validation (P-19)", () => {
     expect(response.statusCode).toBe(200);
   });
 });
+
+/**
+ * `assertEncodedSourceValid()` promises that a payload it accepts is exactly the
+ * one the real turn would accept, because `count_tokens` validates the encoded
+ * source instead of resolving it (P0-3). An empty data-URI payload used to be the
+ * counter-example: the pre-check skipped the data-URI branch for an empty string
+ * and never compared the non-base64 payload against zero decoded bytes, so
+ * `count_tokens` answered 200 for a block `/v1/messages` refuses.
+ */
+describe("POST /v1/messages/count_tokens media parity (P0-3)", () => {
+  async function status(app: FastifyInstance, url: string, payload: object): Promise<number> {
+    const response = await app.inject({
+      method: "POST",
+      url,
+      headers: { ...AUTH, "content-type": "application/json" },
+      payload,
+    });
+    return response.statusCode;
+  }
+
+  it.each(["data:,", "data:;base64,", "data:text/plain,"])(
+    "answers the same status as /v1/messages for a %s source",
+    async (dataUri) => {
+      const app = await server();
+      // `max_tokens` is part of the real schema and is optional only for the
+      // count path; sending it keeps `/v1/messages` past validation, so the
+      // statuses under comparison are the media verdict, not a schema error.
+      const payload = {
+        model: MODEL,
+        max_tokens: 16,
+        messages: [{ role: "user", content: [{ type: "image", source: { type: "url", url: dataUri } }] }],
+      };
+
+      const counted = await status(app, "/v1/messages/count_tokens", payload);
+      const turned = await status(app, "/v1/messages", payload);
+
+      expect(counted).toBe(turned);
+      // Both endpoints must refuse it: the payload decodes to zero bytes.
+      expect(counted).toBe(400);
+    },
+  );
+
+  it("answers the same status as /v1/messages for a source-less block", async () => {
+    const app = await server();
+    // An empty `url` is a `MediaSource` with no payload at all; the turn refuses
+    // it as source-less, and the pre-check used to skip it entirely.
+    const payload = {
+      model: MODEL,
+      max_tokens: 16,
+      messages: [{ role: "user", content: [{ type: "image", source: { type: "url", url: "" } }] }],
+    };
+
+    const counted = await status(app, "/v1/messages/count_tokens", payload);
+    const turned = await status(app, "/v1/messages", payload);
+
+    expect(counted).toBe(turned);
+    expect(counted).toBe(400);
+  });
+});

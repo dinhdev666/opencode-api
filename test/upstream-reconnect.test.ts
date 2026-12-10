@@ -34,7 +34,13 @@ const SESSION_ID = "ses_test";
 function harness(
   script: (sessionId: string, call: number) => OpencodeEvent[],
   configOverrides: Parameters<typeof testConfig>[0] = {},
-  options: { suppressReconnect?: boolean } = {},
+  options: {
+    suppressReconnect?: boolean;
+    /** Reconnect the global stream while the prompt POST is still in flight. */
+    reconnectDuringPrompt?: boolean;
+    /** Deliver the scripted frames this long after the prompt (default: now). */
+    deliverAfterMs?: number;
+  } = {},
 ): Harness {
   const config = testConfig({ modelCacheTtlMs: 60_000, ...configOverrides });
   const log = createLogger(config);
@@ -44,6 +50,13 @@ function harness(
   const reconnectListeners = new Set<() => void>();
   const interruptCalls: string[] = [];
   let callCount = 0;
+
+  function fireReconnect(): void {
+    // `suppressReconnect` reproduces the pre-fix orchestrator, which never
+    // registered an `onReconnect` listener at all: the flag stays false.
+    if (options.suppressReconnect === true) return;
+    for (const listener of [...reconnectListeners]) listener();
+  }
 
   const events = {
     subscribe(sessionId: string, listener: EventListener) {
@@ -81,9 +94,14 @@ function harness(
     async prompt(sessionId: string) {
       const call = callCount;
       callCount += 1;
-      queueMicrotask(() => {
+      // The subscription opens before the prompt, so a reconnect here happens
+      // while this turn has issued nothing and delivered no frame.
+      if (options.reconnectDuringPrompt === true) fireReconnect();
+      const deliver = (): void => {
         for (const event of script(sessionId, call)) emitTo(sessionId, event);
-      });
+      };
+      if (options.deliverAfterMs === undefined) queueMicrotask(deliver);
+      else setTimeout(deliver, options.deliverAfterMs);
       return { id: "msg_user" };
     },
     async interrupt(sessionId: string) {
@@ -108,12 +126,7 @@ function harness(
     sessions,
     interruptCalls,
     emit: (event: OpencodeEvent) => emitTo(SESSION_ID, event),
-    fireReconnect: () => {
-      // `suppressReconnect` reproduces the pre-fix orchestrator, which never
-      // registered an `onReconnect` listener at all: the flag stays false.
-      if (options.suppressReconnect === true) return;
-      for (const listener of [...reconnectListeners]) listener();
-    },
+    fireReconnect,
   };
 }
 
@@ -156,6 +169,36 @@ function consume(harnessed: Harness): { events: CompletionEvent[]; done: Promise
 }
 
 describe("runCompletion after an event-stream reconnect", () => {
+  it("does not fail a healthy turn when the stream reconnects while the prompt is in flight", async () => {
+    // `execute()` subscribes to `onReconnect` before it POSTs the prompt, so a
+    // reconnect of the global `/api/event` stream used to arm `streamGap` even
+    // though this turn had issued nothing and delivered no frame. The turn then
+    // failed after the 5 s grace window with `503 event_stream_lost` and
+    // interrupted a valid answer that only needed to outlive that window.
+    const harnessed = harness(
+      () => [
+        event("session.text.started", { assistantMessageID: "msg_a1", ordinal: 0 }),
+        event("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "Hello world" }),
+        event("session.step.ended", {
+          assistantMessageID: "msg_a1",
+          finish: "stop",
+          tokens: { input: 3, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
+        }),
+        event("session.execution.succeeded", { assistantMessageID: "msg_a1" }),
+      ],
+      { upstreamRequestTimeoutMs: 20_000, upstreamFirstTokenTimeoutMs: 20_000 },
+      // The reconnect fires inside `prompt()`, the terminal frame 6 s later: past
+      // the 5 s grace window, inside the request budget.
+      { reconnectDuringPrompt: true, deliverAfterMs: 6_000 },
+    );
+
+    const result = await collectCompletion(request(), harnessed.deps);
+
+    expect(result.text).toBe("Hello world");
+    expect(result.finishReason).toBe("stop");
+    expect(harnessed.interruptCalls).toEqual([]);
+  }, 20_000);
+
   it("fails the turn with event_stream_lost when no terminal event follows the gap", async () => {
     const harnessed = harness(
       () => [

@@ -110,6 +110,47 @@ describe("GET /admin/config", () => {
     expect(serialised).not.toContain("Bearer");
     await app.close();
   });
+
+  it("reports the derived burst when OPENCODE_RATE_LIMIT_BURST is left at 0", async () => {
+    // `0` means "derive" (`derivedBurst(rpm)`), and the route is documented as
+    // returning the *effective* configuration: 60 rpm derives a burst of 10.
+    const ctx = createTestContext({ config: { rateLimitRpm: 60, rateLimitBurst: 0 } });
+    const app = await buildServer(ctx);
+    try {
+      const response = await app.inject({ method: "GET", url: "/admin/config", headers: AUTH });
+
+      expect(response.statusCode).toBe(200);
+      const rateLimit = (response.json() as Record<string, unknown>)["rateLimit"] as Record<string, unknown>;
+      expect(rateLimit["rpm"]).toBe(60);
+      expect(rateLimit["burst"]).toBe(10);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("keeps an explicit burst and derives the disabled limiter's floor", async () => {
+    const explicit = createTestContext({ config: { rateLimitRpm: 60, rateLimitBurst: 25 } });
+    const explicitApp = await buildServer(explicit);
+    try {
+      const response = await explicitApp.inject({ method: "GET", url: "/admin/config", headers: AUTH });
+      const rateLimit = (response.json() as Record<string, unknown>)["rateLimit"] as Record<string, unknown>;
+      expect(rateLimit["burst"]).toBe(25);
+    } finally {
+      await explicitApp.close();
+    }
+
+    // `derivedBurst(0)` floors at 1, which is the capacity the disabled limiter
+    // holds; the route must report what the limiter actually enforces.
+    const disabled = createTestContext({ config: { rateLimitRpm: 0, rateLimitBurst: 0 } });
+    const disabledApp = await buildServer(disabled);
+    try {
+      const response = await disabledApp.inject({ method: "GET", url: "/admin/config", headers: AUTH });
+      const rateLimit = (response.json() as Record<string, unknown>)["rateLimit"] as Record<string, unknown>;
+      expect(rateLimit["burst"]).toBe(1);
+    } finally {
+      await disabledApp.close();
+    }
+  });
 });
 
 describe("GET /metrics authentication", () => {
@@ -590,6 +631,7 @@ const ADMIN_ROUTES: Array<{ method: "GET" | "POST" | "DELETE"; url: string }> = 
   { method: "POST", url: "/admin/models/refresh" },
   { method: "GET", url: "/admin/sessions" },
   { method: "DELETE", url: "/admin/sessions" },
+  { method: "DELETE", url: "/admin/sessions/conv-a" },
   { method: "POST", url: "/admin/upstream/restart" },
 ];
 
@@ -732,6 +774,63 @@ describe("sticky session administration", () => {
 
       const again = await app.inject({ method: "DELETE", url: "/admin/sessions", headers: AUTH });
       expect(again.json()).toEqual({ cleared: 0 });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("drops one conversation's session and leaves every other caller's alone", async () => {
+    const ctx = createTestContext();
+    seedSession(ctx, "conv-a", "ses_a");
+    seedSession(ctx, "conv-b", "ses_b");
+    const app = await buildServer(ctx);
+    try {
+      const dropped = await app.inject({
+        method: "DELETE",
+        url: "/admin/sessions/conv-a",
+        headers: AUTH,
+      });
+      expect(dropped.statusCode).toBe(200);
+      expect(dropped.json()).toEqual({ key: "conv-a", cleared: 1 });
+
+      // The other conversation is untouched: a per-conversation invalidation must
+      // not become a cache flush for every caller.
+      const after = await app.inject({ method: "GET", url: "/admin/sessions", headers: AUTH });
+      const body = after.json() as { count: number; sessions: Array<{ key: string }> };
+      expect(body.count).toBe(1);
+      expect(body.sessions.map((session) => session.key)).toEqual(["conv-b"]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("answers an unknown session key idempotently instead of 404", async () => {
+    const ctx = createTestContext();
+    seedSession(ctx, "conv-a", "ses_a");
+    const app = await buildServer(ctx);
+    try {
+      // An operator script must not have to probe first: clearing something that
+      // is already gone is a success with nothing to report.
+      const missing = await app.inject({
+        method: "DELETE",
+        url: "/admin/sessions/never-seen",
+        headers: AUTH,
+      });
+      expect(missing.statusCode).toBe(200);
+      expect(missing.json()).toEqual({ key: "never-seen", cleared: 0 });
+
+      const twice = await app.inject({
+        method: "DELETE",
+        url: "/admin/sessions/conv-a",
+        headers: AUTH,
+      });
+      expect(twice.json()).toEqual({ key: "conv-a", cleared: 1 });
+      const third = await app.inject({
+        method: "DELETE",
+        url: "/admin/sessions/conv-a",
+        headers: AUTH,
+      });
+      expect(third.json()).toEqual({ key: "conv-a", cleared: 0 });
     } finally {
       await app.close();
     }

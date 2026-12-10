@@ -66,8 +66,20 @@ async function main(): Promise<void> {
     ...(config.metricsToken === undefined ? {} : { metricsToken: config.metricsToken }),
   });
   if (defaultKeyExposure !== undefined) {
+    // The published key can be exposed through any of the three credential tiers
+    // `defaultKeyExposureWarning()` inspects, and this branch runs for all of
+    // them. The structured field used to hard-code `usingDefaultApiKey: true`,
+    // which is wrong on the admin-key and metrics-token tiers (there
+    // `config.usingDefaultApiKey` is false), so alerting on it was wrong in both
+    // directions. Log the real flag and the tier that actually accepts the key,
+    // in the same precedence order the warning uses.
+    const exposedTier = config.usingDefaultApiKey
+      ? "OPENCODE_API_KEYS"
+      : config.adminApiKeys.includes(DEFAULT_API_KEY)
+        ? "OPENCODE_ADMIN_API_KEYS"
+        : "OPENCODE_METRICS_TOKEN";
     log.error(
-      { host: config.host, usingDefaultApiKey: true },
+      { host: config.host, usingDefaultApiKey: config.usingDefaultApiKey, exposedTier },
       "the published default API key is accepted on a network-reachable host",
     );
     process.stderr.write(`\n${defaultKeyExposure}\n\n`);

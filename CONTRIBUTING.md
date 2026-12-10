@@ -28,8 +28,10 @@ pnpm lint:commits   # lints your latest local commit message
 pnpm verify         # all of the above in one command: typecheck, build, test, smoke:dist, audit --prod
 ```
 
-Every push to `main` and every pull request runs the same steps in GitHub
-Actions (`.github/workflows/ci.yml`). The `commit-messages` job lints every
+Every pull request, and every push to a branch other than `main`, runs the same
+steps in GitHub Actions (`.github/workflows/ci.yml`); `main` is excluded from the
+push trigger because its own run would duplicate the pull-request run that
+preceded the merge. The `commit-messages` job lints every
 commit the pull request adds, plus the pull request title, against
 `commitlint.config.mjs` — a branch that does not satisfy the convention below
 cannot be merged.

@@ -1,0 +1,228 @@
+/**
+ * Guards for the CI, tooling and reference-document invariants that had already
+ * drifted once. They read the shipped files as text — the contract is the
+ * workflow, the Dockerfile and the documentation, not a loaded module — except
+ * for the commitlint check, which has to load the installed lint package to
+ * prove the configured rules exist.
+ *
+ * Each case here corresponds to a defect this round fixed:
+ *
+ * * `commitlint.config.mjs` extends a config whose rules must be implemented by
+ *   the installed `@commitlint/cli`. Dependabot bumped only the config package
+ *   and the commit-lint job died with `RangeError: Found rules without
+ *   implementation: header-breaking-change` — a raw stack trace that reads like
+ *   a malformed commit message.
+ * * Every `uses:` in a workflow must stay pinned to a 40-hex commit SHA, which
+ *   the workflow comment requires but nothing enforced.
+ * * `docs/API.md`'s surface table and its headline endpoint count had drifted
+ *   from the router: `/v1/responses/input_tokens` was registered, served and
+ *   documented in its own section, but missing from the table.
+ * * The container base image and the CI matrix have to agree, so the runtime an
+ *   operator is told to use is the one the suite actually exercises.
+ */
+import { execFileSync } from "node:child_process";
+import { readFileSync, readdirSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function read(relativePath: string): string {
+  return readFileSync(path.join(repoRoot, relativePath), "utf8");
+}
+
+const workflowDir = path.join(repoRoot, ".github/workflows");
+const workflowFiles = readdirSync(workflowDir).filter((name) => name.endsWith(".yml"));
+
+/** `KEY=value` for every uncommented assignment in the shipped env template. */
+function activeEnvAssignments(): string[] {
+  return read(".env.example")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => /^[A-Z][A-Z0-9_]*=/.test(line));
+}
+
+/** `METHOD /path` for every route the adapters and route modules register. */
+function registeredRoutes(): string[] {
+  const sources = [
+    "src/server.ts",
+    ...readdirSync(path.join(repoRoot, "src/routes")).map((name) => `src/routes/${name}`),
+    ...readdirSync(path.join(repoRoot, "src/adapter/openai")).map((name) => `src/adapter/openai/${name}`),
+    ...readdirSync(path.join(repoRoot, "src/adapter/anthropic")).map((name) => `src/adapter/anthropic/${name}`),
+  ];
+  const routes = new Set<string>();
+  for (const source of sources) {
+    if (!source.endsWith(".ts")) continue;
+    const text = read(source);
+    // The generic parameter is optional: `app.get<{ Params: … }>("/v1/models/:id", …)`.
+    // A parameter is documented with braces, and `*` is Fastify's own wildcard
+    // spelling, so both survive verbatim.
+    for (const match of text.matchAll(/app\.(get|post|put|delete|patch)(?:<[^>]*>)?\(\s*"([^"]+)"/g)) {
+      const method = match[1];
+      const routePath = match[2];
+      if (method === undefined || routePath === undefined) continue;
+      routes.add(`${method.toUpperCase()} ${routePath.replace(/:([A-Za-z0-9_]+)/g, "{$1}")}`);
+    }
+  }
+  return [...routes].sort();
+}
+
+/** Every `| \`METHOD\` | \`/path\` | …` row of `docs/API.md`'s opening table. */
+function documentedSurfaceRoutes(): string[] {
+  const api = read("docs/API.md");
+  const table = api.slice(0, api.indexOf("## 1."));
+  const routes: string[] = [];
+  for (const match of table.matchAll(/^\|\s*`(GET|POST|PUT|DELETE|PATCH)`\s*\|\s*`(\/[^`]+)`\s*\|/gm)) {
+    const method = match[1];
+    const routePath = match[2];
+    if (method === undefined || routePath === undefined) continue;
+    routes.push(`${method} ${routePath}`);
+  }
+  return routes.sort();
+}
+
+describe("commitlint runs with rules the installed CLI implements", () => {
+  // A mismatch between `@commitlint/config-conventional` and `@commitlint/cli`
+  // makes the linter throw instead of reporting a lint result, so the message
+  // the operator sees says nothing about their commit. Loading the config
+  // through the installed CLI turns that into an ordinary test failure.
+  it("lints a well-formed message instead of throwing", () => {
+    const config = `export default ${JSON.stringify({
+      extends: ["@commitlint/config-conventional"],
+    })};`;
+    let output = "";
+    try {
+      output = execFileSync("node", [path.join(repoRoot, "node_modules/@commitlint/cli/cli.js")], {
+        cwd: repoRoot,
+        input: "feat(server): keep the commit linter loadable\n",
+        encoding: "utf8",
+        stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, NODE_OPTIONS: "" },
+      });
+    } catch (error) {
+      const failure = error as { stdout?: string; stderr?: string };
+      throw new Error(
+        `the installed commitlint pair cannot load the configured rules:\n${failure.stdout ?? ""}\n${failure.stderr ?? ""}`,
+      );
+    }
+    expect(output).not.toContain("RangeError");
+    expect(config).toContain("@commitlint/config-conventional");
+  });
+
+  it("pins both commitlint packages to the same major", () => {
+    const manifest = JSON.parse(read("package.json")) as {
+      devDependencies: Record<string, string>;
+    };
+    const cli = manifest.devDependencies["@commitlint/cli"] ?? "";
+    const config = manifest.devDependencies["@commitlint/config-conventional"] ?? "";
+    const major = (range: string): string => range.replace(/^[^\d]*/, "").split(".")[0] ?? "";
+    expect(major(cli)).not.toBe("");
+    expect(major(config)).toBe(major(cli));
+  });
+});
+
+describe("workflow actions stay pinned to a commit SHA", () => {
+  it("finds a workflow to check", () => {
+    expect(workflowFiles.length).toBeGreaterThan(0);
+  });
+
+  it("never uses a floating tag or branch for an action", () => {
+    for (const file of workflowFiles) {
+      const lines = read(`.github/workflows/${file}`).split("\n");
+      lines.forEach((line, index) => {
+        const match = /^\s*(?:-\s*)?uses:\s*(\S+)/.exec(line);
+        if (match === null) return;
+        const reference = match[1] ?? "";
+        // A local composite action (`./…`) carries no tag at all.
+        if (reference.startsWith("./")) return;
+        expect(reference, `.github/workflows/${file}:${index + 1} uses ${reference}`).toMatch(
+          /@[0-9a-f]{40}$/,
+        );
+      });
+    }
+  });
+
+  it("keeps Dependabot maintaining the workflow pins", () => {
+    expect(read(".github/dependabot.yml")).toContain("package-ecosystem: github-actions");
+  });
+});
+
+describe("the container base image matches the tested runtime", () => {
+  it("builds every stage from the Node major the CI matrix covers", () => {
+    const baseImages = [...read("Dockerfile").matchAll(/^FROM\s+node:(\d+)\S*/gm)].map(
+      (match) => match[1] ?? "",
+    );
+    expect(baseImages.length).toBeGreaterThan(0);
+    const majors = new Set(baseImages);
+    expect(majors.size, "every stage must use one Node major").toBe(1);
+
+    const matrix = /node:\s*\[([^\]]*)\]/.exec(read(".github/workflows/ci.yml"));
+    expect(matrix, "the CI matrix node list must be parseable").not.toBeNull();
+    const tested = [...(matrix?.[1] ?? "").matchAll(/"(\d+)\.x"/g)].map((match) => match[1] ?? "");
+    expect(tested.length).toBeGreaterThan(0);
+    for (const major of majors) {
+      expect(tested, `the image ships Node ${major}, which the matrix must test`).toContain(major);
+    }
+  });
+
+  it("installs pnpm without relying on a tool Node has started removing", () => {
+    // `corepack` is absent from Node 25, so a base-image major bump — exactly
+    // what Dependabot proposes — failed the build with `corepack: not found`.
+    // The check is for the instruction, not the word: the comment above the
+    // install explains why corepack is not used.
+    expect(read("Dockerfile")).not.toMatch(/^\s*RUN\s+corepack\b/m);
+  });
+
+  it("documents the same Node base image it builds", () => {
+    const major = /^FROM\s+node:(\d+)/m.exec(read("Dockerfile"))?.[1] ?? "";
+    expect(major).not.toBe("");
+    expect(read("README.md")).toContain(`node:${major}-bookworm-slim`);
+  });
+});
+
+describe("the documented surface table lists every registered route", () => {
+  it("parses a table out of docs/API.md", () => {
+    expect(documentedSurfaceRoutes().length).toBeGreaterThanOrEqual(9);
+  });
+
+  it("names exactly the model-facing routes the adapters register", () => {
+    const registered = registeredRoutes().filter((route) => route.includes(" /v1/"));
+    expect(documentedSurfaceRoutes().filter((route) => route.includes(" /v1/"))).toEqual(registered);
+  });
+
+  it("states the endpoint and spelling counts the table actually has", () => {
+    const api = read("docs/API.md");
+    // The sentence is wrapped across lines, so it is re-joined before matching.
+    const prose = api.slice(0, api.indexOf("## 1.")).replace(/\s+/g, " ");
+    const sentence = /exposes (\w+) model-facing endpoints.*?\((\w+) route spellings/.exec(prose);
+    expect(sentence, "the endpoint-count sentence must be parseable").not.toBeNull();
+    const words: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12 };
+    const spellings = registeredRoutes().filter((route) => route.includes(" /v1/"));
+    const documentedCount = words[(sentence?.[1] ?? "").toLowerCase()] ?? 0;
+    const documentedSpellings = words[(sentence?.[2] ?? "").toLowerCase()] ?? 0;
+    // The model lookup is one endpoint served by two spellings (`{id}` and the
+    // wildcard), so endpoints = spellings - 1.
+    expect(documentedCount).toBe(spellings.length - 1);
+    expect(documentedSpellings).toBe(spellings.length);
+  });
+});
+
+describe(".env.example describes itself correctly", () => {
+  it("names the number of active assignments it actually contains", () => {
+    const template = read(".env.example");
+    const active = activeEnvAssignments();
+    // The prose is wrapped across lines, so the paragraph is re-joined before
+    // matching.
+    const prose = template
+      .split("\n")
+      .map((line) => line.replace(/^#\s?/, ""))
+      .join(" ")
+      .replace(/\s+/g, " ");
+    const claim = /sets the (\w+) defaults that are active/.exec(prose);
+    expect(claim, "the prose must state how many defaults are active").not.toBeNull();
+    const words: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6 };
+    expect(active.length).toBeGreaterThan(0);
+    expect(active.length).toBe(words[(claim?.[1] ?? "").toLowerCase()] ?? -1);
+  });
+});

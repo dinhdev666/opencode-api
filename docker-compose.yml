@@ -51,12 +51,17 @@ services:
     # fail. The bundled CLI reaches readiness within seconds, so this passes on
     # the default configuration; only an unreachable OPENCODE_SERVER_URL leaves
     # the container `unhealthy`.
+    #
+    # `PORT` is interpolated by the container's Node, not by compose, so the `$`
+    # is doubled to stop compose substituting it (an unescaped `${…}` makes
+    # `docker compose config` fail with "invalid interpolation format"). Keep the
+    # probe port in step with the `PORT` environment entry above.
     healthcheck:
       test:
         - CMD
         - node
         - -e
-        - "fetch('http://127.0.0.1:20123/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        - "fetch(`http://127.0.0.1:$${process.env.PORT ?? 20123}/ready`).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
       interval: 30s
       timeout: 5s
       start_period: 20s

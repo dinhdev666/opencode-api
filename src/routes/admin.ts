@@ -4,6 +4,7 @@
 import type { FastifyInstance } from "fastify";
 import type { AppContext } from "../context.js";
 import { ApiError } from "../errors.js";
+import { derivedBurst } from "../http/rateLimit.js";
 import { SERVICE_NAME, VERSION } from "../version.js";
 
 export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void {
@@ -68,7 +69,10 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
       },
       rateLimit: {
         rpm: config.rateLimitRpm,
-        burst: config.rateLimitBurst,
+        // `OPENCODE_RATE_LIMIT_BURST=0` means "derive"; the route is documented
+        // as the effective configuration, so it reports the capacity the limiter
+        // actually enforces rather than the sentinel.
+        burst: config.rateLimitBurst > 0 ? config.rateLimitBurst : derivedBurst(config.rateLimitRpm),
       },
       corsOrigins: config.corsOrigins,
       upstream: {
@@ -153,6 +157,17 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
   app.delete("/admin/sessions", async () => {
     const cleared = ctx.sessions.clear();
     return { cleared };
+  });
+
+  // Drop one conversation's sticky session instead of every caller's. The key is
+  // the `key` `GET /admin/sessions` reports (a 32-character hex digest, so it
+  // needs no escaping). Idempotent and never a 404: an operator scripting this
+  // should not have to first probe whether the conversation was still cached.
+  app.delete<{ Params: { key: string } }>("/admin/sessions/:key", async (request) => {
+    const { key } = request.params;
+    const existed = ctx.sessions.list().some((record) => record.key === key);
+    if (existed) ctx.sessions.invalidate(key, "admin request");
+    return { key, cleared: existed ? 1 : 0 };
   });
 
   app.post("/admin/upstream/restart", async () => {

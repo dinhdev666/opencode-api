@@ -259,7 +259,10 @@ async function streamCompletion(
   const base = { id, object: "text_completion", created, model: request.model };
   const stopFilter = new StopSequenceFilter(request.stop ?? []);
 
-  const writer = new SseWriter(reply);
+  const writer = new SseWriter(reply, {
+    heartbeatMs: ctx.config.sseHeartbeatMs,
+    drainTimeoutMs: ctx.config.sseDrainTimeoutMs,
+  });
   let startEmitted = false;
   let finishReason: FinishReason = "stop";
   let failure: ApiError | undefined;

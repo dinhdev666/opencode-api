@@ -451,6 +451,32 @@ describe("resolveAttachment", () => {
           response.end(SMALL_BUFFER);
           return;
         }
+        if (route === "/chunked") {
+          // Deliberately no `content-length`: the body arrives chunked, so
+          // `resolveUrl()` has no declared length to hand `collectBounded()`
+          // (P1-3). The bytes must still come back exactly as sent.
+          response.writeHead(200, {
+            "content-type": "application/octet-stream",
+            "transfer-encoding": "chunked",
+          });
+          response.write(SMALL_BUFFER.subarray(0, 400));
+          response.write(SMALL_BUFFER.subarray(400));
+          response.end();
+          return;
+        }
+        if (route === "/chunked-big") {
+          // Chunked and over the cap, so the byte bound must be enforced while
+          // the body is read instead of from a declaration that does not exist.
+          const oversized = Buffer.alloc(4_096, 1);
+          response.writeHead(200, {
+            "content-type": "application/octet-stream",
+            "transfer-encoding": "chunked",
+          });
+          response.write(oversized.subarray(0, 2_048));
+          response.write(oversized.subarray(2_048));
+          response.end();
+          return;
+        }
         if (route === "/tick") {
           // Answers after a delay, so overlapping workers are observable.
           setTimeout(() => {
@@ -561,6 +587,29 @@ describe("resolveAttachment", () => {
         config({ allowPrivateMediaUrls: true }),
       );
       expect(Buffer.from(attachment.data, "base64")).toEqual(PNG_BUFFER);
+    });
+
+    it("returns the exact bytes for a chunked body with no declared length (P1-3)", async () => {
+      // The server sends `Transfer-Encoding: chunked` and no `content-length`, so
+      // there is no declared length to preallocate from. Zero must be treated as
+      // "unknown": `Buffer.allocUnsafe(0)` made `filling` true and the very first
+      // chunk fall back to the chunk list the fast path exists to avoid.
+      const attachment = await resolveAttachment(
+        { url: `${baseUrl}/chunked` },
+        config({ allowPrivateMediaUrls: true }),
+      );
+
+      expect(attachment.size).toBe(SMALL_BUFFER.byteLength);
+      expect(Buffer.from(attachment.data, "base64")).toEqual(SMALL_BUFFER);
+    });
+
+    it("still caps a chunked body that declares no length (P1-3)", async () => {
+      await expect(
+        resolveAttachment(
+          { url: `${baseUrl}/chunked-big` },
+          config({ allowPrivateMediaUrls: true, maxAttachmentBytes: 100 }),
+        ),
+      ).rejects.toMatchObject({ code: "attachment_too_large" });
     });
 
     it("reports a failed download", async () => {

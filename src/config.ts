@@ -9,6 +9,7 @@ import { isIP } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { DEFAULT_DRAIN_MS } from "./http/shutdown.js";
+import { DEFAULT_DRAIN_TIMEOUT_MS } from "./http/sse.js";
 
 export interface Config {
   readonly host: string;
@@ -25,6 +26,22 @@ export interface Config {
    * spawned `opencode serve` child still stops. `0` closes immediately.
    */
   readonly drainMs: number;
+  /**
+   * Interval, in milliseconds, of the SSE `: keep-alive` comment frames; `0`
+   * disables them.
+   *
+   * The default matches `SseWriter`'s own (15 s). Lower it when a proxy in front
+   * of the gateway drops a connection that stays idle for less than that; a
+   * non-zero value is clamped to the documented `[1000, 600000]` range.
+   */
+  readonly sseHeartbeatMs: number;
+  /**
+   * Longest one backpressure `drain()` waits, in milliseconds, before the SSE
+   * writer marks itself stalled, closes the stream and aborts `closedSignal`.
+   *
+   * `0` resolves immediately; the ceiling matches `OPENCODE_DRAIN_MS`.
+   */
+  readonly sseDrainTimeoutMs: number;
   /**
    * Fastify's `trustProxy` value: `false` (never trust `x-forwarded-*`),
    * `true` (trust every hop), a non-negative hop count, or a list of trusted
@@ -110,6 +127,18 @@ export interface Config {
   readonly modelCacheTtlMs: number;
   /** Optional alias map, e.g. `{"gpt-4o":"opencode/big-pickle"}`. */
   readonly modelAliases?: Readonly<Record<string, string>>;
+  /**
+   * Model ids and/or aliases this deployment is allowed to serve.
+   *
+   * Empty (the default) allows every model the catalogue offers, which is the
+   * shipped behaviour. A non-empty list scopes the deployment to a subset:
+   * `ModelRegistry.resolve()` rejects anything else with the existing
+   * `model_disabled` error — before a session is created, so a refused model
+   * costs no upstream work — and the catalogue surfaces list only the allowed
+   * set. An entry matches the canonical `provider/model` id, the bare model id,
+   * or an alias name from `modelAliases` that resolves to the model.
+   */
+  readonly allowedModels: readonly string[];
 
   readonly allowLocalFiles: boolean;
   readonly allowedFileRoots: readonly string[];
@@ -551,6 +580,19 @@ const REASONING_FIELDS: readonly Config["reasoningField"][] = ["reasoning_conten
  */
 const MAX_RATE_LIMIT_RPM = 1_000_000;
 
+/**
+ * Bounds for the two SSE tuning variables.
+ *
+ * `OPENCODE_SSE_HEARTBEAT_MS` documents `0` as "heartbeats disabled", so it
+ * cannot use `envInt`'s plain `[min, max]` range: the zero is handled first and
+ * every other value is clamped into `[1000, 600000]`, because a sub-second
+ * interval would write comment frames in a tight loop. The ceiling is the same
+ * one `OPENCODE_DRAIN_MS` uses — both bound how long a stalled connection may
+ * hold a handler.
+ */
+const MIN_SSE_HEARTBEAT_MS = 1_000;
+const MAX_SSE_TIMER_MS = 600_000;
+
 let cached: Config | undefined;
 export function loadConfig(overrides: Partial<Config> = {}): Config {
   if (cached && Object.keys(overrides).length === 0) return cached;
@@ -607,6 +649,14 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     // is generous for a 64 MiB upload and short enough to bound a slow drip.
     bodyTimeoutMs: envInt("OPENCODE_BODY_TIMEOUT_MS", 300_000, 1000, MAX_TIMER_MS),
     drainMs: envInt("OPENCODE_DRAIN_MS", DEFAULT_DRAIN_MS, 0, 600_000),
+    // `0` is a documented value (heartbeats disabled) that the plain range clamp
+    // cannot express, so it is resolved first; every other value lands in
+    // [1000, 600000]. The default mirrors `SseWriter`'s own 15 s.
+    sseHeartbeatMs: (() => {
+      if (parseStrictInt(env("OPENCODE_SSE_HEARTBEAT_MS") ?? "") === 0) return 0;
+      return envInt("OPENCODE_SSE_HEARTBEAT_MS", 15_000, MIN_SSE_HEARTBEAT_MS, MAX_SSE_TIMER_MS);
+    })(),
+    sseDrainTimeoutMs: envInt("OPENCODE_SSE_DRAIN_TIMEOUT_MS", DEFAULT_DRAIN_TIMEOUT_MS, 0, MAX_SSE_TIMER_MS),
     trustProxy: parseTrustProxy(),
 
     apiKeys: Object.freeze(apiKeys),
@@ -661,6 +711,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
 
     modelCacheTtlMs: envInt("OPENCODE_MODEL_CACHE_TTL_MS", 300_000, 1000, MAX_TIMER_MS),
     modelAliases: parseAliases(),
+    allowedModels: Object.freeze(envList("OPENCODE_ALLOWED_MODELS")),
 
     allowLocalFiles: envBool("OPENCODE_ALLOW_LOCAL_FILES", false),
     allowedFileRoots: Object.freeze(allowedRoots),

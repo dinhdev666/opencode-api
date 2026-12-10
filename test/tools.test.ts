@@ -10,7 +10,7 @@ import {
   renderToolResult,
   renderTranscript,
 } from "../src/adapter/common/tools.js";
-import type { InternalMessage, ToolDefinition } from "../src/types/internal.js";
+import type { InternalMessage, ToolCall, ToolDefinition } from "../src/types/internal.js";
 
 const WEATHER: ToolDefinition = {
   name: "get_weather",
@@ -483,6 +483,140 @@ describe("ToolCallFilter", () => {
     expect(tail.calls).toHaveLength(1);
     expect(JSON.parse(tail.calls[0]?.arguments ?? "null")).toEqual({ blob });
     expect(filter.scannedCharacters).toBeLessThan(payload.length * 3);
+  });
+});
+
+/**
+ * The streamed filter and the buffered parser must agree for every delta split.
+ *
+ * `parseAssistantText()` is the buffered reference: it funnels a whole message
+ * through one `push()` and then `finish()`. Every adapter feeds the same bytes to
+ * `push()` in deltas, so `push(...chunks) + finish()` has to produce exactly the
+ * same text and calls. The previous implementation applied the "drop a code
+ * fence that precedes an envelope" rule only in `push()` and returned the held
+ * `#pending` verbatim from `finish()`, so a fence that a delta boundary left in
+ * `#pending` survived the streamed parse: `/v1/chat/completions`,
+ * `/v1/messages` and `/v1/completions` emitted a leading ` ``` ` text delta that
+ * the buffered body of the same turn does not contain.
+ */
+describe("ToolCallFilter streamed/buffered parity", () => {
+  interface Chunking {
+    label: string;
+    chunks: string[];
+  }
+
+  /** The text contribution of a streamed parse, ids excluded (they are random). */
+  interface ParsedView {
+    text: string;
+    calls: Array<{ name: string; arguments: string }>;
+  }
+
+  function view(parsed: { text: string; calls: ToolCall[] }): ParsedView {
+    return {
+      text: parsed.text,
+      calls: parsed.calls.map((call) => ({ name: call.name, arguments: call.arguments })),
+    };
+  }
+
+  function streamed(chunks: string[]): ParsedView {
+    const filter = new ToolCallFilter();
+    let text = "";
+    for (const chunk of chunks) text += filter.push(chunk);
+    const tail = filter.finish();
+    return view({ text: text + tail.text, calls: tail.calls });
+  }
+
+  function buffered(input: string): ParsedView {
+    return view(parseAssistantText(input));
+  }
+
+  /** Every split strategy the filter has to be invariant to. */
+  function chunkings(input: string): Chunking[] {
+    const result: Chunking[] = [];
+    // Every two- and three-way split: a delta boundary can cut anywhere.
+    for (let first = 1; first < input.length; first += 1) {
+      result.push({ label: `2-way@${first}`, chunks: [input.slice(0, first), input.slice(first)] });
+      for (let second = first + 1; second < input.length; second += 1) {
+        result.push({
+          label: `3-way@${first},${second}`,
+          chunks: [input.slice(0, first), input.slice(first, second), input.slice(second)],
+        });
+      }
+    }
+    // Uniform delta sizes, including one character at a time.
+    for (let size = 1; size <= 16 && size < input.length; size += 1) {
+      const chunks: string[] = [];
+      for (let offset = 0; offset < input.length; offset += size) chunks.push(input.slice(offset, offset + size));
+      result.push({ label: `size-${size}`, chunks });
+    }
+    // Deterministic pseudo-random boundaries, so a failure is reproducible.
+    let seed = 0x5eed;
+    for (let round = 0; round < 64; round += 1) {
+      const chunks: string[] = [];
+      let offset = 0;
+      while (offset < input.length) {
+        seed = (seed * 1103515245 + 12345) % 0x80000000;
+        const size = 1 + (seed % 9);
+        chunks.push(input.slice(offset, offset + size));
+        offset += size;
+      }
+      result.push({ label: `random-${round}`, chunks });
+    }
+    return result;
+  }
+
+  /** The reported minimal case: a fence, then an envelope that never closes. */
+  const FENCE_THEN_UNCLOSED =
+    "```" + TOOL_CALL_OPEN + '{"name":"f"}' + '"}' + TOOL_CALL_OPEN + '{"name":"f"}' + TOOL_CALL_OPEN;
+
+  const FIXTURES: Array<{ name: string; input: string }> = [
+    { name: "fence before an unterminated envelope", input: FENCE_THEN_UNCLOSED },
+    {
+      name: "fence before a terminated envelope",
+      input: "```json\n" + TOOL_CALL_OPEN + '{"name":"f"}' + TOOL_CALL_CLOSE + " done",
+    },
+    {
+      name: "fence after a terminated envelope",
+      input: TOOL_CALL_OPEN + '{"name":"f"}' + TOOL_CALL_CLOSE + "```json\n",
+    },
+    {
+      name: "fence-wrapped envelope with surrounding prose",
+      input: "pre\n```\n" + TOOL_CALL_OPEN + '{"name":"f"}' + TOOL_CALL_CLOSE + "\n```\npost",
+    },
+    {
+      name: "fence between two terminated envelopes",
+      input:
+        "```" +
+        TOOL_CALL_OPEN +
+        '{"name":"a"}' +
+        TOOL_CALL_CLOSE +
+        "```" +
+        TOOL_CALL_OPEN +
+        '{"name":"b"}' +
+        TOOL_CALL_CLOSE,
+    },
+    { name: "trailing fence without an envelope", input: "just text ```json" },
+  ];
+
+  it.each(FIXTURES)("matches parseAssistantText for every split of $name", ({ input }) => {
+    const reference = buffered(input);
+    for (const chunking of chunkings(input)) {
+      expect(streamed(chunking.chunks), `${chunking.label}: ${JSON.stringify(chunking.chunks)}`).toEqual(reference);
+    }
+  });
+
+  it("reproduces the reported minimal fence + unterminated envelope case", () => {
+    // The leading fence is stripped by the buffered parser, so the streamed form
+    // must not emit it either.
+    const reference = buffered(FENCE_THEN_UNCLOSED);
+    expect(reference).toEqual({
+      text: TOOL_CALL_OPEN + '{"name":"f"}' + '"}' + TOOL_CALL_OPEN + '{"name":"f"}' + TOOL_CALL_OPEN,
+      calls: [],
+    });
+    // These are the splits that cut the fence in the reported divergence.
+    for (const at of [22, 23, 24]) {
+      expect(streamed([FENCE_THEN_UNCLOSED.slice(0, at), FENCE_THEN_UNCLOSED.slice(at)])).toEqual(reference);
+    }
   });
 });
 

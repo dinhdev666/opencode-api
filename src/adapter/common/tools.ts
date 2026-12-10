@@ -159,13 +159,18 @@ export function createToolBridge(
 
 /** Streaming filter that separates assistant text from tool-call envelopes. */
 export class ToolCallFilter {
-  /** Text held back between calls: the partial-marker lookahead. */
+  /** Text that arrived but cannot be forwarded yet; see `#drain()`. */
   #pending = "";
   /** Committed envelope-body fragments; joined once when the close marker arrives. */
   #bodyParts: string[] = [];
   /** Body tail short enough to still contain a split closing marker. */
   #bodyTail = "";
   #inCall = false;
+  /**
+   * A parsed call just closed, so the text that follows may open with a code
+   * fence the model wrapped around the block, which the reference parser drops.
+   */
+  #afterCall = false;
   #scanned = 0;
   readonly #calls: ToolCall[] = [];
   /**
@@ -196,60 +201,112 @@ export class ToolCallFilter {
 
   /** Feed a text delta; returns the text that may be forwarded to the caller. */
   push(delta: string): string {
+    this.#pending += delta;
+    return this.#drain(false);
+  }
+
+  /** Flush the filter; returns any remaining text and the collected calls. */
+  finish(): ParsedAssistantText {
+    const text = this.#drain(true);
+    this.#pending = "";
+    this.#bodyParts = [];
+    this.#bodyTail = "";
+    this.#inCall = false;
+    this.#afterCall = false;
+    return { text, calls: [...this.#calls] };
+  }
+
+  /**
+   * Advance the parser over the buffered text.
+   *
+   * `push()` and `finish()` both go through this single path, so the streamed
+   * parser and `parseAssistantText()` — which funnels the whole message through
+   * one `push()` — cannot apply different fence rules. They differ only in
+   * `final`: a decision the next delta could still change is held while
+   * streaming and resolved on flush.
+   *
+   * The previous implementation duplicated the fence handling in `push()` and
+   * `finish()`: `push()` stripped the fence that precedes an envelope from
+   * `before`, while `finish()` returned the held `#pending` verbatim. A fence
+   * that a delta boundary left in `#pending` therefore survived the streamed
+   * parse and reached the caller as a leading ` ``` ` the buffered body of the
+   * same turn does not contain.
+   */
+  #drain(final: boolean): string {
     let output = "";
-    let input = delta;
 
     for (;;) {
       if (this.#inCall) {
-        // Only the carry plus the new delta is searched: the body already
+        // Only the carry plus the new text is searched: the body already
         // committed to `#bodyParts` can no longer contain the close marker.
-        const combined = this.#bodyTail + input;
+        const combined = this.#bodyTail + this.#pending;
+        this.#pending = "";
         this.#scanned += combined.length;
         const end = combined.indexOf(TOOL_CALL_CLOSE);
         if (end === -1) {
           const commit = Math.max(0, combined.length - (TOOL_CALL_CLOSE.length - 1));
           if (commit > 0) this.#bodyParts.push(combined.slice(0, commit));
           this.#bodyTail = combined.slice(commit);
+          if (final) {
+            // Unterminated envelope: surface it verbatim rather than dropping content.
+            output += TOOL_CALL_OPEN + this.#bodyParts.join("") + this.#bodyTail;
+            this.#bodyParts = [];
+            this.#bodyTail = "";
+            this.#inCall = false;
+          }
           break;
         }
         const body = this.#bodyParts.join("") + combined.slice(0, end);
         this.#bodyParts = [];
         this.#bodyTail = "";
         this.#inCall = false;
-        input = combined.slice(end + TOOL_CALL_CLOSE.length);
+        this.#pending = combined.slice(end + TOOL_CALL_CLOSE.length);
         const calls = parseToolCallBody(body, this.#allowedNames);
         if (calls.length > 0) {
           this.#calls.push(...calls);
-          // Drop a trailing code fence the model may have added around the block.
-          input = input.replace(/^\s*```[a-zA-Z0-9]*[ \t]*\r?\n?/, "");
+          // A code fence the model wrapped around the block is dropped.
+          this.#afterCall = true;
         } else {
           output += body;
         }
         continue;
       }
 
-      const combined = this.#pending + input;
-      const start = combined.indexOf(TOOL_CALL_OPEN);
-      this.#scanned += combined.length;
+      if (this.#afterCall) {
+        if (this.#drainAfterCall(final)) break;
+        continue;
+      }
+
+      // Between envelopes: look for the next one.
+      this.#scanned += this.#pending.length;
+      const start = this.#pending.indexOf(TOOL_CALL_OPEN);
       if (start !== -1) {
-        let before = combined.slice(0, start);
-        // Drop a code fence that immediately precedes the envelope.
-        before = before.replace(/```[a-zA-Z0-9]*[ \t]*\r?\n?$/, "");
-        output += before;
-        input = combined.slice(start + TOOL_CALL_OPEN.length);
-        this.#pending = "";
+        output += stripEnvelopeFence(this.#pending.slice(0, start));
+        this.#pending = this.#pending.slice(start + TOOL_CALL_OPEN.length);
         this.#inCall = true;
         this.#bodyParts = [];
         this.#bodyTail = "";
         continue;
       }
 
-      const lookahead = Math.max(0, TOOL_CALL_OPEN.length - 1);
-      if (combined.length > lookahead) {
-        output += combined.slice(0, combined.length - lookahead);
-        this.#pending = combined.slice(combined.length - lookahead);
-      } else {
-        this.#pending = combined;
+      if (final) {
+        output += this.#pending;
+        this.#pending = "";
+        break;
+      }
+
+      // Hold the suffix that an envelope arriving later could still change: the
+      // fence the reference strips ends exactly where the marker begins, and a
+      // partial marker has to survive a delta boundary. The held region stays
+      // bounded (`FENCE_TAIL_LIMIT` plus the marker lookahead), so the scan above
+      // stays linear in the size of the payload.
+      const marker = partialMarkerLength(this.#pending);
+      const fence = envelopeFenceHoldback(this.#pending.slice(0, this.#pending.length - marker));
+      const hold = marker + fence;
+      const emit = this.#pending.length - hold;
+      if (emit > 0) {
+        output += this.#pending.slice(0, emit);
+        this.#pending = this.#pending.slice(emit);
       }
       break;
     }
@@ -257,20 +314,80 @@ export class ToolCallFilter {
     return output;
   }
 
-  /** Flush the filter; returns any remaining text and the collected calls. */
-  finish(): ParsedAssistantText {
-    let text = "";
-    if (this.#inCall) {
-      // Unterminated envelope: surface it verbatim rather than dropping content.
-      text += TOOL_CALL_OPEN + this.#bodyParts.join("") + this.#bodyTail;
-    } else {
-      text += this.#pending;
+  /**
+   * Consume the leading code fence the reference parser strips after a parsed
+   * call: `remainder.replace(/^\s*```[a-zA-Z0-9]*[ \t]*\r?\n?/, "")`.
+   *
+   * That rule needs the fence — the whitespace in front of it is only dropped
+   * together with the fence — so a stream has to hold the remainder while a
+   * fence could still be forming. `#afterCall` stays set until a character
+   * decides it; the stripped remainder then continues as ordinary text, and a
+   * remainder that turns out not to start with a fence is left untouched.
+   *
+   * Returns `true` when the answer depends on text that has not arrived yet.
+   */
+  #drainAfterCall(final: boolean): boolean {
+    const text = this.#pending;
+    const body = text.trimStart();
+    if (body === "") {
+      if (text.length > FENCE_TAIL_LIMIT) {
+        // Too much whitespace for the bounded rule to still match a fence.
+        this.#afterCall = false;
+        return false;
+      }
+      // Only whitespace: it is dropped if a fence follows, kept otherwise.
+      this.#afterCall = !final;
+      return !final;
     }
-    this.#pending = "";
-    this.#bodyParts = [];
-    this.#bodyTail = "";
-    this.#inCall = false;
-    return { text, calls: [...this.#calls] };
+    if (text.length - body.length > FENCE_TAIL_LIMIT) {
+      // The bounded rule cannot match a fence this far in: ordinary text.
+      this.#afterCall = false;
+      return false;
+    }
+    if (!body.startsWith("`")) {
+      this.#afterCall = false;
+      return false;
+    }
+
+    let cut = 0;
+    while (cut < FENCE.length && cut < body.length && body.charAt(cut) === "`") cut += 1;
+    if (cut < FENCE.length) {
+      if (cut < body.length) {
+        // A non-backtick before the third backtick: this is text, not a fence.
+        this.#afterCall = false;
+        return false;
+      }
+      // One or two backticks: the third may still arrive in a later delta.
+      this.#afterCall = !final;
+      return !final;
+    }
+
+    // The fence starts here; the rule then eats the language tag, the horizontal
+    // whitespace and one optional line break. The scan is capped like the
+    // envelope rule so a pathological run cannot be buffered without bound.
+    while (cut <= FENCE_TAIL_LIMIT && cut < body.length && isFenceLabel(body.charAt(cut))) cut += 1;
+    while (cut <= FENCE_TAIL_LIMIT && cut < body.length && (body.charAt(cut) === " " || body.charAt(cut) === "\t")) {
+      cut += 1;
+    }
+    if (cut > FENCE_TAIL_LIMIT) {
+      // Tail longer than the bounded rule recognizes: treat it as ordinary text.
+      this.#afterCall = false;
+      return false;
+    }
+    if (cut < body.length && body.charAt(cut) === "\r") cut += 1;
+    if (cut < body.length && body.charAt(cut) === "\n") cut += 1;
+
+    // A line break ends the match for good; everything else that stopped the
+    // scan is a character the reference keeps after the stripped fence.
+    const decided = cut < body.length || body.charAt(cut - 1) === "\n";
+    if (!decided && !final) {
+      this.#afterCall = true;
+      return true;
+    }
+    // Drop the whitespace and the fence; the remainder is ordinary text again.
+    this.#pending = body.slice(cut);
+    this.#afterCall = false;
+    return false;
   }
 
   /** Return tool calls completed so far, without clearing the running total. */
@@ -303,6 +420,88 @@ function isFenceSpace(char: string): boolean {
 /** `[a-zA-Z0-9]*`, the optional language tag the old fence regexes allowed. */
 function isFenceLabel(char: string): boolean {
   return (char >= "a" && char <= "z") || (char >= "A" && char <= "Z") || (char >= "0" && char <= "9");
+}
+
+/**
+ * Longest code fence the envelope rule strips, backticks included.
+ *
+ * The fence an envelope may be wrapped in is `` ```[a-zA-Z0-9]*[ \t]*\r?\n?``,
+ * whose language tag is unbounded in principle. A streamed parser has to hold a
+ * trailing fence until it learns whether the next characters are an envelope, so
+ * the rule is capped at a size no real language tag or padding comes near: a
+ * pathological run cannot keep the hold-back buffer or the per-delta scan
+ * growing. The buffered and the streamed parser share this helper, so the cap
+ * cannot make them disagree.
+ */
+const FENCE_TAIL_LIMIT = 4096;
+
+/**
+ * Start index of the code fence stripped from the text before an envelope.
+ *
+ * Equivalent to `text.replace(/```[a-zA-Z0-9]*[ \t]*\r?\n?$/, "")` returning the
+ * untouched text when the pattern does not match: the trailing fence is uniquely
+ * determined, so parsing it backwards from the end finds it in one scan.
+ */
+function envelopeFenceStart(text: string): number {
+  let end = text.length;
+  if (end > 0 && text.charAt(end - 1) === "\n") {
+    end -= 1;
+    if (end > 0 && text.charAt(end - 1) === "\r") end -= 1;
+  } else if (end > 0 && text.charAt(end - 1) === "\r") {
+    end -= 1;
+  }
+  while (end > 0 && (text.charAt(end - 1) === " " || text.charAt(end - 1) === "\t")) end -= 1;
+  while (end > 0 && isFenceLabel(text.charAt(end - 1))) end -= 1;
+  if (end < FENCE.length || text.slice(end - FENCE.length, end) !== FENCE) return -1;
+  const start = end - FENCE.length;
+  return text.length - start <= FENCE_TAIL_LIMIT ? start : -1;
+}
+
+/** Drop the code fence that immediately precedes an envelope. */
+function stripEnvelopeFence(text: string): string {
+  const start = envelopeFenceStart(text);
+  return start === -1 ? text : text.slice(0, start);
+}
+
+/**
+ * Length of the suffix of `text` that a fence before an envelope could still
+ * grow from.
+ *
+ * These characters may not be forwarded while streaming: an envelope arriving in
+ * a later delta would make the reference parser strip them, and a call cannot
+ * un-emit a `text_delta`. A complete fence counts as well, because whether it is
+ * stripped depends on what follows it.
+ */
+function envelopeFenceHoldback(text: string): number {
+  let end = text.length;
+  if (end > 0 && text.charAt(end - 1) === "\n") {
+    end -= 1;
+    if (end > 0 && text.charAt(end - 1) === "\r") end -= 1;
+  } else if (end > 0 && text.charAt(end - 1) === "\r") {
+    end -= 1;
+  }
+  while (end > 0 && (text.charAt(end - 1) === " " || text.charAt(end - 1) === "\t")) end -= 1;
+  while (end > 0 && isFenceLabel(text.charAt(end - 1))) end -= 1;
+  if (end >= FENCE.length && text.slice(end - FENCE.length, end) === FENCE) {
+    const start = end - FENCE.length;
+    return Math.min(text.length - start, FENCE_TAIL_LIMIT);
+  }
+  // A fence whose deltas have not reached the third backtick yet: the trailing
+  // backticks are held so the fence is never split across the delta boundary.
+  let backticks = 0;
+  while (backticks < FENCE.length && backticks < text.length && text.charAt(text.length - 1 - backticks) === "`") {
+    backticks += 1;
+  }
+  return Math.min(backticks, FENCE_TAIL_LIMIT);
+}
+
+/** Length of the longest proper prefix of the open marker that ends `text`. */
+function partialMarkerLength(text: string): number {
+  const most = Math.min(TOOL_CALL_OPEN.length - 1, text.length);
+  for (let length = most; length > 0; length -= 1) {
+    if (text.endsWith(TOOL_CALL_OPEN.slice(0, length))) return length;
+  }
+  return 0;
 }
 
 /**

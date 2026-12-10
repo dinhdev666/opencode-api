@@ -32,9 +32,12 @@ updates:
     commit-message:
       prefix: "ci(deps)"
 
-  # The base images pinned in Dockerfile (`node:22-bookworm-slim`, both stages),
-  # so a security release of the Node image arrives as a pull request instead of
-  # ageing silently.
+  # The base images used by Dockerfile (`node:22-bookworm-slim`, all three
+  # stages), so a security release of the Node image arrives as a pull request
+  # instead of ageing silently. The tags are floating, not digest-pinned: a major
+  # bump is a decision (the `corepack` removal in Node 25 is one example), which
+  # is why the pnpm bootstrap in the Dockerfile is version-agnostic rather than
+  # relying on a tool bundled with the base image.
   - package-ecosystem: docker
     directory: "/"
     schedule:

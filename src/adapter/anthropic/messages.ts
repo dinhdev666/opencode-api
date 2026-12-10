@@ -1282,7 +1282,10 @@ async function streamAnthropicMessage(
   request: InternalRequest,
   signal: AbortSignal,
 ): Promise<FastifyReply> {
-  const writer = new SseWriter(reply);
+  const writer = new SseWriter(reply, {
+    heartbeatMs: ctx.config.sseHeartbeatMs,
+    drainTimeoutMs: ctx.config.sseDrainTimeoutMs,
+  });
   ctx.metrics.activeStreams.inc({ surface: ANTHROPIC_MESSAGES_SURFACE });
   // The writer observes its own socket: a dead reader aborts the upstream turn
   // even though the disconnect signal is the primary cancellation source.

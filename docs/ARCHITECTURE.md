@@ -12,7 +12,7 @@ reach through industry-standard HTTP surfaces:
 | Surface | Endpoints |
 | --- | --- |
 | OpenAI chat | `POST /v1/chat/completions` |
-| OpenAI responses | `POST /v1/responses` |
+| OpenAI responses | `POST /v1/responses`, `POST /v1/responses/input_tokens` |
 | OpenAI completions | `POST /v1/completions` (legacy prompt completions) |
 | OpenAI models | `GET /v1/models`, `GET /v1/models/{id}`, `GET /v1/models/*` |
 | OpenAI embeddings | `POST /v1/embeddings` (explicitly unsupported → 501) |
@@ -169,7 +169,12 @@ reconcile from `GET /api/session/{id}/message`: `runCompletion` records the gap,
 keeps consuming for a 5 s grace window (bounded by the remaining request budget)
 so a terminal event that arrives in time still completes the turn, and otherwise
 interrupts the session and fails the turn with `503 event_stream_lost` instead of
-returning a silently truncated answer. A half-open socket
+returning a silently truncated answer. A reconnect only counts as a gap for a
+turn that could have lost a frame: the hub's listener is global, so a reconnect
+that lands while the prompt POST is still in flight — or before this turn has
+accepted its first frame — is ignored, because nothing of this turn has been
+consumed yet and failing it there discarded a valid answer and interrupted a
+billable upstream turn. A half-open socket
 never rejects `read()`, so every read is bounded by an idle watchdog (three
 documented heartbeats, overridable through `EventHubOptions.idleTimeoutMs` in
 tests); the connect phase alone is bounded by the same duration, so an upstream
@@ -293,14 +298,29 @@ class EventHub        { start(); stop(); ensureConnected(timeoutMs); subscribe(s
 class ModelRegistry   { catalog(force?); list(); agents(); providers(); find(name); resolve(name);
                         variantsOf(info); supportsInput(info, modality) }
 class SessionStore    { acquire(input): AcquireResult; commit(key, sessionId, input);
-                        deriveKey(input): string; hashMessages(messages): string; sessionHashStats: { serialisedCharacters: number };
                         release(key, sessionId?, keep?); invalidate(key, reason, sessionId?);
                         clear(); sweep(now?); list(); size(); startSweeper(intervalMs?); stop(); onEvict(handler) }
 runCompletion(request, deps, options?): AsyncGenerator<CompletionEvent>
 collectCompletion(request, deps, options?): Promise<CollectedCompletion>
 hashTools(tools): string
+deriveKey(input): string
+hashMessages(messages): string
+sessionHashStats: { serialisedCharacters: number }
 BRIDGE_DENIED_ACTIONS: readonly string[]
 ```
+
+`OPENCODE_ALLOWED_MODELS` is a deployment-wide allow-list, not a per-key control:
+every accepted key sees the same set. `ModelRegistry.catalog()`, `cached` and the
+public `find()` return the **filtered** view, so the listing, the `GET
+/v1/models/{id}` lookup and `/ready`'s "at least one model" test all agree that a
+model this deployment will not serve does not exist; the empty-answer retention
+clock and the raw catalogue stay keyed on the unfiltered upstream answer, so a
+filter can never be mistaken for an upstream empty catalogue. `resolve()` looks
+the model up unfiltered and then rejects one outside the list with `400
+model_disabled` (`param: "model"`) **before** the `enabled` check and before any
+session exists, so a refused model costs no upstream work. An entry matches the
+canonical `provider/model` id, the bare id, or an alias that resolves to the
+model; every variant of an allowed model is allowed. Unset means no filtering.
 
 The session identity covers the model, agent, variant, tool-set hash and
 permission profile: `AcquireInput.permissionProfile` and `SessionRecord.toolsHash`
@@ -492,6 +512,19 @@ renderToolResult(message): string, class ToolCallFilter(allowedNames?: Iterable<
 
 // `class ToolCallFilter` exposes `get scannedCharacters()`, a diagnostic counter
 // that pins the linear scan of a bridged tool-call envelope.
+
+// `push()` and `finish()` share one drain path, so the streamed parser and
+// `parseAssistantText()` (which funnels the whole message through a single
+// `push()`+`finish()`) cannot apply different text rules. They differed before:
+// `push()` dropped the code fence that immediately precedes an envelope from the
+// text before it, while `finish()` returned the held suffix verbatim, so a fence
+// a delta boundary left pending survived the streamed parse and reached the
+// caller as a leading ` ``` ` the buffered body of the same turn does not
+// contain. The one remaining difference is the `final` flag: a decision a later
+// delta could still change (a partial marker, a fence that may yet be followed by
+// an envelope) is held while streaming and resolved on flush. Fence look-behind
+// is bounded by `FENCE_TAIL_LIMIT`, so a pathological fence tail is treated as
+// text rather than scanned without bound.
 
 // The optional `allowedNames` set is the declared tool list. A bridged call whose
 // name is not in it is treated exactly like an unparsable body: it produces no
@@ -691,6 +724,9 @@ export function registerOpenAiChatRoutes(app: FastifyInstance, ctx: AppContext):
 // src/adapter/openai/responses.ts
 export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppContext): void; // POST /v1/responses
 
+// src/adapter/openai/inputTokens.ts
+export function registerOpenAiInputTokenRoutes(app: FastifyInstance, ctx: AppContext): void; // POST /v1/responses/input_tokens
+
 // src/adapter/openai/completions.ts
 export function registerOpenAiCompletionRoutes(app: FastifyInstance, ctx: AppContext): void; // POST /v1/completions
 
@@ -762,7 +798,8 @@ tests can substitute a scripted runner (`test/helpers/context.ts`).
   * `await writer.drain()` after the frames of a turn so a slow reader applies
     backpressure instead of growing an unbounded queue; `drain()` resolves on the
     socket `drain` event or after `SseWriterOptions.drainTimeoutMs` (default
-    5000 ms) when the socket is not backed up. When that deadline expires the
+    5000 ms, from `OPENCODE_SSE_DRAIN_TIMEOUT_MS`) when the socket is not backed
+    up. When that deadline expires the
     reader is gone: the writer sets `stalled`, closes itself, aborts
     `closedSignal`, drops every later frame and destroys the socket, so the
     producer stops and the connection is released instead of parking frames the
@@ -800,8 +837,15 @@ tests can substitute a scripted runner (`test/helpers/context.ts`).
   truncated at the first match, `stop_reason` becomes `stop_sequence` and
   `stop_sequence` names the entry. Generation is not interrupted, so a sticky
   session shared with concurrent work is untouched and `usage` still counts the
-  full upstream turn; a client that replays the truncated answer sends a different
-  prefix and therefore gets a fresh session. The OpenAI chat and completions
+  full upstream turn. Session reuse is decided from the stored message prefix
+  (`[0, deliveredCount)`), and an assistant turn the client echoes back is
+  deliberately stripped rather than compared, because the upstream session
+  already holds it. The truncated assistant turn is therefore **outside** that
+  comparison: a client that replays the truncated answer and then continues
+  reuses the same upstream session, so the upstream context still holds the text
+  the client cut, and the client's own history is what differs. A caller that
+  needs the model to see the edited answer must start a new conversation
+  (`x-conversation-id`). The OpenAI chat and completions
   adapters honour `stop` the same way and keep their documented `finish_reason`.
 * Fields the gateway cannot honour are never silently ignored: the OpenAI surfaces
   accept the generation knobs (`temperature`, `top_p`, `max_tokens`,

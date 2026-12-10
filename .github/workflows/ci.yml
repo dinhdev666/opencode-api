@@ -22,8 +22,8 @@ permissions:
 # replace a pin with a floating `@vN` tag: this workflow holds a repository
 # token, and a moved tag would silently change what runs.
 #
-# The required status checks on `main` are "Commit messages",
-# "Verify (Node 20.x)" and "Verify (Node 22.x)". The `windows` and `docker`
+# The required status checks on `main` are "Commit messages" and the
+# "Verify (Node …)" matrix entries. The `windows` and `docker`
 # jobs below are additive and must never take over those names.
 jobs:
   commit-messages:
@@ -119,9 +119,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 20.x is the oldest supported release (`engines.node`), 22.x the
-        # current LTS line.
-        node: ["20.x", "22.x"]
+        # 22.x is the oldest supported release (`engines.node`) and the version
+        # the container image ships; 24.x is the Active LTS and 26.x the next
+        # line, so a release cannot regress on the runtime operators are told to
+        # use. Node 20.x was dropped when it reached end of life (2026-04-30).
+        node: ["22.x", "24.x", "26.x"]
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

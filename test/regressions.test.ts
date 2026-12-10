@@ -982,7 +982,11 @@ describe("P-03 public-path canonicalisation", () => {
 /** Normalise one `GET  /v1/models/{id}` index entry to `GET /v1/models/:id`. */
 function indexEntry(entry: string): string {
   const [method = "", path = ""] = entry.trim().split(/\s+/);
-  return `${method} ${path.replace("{id}", ":id")}`;
+  // The index spells a parameter with braces (`{id}`); Fastify's route table and
+  // `printRoutes` use the colon form. Normalize every placeholder rather than
+  // just `id`, so a new parameterized route cannot fail this comparison on its
+  // name alone.
+  return `${method} ${path.replace(/\{([A-Za-z0-9_]+)\}/g, ":$1")}`;
 }
 
 /**
