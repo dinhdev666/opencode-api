@@ -294,3 +294,62 @@ jobs:
             exit 1
           fi
           echo "The image answers /ready and lists models."
+
+      # The documented `docker run` with nothing configured has to serve: the
+      # published default key is accepted on a network-reachable bind by operator
+      # choice, reported in the log, and never fatal. A container that exits, or
+      # that rejects the default key, is the regression this step pins.
+      - name: Boot the image with no environment
+        run: |
+          set -euo pipefail
+
+          container_id="$(docker run --detach --rm \
+            --name opencode-api-ci-default-key \
+            -p 127.0.0.1:0:20123 \
+            opencode-api:ci)"
+
+          cleanup() {
+            docker stop "$container_id" >/dev/null 2>&1 || true
+            docker rm --force "$container_id" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          probing="$(docker port "$container_id" 20123/tcp)"
+          port="${probing##*:}"
+          echo "Probing http://127.0.0.1:${port}/ready with no environment"
+
+          ready="false"
+          for _ in $(seq 1 60); do
+            if [ "$(docker inspect --format '{{.State.Running}}' "$container_id")" != "true" ]; then
+              echo "::error::the gateway exited with no environment configured"
+              docker logs "$container_id" || true
+              exit 1
+            fi
+            if curl --fail --silent --show-error --max-time 2 \
+              "http://127.0.0.1:${port}/ready" >/dev/null; then
+              ready="true"
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$ready" != "true" ]; then
+            echo "::error::/ready did not answer with no environment configured"
+            curl --silent "http://127.0.0.1:${port}/ready" || true
+            echo
+            docker logs "$container_id" || true
+            exit 1
+          fi
+
+          # The built-in key is what an unconfigured deployment gets, and it works.
+          curl --fail --silent --show-error --max-time 5 \
+            -H "Authorization: Bearer sk-dummy-123" \
+            "http://127.0.0.1:${port}/v1/models" > /dev/null
+
+          logs="$(docker logs "$container_id" 2>&1 || true)"
+          if ! grep -q "the published default API key is accepted on a network-reachable host" <<<"$logs"; then
+            echo "::error::the exposure was not reported in the container log"
+            printf '%s\n' "$logs"
+            exit 1
+          fi
+          echo "The image serves on the built-in key and reports the exposure."

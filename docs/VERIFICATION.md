@@ -731,11 +731,11 @@ What was wrong:
   `/health`, which answers `200` for a gateway whose every completion fails. CI's
   `Docker image` job did the same. A broken release therefore passed.
 * **Nothing explained the first failures an operator meets.** Running the image
-  with no environment exits `1` from the fail-closed guard (`HOST=0.0.0.0` plus
-  the published `sk-dummy-123`). That behaviour is deliberate and stays; the
-  documentation did not connect it to the container workflow. The same
-  documentation also handed out two ways to make the published port answer
-  nothing: `docker run --env-file .env` with `.env.example`'s
+  with no environment exited `1` from the fail-closed guard (`HOST=0.0.0.0` plus
+  the published `sk-dummy-123`), so the documented `docker run` never came up; the
+  documentation did not connect the two. That guard is now advisory — see the
+  follow-up at the end of this addendum. The same documentation also handed out
+  two ways to make the published port answer nothing: `docker run --env-file .env` with `.env.example`'s
   `HOST=127.0.0.1` overrides the image bind, and `-p 20123:20123` stops matching
   once a platform injects its own `PORT`. A host **bind mount** of a root-owned
   directory is a third: the gateway cannot create `<dataDir>/logs` and stays
@@ -785,3 +785,26 @@ Evidence that the new gate fails without the fix: the pre-fix image satisfies
 every assertion the old `publish.yml` step made (`docker run` with
 `OPENCODE_AUTOSTART=false`, `GET /health` → `200`) and fails every assertion the
 new one makes.
+
+Follow-up, same day — the published default key is no longer fatal:
+
+* `defaultKeyExposureError()` became `defaultKeyExposureWarning()`:
+  `src/index.ts` logs it at `error` level, writes it to stderr and continues, so
+  `docker run <image>` with no environment comes up on `sk-dummy-123` and serves
+  instead of exiting `1`. The operator asked for exactly that and accepted the
+  risk; the alternative was an image that cannot serve until every platform sets
+  a variable.
+* Nothing else about authentication changed: the exposure is still reported on
+  every credential tier (`OPENCODE_API_KEYS`, `OPENCODE_ADMIN_API_KEYS`,
+  `OPENCODE_METRICS_TOKEN`) and only on a non-loopback bind, and a caller still
+  needs a credential — with the built-in key in use, an unauthenticated request
+  answers `401`, not `200`.
+* CI and the publish workflow now boot the image **with no environment**, require
+  `/ready`, call `GET /v1/models` with `Bearer sk-dummy-123` and require the
+  warning in the container log, so the unconfigured flow stays covered.
+* Verified locally (arm64, image built from the fixed tree): container
+  `(healthy)` with no environment at all; the log carries the `error` line plus
+  the stderr warning; `/health` `200`; `/ready`
+  `200 {"models":11,"event_stream":true}`; `GET /v1/models` with
+  `Bearer sk-dummy-123` `200` (11 models); the same request without a credential
+  `401`.

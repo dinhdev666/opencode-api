@@ -66,25 +66,29 @@ export function isLoopbackHost(host: string): boolean {
 }
 
 /**
- * Fatal-note text for the fail-open quickstart: `HOST=0.0.0.0` plus the API key
- * that ships with the repository.
+ * Advisory note for a network-reachable bind that still accepts the published
+ * default API key.
  *
  * `.env.example` contains `OPENCODE_API_KEYS=sk-dummy-123` and the container
  * image hard-codes `HOST=0.0.0.0`, so the documented
- * `cp .env.example .env && docker compose up` used to publish a reachable
- * gateway whose only credential is printed in the repository. A warning is not
- * enough: the caller of this helper refuses to start.
+ * `cp .env.example .env && docker compose up` serves a reachable gateway whose
+ * only credential is printed in the repository. Whether that is acceptable is
+ * the operator's decision: the exposure is reported loudly — `src/index.ts`
+ * logs it at `error` level and writes it to stderr — but it is **never fatal**,
+ * so a container started without any environment comes up on the default key
+ * instead of crash-looping.
  *
- * `undefined` means "start normally": the bind host is loopback, authentication
- * is disabled on purpose, or a real key is configured.
+ * `undefined` means "nothing to report": the bind host is loopback, a real key
+ * is configured, or authentication is disabled on purpose with
+ * `OPENCODE_ALLOW_NO_AUTH=true` (which needs no key at all).
  *
- * The published key is refused on **every** credential tier, not only
+ * The published key is reported on **every** credential tier, not only
  * `OPENCODE_API_KEYS`: `OPENCODE_ADMIN_API_KEYS` and `OPENCODE_METRICS_TOKEN` are
  * accepted credentials too, so a deployment whose only `sk-dummy-123` was the
- * admin key used to start a reachable gateway whose restart, session-clear and
- * metrics surfaces were open to anyone who read the repository.
+ * admin key would otherwise leave `/admin/*` open to anyone who read the
+ * repository.
  */
-export function defaultKeyExposureError(config: {
+export function defaultKeyExposureWarning(config: {
   host: string;
   usingDefaultApiKey: boolean;
   allowNoAuth: boolean;
@@ -98,11 +102,12 @@ export function defaultKeyExposureError(config: {
   if (exposedTier === undefined || config.allowNoAuth) return undefined;
   if (isLoopbackHost(config.host)) return undefined;
   return (
-    `Refusing to start: HOST=${config.host} is reachable from the network and the gateway still accepts the ` +
-    `built-in default API key "${DEFAULT_API_KEY}", which is published with the project ` +
-    `(configured through ${exposedTier}).\n` +
-    "Set OPENCODE_API_KEYS to a secret value (see .env.example), or bind HOST=127.0.0.1, " +
-    "or set OPENCODE_ALLOW_NO_AUTH=true on a trusted host."
+    `WARNING: HOST=${config.host} is reachable from the network and the gateway accepts the built-in default API key ` +
+    `"${DEFAULT_API_KEY}", which is published with the project (configured through ${exposedTier}).\n` +
+    "Anyone who can reach that port can use every model and drive the OpenCode agent inside OPENCODE_WORKDIR.\n" +
+    "The gateway starts anyway. Set OPENCODE_API_KEYS to a secret value (see .env.example) to close the surface, " +
+    "bind HOST=127.0.0.1 and put a proxy in front of it, or set OPENCODE_ALLOW_NO_AUTH=true to state that " +
+    "authentication is off on purpose."
   );
 }
 

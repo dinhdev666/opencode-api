@@ -225,3 +225,55 @@ jobs:
             exit 1
           fi
           echo "$IMAGE_REF answers /ready and lists models."
+
+          # And with nothing configured at all: the published default key is
+          # accepted on a network-reachable bind by operator choice, reported in
+          # the log and never fatal, so the plain `docker pull` + `docker run`
+          # flow works. This is the regression that made the image unusable.
+          default_id="$(docker run --detach --rm \
+            --name opencode-api-publish-default-key \
+            -p 127.0.0.1:0:20123 \
+            "$IMAGE_REF")"
+
+          default_cleanup() {
+            docker stop "$default_id" >/dev/null 2>&1 || true
+            docker rm --force "$default_id" >/dev/null 2>&1 || true
+          }
+          # Both containers are removed when the step exits, whatever the outcome.
+          trap 'cleanup; default_cleanup' EXIT
+
+          default_port="$(docker port "$default_id" 20123/tcp)"
+          default_port="${default_port##*:}"
+
+          ready="false"
+          for _ in $(seq 1 60); do
+            if [ "$(docker inspect --format '{{.State.Running}}' "$default_id")" != "true" ]; then
+              echo "::error::the published image exited with no environment configured"
+              docker logs "$default_id" || true
+              exit 1
+            fi
+            if curl --fail --silent --show-error --max-time 2 \
+              "http://127.0.0.1:${default_port}/ready" >/dev/null; then
+              ready="true"
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$ready" != "true" ]; then
+            echo "::error::/ready did not answer with no environment configured on $IMAGE_REF"
+            docker logs "$default_id" || true
+            exit 1
+          fi
+
+          curl --fail --silent --show-error --max-time 5 \
+            -H "Authorization: Bearer sk-dummy-123" \
+            "http://127.0.0.1:${default_port}/v1/models" > /dev/null
+
+          logs="$(docker logs "$default_id" 2>&1 || true)"
+          if ! grep -q "the published default API key is accepted on a network-reachable host" <<<"$logs"; then
+            echo "::error::the exposure was not reported in the published image's log"
+            printf '%s\n' "$logs"
+            exit 1
+          fi
+          echo "$IMAGE_REF serves on the built-in key and reports the exposure."

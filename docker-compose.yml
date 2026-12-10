@@ -8,10 +8,10 @@
 # OPENCODE_SERVER_URL (plus OPENCODE_SERVER_PASSWORD) in .env instead to use an
 # `opencode serve` that runs elsewhere; that path ignores the bundled CLI.
 #
-# OPENCODE_API_KEYS must hold your own secret. The image binds 0.0.0.0 and the
-# gateway refuses to start while the published development key `sk-dummy-123` —
-# which `.env.example` ships — is still accepted on a network-reachable
-# interface.
+# OPENCODE_API_KEYS is optional: without it the image serves on the development
+# key `sk-dummy-123` that `.env.example` ships and logs a warning that a
+# network-reachable port accepts a published credential. Set your own secret in
+# .env (`pnpm setup -- --random` does it) before anyone untrusted can reach it.
 
 services:
   opencode-api:

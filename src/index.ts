@@ -24,7 +24,7 @@ import { SessionStore } from "./upstream/sessions.js";
 import { SERVICE_NAME, VERSION } from "./version.js";
 import {
   defaultApiKeyNote,
-  defaultKeyExposureError,
+  defaultKeyExposureWarning,
   metricsPublicWarning,
   privateMediaUrlWarning,
   trustProxyWarning,
@@ -55,20 +55,23 @@ async function main(): Promise<void> {
   // detail (errno, URL, status) is logged through this hook instead.
   setMediaLogger(log);
 
-  // Fail closed on the quickstart that would otherwise be reachable from the
-  // network with a credential published in the repository.
-  const defaultKeyExposure = defaultKeyExposureError({
+  // The quickstart that keeps the published default key on a reachable bind is
+  // reported, never refused: a container started with no environment must come up
+  // and serve, and the operator owns the decision. Logged at `error` so it stands
+  // out in production logs, and written to stderr so it is visible on a terminal
+  // and in a container's crash-free startup output.
+  const defaultKeyExposure = defaultKeyExposureWarning({
     ...config,
     adminApiKeys: config.adminApiKeys,
     ...(config.metricsToken === undefined ? {} : { metricsToken: config.metricsToken }),
   });
   if (defaultKeyExposure !== undefined) {
-    log.error({ host: config.host, usingDefaultApiKey: true }, "refusing to start with the published default API key");
+    log.error(
+      { host: config.host, usingDefaultApiKey: true },
+      "the published default API key is accepted on a network-reachable host",
+    );
     process.stderr.write(`\n${defaultKeyExposure}\n\n`);
-    process.exit(1);
-  }
-
-  if (config.usingDefaultApiKey) {
+  } else if (config.usingDefaultApiKey) {
     // Readable on the terminal as well as in the structured log: a published
     // default key means anyone who can reach the port can use the gateway.
     log.warn({ usingDefaultApiKey: true }, "using the built-in default API key");

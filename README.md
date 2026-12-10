@@ -584,9 +584,12 @@ Every variable, with types, defaults and security notes:
   read-only agent, and constrain tools with `OPENCODE_AGENT_PERMISSIONS`.
 * **The default API key is public.** With no `OPENCODE_API_KEYS` configured the
   gateway accepts `sk-dummy-123`, which anyone reading this repository knows.
-  The gateway therefore refuses to start when that key is still accepted on a
-  non-loopback `HOST`; set your own key before exposing the port, and never
-  enable `OPENCODE_ALLOW_NO_AUTH=true` on a reachable host.
+  **The gateway starts anyway** on a non-loopback `HOST` and reports the exposure
+  at `error` level (and on stderr) once at boot; nothing blocks it, and nothing
+  revisits the decision later. Set your own key before exposing the port — with
+  the published key accepted, anyone who can reach it can drive the agent inside
+  `OPENCODE_WORKDIR` — and never enable `OPENCODE_ALLOW_NO_AUTH=true` on a
+  reachable host.
 * **Bridged tools do not remove the agent's own tool set.** A session whose
   client tools are bridged still carries native tool *definitions*; the gateway
   merely denies their actions, and only when
@@ -638,18 +641,25 @@ where a host binary cannot be bind-mounted into the container. A build without
 it (`OPENCODE_BIN` pointing at a mounted binary, or `OPENCODE_SERVER_URL`) remains
 supported — see "Using an OpenCode server elsewhere" below.
 
-`OPENCODE_API_KEYS` is mandatory. The image binds `HOST=0.0.0.0` and the gateway
-refuses to start while it still accepts the development key `sk-dummy-123` that
-ships with the project:
+`OPENCODE_API_KEYS` is optional. With nothing configured the image binds
+`HOST=0.0.0.0` and accepts the development key `sk-dummy-123` that ships with the
+project, so a container started with no environment comes up and serves. That is
+a deployment decision, and the gateway reports it loudly at boot:
 
 ```
-Refusing to start: HOST=0.0.0.0 is reachable from the network and the gateway
-still accepts the built-in default API key "sk-dummy-123" ...
+WARNING: HOST=0.0.0.0 is reachable from the network and the gateway accepts the
+built-in default API key "sk-dummy-123", which is published with the project
+(configured through OPENCODE_API_KEYS).
+Anyone who can reach that port can use every model and drive the OpenCode agent
+inside OPENCODE_WORKDIR.
+The gateway starts anyway. ...
 ```
 
-A container that exits immediately with that line in its log is missing the
-variable, not broken. Set your own secret, or `OPENCODE_ALLOW_NO_AUTH=true` on a
-host only trusted clients can reach.
+The warning is the only signal: there is no later check. Set
+`OPENCODE_API_KEYS="$(openssl rand -hex 32)"` on any host reachable by clients you
+do not trust, or `OPENCODE_ALLOW_NO_AUTH=true` if you want no credential at all
+on a trusted network. Callers then authenticate with
+`Authorization: Bearer <key>` (the default key works too, during local testing).
 
 `HOST` and `PORT` are ordinary environment variables, so a platform that injects
 its own `PORT` (Railway does, and uses that same value for its healthcheck) is
@@ -671,7 +681,10 @@ Two traps come from passing a **host** `.env` to `docker run --env-file .env`:
 
 1. Deploy `opencode-api:latest` as a Docker-image service. The image entry point
    is `node dist/index.js`; nothing else has to be installed or mounted.
-2. Set `OPENCODE_API_KEYS` to a secret of your own.
+2. Decide the caller credential. Setting `OPENCODE_API_KEYS` to a secret of your
+   own is the safe default; leaving it unset serves on the published key
+   `sk-dummy-123` (reported in the deploy log, never blocked), which is only
+   acceptable when nobody untrusted can reach the port.
 3. Point the platform's healthcheck path at `/ready` (Railway: service settings →
    *Healthcheck Path*). With the bundled CLI the gateway reaches readiness within
    seconds of a cold start, with no bind mount and no provider credential — the
@@ -881,7 +894,8 @@ opencode-api/                 # package name; the project is "OpenCode API"
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | Startup logs "using the built-in default API key" | No `.env`, or `OPENCODE_API_KEYS` is unset | Expected. The gateway accepts `sk-dummy-123`. Run `pnpm setup` to write `.env`, or set `OPENCODE_API_KEYS` to your own secret. |
-| The container exits after a second and its log ends with `Refusing to start: HOST=…` | The image binds `HOST=0.0.0.0` and `OPENCODE_API_KEYS` is unset (or still `sk-dummy-123` from `.env.example`) | Working as designed: a reachable port must not accept the key published with the project. Set `OPENCODE_API_KEYS` (Railway: service → Variables) or `OPENCODE_ALLOW_NO_AUTH=true` on a host only trusted clients can reach. |
+| The log says `the published default API key is accepted on a network-reachable host` | `OPENCODE_API_KEYS` is unset (or still `sk-dummy-123` from `.env.example`) while `HOST=0.0.0.0` | Expected, and not fatal: the container serves on the key published with the project. Anyone who can reach the port can use it, so set `OPENCODE_API_KEYS` (Railway: service → Variables) or `OPENCODE_ALLOW_NO_AUTH=true` on a network you trust. |
+| Requests answer `401` while `OPENCODE_API_KEYS` is unset | Callers must still authenticate — the built-in key is in use | Send `Authorization: Bearer sk-dummy-123`, or set `OPENCODE_API_KEYS` and use that value. |
 | The container runs but every request answers `503 upstream_unavailable`, and `docker ps` shows `(unhealthy)` | The gateway has no usable OpenCode upstream: `OPENCODE_BIN` points at a binary that is not there, or `OPENCODE_SERVER_URL` is unreachable | Images built from this `Dockerfile` bundle the CLI, so check `GET /admin/status` → `upstream.binary` and `upstream.stderrTail`, and `<$OPENCODE_DATA_DIR>/logs/opencode-*.log`. For an external server, verify `OPENCODE_SERVER_URL`/`OPENCODE_SERVER_PASSWORD`. |
 | Railway marks the deployment failed after the healthcheck timeout | A healthcheck path is configured but nothing ever answers `2xx` there | Point the path at `/ready`, set `OPENCODE_API_KEYS`, and make sure the service listens on Railway's injected `PORT` (the image does; do not pin `PORT` to `20123` unless the target port matches). |
 | `OpenCode CLI executable not found` (`503 upstream_unavailable`) | The binary is not on `PATH` and `OPENCODE_BIN` is unset | Install the OpenCode CLI 2.x, or set `OPENCODE_BIN` to its absolute path. Check `GET /admin/status` → `upstream.binary`. |

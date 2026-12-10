@@ -79,6 +79,15 @@ describe("CI proves the image can serve a caller", () => {
     expect(ciDockerJob).toContain("/v1/models");
     expect(ciDockerJob).toContain('grep -q \'"id"\'');
   });
+
+  it("boots the image with no environment and serves on the built-in key", () => {
+    // The operator accepted the risk of the published default key, so the plain
+    // `docker run` with nothing configured must come up and serve; only the log
+    // reports it. A container that exits here is the regression.
+    expect(ciDockerJob).toContain("Boot the image with no environment");
+    expect(ciDockerJob).toContain("Bearer sk-dummy-123");
+    expect(ciDockerJob).toContain("the published default API key is accepted on a network-reachable host");
+  });
 });
 
 describe("the release gate proves the published image can serve a caller", () => {
@@ -95,17 +104,24 @@ describe("the release gate proves the published image can serve a caller", () =>
     expect(publish).toContain("/v1/models");
     expect(publish).toContain('grep -q \'"id"\'');
   });
+
+  it("proves the published image serves with nothing configured", () => {
+    expect(publish).toContain("opencode-api-publish-default-key");
+    expect(publish).toContain("Bearer sk-dummy-123");
+    expect(publish).toContain("the published default API key is accepted on a network-reachable host");
+  });
 });
 
 describe("the operator is told what the image needs", () => {
-  it("documents that the CLI is bundled and that OPENCODE_API_KEYS is required", () => {
+  it("documents that the CLI is bundled and how the caller credential works", () => {
     const readme = read("README.md");
     const docker = readme.slice(readme.indexOf("## Docker usage"));
     expect(docker).toMatch(/bundles?\b|carries the gateway/);
     expect(docker).toContain("OPENCODE_API_KEYS");
-    // The fail-closed guard is the first thing a fresh container hits, so the
-    // section has to explain it rather than only the happy path.
-    expect(docker).toMatch(/Refusing to start/);
+    // The built-in key is what an unconfigured deployment gets, and the exposure
+    // is reported rather than blocked: the section has to say both.
+    expect(docker).toContain("sk-dummy-123");
+    expect(docker).toMatch(/starts anyway/);
   });
 
   it("keeps the compose override and the image default in step", () => {

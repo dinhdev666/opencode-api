@@ -1,16 +1,17 @@
 /**
  * Startup validation notes.
  *
- * `defaultKeyExposureError()` is the fail-closed guard for the documented
- * container quickstart (`HOST=0.0.0.0` plus the API key published in the
- * repository); `src/index.ts` writes it to stderr and exits 1.
+ * `defaultKeyExposureWarning()` reports the documented container quickstart
+ * (`HOST=0.0.0.0` plus the API key published in the repository) on stderr and in
+ * the log. It is advisory: `src/index.ts` never exits for it, so a container
+ * started with no environment comes up on the default key and still serves.
  */
 import fs from "node:fs";
 import { describe, expect, it } from "vitest";
 import { DEFAULT_API_KEY } from "../src/config.js";
 import {
   defaultApiKeyNote,
-  defaultKeyExposureError,
+  defaultKeyExposureWarning,
   isLoopbackHost,
   metricsPublicWarning,
   privateMediaUrlWarning,
@@ -20,43 +21,47 @@ import {
 /** Base configuration for the guard: default key, auth required, exposed host. */
 const EXPOSED = { host: "0.0.0.0", usingDefaultApiKey: true, allowNoAuth: false };
 
-describe("defaultKeyExposureError", () => {
-  it("refuses the exposed host with the published default key", () => {
-    const message = defaultKeyExposureError(EXPOSED);
+describe("defaultKeyExposureWarning", () => {
+  it("reports the exposed host with the published default key", () => {
+    const message = defaultKeyExposureWarning(EXPOSED);
 
     expect(message).toBeDefined();
     expect(message).toContain("OPENCODE_API_KEYS");
     expect(message).toContain(DEFAULT_API_KEY);
     expect(message).toContain("HOST=0.0.0.0");
+    // Advisory, not fatal: the note says the gateway starts anyway, and names the
+    // three ways to close the surface.
+    expect(message).toContain("starts anyway");
+    expect(message).toContain("OPENCODE_ALLOW_NO_AUTH");
   });
 
-  it("allows a loopback bind with the default key", () => {
+  it("reports nothing on a loopback bind with the default key", () => {
     for (const host of ["127.0.0.1", "127.5.5.5", "::1", "localhost", "::ffff:127.0.0.1", "[::1]"]) {
-      expect(defaultKeyExposureError({ ...EXPOSED, host })).toBeUndefined();
+      expect(defaultKeyExposureWarning({ ...EXPOSED, host })).toBeUndefined();
     }
   });
 
-  it("does not refuse the expanded or IPv4-mapped spellings of loopback", () => {
+  it("does not report the expanded or IPv4-mapped spellings of loopback", () => {
     // A string set used to know only `::1` and `[::1]`, so these three valid
-    // loopback spellings were treated as network-reachable and the guard
-    // refused a bind no other machine can reach.
+    // loopback spellings were treated as network-reachable and the note fired for
+    // a bind no other machine can reach.
     for (const host of ["0:0:0:0:0:0:0:1", "[0:0:0:0:0:0:0:1]", "::ffff:7f00:1"]) {
       expect(isLoopbackHost(host)).toBe(true);
-      expect(defaultKeyExposureError({ ...EXPOSED, host })).toBeUndefined();
+      expect(defaultKeyExposureWarning({ ...EXPOSED, host })).toBeUndefined();
     }
   });
 
-  it("allows an exposed bind with a real key", () => {
-    expect(defaultKeyExposureError({ ...EXPOSED, usingDefaultApiKey: false })).toBeUndefined();
+  it("reports nothing on an exposed bind with a real key", () => {
+    expect(defaultKeyExposureWarning({ ...EXPOSED, usingDefaultApiKey: false })).toBeUndefined();
   });
 
-  it("allows an exposed bind when authentication is disabled on purpose", () => {
-    expect(defaultKeyExposureError({ ...EXPOSED, allowNoAuth: true })).toBeUndefined();
+  it("reports nothing when authentication is disabled on purpose", () => {
+    expect(defaultKeyExposureWarning({ ...EXPOSED, allowNoAuth: true })).toBeUndefined();
   });
 
-  it("does not refuse a hostname it cannot classify as network-reachable by accident", () => {
-    // A DNS name is not loopback, so the guard applies.
-    expect(defaultKeyExposureError({ ...EXPOSED, host: "gateway.example.com" })).toBeDefined();
+  it("reports a hostname it cannot classify as loopback", () => {
+    // A DNS name is not loopback, so the note applies.
+    expect(defaultKeyExposureWarning({ ...EXPOSED, host: "gateway.example.com" })).toBeDefined();
   });
 });
 
@@ -181,16 +186,20 @@ describe("entry point ordering (COR-10)", () => {
     expect(registered).toBeLessThan(warmUp);
   });
 
-  it("refuses to start before the informational default-key note", () => {
+  it("reports the exposed default key without exiting", () => {
     const source = fs.readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
-    const refusal = source.indexOf("defaultKeyExposureError({");
-    const listen = source.indexOf("await app.listen(");
+    const report = source.indexOf("defaultKeyExposureWarning({");
+    // End of the reporting branch: the next statement in `main()`.
+    const next = source.indexOf("for (const key of config.apiKeys)");
 
-    expect(refusal).toBeGreaterThan(-1);
-    expect(refusal).toBeLessThan(listen);
-    // The refusal must print to stderr before exiting.
-    const exit = source.indexOf("process.exit(1);", refusal);
-    expect(exit).toBeGreaterThan(refusal);
-    expect(source.slice(refusal, exit)).toContain("process.stderr.write");
+    expect(report).toBeGreaterThan(-1);
+    expect(next).toBeGreaterThan(report);
+    expect(report).toBeLessThan(source.indexOf("await app.listen("));
+    // The note must reach stderr, and the branch must not exit: a container
+    // started with no environment has to come up and serve.
+    const branch = source.slice(report, next);
+    expect(branch).toContain("process.stderr.write");
+    expect(branch).not.toContain("process.exit");
+    expect(source).not.toContain("refusing to start with the published default API key");
   });
 });

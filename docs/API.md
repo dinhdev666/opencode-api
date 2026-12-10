@@ -35,7 +35,7 @@ Authentication is required on every endpoint in the table above. Send one of
 `Authorization: Basic <base64(key:)>`. A bare value with no scheme
 (`Authorization: <key>`) is rejected. The default key is **`sk-dummy-123`** when
 `OPENCODE_API_KEYS` is not configured; set your own before exposing the gateway
-(a non-loopback bind refuses to start with that published key).
+(a non-loopback bind serves with that published key and reports it at boot).
 Query-string keys (`?api_key=`) are deliberately **not** supported because request
 URLs are logged. `/`, `/health`, `/ready` and `/healthz` are exempt (and `/metrics`
 when `OPENCODE_METRICS_PUBLIC=true` and no `OPENCODE_METRICS_TOKEN` is set, which

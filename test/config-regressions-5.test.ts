@@ -4,14 +4,14 @@
  * H2 pins the finite ceiling of every timer-backed integer: Node clamps a
  * `setTimeout` delay above `2^31 - 1` to **1 ms** with a `TimeoutOverflowWarning`,
  * so a documented-legal "effectively unlimited" timeout used to destroy every
- * connection or abort every download immediately. H3 pins the startup refusal of
+ * connection or abort every download immediately. H3 pins the startup report of
  * the published built-in key on every credential tier, not only
  * `OPENCODE_API_KEYS`.
  */
 import os from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_API_KEY, loadConfig, resetConfigCache, type Config } from "../src/config.js";
-import { defaultKeyExposureError } from "../src/startup.js";
+import { defaultKeyExposureWarning } from "../src/startup.js";
 
 /** Largest delay `setTimeout` can represent. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
@@ -103,9 +103,9 @@ describe("H2 timer-backed values are clamped to Node's timer limit", () => {
 
 // ---------------------------------------------------------------------- H3 ---
 
-describe("H3 the published default key is refused on every credential tier", () => {
-  it("refuses the admin tier and names OPENCODE_ADMIN_API_KEYS", () => {
-    const message = defaultKeyExposureError({
+describe("H3 the published default key is reported on every credential tier", () => {
+  it("reports the admin tier and names OPENCODE_ADMIN_API_KEYS", () => {
+    const message = defaultKeyExposureWarning({
       host: "0.0.0.0",
       usingDefaultApiKey: false,
       allowNoAuth: false,
@@ -117,8 +117,8 @@ describe("H3 the published default key is refused on every credential tier", () 
     expect(message).toContain(DEFAULT_API_KEY);
   });
 
-  it("refuses the metrics tier and names OPENCODE_METRICS_TOKEN", () => {
-    const message = defaultKeyExposureError({
+  it("reports the metrics tier and names OPENCODE_METRICS_TOKEN", () => {
+    const message = defaultKeyExposureWarning({
       host: "0.0.0.0",
       usingDefaultApiKey: false,
       allowNoAuth: false,
@@ -132,7 +132,7 @@ describe("H3 the published default key is refused on every credential tier", () 
 
   it("stays undefined on a loopback host and for a real admin key", () => {
     expect(
-      defaultKeyExposureError({
+      defaultKeyExposureWarning({
         host: "127.0.0.1",
         usingDefaultApiKey: false,
         allowNoAuth: false,
@@ -142,7 +142,7 @@ describe("H3 the published default key is refused on every credential tier", () 
     ).toBeUndefined();
 
     expect(
-      defaultKeyExposureError({
+      defaultKeyExposureWarning({
         host: "0.0.0.0",
         usingDefaultApiKey: false,
         allowNoAuth: false,
