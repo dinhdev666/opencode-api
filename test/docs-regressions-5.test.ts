@@ -36,8 +36,8 @@ describe("D1 the CI merge gate is the documented command", () => {
   });
 });
 
-describe("D2 a branch push runs CI", () => {
-  it("triggers on push to every branch except main", () => {
+describe("D2 a push runs CI on every branch, main included", () => {
+  it("triggers on every push and on pull requests into main", () => {
     const workflow = read(".github/workflows/ci.yml");
     // The documented loop is "push the branch, open a pull request"; a push-only-
     // main trigger gave a feature branch no feedback at all.
@@ -47,8 +47,29 @@ describe("D2 a branch push runs CI", () => {
       .split(/\r?\n/)
       .filter((line) => !line.trimStart().startsWith("#"))
       .join("\n");
-    expect(effective).toMatch(/\n  push:\n(?:\s+\S.*\n)*?\s+branches-ignore: \[main\]/);
+    expect(effective).toMatch(/\n  push:\n/);
+    // A `branches-ignore: [main]` filter hid the one commit no other gate can
+    // see — the merge commit — from CI entirely.
+    expect(effective).not.toMatch(/branches-ignore:\s*\[main\]/);
     expect(effective).toMatch(/\n  pull_request:\n\s+branches: \[main\]/);
+  });
+
+  it("runs the commit-message gate for a main push but not the whole matrix", () => {
+    const effective = read(".github/workflows/ci.yml")
+      .split(/\r?\n/)
+      .filter((line) => !line.trimStart().startsWith("#"))
+      .join("\n");
+    // The merge commit is the commit nobody else lints, so the gate has to run
+    // for it...
+    expect(effective).toMatch(
+      /- name: Lint the commits pushed to main, merges included\n\s+if: steps\.is-main-push\.outputs\.main == 'true'/,
+    );
+    expect(effective).toContain("pnpm lint:commits:range");
+    // ...while the expensive matrix stays off `main`, because the pull request
+    // that produced the merge already ran it.
+    const guarded = (effective.match(/if: github\.event_name != 'push' \|\| github\.ref != 'refs\/heads\/main'/g) ?? [])
+      .length;
+    expect(guarded).toBeGreaterThanOrEqual(3);
   });
 });
 

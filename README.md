@@ -873,6 +873,7 @@ Actions), because the workflow pushes to an account it authenticates as:
 | `pnpm test:integration` | Integration tests against a live gateway/upstream. |
 | `pnpm test:all` | Unit **and** integration tests. Refuses to start (exit 1) unless `OPENCODE_API_URL` and `OPENCODE_API_KEY` are set, because the integration suite skips itself without them. `OPENCODE_INTEGRATION_MODEL` selects the model the live suite exercises. |
 | `pnpm lint:commits` | Lint the latest commit message against `commitlint.config.mjs`. |
+| `pnpm lint:commits:range` | Lint every commit message in a range (`pnpm lint:commits:range main HEAD`), **including merge commits** — `commitlint`'s built-in default ignores skip a `Merge branch …` subject, so the CI gate uses this instead. |
 | `pnpm verify` | The whole merge gate in one command: `typecheck`, `build`, `test`, `smoke:dist`, `audit --prod`. |
 | `pnpm smoke` | Run `scripts/smoke.mjs` against a running gateway. |
 | `pnpm smoke:dist` | Start the already-built `dist/index.js` on a scratch port, probe `/health` and shut it down again (run `pnpm build` first). This is the only check that exercises the emitted output as it ships, and the step the CI `Verify` job runs. |

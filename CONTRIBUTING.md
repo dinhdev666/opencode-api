@@ -29,16 +29,34 @@ pnpm test
 pnpm smoke:dist     # boots the emitted dist/ and probes /health
 pnpm audit --prod   # the merge gate for shipped dependencies
 pnpm lint:commits   # lints your latest local commit message
+pnpm lint:commits:range main HEAD   # lints every commit in a range, merges included
 pnpm verify         # all of the above in one command: typecheck, build, test, smoke:dist, audit --prod
 ```
 
-Every pull request, and every push to a branch other than `main`, runs the same
-steps in GitHub Actions (`.github/workflows/ci.yml`); `main` is excluded from the
-push trigger because its own run would duplicate the pull-request run that
-preceded the merge. The `commit-messages` job lints every
-commit the pull request adds, plus the pull request title, against
-`commitlint.config.mjs` — a branch that does not satisfy the convention below
-cannot be merged.
+Every push runs the workflow in GitHub Actions (`.github/workflows/ci.yml`), and
+every pull request into `main` runs it too. A push to `main` runs only the
+`commit-messages` job, because the pull request that produced the merge already
+ran the rest of the matrix.
+
+The `commit-messages` job lints every commit the event introduced — a pull
+request's `base..head`, a push's added commits, or everything a direct push to
+`main` added — plus the pull request title, against `commitlint.config.mjs`; a
+branch that does not satisfy the convention below cannot be merged.
+
+The range linting is `scripts/lint-commit-range.mjs` rather than plain
+`commitlint`, because commitlint's built-in default ignores **silently exempt**
+`Merge branch …`, `Merge pull request …` and `Revert …` (see
+`@commitlint/is-ignored/lib/defaults.js`). That exemption is right for
+third-party history and wrong for a merge commit this repository creates itself:
+it meant the merge message was never checked by any gate. The script loads
+`commitlint.config.mjs` with `defaultIgnores: false`, so **every** commit in the
+range, merge commits included, has to satisfy the convention — run it locally
+with `pnpm lint:commits:range <from> <to>`, or against one subject with
+`node scripts/lint-commit-range.mjs --message "<subject>"`.
+
+Write merge commit messages in the same convention as every other commit (for
+example `chore(release): merge the eighth audit pass`): git's default
+`Merge branch '…'` subject is exactly what the gate now rejects.
 
 `pnpm test:integration` additionally needs a running gateway and consumes real
 upstream quota; it is skipped unless `OPENCODE_API_URL` and `OPENCODE_API_KEY` are
