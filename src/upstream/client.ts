@@ -5,6 +5,7 @@ import type { Config } from "../config.js";
 import { ApiError, fromUpstreamError } from "../errors.js";
 import type { Logger } from "../logger.js";
 import type { Metrics } from "../metrics/registry.js";
+import { isRecord } from "../util.js";
 import type {
   OpencodeAgentInfo,
   OpencodeEnvelope,
@@ -183,7 +184,7 @@ export class OpencodeClient {
       // `response.data` as a bare `TypeError` — an HTTP 500 outside the ApiError
       // taxonomy — instead of an upstream failure. A syntax error already took
       // this branch and keeps its outcome.
-      if (text.length === 0 || parsed === undefined || !isJsonObject(parsed)) {
+      if (text.length === 0 || parsed === undefined || !isRecord(parsed)) {
         outcome = "invalid_json";
         throw ApiError.unavailable("OpenCode returned a malformed JSON response.", {
           code: "upstream_invalid_json",
@@ -388,34 +389,25 @@ function safeParse<T>(text: string): T | undefined {
   }
 }
 
-/**
- * Whether a parsed 2xx body can carry the `{ data: ... }` envelope callers read.
- *
- * `JSON.parse` accepts `null`, a bare string/number and an array, none of which
- * has a `data` field; dereferencing them used to escape as a bare `TypeError`.
- */
-function isJsonObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 /** True when a catalogue answer entry has the fields every surface reads. */
 function isUsableModelInfo(value: unknown): value is OpencodeModelInfo {
-  if (!isJsonObject(value)) return false;
+  if (!isRecord(value)) return false;
   for (const key of ["id", "modelID", "providerID"]) {
     if (typeof value[key] !== "string" || value[key].length === 0) return false;
   }
   const capabilities = value["capabilities"];
-  if (!isJsonObject(capabilities)) return false;
+  if (!isRecord(capabilities)) return false;
   return Array.isArray(capabilities["input"]) && Array.isArray(capabilities["output"]);
 }
 
 /**
  * Read the `{ data: object }` field of a 2xx envelope.
  *
- * `request()` only proves that the body is a JSON object, so `{}` and
- * `{"data":null}` still pass it; every caller of this helper dereferences
- * `data`, which used to escape as a bare `TypeError` — an HTTP 500 outside the
- * `ApiError` taxonomy — instead of the upstream failure it is.
+ * `request()` only proves that the body is a JSON object: `JSON.parse` accepts
+ * `null`, a bare string/number and an array, and `{}` / `{"data":null}` pass it
+ * too. Every caller of this helper dereferences `data`, which used to escape as a
+ * bare `TypeError` — an HTTP 500 outside the `ApiError` taxonomy — instead of the
+ * upstream failure it is.
  */
 function requireData<T extends object>(response: { data?: unknown }): T {
   const data = response.data;

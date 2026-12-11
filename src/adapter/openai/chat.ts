@@ -9,6 +9,7 @@
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
+import { isRecord } from "../../util.js";
 import { headerValue } from "../common/http.js";
 import { recordAttachmentOmission } from "../common/media.js";
 import { failedTurnError, invalidRequestFromZod, openAiErrorFrame, unixSeconds } from "../common/openai.js";
@@ -296,7 +297,7 @@ export function rejectUnsupported(param: string, reason: string): never {
 }
 
 /** True when `modalities` asks for text output only. */
-export function isTextOnlyModalities(modalities: readonly string[]): boolean {
+function isTextOnlyModalities(modalities: readonly string[]): boolean {
   return modalities.length === 1 && modalities[0] === "text";
 }
 
@@ -1351,10 +1352,6 @@ export function mapFinishReason(reason: FinishReason): string {
  * every request so two gateways in one process cannot share the setting.
  */
 type ReasoningField = Config["reasoningField"];
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function stringField(record: Record<string, unknown>, key: string): string | undefined {
   const value = record[key];

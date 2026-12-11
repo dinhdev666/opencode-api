@@ -17,7 +17,7 @@ export type { Logger };
  * produces. Depth is bounded on purpose — a path list is not a substitute for
  * never logging a secret, and pino has no wildcard-recursive form.
  */
-export const REDACT_PATHS: readonly string[] = [
+const REDACT_PATHS: readonly string[] = [
   "req.headers.authorization",
   "req.headers['x-api-key']",
   "headers.authorization",

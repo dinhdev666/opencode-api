@@ -41,7 +41,7 @@ const TOOL_OVERHEAD_TOKENS = 4;
  * replayed transcript — are charged through `renderPromptSections()`, so the
  * estimate describes the prompt the gateway will really send.
  */
-export function estimateRequestTokens(request: InternalRequest): number {
+function estimateRequestTokens(request: InternalRequest): number {
   const parts: string[] = [];
   for (const message of request.messages) {
     const fragments: string[] = [];
