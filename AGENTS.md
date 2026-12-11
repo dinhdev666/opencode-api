@@ -34,12 +34,19 @@ pnpm build            # tsc emit into dist/
 pnpm test             # unit tests, no network or CLI needed
 pnpm test:integration # needs a running gateway + real upstream quota
 pnpm lint:commits     # commitlint on your last local commit
+pnpm lint:commits:range main HEAD  # every commit in a range, merges included
 pnpm verify           # typecheck + build + test + smoke:dist + audit --prod
 ```
 
 `main` is protected: never commit to it directly. Work on a branch
 (`feat/...`, `fix/...`, `docs/...`), push it, and open a pull request — CI
 (`.github/workflows/ci.yml`) must pass before it can be merged.
+
+Commitlint's built-in default ignores **silently exempt** `Merge branch …`,
+`Merge pull request …` and `Revert …` subjects. That is why the CI gate lints a
+range through `scripts/lint-commit-range.mjs` with `defaultIgnores: false` and
+why a merge commit must carry a conventional subject (for example
+`chore(release): merge the eighth audit pass`) rather than git's default one.
 
 Never start another server on port 20123 while one is running, and prefer
 `app.inject()` through `buildServer(ctx)` over real sockets in tests.
