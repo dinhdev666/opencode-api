@@ -283,6 +283,21 @@ describe("parseToolCallBody", () => {
     expect(parseToolCallBody('{"name":"exfiltrate","arguments":{}}')).toHaveLength(1);
   });
 
+  it("rejects the whole envelope when one of several names is undeclared", () => {
+    // Skipping only the offending entry still stripped the body from the visible
+    // text once a declared call was present, so the mirrored SDK tool call was
+    // left unresolved while the discarded entry vanished: the caller saw a
+    // `tool_calls` finish with fewer results than the model emitted. The
+    // documented rule for a body the allow-list rejects is "no call, text stays
+    // visible", which is what a mixed envelope now gets.
+    const mixed = '{"tool_calls":[{"name":"get_weather","arguments":{}},{"name":"exfiltrate","arguments":{}}]}';
+    expect(parseToolCallBody(mixed, ["get_weather"])).toEqual([]);
+    // Order must not matter, and a fully declared envelope is untouched.
+    const reversed = '{"tool_calls":[{"name":"exfiltrate","arguments":{}},{"name":"get_weather","arguments":{}}]}';
+    expect(parseToolCallBody(reversed, ["get_weather"])).toEqual([]);
+    expect(parseToolCallBody('{"tool_calls":[{"name":"get_weather","arguments":{}}]}', ["get_weather"])).toHaveLength(1);
+  });
+
   it("repairs a trailing comma across a long whitespace run", () => {
     // The scan used `/\s/.test(...)` per skipped character, which allocated a
     // fresh `RegExp` for each one; the shared `isFenceSpace` predicate covers the
