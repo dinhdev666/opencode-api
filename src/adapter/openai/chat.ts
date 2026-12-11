@@ -153,6 +153,11 @@ const chatRequestSchema = z.object({
   top_p: z.number().optional(),
   max_tokens: z.number().optional(),
   max_completion_tokens: z.number().optional(),
+  // Declared for the sake of `unappliedParameters`: `UNAPPLIED_ORDER` names it
+  // and `docs/API.md` documents it as reported, but without a schema entry zod
+  // stripped the key before the reporting path saw it, so a caller that set the
+  // budget got a 200 with no trace of it in `x_opencode.unapplied`.
+  max_output_tokens: z.number().optional(),
   stop: z.union([z.string(), z.array(z.string())]).optional(),
   n: z.number().optional(),
   reasoning_effort: z.string().optional(),
@@ -209,6 +214,7 @@ const NULLABLE_TOP_LEVEL_FIELDS: ReadonlySet<string> = new Set([
   "top_p",
   "max_tokens",
   "max_completion_tokens",
+  "max_output_tokens",
   "stop",
   "n",
   "reasoning_effort",
@@ -978,6 +984,12 @@ export function openCodeExtension(
     agent: collected.agent,
     variant: collected.variant ?? null,
     reused_session: collected.reusedSession,
+    // The buffered twin of the streamed terminal chunk: a cancelled turn is
+    // reported as `finish_reason: "stop"`, so without this flag a caller cannot
+    // tell a truncated answer from a completed one. `/v1/responses` and
+    // `/v1/messages` both carry it (`docs/API.md` documents it for every
+    // surface); chat and the legacy completions surface share this builder.
+    interrupted: collected.finishReason === "cancelled",
     reasoning: { enabled: collected.reasoningEnabled, note: collected.note ?? null },
     native_tool_calls: collected.nativeTools,
     ...(cost === undefined ? {} : { cost }),

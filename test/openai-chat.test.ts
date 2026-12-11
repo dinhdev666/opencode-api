@@ -309,6 +309,77 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
     await app.close();
   });
 
+  it("names max_output_tokens in x_opencode.unapplied", async () => {
+    // The field was listed in `UNAPPLIED_ORDER` and documented in
+    // `docs/API.md`, but it had no schema entry: zod stripped it before the
+    // reporting path ran, so a caller that set the budget got a 200 with no
+    // trace of it — the same defect the `best_of`/`suffix` entries record.
+    const app = await buildServer(createTestContext());
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Hi" }],
+        max_output_tokens: 55,
+        temperature: 0.5,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as ChatBody;
+    expect(body.x_opencode["unapplied"]).toEqual(["temperature", "max_output_tokens"]);
+    await app.close();
+  });
+
+  it("reports x_opencode.interrupted on a cancelled buffered turn", async () => {
+    // A cancelled turn is reported as `finish_reason: "stop"`, so the flag is
+    // the only thing that tells a caller the answer was cut short. `/v1/responses`
+    // and `/v1/messages` both carry it; the buffered chat body did not.
+    const app = await buildServer(
+      createTestContext({
+        script: (request) => [
+          {
+            kind: "start",
+            sessionId: "ses_test",
+            messageId: "msg_test",
+            model: request.model,
+            agent: "build",
+            reusedSession: false,
+            reasoningEnabled: false,
+          },
+          { kind: "text_delta", text: "partial", ordinal: 0 },
+          { kind: "end", finishReason: "cancelled", usage: USAGE, messageId: "msg_test" },
+        ],
+      }),
+    );
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }] },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as ChatBody;
+    expect(body.choices[0]?.finish_reason).toBe("stop");
+    expect(body.x_opencode["interrupted"]).toBe(true);
+
+    // A completed turn says so explicitly rather than omitting the key, so a
+    // client can branch on the value without a presence check.
+    const plainApp = await buildServer(createTestContext());
+    const plain = await plainApp.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }] },
+    });
+    expect((plain.json() as ChatBody).x_opencode["interrupted"]).toBe(false);
+    await app.close();
+    await plainApp.close();
+  });
+
   it("reports x_opencode.cost on the buffered body (P-22)", async () => {
     // The orchestrator accumulates `session.step.ended.cost` and puts the total
     // on the collected result; the scripted collector in
