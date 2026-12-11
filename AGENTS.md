@@ -48,6 +48,12 @@ range through `scripts/lint-commit-range.mjs` with `defaultIgnores: false` and
 why a merge commit must carry a conventional subject (for example
 `chore(release): merge the eighth audit pass`) rather than git's default one.
 
+The floor of that range is resolved by `scripts/lint-commit-base.mjs`, because
+the revision a push event names does not always form a range: it is zeros for
+the first push of a branch, an unfetched tag object after a tag push, or a
+commit that introduces nothing when a tag is re-created on `main`'s own commit.
+`commitlint --from X --to X` is a usage error (exit 9), not a lint verdict.
+
 Never start another server on port 20123 while one is running, and prefer
 `app.inject()` through `buildServer(ctx)` over real sockets in tests.
 

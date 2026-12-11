@@ -43,6 +43,18 @@ request's `base..head`, a push's added commits, or everything a direct push to
 `main` added — plus the pull request title, against `commitlint.config.mjs`; a
 branch that does not satisfy the convention below cannot be merged.
 
+The revision GitHub reports for an event is only a hint, because it does not
+always form a range: `github.event.before` is all zeros for the first push of a
+branch, names the tag object it replaced for a tag push (an object the
+`fetch-depth: 0` clone never fetched), and can even be a revision that
+introduces nothing at all — a release tag re-created on the commit `main`
+already carries, or a pull request whose base moved past its head. `commitlint
+--from X --to X` is a usage error (`Invalid input flags`, exit 9), so
+`scripts/lint-commit-base.mjs` resolves the floor first: the event's own base
+when it forms a real range, otherwise the merge base with `main`, otherwise the
+pushed revision's first parent — so a tag is linted as the commits it adds, and
+never as an empty range that cannot be judged.
+
 The range linting is `scripts/lint-commit-range.mjs` rather than plain
 `commitlint`, because commitlint's built-in default ignores **silently exempt**
 `Merge branch …`, `Merge pull request …` and `Revert …` (see

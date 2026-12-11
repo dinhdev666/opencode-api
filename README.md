@@ -924,7 +924,7 @@ opencode-api/                 # package name; the project is "OpenCode API"
 │   └── version.ts           # service name and version
 ├── test/                    # vitest unit and integration tests
 ├── docs/                    # API.md, CONFIGURATION.md, ARCHITECTURE.md, VERIFICATION.md
-├── scripts/                 # env setup, clean, smoke, smoke:dist, test:all
+├── scripts/                 # env setup, clean, smoke, smoke:dist, test:all, commit-lint ranges
 ├── AGENTS.md                # instructions for AI coding agents
 ├── CONTRIBUTING.md          # workflow + commit message convention
 ├── LICENSE                  # MIT
