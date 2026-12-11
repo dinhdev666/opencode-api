@@ -12,9 +12,13 @@ pnpm setup          # writes .env; the default API key is sk-dummy-123
 pnpm dev            # tsx watch on http://127.0.0.1:20123
 ```
 
-Requirements: Node.js >= 20.11, pnpm 10+, and an installed OpenCode CLI 2.x
-(`opencode --version`). The gateway spawns its own `opencode serve` process, so
-you do not need to start anything else.
+Requirements: Node.js >= 22.12 and pnpm 12 (the repository pins
+`packageManager: pnpm@12.25.1`), and an installed OpenCode CLI 2.x
+(`opencode --version`). The Node floor is the one the toolchain actually needs:
+`@commitlint/cli`, which `pnpm lint:commits` loads, declares `node >= 22.12.0`,
+and `.github/workflows/ci.yml` tests 22.x, 24.x and 26.x on Linux plus 22.x on
+Windows. The gateway spawns its own `opencode serve` process, so you do not need
+to start anything else.
 
 Run the same checks CI would run before opening a pull request:
 
