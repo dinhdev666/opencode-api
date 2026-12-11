@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { DEFAULT_DRAIN_MS } from "./http/shutdown.js";
 import { DEFAULT_DRAIN_TIMEOUT_MS } from "./http/sse.js";
+import { isRecord } from "./util.js";
 
 export interface Config {
   readonly host: string;
@@ -498,13 +499,9 @@ function parseUpstreamUrl(): string | undefined {
 }
 
 /** Resolve a possibly-relative path against the current working directory. */
-export function resolvePath(value: string): string {
+function resolvePath(value: string): string {
   const expanded = value.startsWith("~") ? path.join(os.homedir(), value.slice(1)) : value;
   return path.resolve(expanded);
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -545,7 +542,7 @@ function parsePermissions(): Config["agentPermissions"] {
   }
 
   const rules = parsed.map((entry, index) => {
-    if (!isPlainObject(entry)) {
+    if (!isRecord(entry)) {
       throw new Error(`OPENCODE_AGENT_PERMISSIONS[${index}] must be an object with action, resource and effect.`);
     }
     for (const key of ["action", "resource", "effect"] as const) {
@@ -587,7 +584,7 @@ function parseAliases(): Record<string, string> | undefined {
   } catch {
     throw new Error('OPENCODE_MODEL_ALIASES must be valid JSON: an object of { alias: "provider/model" }.');
   }
-  if (!isPlainObject(parsed)) {
+  if (!isRecord(parsed)) {
     throw new Error('OPENCODE_MODEL_ALIASES must be a JSON object of { alias: "provider/model" }.');
   }
 

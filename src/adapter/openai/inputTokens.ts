@@ -106,7 +106,7 @@ function itemText(item: unknown): string {
 }
 
 /** Estimate the prompt size of one Responses `input_tokens` request. */
-export function estimateResponsesInputTokens(body: {
+function estimateResponsesInputTokens(body: {
   input?: string | readonly unknown[];
   instructions?: string;
   tools?: readonly { name: string; description?: string; parameters?: Record<string, unknown> }[];

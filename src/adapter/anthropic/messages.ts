@@ -55,7 +55,7 @@ import { normaliseStopSequences, StopSequenceFilter } from "../common/stop.js";
 const DATA_URI_PAYLOAD = /^data:[^,]*;base64,([\s\S]*)$/i;
 
 /** Metrics label used by this surface. */
-export const ANTHROPIC_MESSAGES_SURFACE = "anthropic.messages";
+const ANTHROPIC_MESSAGES_SURFACE = "anthropic.messages";
 
 // ---------------------------------------------------------------- schemas ---
 
@@ -257,10 +257,10 @@ const anthropicMessageBaseSchema = z.object({
   mcp_servers: z.array(z.unknown()).optional(),
 });
 
-export const anthropicMessagesSchema = anthropicMessageBaseSchema;
+const anthropicMessagesSchema = anthropicMessageBaseSchema;
 
 /** Request schema of `POST /v1/messages/count_tokens` (`max_tokens` optional). */
-export const anthropicCountTokensSchema = anthropicMessageBaseSchema.extend({
+const anthropicCountTokensSchema = anthropicMessageBaseSchema.extend({
   max_tokens: z.number().int().min(1).optional(),
 });
 
@@ -1006,7 +1006,7 @@ export async function toInternalRequest(
 }
 
 /** Bytes per token charged for inline media by the `count_tokens` estimate. */
-export const MEDIA_BYTES_PER_TOKEN = 750;
+const MEDIA_BYTES_PER_TOKEN = 750;
 
 /**
  * Decoded length of a base64 payload without decoding it.
@@ -1015,7 +1015,7 @@ export const MEDIA_BYTES_PER_TOKEN = 750;
  * the request body, and decoding it only to count its size would double the
  * memory cost of the endpoint.
  */
-export function base64DecodedBytes(payload: string): number {
+function base64DecodedBytes(payload: string): number {
   const cleaned = payload.replace(/\s+/g, "");
   const withoutPadding = cleaned.replace(/={1,2}$/, "");
   return Math.floor((withoutPadding.length * 3) / 4);
@@ -1199,7 +1199,7 @@ function reasoningRequested(request: InternalRequest, fromUpstream: boolean): bo
  * applies the filter with `truncateAtStopSequence`), so the payload always agrees
  * with the streamed one; `null` means no sequence matched.
  */
-export function renderAnthropicMessage(
+function renderAnthropicMessage(
   collected: CollectedCompletion,
   request: InternalRequest,
   stopSequence: string | null = null,

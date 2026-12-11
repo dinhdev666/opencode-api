@@ -205,7 +205,7 @@ export function isAuthorized(config: Config, presented: string | undefined): boo
 }
 
 /** True for `/admin` and every route below it. */
-export function isAdminPath(path: string): boolean {
+function isAdminPath(path: string): boolean {
   return path === "/admin" || path.startsWith("/admin/");
 }
 
@@ -233,7 +233,7 @@ export function isAdminAuthorized(config: Config, presented: string | undefined)
  * bypass, so configuring the token makes `/metrics` authenticated again even if
  * the endpoint was made public earlier.
  */
-export function isMetricsToken(config: Config, presented: string | undefined): boolean {
+function isMetricsToken(config: Config, presented: string | undefined): boolean {
   if (config.metricsToken === undefined || presented === undefined) return false;
   // The configured token is digested once per `Config`, not once per scrape: it
   // was the only credential set without the per-Config memo.

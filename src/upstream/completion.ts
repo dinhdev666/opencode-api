@@ -34,6 +34,7 @@ import type {
   OpencodePromptFileAttachment,
   OpencodeStructuredError,
 } from "../types/opencode.js";
+import { numberOrZero } from "../util.js";
 import type { OpencodeClient } from "./client.js";
 import type { EventHub } from "./events.js";
 import type { ModelRegistry, ResolvedModel } from "./models.js";
@@ -439,13 +440,13 @@ async function prepare(
 
 /**
  * How long a turn keeps waiting for a terminal event after the upstream event
- * stream reconnected. The frames inside the gap are gone for good, so the wait
- * is bounded: a terminal event that arrives inside the window still completes
- * the turn normally, and anything later fails the turn explicitly.
- */
-/**
- * Default for `Config.eventGraceMs`, kept for the unit tests that construct a
- * partial config object rather than loading one.
+ * stream reconnected, when the loaded configuration does not say.
+ *
+ * The frames inside the gap are gone for good, so the wait is bounded: a terminal
+ * event that arrives inside the window still completes the turn normally, and
+ * anything later fails the turn explicitly. `Config.eventGraceMs`
+ * (`OPENCODE_EVENT_GRACE_MS`) is the configured value; this is only the fallback
+ * for a partial config object that never went through `loadConfig()`.
  */
 const DEFAULT_STREAM_GAP_GRACE_MS = 5_000;
 
@@ -933,7 +934,7 @@ async function* execute(
           if (delta === "") break;
           sawText = true;
           refreshFirstTokenDeadline();
-          const ordinal = numberValue(data["ordinal"]);
+          const ordinal = numberOrZero(data["ordinal"]);
           if (filter) {
             const forwarded = filter.push(delta);
             if (forwarded) {
@@ -957,7 +958,7 @@ async function* execute(
 
         case "session.text.ended": {
           const raw = typeof data["text"] === "string" ? data["text"] : "";
-          const ordinal = numberValue(data["ordinal"]);
+          const ordinal = numberOrZero(data["ordinal"]);
           // Flush the bridge filter BEFORE reconciling. `ToolCallFilter.push()`
           // holds back a `TOOL_CALL_OPEN.length - 1` character lookahead on every
           // delta, so the tail of this step is still in `#pending` although it is
@@ -1028,7 +1029,7 @@ async function* execute(
           appendCollectedReasoning(delta);
           stepReasoning += delta;
           if (prepared.decision.reasoningEnabled) {
-            yield { kind: "reasoning_delta", text: delta, ordinal: numberValue(data["ordinal"]) };
+            yield { kind: "reasoning_delta", text: delta, ordinal: numberOrZero(data["ordinal"]) };
           }
           break;
         }
@@ -1044,14 +1045,14 @@ async function* execute(
             appendCollectedReasoning(unseen);
             stepReasoning += unseen;
             if (prepared.decision.reasoningEnabled) {
-              yield { kind: "reasoning_delta", text: unseen, ordinal: numberValue(data["ordinal"]) };
+              yield { kind: "reasoning_delta", text: unseen, ordinal: numberOrZero(data["ordinal"]) };
             }
           }
           if (prepared.decision.reasoningEnabled && collectedReasoning.length > 0) {
             yield {
               kind: "reasoning_end",
               text: collectedReasoningSoFar(),
-              ordinal: numberValue(data["ordinal"]),
+              ordinal: numberOrZero(data["ordinal"]),
               ...(messageId !== "" ? { messageId } : {}),
             };
           }
@@ -1115,7 +1116,7 @@ async function* execute(
           usage = addUsage(usage, toUsage(data["tokens"] as never));
           finishReason = mapFinish(data["finish"] as OpencodeFinish | undefined);
           rawFinish = typeof data["rawFinish"] === "string" ? data["rawFinish"] : undefined;
-          totalCost += numberValue(data["cost"]);
+          totalCost += numberOrZero(data["cost"]);
           yield { kind: "usage", usage };
           const nativeToolFinished = finishReason === "tool_calls";
           // A bridged turn may only end on the first step when a bridged tool
@@ -1457,7 +1458,7 @@ function collectAttachments(
 }
 
 /** Convert a resolved attachment into the OpenCode prompt attachment shape. */
-export function toPromptAttachment(attachment: Attachment): OpencodePromptFileAttachment {
+function toPromptAttachment(attachment: Attachment): OpencodePromptFileAttachment {
   return {
     uri: buildDataUri(attachment),
     source: { type: "inline" },
@@ -1599,10 +1600,6 @@ async function safeInterrupt(client: OpencodeClient, sessionId: string, log: Log
   } catch (error) {
     log.debug({ err: error instanceof Error ? error.message : String(error) }, "could not interrupt upstream session");
   }
-}
-
-function numberValue(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
 /**

@@ -100,11 +100,12 @@ export interface AcquireInput {
 /**
  * Every reason `acquire()` can report, as a closed set.
  *
- * Exported so the metric label stays bounded: the reasons are an implementation
- * detail of this store, and a future branch that forgets to extend the list must
- * fail the metrics test rather than mint a new time series per request.
+ * The runtime list stays private; only `AcquireReason` is exported, so a caller
+ * cannot iterate the vocabulary. Adding a branch that reports something new
+ * without extending this list fails the metrics test, which pins the label set,
+ * rather than minting a new time series per request.
  */
-export const ACQUIRE_REASONS = Object.freeze([
+const ACQUIRE_REASONS = Object.freeze([
   "cache-disabled",
   "empty-conversation",
   "forced-fresh",

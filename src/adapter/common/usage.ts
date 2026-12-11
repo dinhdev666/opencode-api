@@ -2,6 +2,7 @@
  * Token accounting helpers shared by every API surface.
  */
 import { EMPTY_USAGE, type Usage } from "../../types/internal.js";
+import { numberOrZero } from "../../util.js";
 import type { OpencodeTokenUsage } from "../../types/opencode.js";
 
 export { EMPTY_USAGE };
@@ -118,8 +119,4 @@ export function estimateTokens(text: string): number {
 /** Estimate the prompt size of a rendered conversation. */
 export function estimateConversationTokens(parts: string[]): number {
   return parts.reduce((total, part) => total + estimateTokens(part) + 4, 0);
-}
-
-function numberOrZero(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
