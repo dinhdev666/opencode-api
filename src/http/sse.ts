@@ -164,7 +164,26 @@ export class SseWriter {
     } catch {
       /* socket already gone */
     }
-    this.#options.onClose?.();
+    this.#notifyClose();
+  }
+
+  /**
+   * Invoke the caller's close hook without letting it escape.
+   *
+   * `onClose` is called from three places, two of which are not under the
+   * producer's control: the socket `close`/`error` listeners and the
+   * drain-deadline timer callback. A throw from those lands in a `node:http`
+   * emitter or a `Timeout` callback, i.e. an `uncaughtException`, and the entry
+   * point answers that with `process.exit(1)` — so one slow reader plus one
+   * throwing hook took the whole gateway down and abandoned every other
+   * in-flight turn. `#write` already guards the socket for the same reason.
+   */
+  #notifyClose(): void {
+    try {
+      this.#options.onClose?.();
+    } catch {
+      /* a broken observer must not fail the connection it merely watched */
+    }
   }
 
   #write(chunk: string): void {
@@ -248,7 +267,7 @@ export class SseWriter {
     this.#heartbeat = undefined;
     this.#releaseDrain();
     if (!this.#closedController.signal.aborted) this.#closedController.abort();
-    this.#options.onClose?.();
+    this.#notifyClose();
   }
 }
 

@@ -624,6 +624,20 @@ async function resolveBlockMedia(
   // One callback per scheduled fetch, in declaration order: it fills the slot the
   // block owns once the pool has resolved that source.
   const pending: Array<(value: Attachment | string) => void> = [];
+  /**
+   * Index in `sources` (and therefore in the omission report) of each pending
+   * entry.
+   *
+   * `schedule()` pushes to `pending` and `sources` in the same statement, so the
+   * two positions always agree today. The reassembly loop below nonetheless has
+   * to compare against this recorded index rather than the `pending` position:
+   * `resolveAttachments()` reports omissions by *batch* index (`omitted.index` is
+   * relative to the `sources` it was handed), so relying on the two arrays having
+   * the same length makes the correctness of the omission handling depend on an
+   * unstated invariant inside `schedule()`. Recording the index keeps that
+   * explicit and survives a future early return between the two pushes.
+   */
+  const pendingIndexes: number[] = [];
   const sources: MediaSource[] = [];
   const schedule = (block: MediaBlock, assign: (value: Attachment | string) => void): void => {
     if (block.type === "document" && block.source.type === "text") {
@@ -644,6 +658,7 @@ async function resolveBlockMedia(
       assertEncodedSourceValid(source, "messages", limitBytes);
       return;
     }
+    pendingIndexes.push(sources.length);
     pending.push(assign);
     sources.push(source);
   };
@@ -677,7 +692,10 @@ async function resolveBlockMedia(
 
   const omitted = new Set(resolved.omitted.map((entry) => entry.index));
   let attachmentIndex = 0;
-  for (const [index, assign] of pending.entries()) {
+  for (const [position, assign] of pending.entries()) {
+    // The batch index this closure was scheduled at, so an omission reported by
+    // `resolveAttachments()` skips exactly the block it belongs to.
+    const index = pendingIndexes[position] ?? position;
     // An omitted source keeps the placeholder seeded above.
     if (omitted.has(index)) continue;
     const attachment = resolved.attachments[attachmentIndex];
