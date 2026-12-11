@@ -904,3 +904,57 @@ of the global wipe), `OPENCODE_ALLOWED_MODELS` (scope a deployment to a subset o
 the catalogue, refused with the existing `400 model_disabled`), and
 `OPENCODE_SSE_HEARTBEAT_MS` / `OPENCODE_SSE_DRAIN_TIMEOUT_MS` (the 15 s heartbeat
 and 5 s drain bound were hard-coded at all four `new SseWriter()` call sites).
+
+### Addendum — ninth audit-and-fix pass of 2026-12-11
+
+A ninth audit was run against `435f9b4` (five read-only workstreams: security and
+the HTTP layer, the upstream layer, the OpenAI adapters, the Anthropic surface
+plus configuration, and media/authorization). Every candidate was reproduced by
+the lead before it was accepted; the accepted set lived in
+`IMPROVEMENT_PROPOSALS.md` during the pass and that file was removed once each
+item was implemented and covered, exactly as the 2026-12-08 addendum records.
+This addendum is the authoritative **current** state.
+
+| Command | Result |
+| --- | --- |
+| `pnpm typecheck` | **PASS** — `tsc -p tsconfig.json --noEmit`, exit 0 |
+| `pnpm build` | **PASS** — clean emit into `dist/` |
+| `pnpm test` | **PASS** — **53** files, **1191 passed**, 8 skipped (1199) |
+| `pnpm smoke:dist` | **PASS** — `dist/index.js answered /health with version 1.0.0`, then a clean SIGTERM shutdown |
+| `pnpm audit --prod` | **PASS** — `No known vulnerabilities found` |
+| GitHub Actions, branch `chore/improvement-proposals-round-9` | **PASS** — commit messages, the Ubuntu 22/24/26 matrix, Windows and the Docker job all green (run 48719015683) |
+
+Four reported findings were **rejected with evidence** rather than "fixed", and
+the pass notes record why: the unattributable-terminal hold is deliberately
+fail-safe and gating it on `prepared.reused` broke stale-frame protection; the
+framework-rejection duration sample is a genuine sub-millisecond reading, not
+fabricated; `/v1/responses` joins its accumulated text a few times per turn, not
+per frame; and the Anthropic count path validates an encoded payload rather than
+decoding it twice.
+
+Fixed in this pass, each with a regression test that failed before the change:
+
+* **Streamed versus buffered `stop`** — the streamed filter withheld only
+  `longest delimiter - 1` characters, so a match completed by a later delta could
+  start inside text already on the wire: one `text_delta` of `abcde` with
+  `stop: ["cde"]` streamed `abc` while the buffered twin returned `ab`.
+* **Media** — a throwing `onOmit` sink was classified as a download failure, so
+  siblings ran past the abort and the sink's error escaped `Promise.all`; and the
+  bounded reader returned its `allocUnsafe` allocation when a body ended before
+  the declared length.
+* **Session cache** — `hashTools()` sorted with `localeCompare`, so the persisted
+  fingerprint depended on the host locale and ICU build.
+* **Metrics** — a turn the provider finished with `error` was metered as
+  `error_code=""`; and the anonymous `/metrics` bucket was selected only while
+  the request limiter was off, so it never applied where the limiter is on.
+* **Contract** — the consolidated `text_end` / `reasoning_end` omitted the
+  assistant message id; `OPENCODE_TRUST_PROXY` accepted a prefix that trusts half
+  the address space.
+
+New capabilities: `attachment_omissions_total` and `session_cache_lookups_total`,
+`POST /admin/events/reconnect` with event-stream state on `GET /admin/status`,
+`OPENCODE_EVENT_GRACE_MS`, `OPENCODE_QUEUE_MAX_EVENTS`,
+`OPENCODE_MAX_THINKING_BUDGET_TOKENS` and `OPENCODE_METRICS_RATE_LIMIT_RPM`,
+`x_opencode.reasoning` on `/v1/messages`, `x_opencode.stop` on every surface that
+honours a delimiter, catalogue age on `/ready` and `/admin/status`, and a required
+non-empty `input` on `/v1/responses/input_tokens`.

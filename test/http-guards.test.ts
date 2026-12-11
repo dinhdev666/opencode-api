@@ -1,6 +1,5 @@
 /**
- * Security and HTTP-guard findings from `IMPROVEMENT_PROPOSALS.md`
- * (F-01 … F-05).
+ * Security and HTTP-guard findings from an audit pass (F-01 … F-05).
  *
  * F-01, F-02 and F-03 are only observable off the wire: an audit line, a hash
  * count and the object a timeout listener is attached to. Those cases therefore

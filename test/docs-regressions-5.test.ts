@@ -1,7 +1,6 @@
 /**
  * CI, readiness and documentation regressions from the fifth audit pass
- * (`IMPROVEMENT_PROPOSALS.md` D1, D3, D4, D5 and the cached-but-empty readiness
- * finding U-A3).
+ * (D1, D3, D4, D5 and the cached-but-empty readiness finding U-A3).
  *
  * The workflow and document checks read the files as text: the point is the
  * shipped contract, not a loaded module.
