@@ -2,10 +2,19 @@ name: CI
 
 on:
   push:
-    # A branch push gets the same feedback as a pull request, so a feature branch
-    # cannot accumulate a broken build until the PR is opened. `main` is excluded
-    # because its own push run would duplicate the pull-request run.
-    branches-ignore: [main]
+    # A push to any branch runs this workflow, so a feature branch gets the same
+    # feedback as a pull request and cannot accumulate a broken build until the
+    # PR is opened.
+    #
+    # `main` used to be excluded entirely, because its own run would duplicate
+    # the pull-request run that preceded the merge. That left the one commit
+    # nobody else can lint — the merge commit, whose `Merge branch …` subject
+    # `commitlint`'s built-in default ignores skip silently — unverified, so a
+    # non-conventional merge message reached `main` with a fully green workflow.
+    # A `main` push now runs the `commit-messages` job (see its `is-main-push`
+    # step, which skips it for the other jobs' benefit); the verify, windows and
+    # docker jobs stay `main`-excluded so the expensive matrix is not repeated
+    # after every merge.
   pull_request:
     branches: [main]
 
@@ -56,9 +65,30 @@ jobs:
       - name: Install the dependencies
         run: pnpm install --frozen-lockfile
 
+      # Which of the two commit ranges below applies. A push event carries no
+      # `pull_request` payload, so the flag is computed rather than expressed in
+      # a `github.event_name == …` expression the later steps would repeat.
+      - name: Detect a push to main
+        id: is-main-push
+        if: github.event_name == 'push'
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$REF" = "refs/heads/main" ]; then
+            echo "main=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "main=false" >> "$GITHUB_OUTPUT"
+          fi
+
       # The range is the commits the event actually introduced: the PR's
-      # base..head, or everything a push added. Merge commits are ignored
-      # through config-conventional's default ignores.
+      # base..head, or everything a push added.
+      #
+      # `commitlint`'s built-in default ignores skip `Merge branch …`,
+      # `Merge pull request …`, `Revert …` and other non-conventional subjects.
+      # That is deliberate for third-party history, and it is why a merge commit
+      # has to be checked by `lint-commit-range.mjs` instead: the job below runs
+      # it with `defaultIgnores: false`, so nothing is skipped.
       - name: Lint the commit messages
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -104,6 +134,32 @@ jobs:
           echo "Linting the commit range $from..$to"
           pnpm exec commitlint --from "$from" --to "$to" --verbose
 
+      # A direct push to `main` is the merge this workflow used to skip
+      # altogether. The step above would not have caught a bad merge message
+      # even if it had run, because commitlint's built-in default ignores skip
+      # `Merge branch …` silently; this one lints every commit the push
+      # introduced with `defaultIgnores: false`, so the merge commit is checked
+      # like any other. The range is exactly what the push added
+      # (`github.event.before`..`github.sha`), never the whole history, so a
+      # commit that predates the gate cannot fail a later merge.
+      - name: Lint the commits pushed to main, merges included
+        if: steps.is-main-push.outputs.main == 'true'
+        env:
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -n "${PUSH_BEFORE_SHA:-}" ] \
+            && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] \
+            && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+            pnpm lint:commits:range "$PUSH_BEFORE_SHA" "$PUSH_HEAD_SHA"
+          else
+            # A first push carries no usable base revision. Linting an empty
+            # range is not an option — it would pass without checking anything
+            # — so the pushed commit is linted on its own.
+            pnpm lint:commits:range "$PUSH_HEAD_SHA^" "$PUSH_HEAD_SHA"
+          fi
+
       # A squash merge turns the pull request title into the commit subject,
       # so the title has to satisfy the same convention.
       - name: Lint the pull request title
@@ -114,6 +170,10 @@ jobs:
 
   verify:
     name: Verify (Node ${{ matrix.node }})
+    # `main` runs only the `commit-messages` job: the pull request that produced
+    # this merge already ran the full matrix, and repeating it after every merge
+    # would double the CI cost for no extra signal.
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -168,6 +228,8 @@ jobs:
   # checks, but it is a real gate: a Windows-only regression must not merge.
   windows:
     name: Verify on Windows (Node 22.x)
+    # See `verify` above: a `main` push runs only the `commit-messages` job.
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
     runs-on: windows-latest
     timeout-minutes: 20
     permissions:
@@ -203,6 +265,8 @@ jobs:
   # copied file set and the runtime entry point are exercised too.
   docker:
     name: Docker image
+    # See `verify` above: a `main` push runs only the `commit-messages` job.
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

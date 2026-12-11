@@ -122,6 +122,61 @@ describe("commitlint runs with rules the installed CLI implements", () => {
   });
 });
 
+/**
+ * `commitlint`'s built-in default ignores skip `Merge branch …`,
+ * `Merge pull request …`, `Revert …` and the other non-conventional subjects git
+ * writes itself (see `@commitlint/is-ignored/lib/defaults.js`). That is why a
+ * merge commit was never linted by anything: it is exempt at the rule level *and*
+ * `main` was outside the `push` trigger. Both gaps are closed by
+ * `scripts/lint-commit-range.mjs`, which loads the project rules with
+ * `defaultIgnores: false`.
+ */
+describe("merge commits are linted like any other commit", () => {
+  /** Run the range linter against one literal subject and capture its verdict. */
+  function lintSubject(subject: string): { status: number; output: string } {
+    try {
+      const output = execFileSync(
+        "node",
+        [path.join(repoRoot, "scripts/lint-commit-range.mjs"), "--message", subject],
+        { cwd: repoRoot, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] },
+      );
+      return { status: 0, output };
+    } catch (error) {
+      const failure = error as { status?: number; stdout?: string; stderr?: string };
+      return { status: failure.status ?? 1, output: `${failure.stdout ?? ""}${failure.stderr ?? ""}` };
+    }
+  }
+
+  it("rejects the subject git writes for a merge", () => {
+    // The exact message that reached `main` while every workflow was green.
+    const result = lintSubject("Merge branch 'fix/audit-eighth-pass'");
+    expect(result.status, result.output).toBe(1);
+    expect(result.output).toContain("subject-empty");
+  });
+
+  it("accepts a conventional merge subject", () => {
+    const result = lintSubject("chore(release): merge the eighth audit pass");
+    expect(result.status, result.output).toBe(0);
+  });
+
+  it("keeps the linter loading the project rules rather than its own copy", () => {
+    // A hand-rolled regex guard would drift from `commitlint.config.mjs`; the
+    // script has to reject a scope the config does not list.
+    const result = lintSubject("fix(not-a-real-scope): tighten the guard");
+    expect(result.status, result.output).toBe(1);
+    expect(result.output).toContain("scope-enum");
+  });
+
+  it("is wired into the workflow and the package scripts", () => {
+    const workflow = read(".github/workflows/ci.yml");
+    expect(workflow).toContain("lint:commits:range");
+    // `main` pushes have to reach the workflow at all, or the merge commit is
+    // never seen by CI. `branches-ignore: [main]` is what used to hide it.
+    expect(workflow).not.toMatch(/branches-ignore:\s*\[main\]/);
+    expect(read("package.json")).toContain("lint:commits:range");
+  });
+});
+
 describe("workflow actions stay pinned to a commit SHA", () => {
   it("finds a workflow to check", () => {
     expect(workflowFiles.length).toBeGreaterThan(0);

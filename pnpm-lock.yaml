@@ -207,6 +207,12 @@ importers:
       '@commitlint/config-conventional':
         specifier: 21.3.0
         version: 21.3.0
+      '@commitlint/lint':
+        specifier: 21.3.0
+        version: 21.3.0
+      '@commitlint/load':
+        specifier: 21.3.0
+        version: 21.3.0(typescript@5.9.3)
       '@types/node':
         specifier: ^24.10.1
         version: 24.19.4
