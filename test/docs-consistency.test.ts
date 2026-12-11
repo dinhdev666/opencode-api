@@ -107,6 +107,20 @@ describe("environment-variable documentation", () => {
     expect(missing(CODE_VARIABLES, documentedVariables(README_TEXT))).toEqual([]);
   });
 
+  it("gives every variable a row in the README configuration summary", () => {
+    // The check above scans the whole file, so a variable could stay absent from
+    // the summary table as long as it appeared in one sentence anywhere. The
+    // table is what a reader treats as the configuration reference, so the table
+    // itself has to name every variable — `OPENCODE_METRICS_PUBLIC` and
+    // `OPENCODE_ALLOWED_FILE_ROOTS` were missing from it.
+    const table = configurationSummary(README_TEXT);
+    const rows = table
+      .split("\n")
+      .filter((line) => /^\|\s*`/.test(line));
+    expect(rows.length, "the summary table must have rows").toBeGreaterThan(10);
+    expect(missing(CODE_VARIABLES, documentedVariables(table))).toEqual([]);
+  });
+
   it("documents no variable that src/config.ts does not read", () => {
     // `OPENCODE_API_URL` is read by `scripts/smoke.mjs` and the integration
     // suite, not by the configuration module; it is documented in the README's
