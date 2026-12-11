@@ -42,6 +42,9 @@
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
+import { headerValue } from "../common/http.js";
+import { recordAttachmentOmission } from "../common/media.js";
+import { unixSeconds } from "../common/openai.js";
 import { reasoningFromEffort } from "../common/reasoning.js";
 import { normaliseArguments } from "../common/tools.js";
 import { EMPTY_USAGE } from "../common/usage.js";
@@ -649,11 +652,6 @@ function assertInputMediaRoles(input: ResponsesRequest["input"]): void {
   }
 }
 
-/** Unix time in seconds, the unit OpenAI uses for `created_at` / `created`. */
-function unixSeconds(): number {
-  return Math.floor(Date.now() / 1000);
-}
-
 // ------------------------------------------------------------------ routing ---
 
 export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppContext): void {
@@ -920,7 +918,12 @@ async function mapInputItems(
   // One `resolveAttachments` call for the whole request: the per-item pools used
   // to run one after another, so N media messages cost the sum of their
   // download times instead of the maximum.
-  await resolveMessageMedia(drafts, ctx.config, { signal, budget, field: "input" });
+  await resolveMessageMedia(drafts, ctx.config, {
+    signal,
+    budget,
+    field: "input",
+    onOmit: (omission) => recordAttachmentOmission(ctx, omission),
+  });
   return messages;
 }
 
@@ -1178,13 +1181,6 @@ function echoToolChoice(value: ResponsesRequest["tool_choice"]): string {
   if (value === undefined) return "auto";
   if (typeof value === "string") return value;
   return `function:${namedToolChoice(value)}`;
-}
-
-function headerValue(request: FastifyRequest, name: string): string | undefined {
-  const raw = request.headers[name];
-  if (typeof raw === "string" && raw.length > 0) return raw;
-  const first = Array.isArray(raw) ? raw[0] : undefined;
-  return first !== undefined && first.length > 0 ? first : undefined;
 }
 
 // ------------------------------------------------------------------ payload ---
@@ -1543,14 +1539,19 @@ function failedStreamResponse(
   // Same ordering rule as `finaliseStream`: the recorded announcement index,
   // not the order this function happens to rebuild the items in.
   const announced: Array<{ index: number; item: ResponseOutputItem }> = [];
+  // Joined once for the whole object. This path runs once per failed turn (never
+  // per frame), so the join is not on a hot path; the fragments exist because
+  // appending to one string per delta was the quadratic shape.
+  const reasoningText = streamReasoning(state);
+  const text = streamText(state);
   if (state.reasoningVisible && state.reasoningLength > 0 && state.reasoningIndex !== undefined) {
     announced.push({
       index: state.reasoningIndex,
-      item: reasoningItem(state.reasoningId, streamReasoning(state), "completed"),
+      item: reasoningItem(state.reasoningId, reasoningText, "completed"),
     });
   }
   if ((state.messageStarted || state.textLength > 0) && state.messageIndex !== undefined) {
-    announced.push({ index: state.messageIndex, item: messageItem(state.messageId, streamText(state), "completed") });
+    announced.push({ index: state.messageIndex, item: messageItem(state.messageId, text, "completed") });
   }
   announced.sort((left, right) => left.index - right.index);
   const output: ResponseOutputItem[] = announced.map((entry) => entry.item);
@@ -1561,7 +1562,7 @@ function failedStreamResponse(
     createdAt: state.createdAt,
     status: "failed",
     output,
-    outputText: streamText(state),
+    outputText: text,
     // A turn that failed before the first usage event consumed upstream tokens
     // the gateway cannot see; reporting zeros asserted a cost that never
     // happened, so the honest value is `null` (the field is nullable).

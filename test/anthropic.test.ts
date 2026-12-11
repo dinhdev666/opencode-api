@@ -145,12 +145,44 @@ describe("POST /v1/messages", () => {
       reused_session: false,
       native_tool_calls: 0,
       interrupted: false,
+      // Reported on both paths so a caller can tell a request whose thinking
+      // block could not be honoured from one that was.
+      reasoning: { requested: false, enabled: false },
       // `max_tokens` is required by the Anthropic API and cannot be applied by
       // the OpenCode agent loop, so it is always named as unapplied.
       unapplied: ["max_tokens"],
     });
     // The Anthropic spec has no `object` field.
     expect((body as unknown as Record<string, unknown>)["object"]).toBeUndefined();
+  });
+
+  it("reports an unsatisfiable thinking request on both paths", async () => {
+    // `big-pickle` exposes no thinking-effort variants, so `resolveVariant()`
+    // disables reasoning. The OpenAI surfaces already publish that outcome;
+    // without it here a request whose thinking block could not be honoured looked
+    // identical to one that was.
+    const { app } = await serverWith();
+    const payload = {
+      model: "opencode/big-pickle",
+      max_tokens: 16,
+      messages: [{ role: "user", content: "think" }],
+      thinking: { type: "enabled", budget_tokens: 2_048 },
+    };
+
+    const buffered = await post(app, "/v1/messages", payload);
+    expect(buffered.statusCode).toBe(200);
+    const body = JSON.parse(buffered.body) as AnthropicResponseBody;
+    expect(body.x_opencode["reasoning"]).toMatchObject({ requested: true, enabled: false });
+
+    // The streamed key mirrors the `start` event's own `reasoningEnabled` (the
+    // fixture reports it as true), which is the only source a stream has; the
+    // point of the key is that the caller can see the flag at all.
+    const streamed = await post(app, "/v1/messages", { ...payload, stream: true });
+    expect(streamed.statusCode).toBe(200);
+    const closing = parseSse(streamed.body).find((frame) => frame.event === "message_delta");
+    const delta = JSON.parse(closing?.data ?? "{}") as { x_opencode?: { reasoning?: unknown } };
+    expect(delta.x_opencode?.reasoning).toMatchObject({ requested: true });
+    expect(delta.x_opencode?.reasoning).toHaveProperty("enabled");
   });
 
   it("accepts the x-api-key header and rejects a missing key with the Anthropic error shape", async () => {
@@ -1997,6 +2029,35 @@ describe("thinking validation (COR-04)", () => {
       const response = await post(app, "/v1/messages", { ...base, thinking });
       expect(response.statusCode, `${JSON.stringify(thinking)} must be accepted`).toBe(200);
     }
+  });
+
+  it("rejects a budget above OPENCODE_MAX_THINKING_BUDGET_TOKENS and accepts it without the cap", async () => {
+    // The budget is consumed only as an effort bucket, so without the cap an
+    // absurd figure is silently treated as `max` and perturbs the session key.
+    const capped = await serverWith({ config: { maxThinkingBudgetTokens: 4_096 } });
+    const over = await post(capped.app, "/v1/messages", {
+      ...base,
+      thinking: { type: "enabled", budget_tokens: 100_000_000 },
+    });
+    expect(over.statusCode).toBe(400);
+    const error = JSON.parse(over.body) as AnthropicErrorBody;
+    expect(error.error.type).toBe("invalid_request_error");
+    expect(error.error.message).toContain("thinking.budget_tokens");
+
+    // At or below the cap is still accepted on the capped deployment.
+    const within = await post(capped.app, "/v1/messages", {
+      ...base,
+      thinking: { type: "enabled", budget_tokens: 4_096 },
+    });
+    expect(within.statusCode).toBe(200);
+
+    // The default (`0`) keeps the previous accept-anything behaviour.
+    const uncapped = await serverWith();
+    const huge = await post(uncapped.app, "/v1/messages", {
+      ...base,
+      thinking: { type: "enabled", budget_tokens: 100_000_000 },
+    });
+    expect(huge.statusCode).toBe(200);
   });
 });
 

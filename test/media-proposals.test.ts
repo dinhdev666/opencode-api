@@ -245,6 +245,49 @@ describe("M4: an empty file_data does not shadow a file_url", () => {
       await app.close();
     }
   });
+
+  it("counts an attachment the request budget dropped (P-25)", async () => {
+    // `onOmit` was documented as the "logging / metrics hook" but nothing in
+    // `src/` passed it, so a caller whose media was silently dropped by the caps
+    // had no signal in `/metrics` — only the prompt note the model reads.
+    const base = await servePng();
+    const ctx = createTestContext({
+      config: {
+        metricsEnabled: true,
+        allowRemoteMediaUrls: true,
+        allowPrivateMediaUrls: true,
+        maxAttachments: 1,
+      },
+    });
+    const app = await buildServer(ctx);
+
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: AUTH,
+        payload: {
+          model: "opencode/deepseek-v4.1-flash-free",
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "compare these" },
+                { type: "image_url", image_url: { url: `${base}/a.png` } },
+                { type: "image_url", image_url: { url: `${base}/a.png?second=1` } },
+              ],
+            },
+          ],
+        },
+      });
+
+      expect(response.statusCode).toBe(200);
+      const metrics = await ctx.metrics.registry.metrics();
+      expect(metrics).toContain('opencode_api_attachment_omissions_total{reason="count"} 1');
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 describe("M6: ENXIO and ENODEV map to the 400 path", () => {

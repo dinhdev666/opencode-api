@@ -18,11 +18,20 @@ function readinessError(upstreamReady: boolean, hasCatalog: boolean, eventStream
   return "gateway is not ready";
 }
 
+/**
+ * The fields every liveness answer carries.
+ *
+ * `/health` and `/healthz` are documented as the same "minimal liveness alias",
+ * so both read this one builder: a second inline literal let a version or service
+ * change reach one route and not the other.
+ */
+function livenessPayload(): { status: string; service: string; version: string } {
+  return { status: "ok", service: SERVICE_NAME, version: VERSION };
+}
+
 export function registerHealthRoutes(app: FastifyInstance, ctx: AppContext): void {
   app.get("/health", async () => ({
-    status: "ok",
-    service: SERVICE_NAME,
-    version: VERSION,
+    ...livenessPayload(),
     uptimeSeconds: Math.round(process.uptime()),
     upstream: {
       ready: ctx.upstream.status().ready,
@@ -54,6 +63,10 @@ export function registerHealthRoutes(app: FastifyInstance, ctx: AppContext): voi
     // keep out of rotation.
     const hasUsableCatalog = catalog !== undefined && catalog.models.length > 0;
     const ready = status.ready && hasUsableCatalog && eventStreamReady;
+    // How old the cached catalogue is. `OPENCODE_MODEL_CACHE_TTL_MS` governs when a
+    // retained answer is replaced, so an operator needs to see the age to tell a
+    // live list from a stale one that is only still being served inside its window.
+    const modelsAgeMs = catalog === undefined ? null : Math.max(0, Date.now() - catalog.fetchedAt);
 
     if (!ready) {
       request.log.debug(
@@ -69,6 +82,7 @@ export function registerHealthRoutes(app: FastifyInstance, ctx: AppContext): voi
           source: status.source ?? null,
           url: status.url ?? null,
           models: catalog?.models.length ?? 0,
+          models_age_ms: modelsAgeMs,
           event_stream: ctx.events.connected,
           error: readinessError(status.ready, hasUsableCatalog, eventStreamReady),
         },
@@ -84,11 +98,12 @@ export function registerHealthRoutes(app: FastifyInstance, ctx: AppContext): voi
         source: status.source ?? null,
         url: status.url ?? null,
         models: catalog.models.length,
+        models_age_ms: modelsAgeMs,
         event_stream: ctx.events.connected,
       },
     };
   });
 
   // Common alias used by container orchestrators.
-  app.get("/healthz", async () => ({ status: "ok", service: SERVICE_NAME, version: VERSION }));
+  app.get("/healthz", async () => livenessPayload());
 }

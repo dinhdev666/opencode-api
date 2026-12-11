@@ -45,6 +45,41 @@ async function estimateInputTokens(app: FastifyInstance, payload: object): Promi
 }
 
 describe("POST /v1/messages/count_tokens estimate", () => {
+  it("reports the same x_opencode.unapplied list as /v1/messages for the same body", async () => {
+    // Both endpoints share the request schema, so the generation knobs are inert
+    // on both; the count response used to say nothing about them, which read as
+    // "applied" to a caller that echoed its own settings.
+    const app = await server();
+    const payload = {
+      model: MODEL,
+      max_tokens: 64,
+      messages: [{ role: "user", content: "hi" }],
+      temperature: 0.4,
+      top_p: 0.9,
+    };
+
+    const count = await app.inject({
+      method: "POST",
+      url: "/v1/messages/count_tokens",
+      headers: { ...AUTH, "content-type": "application/json" },
+      payload,
+    });
+    expect(count.statusCode).toBe(200);
+    const counted = JSON.parse(count.body) as { x_opencode: { unapplied?: string[] } };
+
+    const message = await app.inject({
+      method: "POST",
+      url: "/v1/messages",
+      headers: { ...AUTH, "content-type": "application/json" },
+      payload,
+    });
+    expect(message.statusCode).toBe(200);
+    const answered = JSON.parse(message.body) as { x_opencode: { unapplied?: string[] } };
+
+    expect(counted.x_opencode.unapplied).toEqual(["temperature", "top_p", "max_tokens"]);
+    expect(counted.x_opencode.unapplied).toEqual(answered.x_opencode.unapplied);
+  });
+
   it("charges the tool-bridge instructions when tools are declared", async () => {
     const app = await server();
     const messages = [{ role: "user", content: "hi" }];

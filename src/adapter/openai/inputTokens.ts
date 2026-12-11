@@ -25,14 +25,15 @@ import { estimateConversationTokens, estimateTokens } from "../common/usage.js";
  * Request schema.
  *
  * Deliberately narrower than `/v1/responses`: this endpoint only needs the parts
- * that contribute prompt text. `input` is kept permissive (`unknown`) because the
- * Responses surface accepts many item shapes and rejecting an item here that the
- * real route would run would be worse than over-counting it; only the text-bearing
- * fields are read.
+ * that contribute prompt text. `input` is required (the real endpoint requires it,
+ * and `/v1/responses` here rejects a missing one) but stays permissive about its
+ * shape (`unknown`) because the Responses surface accepts many item forms and
+ * rejecting an item that the real route would run would be worse than
+ * over-counting it; only the text-bearing fields are read.
  */
 const inputTokensRequest = z.object({
   model: z.string().min(1),
-  input: z.union([z.string(), z.array(z.unknown())]).optional(),
+  input: z.union([z.string().trim().min(1), z.array(z.unknown()).min(1)]),
   instructions: z.string().optional(),
   tools: z
     .array(

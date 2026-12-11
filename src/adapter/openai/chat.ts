@@ -9,11 +9,14 @@
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
+import { headerValue } from "../common/http.js";
+import { recordAttachmentOmission } from "../common/media.js";
+import { failedTurnError, invalidRequestFromZod, openAiErrorFrame, unixSeconds } from "../common/openai.js";
 import { reasoningFromEffort } from "../common/reasoning.js";
-import { normaliseStopSequences } from "../common/stop.js";
+import { normaliseStopSequences, StopSequenceFilter, truncateAtStopSequences } from "../common/stop.js";
 import type { Config } from "../../config.js";
 import { completionDeps, type AppContext } from "../../context.js";
-import { ApiError, toApiError, toOpenAiError } from "../../errors.js";
+import { ApiError, toApiError } from "../../errors.js";
 import { createDisconnectSignal } from "../../http/disconnect.js";
 import { SseWriter } from "../../http/sse.js";
 import {
@@ -533,7 +536,7 @@ export function registerOpenAiChatRoutes(app: FastifyInstance, ctx: AppContext):
 
     const abort = createDisconnectSignal(request, reply);
     try {
-      const internal = await buildRequest(body, request, resolved, ctx.config, abort.signal);
+      const internal = await buildRequest(body, request, resolved, ctx, abort.signal);
 
       if (body.stream !== true) {
         const collected = await ctx.completion.collect(internal, completionDeps(ctx), {
@@ -544,13 +547,16 @@ export function registerOpenAiChatRoutes(app: FastifyInstance, ctx: AppContext):
         // visible answer is cut, the upstream turn keeps running (same trade-off
         // as the Anthropic surface's `stop_sequences`).
         const text = truncateAtStopSequences(collected.text, internal.stop);
-        return reply.send(chatCompletionBody({ ...collected, text }, ctx.config.reasoningField, unapplied));
+        return reply.send(
+          chatCompletionBody({ ...collected, text }, ctx.config.reasoningField, unapplied, internal.stop ?? []),
+        );
       }
 
       await streamChat(ctx, internal, reply, {
         includeUsage: body.stream_options?.include_usage === true,
         signal: abort.signal,
         unapplied,
+        stop: internal.stop ?? [],
       });
       return reply;
     } finally {
@@ -565,9 +571,10 @@ async function buildRequest(
   body: ChatRequest,
   request: FastifyRequest,
   resolved: ResolvedModel,
-  config: Config,
+  ctx: AppContext,
   signal: AbortSignal,
 ): Promise<InternalRequest> {
+  const config = ctx.config;
   // One budget for the whole request, so the attachment caps bound the work of
   // every message together rather than each message separately.
   const budget = createMediaBudget({ maxCount: config.maxAttachments, maxBytes: config.maxAttachmentBytes });
@@ -576,9 +583,14 @@ async function buildRequest(
   // worker pool. Resolving message by message serialised the pools, so N
   // messages cost the sum of their download times instead of the maximum.
   const drafts = body.messages.map(toInternalMessageDraft);
-  const messages = (await resolveMessageMedia(drafts, config, { signal, budget, field: "messages" })).filter(
-    hasRenderableContent,
-  );
+  const messages = (
+    await resolveMessageMedia(drafts, config, {
+      signal,
+      budget,
+      field: "messages",
+      onOmit: (omission) => recordAttachmentOmission(ctx, omission),
+    })
+  ).filter(hasRenderableContent);
 
   // A-03, mirroring COR-05 on `/v1/messages`: a message whose normalised form
   // carries no text, no attachment and no tool call is dropped (an empty
@@ -703,7 +715,13 @@ function toInternalMessageDraft(message: ChatMessage): MessageMediaDraft {
 export async function resolveMessageMedia(
   drafts: readonly MessageMediaDraft[],
   config: Config,
-  options: { signal: AbortSignal; budget: MediaBudget; field: string },
+  options: {
+    signal: AbortSignal;
+    budget: MediaBudget;
+    field: string;
+    /** Called for every source the budget dropped before downloading it. */
+    onOmit?: (omission: OmittedAttachment) => void;
+  },
 ): Promise<InternalMessage[]> {
   const limits = { maxCount: config.maxAttachments, maxBytes: config.maxAttachmentBytes };
   const owners: number[] = [];
@@ -726,6 +744,7 @@ export async function resolveMessageMedia(
           signal: options.signal,
           budget: options.budget,
           field: options.field,
+          ...(options.onOmit === undefined ? {} : { onOmit: options.onOmit }),
         })
       : { attachments: [] as Attachment[], omitted: [] as OmittedAttachment[] };
 
@@ -927,6 +946,7 @@ function chatCompletionBody(
   collected: CollectedCompletion,
   field: ReasoningField,
   unapplied: readonly string[] = [],
+  stop: readonly string[] = [],
 ): Record<string, unknown> {
   return {
     id: `chatcmpl-${randomUUID().replace(/-/g, "")}`,
@@ -941,7 +961,7 @@ function chatCompletionBody(
       },
     ],
     usage: openAiUsage(collected.usage),
-    x_opencode: openCodeExtension(collected, unapplied),
+    x_opencode: openCodeExtension(collected, unapplied, stop),
   };
 }
 
@@ -972,11 +992,16 @@ function messagePayload(collected: CollectedCompletion, field: ReasoningField): 
  * could not apply, in a stable order; the key is omitted when there are none, so
  * a request that sends no such field keeps exactly its previous payload shape.
  * `cost` (P-22) is the spend the orchestrator accumulated for the turn and is
- * omitted the same way when no step reported one.
+ * omitted the same way when no step reported one. `stop` (P-25) is the normalised
+ * delimiter list the adapter applied to the visible text, so a caller can see why
+ * the answer is shorter than the upstream turn: truncation happens here, after the
+ * turn, so the upstream `usage` still counts the whole answer. The key is omitted
+ * when the request declared no delimiter.
  */
 export function openCodeExtension(
   collected: CollectedCompletion,
   unapplied: readonly string[] = [],
+  stop: readonly string[] = [],
 ): Record<string, unknown> {
   const cost = completionCost(collected);
   return {
@@ -993,6 +1018,7 @@ export function openCodeExtension(
     reasoning: { enabled: collected.reasoningEnabled, note: collected.note ?? null },
     native_tool_calls: collected.nativeTools,
     ...(cost === undefined ? {} : { cost }),
+    ...(stop.length > 0 ? { stop: [...stop] } : {}),
     ...(unapplied.length > 0 ? { unapplied: [...unapplied] } : {}),
   };
 }
@@ -1020,10 +1046,12 @@ export function completionCost(value: { cost?: number }): number | undefined {
 export function streamOpenCodeExtension(
   unapplied: readonly string[] = [],
   cost?: number,
+  stop: readonly string[] = [],
 ): Record<string, unknown> | undefined {
-  if (unapplied.length === 0 && cost === undefined) return undefined;
+  if (unapplied.length === 0 && cost === undefined && stop.length === 0) return undefined;
   return {
     ...(cost === undefined ? {} : { cost }),
+    ...(stop.length > 0 ? { stop: [...stop] } : {}),
     ...(unapplied.length > 0 ? { unapplied: [...unapplied] } : {}),
   };
 }
@@ -1068,87 +1096,8 @@ interface StreamOptions {
    * terminal chunk reports them through `x_opencode.unapplied` (P-16).
    */
   unapplied: readonly string[];
-}
-
-/**
- * Streaming `stop` enforcement for the OpenAI surfaces.
- *
- * OpenAI's `stop` truncates the visible answer at the first delimiter. The
- * gateway cannot pass the delimiter to the OpenCode agent, so the filter holds
- * back the longest delimiter minus one character between deltas (a match may
- * span a delta boundary) and stops forwarding text after a match. Only assistant
- * text is filtered — never reasoning or tool arguments — and the upstream turn
- * keeps running, exactly like the Anthropic surface's `stop_sequences`.
- */
-export class StopSequenceFilter {
-  readonly #sequences: readonly string[];
-  readonly #hold: number;
-  #pending = "";
-  #matched = false;
-
-  constructor(sequences: readonly string[]) {
-    // Empty entries are dropped for parity with the buffered
-    // `truncateAtStopSequences`: an empty string matches at offset 0, so keeping
-    // one would truncate every answer to nothing on the streamed path only.
-    this.#sequences = sequences.filter((entry) => entry.length > 0);
-    this.#hold = Math.max(0, this.#sequences.reduce((longest, entry) => Math.max(longest, entry.length), 0) - 1);
-  }
-
-  /** True once a delimiter has been seen; later text is dropped. */
-  get matched(): boolean {
-    return this.#matched;
-  }
-
-  /** Feed a text delta; returns the part of it that may still be forwarded. */
-  push(delta: string): string {
-    if (this.#matched) return "";
-    this.#pending += delta;
-    const at = this.#firstMatch();
-    if (at !== -1) {
-      const emitted = this.#pending.slice(0, at);
-      this.#pending = "";
-      this.#matched = true;
-      return emitted;
-    }
-    if (this.#pending.length <= this.#hold) return "";
-    const emitted = this.#pending.slice(0, this.#pending.length - this.#hold);
-    this.#pending = this.#pending.slice(this.#pending.length - this.#hold);
-    return emitted;
-  }
-
-  /** Flush the held-back tail once the turn ends without a match. */
-  finish(): string {
-    if (this.#matched) return "";
-    const text = this.#pending;
-    this.#pending = "";
-    return text;
-  }
-
-  #firstMatch(): number {
-    let first = -1;
-    for (const sequence of this.#sequences) {
-      const at = this.#pending.indexOf(sequence);
-      if (at !== -1 && (first === -1 || at < first)) first = at;
-    }
-    return first;
-  }
-}
-
-/**
- * Truncate a complete answer at the first `stop` delimiter.
- *
- * The buffered twin of `StopSequenceFilter`, so both paths return the same
- * visible text.
- */
-export function truncateAtStopSequences(text: string, sequences: readonly string[] | undefined): string {
-  if (sequences === undefined || sequences.length === 0) return text;
-  let first = -1;
-  for (const sequence of sequences) {
-    if (sequence.length === 0) continue;
-    const at = text.indexOf(sequence);
-    if (at !== -1 && (first === -1 || at < first)) first = at;
-  }
-  return first === -1 ? text : text.slice(0, first);
+  /** Normalised `stop` delimiters the adapter applied, reported for diagnostics. */
+  stop: readonly string[];
 }
 
 async function streamChat(
@@ -1216,6 +1165,10 @@ async function streamChat(
           break;
 
         case "text_delta": {
+          // The filter releases a prefix that no later delta can complete into a
+          // delimiter; `push()` returns exactly the text not yet on the wire, so
+          // a frame it merely held back is released by a later call and an empty
+          // frame is never produced.
           const text = stopFilter.push(event.text);
           textLength += event.text.length;
           if (text.length === 0) break;
@@ -1317,13 +1270,11 @@ async function streamChat(
       await writer.drain();
     }
 
-    // A turn the upstream ended with `error` is a failure, not a completion:
-    // route it through the same paths as `kind: "error"` so the caller gets a
-    // real HTTP status when nothing was sent yet, an in-band error frame once
-    // the head is committed, and never a finish chunk or `[DONE]`.
-    if (failure !== undefined) throw failure;
-
-    // Release the text the stop-delimiter lookahead held back, then finish.
+    // Release the text the stop-delimiter lookahead held back. This runs before
+    // the failure exit below because the filter withholds the delta it just
+    // consumed: on a turn that ends with `error` the held tail is the only copy
+    // of the answer's last characters, so dropping it here truncated the partial
+    // text the caller had already been promised through the deltas.
     const tail = stopFilter.finish();
     if (tail.length > 0) {
       ensure().send({
@@ -1332,8 +1283,14 @@ async function streamChat(
       });
     }
 
+    // A turn the upstream ended with `error` is a failure, not a completion:
+    // route it through the same paths as `kind: "error"` so the caller gets a
+    // real HTTP status when nothing was sent yet, an in-band error frame once
+    // the head is committed, and never a finish chunk or `[DONE]`.
+    if (failure !== undefined) throw failure;
+
     const active = ensure();
-    const extension = streamOpenCodeExtension(options.unapplied, cost);
+    const extension = streamOpenCodeExtension(options.unapplied, cost, options.stop);
     active.send({
       ...chunk,
       choices: [{ index: 0, delta: {}, finish_reason: mapFinishReason(finishReason) }],
@@ -1395,58 +1352,6 @@ export function mapFinishReason(reason: FinishReason): string {
  */
 type ReasoningField = Config["reasoningField"];
 
-/**
- * Build an in-stream OpenAI error frame.
- *
- * Headers are already committed by the time a mid-stream failure happens, so the
- * rate-limit hint that would normally be a `retry-after` header is carried in the
- * frame itself as the non-standard `retry_after_ms` field.
- */
-function openAiErrorFrame(error: ApiError): Record<string, unknown> {
-  const body = toOpenAiError(error) as unknown as Record<string, unknown>;
-  if (error.retryAfterMs !== undefined && error.retryAfterMs > 0) {
-    body["retry_after_ms"] = error.retryAfterMs;
-  }
-  return body;
-}
-
-/**
- * Surrogate error for a turn the upstream ended with `finishReason: "error"`.
- *
- * The orchestrator does not carry the upstream error object on the terminal
- * `end` event, so every surface reports this stable `502 upstream_error`
- * surrogate — `/v1/responses` already does. Without it a failed turn renders as
- * a successful `finish_reason: "stop"` (or an SSE stream that ends with
- * `[DONE]`), which callers treat as a completed answer.
- */
-function failedTurnError(): ApiError {
-  return new ApiError(502, "upstream_error", "The upstream completion ended with an error.");
-}
-
-function invalidRequestFromZod(error: z.ZodError): ApiError {
-  const issue = error.issues[0];
-  if (issue === undefined) return ApiError.badRequest("Invalid request body.", { code: "invalid_request" });
-  const path = issue.path.map((segment) => String(segment)).join(".");
-  return ApiError.badRequest(path === "" ? issue.message : `${issue.message} (at ${path})`, {
-    code: "invalid_request",
-    param: path === "" ? undefined : path,
-  });
-}
-
-/** Read a non-empty, trimmed request header. Shared with the legacy surface. */
-export function headerValue(request: FastifyRequest, name: string): string | undefined {
-  const raw = request.headers[name];
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    return trimmed === "" ? undefined : trimmed;
-  }
-  if (Array.isArray(raw)) {
-    const first = raw[0];
-    return typeof first === "string" && first.trim() !== "" ? first.trim() : undefined;
-  }
-  return undefined;
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -1454,8 +1359,4 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function stringField(record: Record<string, unknown>, key: string): string | undefined {
   const value = record[key];
   return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-function unixSeconds(): number {
-  return Math.floor(Date.now() / 1000);
 }

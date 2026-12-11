@@ -86,8 +86,11 @@ export function armBodyDeadline(
 ): void {
   if (config.bodyTimeoutMs <= 0) return;
 
-  const previous = bodyDeadlines.get(request);
-  if (previous !== undefined) clearTimeout(previous);
+  // Already armed for this request: re-arming would clear the timer, install a
+  // fresh full budget and add a second `close` listener, so a path that calls this
+  // twice (the first `onRequest` hook and `frameworkErrors`) silently extended the
+  // documented "a caller cannot dribble a body forever" bound.
+  if (bodyDeadlines.has(request)) return;
 
   const timer = setTimer(() => {
     bodyDeadlines.delete(request);

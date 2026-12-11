@@ -14,9 +14,11 @@
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { z } from "zod";
-import { normaliseStopSequences } from "../common/stop.js";
+import { headerValue } from "../common/http.js";
+import { failedTurnError, invalidRequestFromZod, openAiErrorFrame, unixSeconds } from "../common/openai.js";
+import { normaliseStopSequences, StopSequenceFilter, truncateAtStopSequences } from "../common/stop.js";
 import { completionDeps, type AppContext } from "../../context.js";
-import { ApiError, toApiError, toOpenAiError } from "../../errors.js";
+import { ApiError, toApiError } from "../../errors.js";
 import { createDisconnectSignal } from "../../http/disconnect.js";
 import { SseWriter } from "../../http/sse.js";
 import {
@@ -31,14 +33,11 @@ import type { ResolvedModel } from "../../upstream/models.js";
 import {
   assertHonouredParameters,
   completionCost,
-  headerValue,
   mapFinishReason,
   normaliseNullFields,
   openAiUsage,
   openCodeExtension,
-  StopSequenceFilter,
   streamOpenCodeExtension,
-  truncateAtStopSequences,
   unappliedParameters,
 } from "./chat.js";
 
@@ -154,13 +153,14 @@ export function registerOpenAiCompletionRoutes(app: FastifyInstance, ctx: AppCon
         // path; the upstream turn is not interrupted (same trade-off as the
         // Anthropic surface's `stop_sequences`).
         const text = truncateAtStopSequences(collected.text, internal.stop);
-        return reply.send(completionBody({ ...collected, text }, unapplied));
+        return reply.send(completionBody({ ...collected, text }, unapplied, internal.stop ?? []));
       }
 
       await streamCompletion(ctx, internal, reply, {
         includeUsage: body.stream_options?.include_usage === true,
         signal: abort.signal,
         unapplied,
+        stop: internal.stop ?? [],
       });
       return reply;
     } finally {
@@ -217,7 +217,11 @@ function buildRequest(body: CompletionRequest, resolved: ResolvedModel): Interna
 
 // --------------------------------------------------------- non-streaming out ---
 
-function completionBody(collected: CollectedCompletion, unapplied: readonly string[] = []): Record<string, unknown> {
+function completionBody(
+  collected: CollectedCompletion,
+  unapplied: readonly string[] = [],
+  stop: readonly string[] = [],
+): Record<string, unknown> {
   return {
     id: `cmpl-${randomUUID().replace(/-/g, "")}`,
     object: "text_completion",
@@ -232,7 +236,7 @@ function completionBody(collected: CollectedCompletion, unapplied: readonly stri
       },
     ],
     usage: openAiUsage(collected.usage),
-    x_opencode: openCodeExtension(collected, unapplied),
+    x_opencode: openCodeExtension(collected, unapplied, stop),
   };
 }
 
@@ -246,6 +250,8 @@ interface StreamOptions {
    * terminal chunk reports them through `x_opencode.unapplied` (P-16).
    */
   unapplied: readonly string[];
+  /** Normalised `stop` delimiters the adapter applied, reported for diagnostics. */
+  stop: readonly string[];
 }
 
 async function streamCompletion(
@@ -307,6 +313,10 @@ async function streamCompletion(
           break;
 
         case "text_delta": {
+          // `push()` returns only the text released by this call: the filter
+          // withholds the delta it just consumed, so an empty result means the
+          // text is still held (a later call, or `finish()`, releases it) and no
+          // frame is emitted — exactly like the chat surface.
           const text = stopFilter.push(event.text);
           textLength += event.text.length;
           if (text.length > 0) ensure().send(chunk(text, null));
@@ -354,18 +364,21 @@ async function streamCompletion(
       await writer.drain();
     }
 
+    // Release the text the stop-delimiter lookahead held back. This runs before
+    // the failure exit below: the filter withholds the delta it just consumed, so
+    // on a turn that ends with `error` the held tail is the only copy of the
+    // answer's last characters.
+    const tail = stopFilter.finish();
+    if (tail.length > 0) ensure().send(chunk(tail, null));
+
     // A turn the upstream ended with `error` is a failure, not a completion:
     // route it through the same paths as `kind: "error"` so the caller gets a
     // real HTTP status when nothing was sent yet, an in-band error frame once
     // the head is committed, and never a finish chunk or `[DONE]`.
     if (failure !== undefined) throw failure;
 
-    // Release the text the stop-delimiter lookahead held back, then finish.
-    const tail = stopFilter.finish();
-    if (tail.length > 0) ensure().send(chunk(tail, null));
-
     const active = ensure();
-    const extension = streamOpenCodeExtension(options.unapplied, cost);
+    const extension = streamOpenCodeExtension(options.unapplied, cost, options.stop);
     // P-16/P-22: the terminal chunk names the ignored generation knobs and the
     // per-turn cost, exactly like the buffered body; a turn that has neither
     // keeps its previous frame shape.
@@ -391,44 +404,3 @@ async function streamCompletion(
 
 // ------------------------------------------------------------------ helpers ---
 
-/**
- * Surrogate error for a turn the upstream ended with `finishReason: "error"`.
- *
- * The orchestrator does not carry the upstream error object on the terminal
- * `end` event, so every surface reports this stable `502 upstream_error`
- * surrogate — `/v1/responses` already does. Without it a failed turn renders as
- * a successful `finish_reason: "stop"` (or an SSE stream that ends with
- * `[DONE]`), which callers treat as a completed answer.
- */
-function failedTurnError(): ApiError {
-  return new ApiError(502, "upstream_error", "The upstream completion ended with an error.");
-}
-
-/**
- * Build an in-stream OpenAI error frame.
- *
- * Headers are already committed by the time a mid-stream failure happens, so the
- * rate-limit hint that would normally be a `retry-after` header is carried in the
- * frame itself as the non-standard `retry_after_ms` field.
- */
-function openAiErrorFrame(error: ApiError): Record<string, unknown> {
-  const body = toOpenAiError(error) as unknown as Record<string, unknown>;
-  if (error.retryAfterMs !== undefined && error.retryAfterMs > 0) {
-    body["retry_after_ms"] = error.retryAfterMs;
-  }
-  return body;
-}
-
-function invalidRequestFromZod(error: z.ZodError): ApiError {
-  const issue = error.issues[0];
-  if (issue === undefined) return ApiError.badRequest("Invalid request body.", { code: "invalid_request" });
-  const path = issue.path.map((segment) => String(segment)).join(".");
-  return ApiError.badRequest(path === "" ? issue.message : `${issue.message} (at ${path})`, {
-    code: "invalid_request",
-    param: path === "" ? undefined : path,
-  });
-}
-
-function unixSeconds(): number {
-  return Math.floor(Date.now() / 1000);
-}

@@ -438,12 +438,29 @@ export async function resolveAttachments(
   let cursor = 0;
   let nextAdmit = 0;
   let failure: unknown;
+  // Kept apart from `failure`: an instrumentation sink throwing is not a
+  // download failure, and conflating the two let the sink's own error escape
+  // `Promise.all` (so the documented `ApiError` rethrow was skipped) while
+  // sibling workers that had already passed the `failure` check kept running.
+  let sinkFailure: unknown;
 
   const recordOmission = (index: number, reason: OmissionReason): void => {
     const name = sources[index]?.name;
     const omission: OmittedAttachment = { index, reason, ...(name !== undefined ? { name } : {}) };
     omitted.push(omission);
-    options.onOmit?.(omission);
+    if (sinkFailure !== undefined) return;
+    try {
+      options.onOmit?.(omission);
+    } catch (error) {
+      // `onOmit` is documented public API and is invoked from inside the worker's
+      // `try` block, so an unguarded throw is classified as a download failure and
+      // escapes through `Promise.all` unwrapped. Treat it as the same bounded
+      // batch failure instead: record it, stop pulling work and abort siblings
+      // through the shared controller so every worker exits before the pool
+      // settles.
+      sinkFailure = error;
+      controller.abort(error);
+    }
   };
 
   /** Admit every contiguous decision, oldest index first. */
@@ -474,7 +491,7 @@ export async function resolveAttachments(
 
   const worker = async (): Promise<void> => {
     for (;;) {
-      if (failure !== undefined) return;
+      if (failure !== undefined || sinkFailure !== undefined) return;
       const index = cursor;
       cursor += 1;
       if (index >= sources.length) return;
@@ -548,10 +565,21 @@ export async function resolveAttachments(
 
   try {
     await Promise.all(Array.from({ length: poolSize }, () => worker()));
+  } catch (error) {
+    // `drain()` runs in two places, and both the ledger walk and the worker's
+    // own `try` can surface a throwing sink. `recordOmission()` already recorded
+    // it, so dropping it here is what lets the pool settle before the rethrows
+    // below — the documented "first hard failure is rethrown as an `ApiError`"
+    // contract stays intact instead of leaking the sink's raw error.
+    if (failure === undefined && sinkFailure === undefined) throw error;
   } finally {
     callerSignal?.removeEventListener("abort", onAbort);
   }
 
+  // The instrumentation failure is rethrown first: it is the caller's own error,
+  // and a sibling that failed while unwinding (because the controller aborted it)
+  // must not mask it.
+  if (sinkFailure !== undefined) throw sinkFailure;
   if (failure !== undefined) throw failure;
 
   drain();
@@ -1693,9 +1721,13 @@ async function collectBounded(
     chunks.push(buffer);
   }
 
-  // Exactly the declared length arrived: the allocation is the payload, with no
-  // second copy.
-  if (filling && target !== undefined && chunks.length === 0) return target;
+  // The declared length is a hint, not a promise: a `content-length` can overstate
+  // the body (a truncated response) and a `stat` size can be stale by the time the
+  // read ends. Returning `target` unchanged in that case handed the caller
+  // `allocUnsafe` memory that was never written — the tail became part of the
+  // attachment and was base64-encoded into the upstream data URI. Slicing to the
+  // bytes actually received keeps the length exact.
+  if (filling && target !== undefined && chunks.length === 0) return target.subarray(0, total);
   return Buffer.concat(chunks, total);
 }
 

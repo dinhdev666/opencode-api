@@ -615,6 +615,28 @@ describe("OPENCODE_TRUST_PROXY grammar (SEC-10)", () => {
     }
   });
 
+  it("rejects a prefix so wide that the allow-list stops constraining anything", () => {
+    // `/0` was already refused, but `0.0.0.0/1` and `::/1` were not: `proxy-addr`
+    // reads them as trusting half the address space, so any caller could forge
+    // `x-forwarded-for` and steer `request.ip` (the credential-less rate-limit
+    // bucket and every access-log line).
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    for (const value of ["0.0.0.0/0", "0.0.0.0/1", "::/0", "::/1", "/24"]) {
+      warn.mockClear();
+      setEnv("OPENCODE_TRUST_PROXY", value);
+      expect(config().trustProxy, value).toBe(false);
+      expect(warn, value).toHaveBeenCalledTimes(1);
+    }
+
+    // The documented real-deployment forms stay usable.
+    for (const value of ["10.0.0.0/8", "172.16.0.0/12", "fd00::/8", "127.0.0.1", "::1"]) {
+      warn.mockClear();
+      setEnv("OPENCODE_TRUST_PROXY", value);
+      expect(config().trustProxy, value).not.toBe(false);
+    }
+  });
+
   it("warns and falls back to false for an unparseable value", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
@@ -904,6 +926,17 @@ describe("logger redaction (A4)", () => {
             upstreamPassword: "secret-deep-upstream-password",
           },
         },
+        // The callback-style shape a pino hook sees when a request object is
+        // nested two levels deep: `{ context: { body: { ... } } }` and
+        // `{ context: { headers: { ... } } }`. Depth three used to be uncovered,
+        // so a credential logged there reached the log line verbatim.
+        context: {
+          headers: {
+            authorization: "Bearer secret-context-token",
+            "x-api-key": "secret-context-api-key",
+          },
+          body: { password: "secret-context-password", apiKey: "secret-context-api-key-field" },
+        },
       },
       "redaction check",
     );
@@ -925,6 +958,10 @@ describe("logger redaction (A4)", () => {
       "secret-deep-password",
       "secret-deep-api-key-field",
       "secret-deep-upstream-password",
+      "secret-context-token",
+      "secret-context-api-key",
+      "secret-context-password",
+      "secret-context-api-key-field",
     ]) {
       expect(output).not.toContain(secret);
     }

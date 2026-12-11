@@ -255,6 +255,10 @@ export function createRateLimiters(
   const clock = now ? { now } : {};
   const options = { rpm: config.rateLimitRpm, burst: config.rateLimitBurst, ...clock };
   const authRpm = Math.max(config.rateLimitRpm, AUTH_RATE_LIMIT_MIN_RPM);
+  // The anonymous scrape budget is independent of the request limiter, with the
+  // documented 60 rpm floor as a hard lower bound: a non-zero override raises the
+  // budget (or sets it to the floor) but can never disable the always-on control.
+  const metricsRpm = Math.max(config.metricsRateLimitRpm, METRICS_RATE_LIMIT_RPM);
   return {
     api: new TokenBucketLimiter(options),
     admin: new TokenBucketLimiter(options),
@@ -268,7 +272,11 @@ export function createRateLimiters(
       burst: Math.max(derivedBurst(AUTH_GLOBAL_RATE_LIMIT_RPM), AUTH_GLOBAL_RATE_LIMIT_BURST),
       ...clock,
     }),
-    metrics: new TokenBucketLimiter({ rpm: METRICS_RATE_LIMIT_RPM, burst: METRICS_RATE_LIMIT_BURST, ...clock }),
+    metrics: new TokenBucketLimiter({
+      rpm: metricsRpm,
+      burst: metricsRpm === METRICS_RATE_LIMIT_RPM ? METRICS_RATE_LIMIT_BURST : derivedBurst(metricsRpm),
+      ...clock,
+    }),
     ...(onReject === undefined ? {} : { onReject }),
   };
 }
@@ -365,13 +373,19 @@ export function requireRateLimit(
     // while the endpoint is anonymous: a configured token makes the scraper
     // accountable, and a credential-less deployment must not turn a public endpoint
     // into free CPU.
-    const anonymousMetrics =
-      !limiters.api.enabled && path === "/metrics" && config.metricsPublic && config.metricsToken === undefined;
+    //
+    // The selection is driven by anonymity, never by the state of the api limiter.
+    // Gating it on `!api.enabled` disabled the dedicated bucket in exactly the
+    // configurations where the limiter *is* on: with a non-zero
+    // `OPENCODE_RATE_LIMIT_RPM` an anonymous scrape was charged to the api bucket
+    // (with its message and `scope="api"` label) and the documented 60 rpm / burst
+    // 10 policy never applied.
+    const anonymousMetrics = path === "/metrics" && config.metricsPublic && config.metricsToken === undefined;
     if (!limiters.api.enabled && !anonymousMetrics) return;
 
     // The scope names the bucket that is consulted, not just the path: the
     // anonymous `/metrics` bucket used to report itself as `api`, even though the
-    // api limiter was disabled and never saw the request.
+    // api limiter might be disabled and never see the request.
     const scope: RateLimitScope = anonymousMetrics
       ? "metrics"
       : path === "/admin" || path.startsWith("/admin/")
@@ -386,8 +400,8 @@ export function requireRateLimit(
       429,
       "rate_limit_error",
       anonymousMetrics
-        ? `Rate limit exceeded: at most ${METRICS_RATE_LIMIT_RPM} anonymous scrapes per minute per client address. ` +
-            `Retry in ${Math.ceil(retryAfterMs / 1000)}s.`
+        ? `Rate limit exceeded: at most ${Math.max(config.metricsRateLimitRpm, METRICS_RATE_LIMIT_RPM)} anonymous scrapes ` +
+            `per minute per client address. Retry in ${Math.ceil(retryAfterMs / 1000)}s.`
         : `Rate limit exceeded: at most ${config.rateLimitRpm} requests per minute per API key. ` +
             `Retry in ${Math.ceil(retryAfterMs / 1000)}s.`,
       { code: "rate_limit_exceeded", retryAfterMs },

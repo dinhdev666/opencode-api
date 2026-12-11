@@ -830,7 +830,77 @@ describe("resolveAttachment", () => {
         expect(hits - before).toBe(3);
       });
 
-      it("derives the default budget from the config caps", async () => {
+      it("settles the pool when the onOmit sink throws instead of escaping through Promise.all", async () => {
+        // `onOmit` is documented public API and is called from inside the worker
+        // `try`. An unguarded throw was classified as a download failure: the
+        // controller aborted too late for siblings that had already passed the
+        // `failure` check, and the sink's own error rejected `Promise.all`, so
+        // the `ApiError` rethrow below was skipped.
+        const before = hits;
+        const seen: number[] = [];
+
+        await expect(
+          resolveAttachments(many(6, "/image.png"), config({ allowPrivateMediaUrls: true }), {
+            budget: createMediaBudget({ maxCount: 2, maxBytes: 1024 * 1024 }),
+            onOmit: (omission) => {
+              seen.push(omission.index);
+              throw new Error("sink exploded");
+            },
+          }),
+        ).rejects.toThrow("sink exploded");
+
+        // The abort stops the remaining omissions: the two that fit are dialled
+        // and nothing beyond the cap is fetched.
+        expect(seen).toEqual([2]);
+        expect(hits - before).toBe(2);
+
+        // The pool settled and the limiter state is clean, so the next batch on
+        // the same fixture still works.
+        const after = await resolveAttachments(many(2, "/image.png"), config({ allowPrivateMediaUrls: true }), {
+          budget: createMediaBudget({ maxCount: 2, maxBytes: 1024 * 1024 }),
+        });
+        expect(after.attachments).toHaveLength(2);
+      });
+
+      it("never reports more bytes than the source delivered when content-length overstates the body", async () => {
+    // The bounded reader preallocates the declared length with `allocUnsafe`, so a
+    // body that ends early must never surface the allocation's unwritten tail: the
+    // returned size has to describe the bytes actually received. A truncated
+    // response is normally rejected by the transport (the assertion accepts that
+    // outcome too); when it is not, the size must still be exact.
+    const server = net.createServer((socket) => {
+      socket.on("error", () => undefined);
+      socket.once("data", () => {
+        socket.write("HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 65536\r\nconnection: close\r\n\r\n");
+        socket.write("SHORT");
+        socket.end();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+
+    try {
+      const attachment = await resolveAttachment(
+        { url: `http://127.0.0.1:${port}/x.txt` },
+        config({ allowPrivateMediaUrls: true, maxAttachmentBytes: 1_000_000 }),
+      ).catch((error: unknown) => error as ApiError);
+
+      if (attachment instanceof ApiError) {
+        // The transport refused the truncated body, which is the documented
+        // outcome; the invariant below is what matters either way.
+        expect(attachment.code).toBe("attachment_download_failed");
+      } else {
+        const bytes = Buffer.from(attachment.data, "base64");
+        expect(attachment.size).toBe(bytes.byteLength);
+        expect(bytes.byteLength).toBeLessThan(65_536);
+        expect(bytes.toString("utf8")).toBe("SHORT");
+      }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("derives the default budget from the config caps", async () => {
         const before = hits;
 
         const result = await resolveAttachments(

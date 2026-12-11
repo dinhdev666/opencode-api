@@ -37,7 +37,7 @@ import type {
 import type { OpencodeClient } from "./client.js";
 import type { EventHub } from "./events.js";
 import type { ModelRegistry, ResolvedModel } from "./models.js";
-import { hashTools, type AcquireResult, type SessionStore } from "./sessions.js";
+import { hashTools, type SessionStore } from "./sessions.js";
 
 export interface CompletionDeps {
   client: OpencodeClient;
@@ -60,7 +60,6 @@ interface Prepared {
   decision: VariantDecision;
   bridge: ToolBridge;
   agent: string;
-  acquire: AcquireResult;
   sessionId: string;
   reused: boolean;
   promptText: string;
@@ -381,6 +380,9 @@ async function prepare(
   });
 
   const key = acquire.key;
+  // The store computed this on every turn and nothing read it, so a sticky cache
+  // that silently stopped matching could not be diagnosed from the gateway.
+  deps.metrics.sessionCacheLookups.inc({ result: acquire.reason });
 
   let sessionId = acquire.sessionId;
   let reused = acquire.reused && !options.forceFresh;
@@ -418,7 +420,6 @@ async function prepare(
       decision,
       bridge,
       agent,
-      acquire: { ...acquire, pending: acquire.pending },
       sessionId,
       reused,
       promptText: text,
@@ -442,7 +443,11 @@ async function prepare(
  * is bounded: a terminal event that arrives inside the window still completes
  * the turn normally, and anything later fails the turn explicitly.
  */
-const STREAM_GAP_GRACE_MS = 5_000;
+/**
+ * Default for `Config.eventGraceMs`, kept for the unit tests that construct a
+ * partial config object rather than loading one.
+ */
+const DEFAULT_STREAM_GAP_GRACE_MS = 5_000;
 
 /**
  * Frames a single completion may hold for a consumer that stopped reading.
@@ -503,7 +508,7 @@ async function* execute(
   const { client, events, sessions, config, log, metrics } = deps;
   const { sessionId, key, bridge } = prepared;
 
-  const queue = new EventQueue();
+  const queue = new EventQueue(config.queueMaxEvents);
   const unsubscribe = events.subscribe(sessionId, (event) => queue.push(event));
   /**
    * True once the prompt POST has resolved.
@@ -566,6 +571,7 @@ async function* execute(
    * the publication idempotent across `finalise()` and the failure exits).
    */
   let usage: Usage = { ...EMPTY_USAGE };
+  /** Provider cost summed over the steps of this turn, when any step reported one. */
   let totalCost = 0;
   let tokensRecorded = false;
   /**
@@ -708,7 +714,6 @@ async function* execute(
     let sawTurnOwnedFrame = false;
     /** A frame that only ends a turn, held until the turn is proven to have started. */
     let heldTerminal: OpencodeEvent | undefined;
-    /** Provider cost summed over the steps of this turn, when reported. */
     /**
      * Text of the *current step* that has already been delivered as a delta.
      *
@@ -763,7 +768,8 @@ async function* execute(
         // budget (default 10 min) would either 504 or, worse, report a truncated
         // answer as a normal stop. `Math.min(remaining, …)` keeps a short global
         // budget authoritative, and the specific error wins over a generic timeout.
-        const graceExpiry = gapDeadline ?? Date.now() + Math.min(Math.max(remaining, 0), STREAM_GAP_GRACE_MS);
+        const graceMs = config.eventGraceMs ?? DEFAULT_STREAM_GAP_GRACE_MS;
+        const graceExpiry = gapDeadline ?? Date.now() + Math.min(Math.max(remaining, 0), graceMs);
         gapDeadline = graceExpiry;
         if (Date.now() >= graceExpiry && queue.pending === 0) {
           await safeInterrupt(client, sessionId, log);
@@ -1199,12 +1205,17 @@ async function* execute(
 
         const text = collectedTextSoFar();
         const reasoning = collectedReasoningSoFar();
-        if (text.length > 0) yield { kind: "text_end", text, ordinal: 0 };
+        // The assistant id travels on the consolidated frames too, exactly like the
+        // step-scoped pair above: on a deltas-only turn this is the *only*
+        // `text_end`/`reasoning_end` a streamed surface sees, so leaving it out
+        // denied it the identifier the buffered aggregate gets from `end`.
+        const consolidatedId = messageId !== "" ? { messageId } : {};
+        if (text.length > 0) yield { kind: "text_end", text, ordinal: 0, ...consolidatedId };
         if (reasoning.length > 0 && prepared.decision.reasoningEnabled) {
-          yield { kind: "reasoning_end", text: reasoning, ordinal: 0 };
+          yield { kind: "reasoning_end", text: reasoning, ordinal: 0, ...consolidatedId };
         }
 
-        recordOutcome(finishReason);
+        recordOutcome(finishReason, finishReason === "error" ? "upstream_error" : "");
         // `sessionSettled` is only set after the `end` event below, and a
         // consumer that stops while this generator is yielding an earlier event
         // reaches `finally` without it — so guard the counters here as well as
@@ -1627,8 +1638,14 @@ class EventQueue {
   #head = 0;
   #overflowed = false;
   readonly #waiters: Array<(value: OpencodeEvent) => void> = [];
+  /** Backlog bound; `OPENCODE_QUEUE_MAX_EVENTS`, defaulting to the old constant. */
+  readonly #limit: number;
 
-  /** True once a frame was rejected because the queue hit `MAX_QUEUED_EVENTS`. */
+  constructor(limit: number = MAX_QUEUED_EVENTS) {
+    this.#limit = Math.max(1, limit);
+  }
+
+  /** True once a frame was rejected because the queue hit its bound. */
   get overflowed(): boolean {
     return this.#overflowed;
   }
@@ -1641,7 +1658,7 @@ class EventQueue {
   push(event: OpencodeEvent): void {
     const waiter = this.#waiters.shift();
     if (waiter) waiter(event);
-    else if (this.#items.length - this.#head >= MAX_QUEUED_EVENTS) this.#overflowed = true;
+    else if (this.#items.length - this.#head >= this.#limit) this.#overflowed = true;
     else this.#items.push(event);
   }
 

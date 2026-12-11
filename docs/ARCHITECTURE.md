@@ -147,7 +147,9 @@ Event types the gateway consumes:
 | `session.execution.succeeded` / `.failed` / `.interrupted` | `error?` |
 | `session.idle` | `outcome` |
 
-`finish` is one of `stop | length | tool-calls | content-filter | error | unknown`.
+`finish` is one of `stop | length | tool-calls | content-filter | error | unknown`;
+the gateway adds its own `cancelled` outcome (for `session.execution.interrupted`
+and a `session.idle` with `outcome: "interrupted"`), which upstream never reports.
 `tokens` is `{ input, output, reasoning, cache: { read, write } }`.
 
 The stream is per **session**, not per turn, so a completion scopes the frames it
@@ -773,9 +775,12 @@ Shared helpers each adapter may use:
 * `resolveAttachment` from `src/media/resolve.ts`
 * `shutdown(deps, app, drainMs?)` from `src/http/shutdown.ts` — bounded drain used
   by the SIGINT/SIGTERM handler. The Fastify instance is built with
-  `forceCloseConnections: "idle"`: idle keep-alive sockets are closed at once,
-  in-flight requests keep running until the deadline, and only then does the
-  helper call `server.closeAllConnections()` — including any hijacked SSE socket.
+  `forceCloseConnections: "idle"`, so `app.close()` closes idle keep-alive sockets
+  as it starts closing while in-flight requests keep running; when the deadline
+  expires the helper calls `server.closeAllConnections()` — including any hijacked
+  SSE socket — and that call is what force-closes the remainder. The deadline is
+  the only force-close point: `"idle"` alone never cut an in-flight request short,
+  and `src/index.ts` exits once `shutdown()` resolves.
   The upstream hook is `deps.upstream.shutdown?.() ?? deps.upstream.stop()`, so
   the process-exit path is terminal while the admin restart route keeps `stop()`.
 

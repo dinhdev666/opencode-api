@@ -32,6 +32,22 @@ export interface Metrics {
   readonly eventFramesDropped: Counter<"reason">;
   /** Requests rejected by the in-process rate limiter, by bucket scope. */
   readonly rateLimitRejections: Counter<"scope">;
+  /**
+   * Media blocks the request budget dropped before downloading them.
+   *
+   * The `onOmit` hook existed but nothing in `src/` passed it, so a caller's
+   * attachments could be dropped with only a prompt note to show for it. A
+   * closed `reason` label (`count` = the attachment cap, `bytes` = the byte cap).
+   */
+  readonly attachmentOmissions: Counter<"reason">;
+  /**
+   * Why a turn reused or refused a cached sticky session.
+   *
+   * The store computed `AcquireResult.reason` on every turn and nothing read it,
+   * so "the cache silently stopped working" (a tool-hash or prefix drift) was
+   * invisible. The label is the store's own closed reason set.
+   */
+  readonly sessionCacheLookups: Counter<"result">;
 }
 
 export function createMetrics(options: { enabled: boolean; prefix?: string } = { enabled: true }): Metrics {
@@ -141,6 +157,20 @@ export function createMetrics(options: { enabled: boolean; prefix?: string } = {
     registers: [registry],
   });
 
+  const attachmentOmissions = new Counter({
+    name: `${prefix}attachment_omissions_total`,
+    help: "Attachments omitted by the request media budget, by reason: count or bytes.",
+    labelNames: ["reason"] as const,
+    registers: [registry],
+  });
+
+  const sessionCacheLookups = new Counter({
+    name: `${prefix}session_cache_lookups_total`,
+    help: "Sticky-session acquire decisions, by the store's own reason.",
+    labelNames: ["result"] as const,
+    registers: [registry],
+  });
+
   return {
     registry,
     httpRequests,
@@ -157,5 +187,7 @@ export function createMetrics(options: { enabled: boolean; prefix?: string } = {
     eventStreamReconnects,
     eventFramesDropped,
     rateLimitRejections,
+    attachmentOmissions,
+    sessionCacheLookups,
   };
 }

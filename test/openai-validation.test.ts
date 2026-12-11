@@ -12,7 +12,7 @@
  * Every test here fails without its fix.
  */
 import { afterEach, describe, expect, it } from "vitest";
-import { StopSequenceFilter, truncateAtStopSequences } from "../src/adapter/openai/chat.js";
+import { StopSequenceFilter, truncateAtStopSequences } from "../src/adapter/common/stop.js";
 import { ApiError } from "../src/errors.js";
 import { buildServer } from "../src/server.js";
 import { EMPTY_USAGE, type CompletionEvent, type InternalRequest, type Usage } from "../src/types/internal.js";
@@ -161,10 +161,117 @@ describe("A-01 — caller-supplied stop delimiters are capped", () => {
     // The buffered twin already skipped empty entries; both paths must agree.
     expect(truncateAtStopSequences("hello ENDtail", ["", "END"])).toBe("hello ");
 
-    // A filter built from empty entries only forwards everything.
+    // A filter built from empty entries only forwards everything: with no
+    // delimiter there is no window to withhold, so text is released immediately.
     const noop = new StopSequenceFilter(["", ""]);
     expect(noop.push("kept")).toBe("kept");
+    expect(noop.finish()).toBe("");
     expect(noop.matched).toBe(false);
+  });
+
+  it("truncates identically to the buffered scan when a delta carries the match", () => {
+    // The filter withholds the delimiter window: text a delta contributed can
+    // complete a match whose start was already emitted by an earlier delta, and
+    // the buffered twin (`truncateAtStopSequences`) would have dropped that start.
+    const cases: Array<{ deltas: string[]; stop: string[] }> = [
+      { deltas: ["abcde"], stop: ["cde"] },
+      { deltas: ["abc"], stop: ["bcd"] },
+      { deltas: ["ab", "cd", "e"], stop: ["cde"] },
+      { deltas: ["hello EN", "Dtail"], stop: ["END"] },
+      { deltas: ["zzz", "abcde"], stop: ["cde"] },
+    ];
+
+    for (const { deltas, stop } of cases) {
+      const filter = new StopSequenceFilter(stop);
+      const streamed = deltas.map((delta) => filter.push(delta)).join("") + filter.finish();
+      const buffered = truncateAtStopSequences(deltas.join(""), stop);
+      expect(streamed, `deltas=${JSON.stringify(deltas)} stop=${JSON.stringify(stop)}`).toBe(buffered);
+    }
+  });
+
+  it("agrees with the buffered scan over randomised deltas, sequences and splits", () => {
+    // The invariant the two implementations must share, checked over the shapes a
+    // real provider produces: arbitrary chunk boundaries, a delimiter that spans
+    // one, and a delimiter that starts inside an already-emitted delta.
+    const alphabet = "abc";
+    const random = (length: number): string => {
+      let value = "";
+      for (let index = 0; index < length; index += 1) {
+        value += alphabet[Math.floor(Math.random() * alphabet.length)];
+      }
+      return value;
+    };
+
+    for (let trial = 0; trial < 20_000; trial += 1) {
+      const text = random(1 + Math.floor(Math.random() * 9));
+      const sequence = random(1 + Math.floor(Math.random() * 3));
+      const count = 1 + Math.floor(Math.random() * 4);
+      const deltas: string[] = [];
+      let position = 0;
+      for (let index = 0; index < count && position < text.length; index += 1) {
+        const take = index === count - 1 ? text.length - position : 1 + Math.floor(Math.random() * 3);
+        deltas.push(text.slice(position, position + take));
+        position += take;
+      }
+      if (position < text.length) deltas.push(text.slice(position));
+
+      const filter = new StopSequenceFilter([sequence]);
+      const streamed = deltas.map((delta) => filter.push(delta)).join("") + filter.finish();
+      const label = JSON.stringify({ text, deltas, sequence });
+      expect(streamed, label).toBe(truncateAtStopSequences(text, [sequence]));
+    }
+  });
+});
+
+describe("P-25 the applied stop delimiters are reported in x_opencode", () => {
+  const SCRIPT: CompletionEvent[] = [
+    {
+      kind: "start",
+      sessionId: "ses_stop_report",
+      messageId: "msg_stop_report",
+      model: MODEL,
+      agent: "build",
+      reusedSession: false,
+      reasoningEnabled: false,
+    },
+    { kind: "text_delta", text: "hello ENDtail", ordinal: 0 },
+    { kind: "end", finishReason: "stop", usage: USAGE, messageId: "msg_stop_report" },
+  ];
+
+  it("names the effective list on the chat buffered and streamed terminal payloads", async () => {
+    const app = await buildServer(createTestContext({ script: () => SCRIPT }));
+    const payload = { model: MODEL, messages: [{ role: "user", content: "hi" }], stop: ["END"] };
+
+    const buffered = await app.inject({ method: "POST", url: "/v1/chat/completions", headers: AUTH, payload });
+    expect(buffered.statusCode).toBe(200);
+    const body = buffered.json() as { x_opencode: { stop?: string[] } };
+    expect(body.x_opencode.stop).toEqual(["END"]);
+
+    const streamed = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { ...payload, stream: true },
+    });
+    expect(streamed.statusCode).toBe(200);
+    const terminal = parseSseJson<{ x_opencode?: { stop?: string[] } }>(streamed.body).at(-1);
+    expect(terminal?.json.x_opencode?.stop).toEqual(["END"]);
+
+    await app.close();
+  });
+
+  it("omits the key when the request declared no delimiter", async () => {
+    const app = await buildServer(createTestContext({ script: () => SCRIPT }));
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "hi" }] },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect((response.json() as { x_opencode: Record<string, unknown> }).x_opencode["stop"]).toBeUndefined();
+    await app.close();
   });
 });
 
