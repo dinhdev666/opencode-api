@@ -1,6 +1,5 @@
 /**
- * HTTP, auth and configuration findings from `IMPROVEMENT_PROPOSALS.md`
- * (H1-H11, D1-D3).
+ * HTTP, auth and configuration findings from an audit pass (H1-H11, D1-D3).
  *
  * Every test drives the real Fastify app through `buildServer(ctx)` and
  * `app.inject()`; no socket is ever bound. The configuration cases resolve a

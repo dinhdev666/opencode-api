@@ -1,5 +1,5 @@
 /**
- * Upstream-layer regression tests for `IMPROVEMENT_PROPOSALS.md` U-01 … U-07.
+ * Upstream-layer regression tests for an audit pass (U-01 … U-07).
  *
  * Each block fails against the code before its fix. The completion block drives
  * the real `runCompletion` through a scripted event source, the process block

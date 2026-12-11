@@ -981,7 +981,18 @@ export class UpstreamProcess {
       });
       return stream;
     };
-    let logStream = openLogStream("a");
+    // A path that is already a directory can never become the log file, but
+    // `createWriteStream` treats it as an ordinary open and only surfaces EISDIR
+    // on the first write — which may never come, because a quiet child produces
+    // no output to write, and on Windows the error is delivered late enough to
+    // race a test that waits for the warning. Probing the destination once makes
+    // the failure immediate and platform-independent, and no stream is opened
+    // against a path that cannot work.
+    if (logActive && fs.existsSync(logPath) && fs.statSync(logPath).isDirectory()) {
+      logActive = false;
+      this.#log.warn({ port, path: logPath }, "could not write the OpenCode server log file");
+    }
+    let logStream: fs.WriteStream | undefined = logActive ? openLogStream("a") : undefined;
     /**
      * Bytes already in the current file; reset by every rotation.
      *
@@ -1013,12 +1024,12 @@ export class UpstreamProcess {
       const previous = logStream;
       logStream = openLogStream("w");
       logBytes = 0;
-      previous.end();
+      previous?.end();
     };
 
     /** Append already-redacted text, rotating first when it would cross the cap. */
     const writeLogText = (text: string): void => {
-      if (!logActive || text.length === 0) return;
+      if (!logActive || logStream === undefined || text.length === 0) return;
       const payload = redactUpstreamSecret(text);
       const size = Buffer.byteLength(payload);
       const cap = this.#config.upstreamLogMaxBytes;
@@ -1156,13 +1167,13 @@ export class UpstreamProcess {
       child.once("error", (error) => {
         this.#liveChildren.delete(child);
         flushLog();
-        logStream.end();
+        logStream?.end();
         finish(error);
         this.#releaseExitHookIfIdle();
       });
       child.once("exit", (code, signal) => {
         flushLog();
-        logStream.end();
+        logStream?.end();
         const wasHandedOff = outcomes.shift() ?? false;
         if (!settled) {
           finish(
