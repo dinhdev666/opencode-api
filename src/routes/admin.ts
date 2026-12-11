@@ -5,6 +5,7 @@ import type { FastifyInstance } from "fastify";
 import type { AppContext } from "../context.js";
 import { ApiError } from "../errors.js";
 import { derivedBurst } from "../http/rateLimit.js";
+import { sessionHashStats } from "../upstream/sessions.js";
 import { SERVICE_NAME, VERSION } from "../version.js";
 
 export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void {
@@ -43,6 +44,12 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
       },
       sessions: {
         entries: ctx.sessions.size(),
+        // The characters the one-pass prefix hashing has serialised since
+        // startup: the only global performance counter in the process, and
+        // otherwise reachable only from a test. Deliberately not a Prometheus
+        // series — a global monotonic total has no useful label set and would
+        // only add cardinality to a registry that bounds every label.
+        serialisedCharacters: sessionHashStats.serialisedCharacters,
       },
     };
   });
