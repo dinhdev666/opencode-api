@@ -124,6 +124,46 @@ describe("POST /v1/messages/count_tokens estimate", () => {
     expect(internal.messages.every((message) => (message.attachments ?? []).length === 0)).toBe(true);
   });
 
+  it("keeps the resolved attachment when a later block is refused", async () => {
+    // Guards the invariant the reassembly loop relies on: `resolveAttachments()`
+    // reports an omission by batch index, and the block it belongs to must be the
+    // only one skipped. The request therefore has to keep the inline block's bytes
+    // *and* the refused block's placeholder — asserting only the attachment count
+    // would accept a payload that dropped the resolved image and kept the
+    // placeholder as its sole entry, which is exactly the shape a shifted index
+    // produces. The single fetch slot (`maxAttachments: 1`) makes the second block
+    // be refused before it is dialled.
+    const body = parseAnthropicCountTokensBody({
+      model: MODEL,
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "image",
+              source: { type: "base64", media_type: "image/png", data: PNG_1X1 },
+            },
+            { type: "image", source: { type: "url", url: "http://127.0.0.1:1/never.png" } },
+          ],
+        },
+      ],
+    });
+
+    const internal = await toInternalRequest(body, {
+      ctx: createTestContext({
+        config: { maxAttachments: 1, allowRemoteMediaUrls: true, allowPrivateMediaUrls: true },
+      }),
+      model: `opencode/${MODEL}`,
+    });
+
+    const user = internal.messages.find((message) => message.role === "user");
+    expect(user?.attachments?.length).toBe(1);
+    expect(user?.attachments?.[0]?.data).toBe(PNG_1X1);
+    expect(user?.attachments?.[0]?.mime).toBe("image/png");
+    // The refused block keeps its visible placeholder rather than vanishing.
+    expect(user?.text).toBe("[image: 127.0.0.1:1/never.png]");
+  });
+
   it("charges inline media by decoded size and reports mixed+media (A8)", async () => {
     const app = await server();
     // 150_000 decoded bytes: 200 tokens at the documented 750 bytes/token.

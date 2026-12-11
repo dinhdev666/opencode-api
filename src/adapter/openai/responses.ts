@@ -395,6 +395,13 @@ const NULL_MEANS_UNSET_FIELDS: ReadonlySet<string> = new Set([
   "web_search_options",
   "functions",
   "function_call",
+  // Declared in the schema below, so an SDK that serialises an untouched option
+  // as `null` reaches the documented rejection (or the default) instead of a raw
+  // zod type error. They were the only three optionals missing from this set,
+  // which made the surface inconsistent about the same JSON value.
+  "max_tool_calls",
+  "prompt_cache_key",
+  "safety_identifier",
 ]);
 
 /** Drop top-level `null` values for the optional request fields above. */

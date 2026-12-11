@@ -553,10 +553,24 @@ export function parseToolCallBody(body: string, allowedNames?: Iterable<string>)
 
   const allowed: ReadonlySet<string> | undefined = allowedNames === undefined ? undefined : new Set(allowedNames);
   const results: ToolCall[] = [];
+  /**
+   * True once a *named* call failed the declared-tool allow-list.
+   *
+   * An undeclared name is not merely skipped: the whole body is then treated
+   * exactly like an unparsable one, so no call is produced and the text stays
+   * visible to the caller (`docs/ARCHITECTURE.md` §4.4). Skipping only the entry
+   * left the mirrored AI SDK tool call unresolved when a mixed envelope carried a
+   * declared call next to an undeclared one, because `results.length > 0` still
+   * stripped the body while the discarded entry vanished silently.
+   */
+  let rejectedName = false;
   const pushCall = (name: unknown, args: unknown): void => {
     if (typeof name !== "string" || name.trim() === "") return;
     const trimmed = name.trim();
-    if (allowed !== undefined && !allowed.has(trimmed)) return;
+    if (allowed !== undefined && !allowed.has(trimmed)) {
+      rejectedName = true;
+      return;
+    }
     results.push({
       id: `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`,
       name: trimmed,
@@ -604,14 +618,14 @@ export function parseToolCallBody(body: string, allowedNames?: Iterable<string>)
       if (inner) collectParsed(inner.value);
       else for (const value of scanTopLevelJsonValues(whole.value)) collectParsed(value);
     }
-    return results;
+    return rejectedName ? [] : results;
   }
 
   // The model may have emitted several adjacent top-level JSON values inside one
   // envelope (one per call). Parse each complete value instead of leaking the
   // markers into the assistant text.
   for (const value of scanTopLevelJsonValues(cleaned)) collectParsed(value);
-  return results;
+  return rejectedName ? [] : results;
 }
 
 /** Parse one JSON value, retrying after the light trailing-comma repair. */

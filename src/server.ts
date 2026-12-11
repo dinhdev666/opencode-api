@@ -163,6 +163,19 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   const closeStatus = (reply: FastifyReply): string =>
     reply.raw.headersSent ? String(reply.raw.statusCode) : "499";
 
+  /**
+   * Metric labels for a request the router never dispatched.
+   *
+   * A malformed request target (`/%FF`) is rejected before any route is matched,
+   * and `frameworkErrors` already records that exit as `unmatched` / `400`. The
+   * `close` fallback for a request whose socket died before headers was recorded
+   * with whatever partial route label `routeOptions` happened to carry and the
+   * `499` status, so the same class of "no route matched" traffic produced two
+   * different series — and `499` also collides with the real 499 wire status
+   * `docs/API.md` documents. Both exits now use the one sentinel pair.
+   */
+  const unmatchedLabels = (): { route: string; status: string } => ({ route: "unmatched", status: "400" });
+
   // Fastify parameterises `FastifyInstance` by the logger type; casting keeps
   // every route module on the default `FastifyInstance` type without leaking
   // pino's concrete `Logger` through the whole codebase.
@@ -258,11 +271,14 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   // makes the two exits mutually exclusive so nothing is counted twice.
   app.addHook("onRequest", async (request, reply) => {
     reply.raw.once("close", () => {
-      recordRequestMetrics(reply, {
-        method: request.method,
-        route: request.routeOptions?.url ?? "unmatched",
-        status: closeStatus(reply),
-      });
+      const route = request.routeOptions?.url;
+      // A request the router never dispatched falls back to the same sentinel
+      // pair `frameworkErrors` uses, instead of a partial label plus `499`.
+      const labels =
+        route !== undefined && route !== ""
+          ? { method: request.method, route, status: closeStatus(reply) }
+          : { method: request.method, ...unmatchedLabels() };
+      recordRequestMetrics(reply, labels);
     });
   });
 

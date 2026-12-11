@@ -181,6 +181,92 @@ describe("the container base image matches the tested runtime", () => {
   });
 });
 
+/**
+ * The Node floor declared in `package.json`.
+ *
+ * Four statements of the same requirement had drifted apart: the manifest said
+ * `>=20.11.0`, `CONTRIBUTING.md` repeated "Node.js >= 20.11", `README.md` and
+ * the CI matrix required 22.x, and `docs/VERIFICATION.md` already recorded that
+ * the manifest had been raised. The manifest floor is also unusable on its own
+ * terms: seventeen entries in `pnpm-lock.yaml` — starting with
+ * `@commitlint/cli@21.3.0`, which `pnpm lint:commits` loads — declare
+ * `node >= 22.12.0`, so a contributor who believed `engines.node` installed onto
+ * a runtime that cannot run the tooling.
+ */
+function declaredNodeFloor(): string {
+  const manifest = JSON.parse(read("package.json")) as { engines?: { node?: unknown } };
+  const range = manifest.engines?.node;
+  expect(typeof range, "package.json must declare engines.node").toBe("string");
+  return String(range);
+}
+
+/** `major.minor` from `>=22.12.0`; the patch level is not compared. */
+function floorMajorMinor(range: string): [number, number] {
+  const match = /(\d+)\.(\d+)/.exec(range);
+  expect(match, `cannot parse a version floor out of "${range}"`).not.toBeNull();
+  return [Number(match?.[1]), Number(match?.[2])];
+}
+
+describe("the declared Node floor matches the tested runtime", () => {
+  it("never advertises a Node release older than the CI matrix minimum", () => {
+    const matrix = /node:\s*\[([^\]]*)\]/.exec(read(".github/workflows/ci.yml"));
+    expect(matrix, "the CI matrix node list must be parseable").not.toBeNull();
+    const tested = [...(matrix?.[1] ?? "").matchAll(/"(\d+)\.x"/g)].map((match) =>
+      Number(match[1] ?? "0"),
+    );
+    expect(tested.length).toBeGreaterThan(0);
+    const oldestTested = Math.min(...tested);
+
+    const [major] = floorMajorMinor(declaredNodeFloor());
+    expect(major).toBeGreaterThanOrEqual(oldestTested);
+  });
+
+  it("declares a floor the installed toolchain can actually run on", () => {
+    // The lockfile records the floor of every resolved package. The declared
+    // range has to satisfy the highest one, or `pnpm lint:commits` and friends
+    // fail on a runtime the manifest said was supported.
+    const floors = [...read("pnpm-lock.yaml").matchAll(/engines:\s*\{[^}]*node:\s*'>=(\d+\.\d+\.\d+)'/g)].map(
+      (match) => match[1] ?? "0.0.0",
+    );
+    expect(floors.length, "the lockfile must record engine floors").toBeGreaterThan(0);
+    const highest = floors
+      .map((floor) => floor.split(".").map(Number) as [number, number, number])
+      .sort((a, b) => b[0] - a[0] || b[1] - a[1] || b[2] - a[2])[0] ?? [0, 0, 0];
+
+    const [major, minor] = floorMajorMinor(declaredNodeFloor());
+    expect(
+      major > highest[0] || (major === highest[0] && minor >= highest[1]),
+      `engines.node is ${declaredNodeFloor()} but the lockfile requires >=${highest.join(".")}`,
+    ).toBe(true);
+  });
+
+  it("documents the same floor in CONTRIBUTING.md", () => {
+    const [major, minor] = floorMajorMinor(declaredNodeFloor());
+    // The prose is wrapped, so it is re-joined before matching.
+    const prose = read("CONTRIBUTING.md").replace(/\s+/g, " ");
+    expect(prose).toMatch(new RegExp(`Node\\.js >= ${major}\\.${minor}`));
+  });
+});
+
+describe("the reported version matches the manifest", () => {
+  it("keeps src/version.ts in step with package.json", () => {
+    // `VERSION` is compiled into `dist/`, so `dist/` answers it without reading
+    // the manifest. Bumping one without the other published an image whose
+    // `/health` reported the previous release while every test stayed green:
+    // `docs-consistency.test.ts` compares the documented example with the *live*
+    // body, so both drifted together.
+    const manifest = JSON.parse(read("package.json")) as { version?: unknown };
+    const constant = /export const VERSION = "([^"]+)"/.exec(read("src/version.ts"))?.[1];
+    expect(constant, "src/version.ts must export a literal VERSION").toBeDefined();
+    expect(constant).toBe(manifest.version);
+  });
+
+  it("gates the release on the version constant, not only the manifest", () => {
+    const publish = read(".github/workflows/publish.yml");
+    expect(publish).toContain("src/version.ts");
+  });
+});
+
 describe("the documented surface table lists every registered route", () => {
   it("parses a table out of docs/API.md", () => {
     expect(documentedSurfaceRoutes().length).toBeGreaterThanOrEqual(9);

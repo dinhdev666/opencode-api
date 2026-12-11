@@ -963,6 +963,12 @@ describe("POST /v1/responses (non-streaming)", () => {
         reasoning: null,
         include: null,
         user: null,
+        // Declared in the schema but missing from `NULL_MEANS_UNSET_FIELDS`, so
+        // an SDK that serialises an untouched option as `null` was answered a
+        // raw zod 400 while every sibling above was accepted.
+        max_tool_calls: null,
+        prompt_cache_key: null,
+        safety_identifier: null,
       },
     });
     const plain = await app.inject({

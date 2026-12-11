@@ -215,9 +215,15 @@ export interface OpencodeListEnvelope<T> {
   data: T[];
 }
 
-/** A single frame of the `GET /api/event` server-sent event stream. */
+/**
+ * A single frame of the `GET /api/event` server-sent event stream.
+ *
+ * `id` is optional because no upstream producer observed so far sets it: the
+ * frame's discriminator is `type` (see `docs/ARCHITECTURE.md` §2.4) and nothing
+ * in the gateway reads an envelope id.
+ */
 export interface OpencodeEvent<T = Record<string, unknown>> {
-  id: string;
+  id?: string;
   type: string;
   created?: number;
   location?: { directory?: string };

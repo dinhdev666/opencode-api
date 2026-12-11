@@ -160,7 +160,15 @@ fresh turn with no output — an empty answer reported as a normal `stop`.
 `created` is only used for ordering when it is recognisably epoch milliseconds
 (`EPOCH_MS_FLOOR`), so a seconds-based or duration-like value can never drop a
 turn's frames; an assistant message id cannot scope a turn at all, since one
-agent turn spans one assistant message per step.
+agent turn spans one assistant message per step. Because that ordering check is
+therefore **fail-open** for an unorderable frame, a frame whose type can only
+*end* a turn (`session.execution.*`, `session.idle`, `session.step.ended`,
+`session.step.failed`) is additionally **held** until a frame that can only
+*belong to* a running turn has been accepted, and is then discarded rather than
+replayed: an unorderable leftover from the previous turn otherwise finalised the
+new turn with empty text and `finishReason: "cancelled"`. Only those terminal
+types are held, so a turn that ends on a terminal `session.step.ended` — a
+`session.step.*` frame — is unaffected.
 
 The stream is documented as volatile: a slow consumer overflows and fails it, and
 events during a disconnect are lost. `EventHub` reconnects with backoff and

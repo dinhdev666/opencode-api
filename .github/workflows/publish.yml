@@ -103,6 +103,30 @@ jobs:
           fi
           echo "$TAG matches package.json version $version"
 
+      # `src/version.ts` is the constant the running gateway actually reports:
+      # `/health`, `GET /` and the documented example all read it. Comparing the
+      # tag with `package.json` alone let a maintainer bump the manifest, tag
+      # the release and publish an image whose /health still answered the
+      # previous version, with every test green — `docs-consistency.test.ts`
+      # compares the documented example with the *live* body, so both drifted
+      # together.
+      - name: Check the tag against the gateway version constant
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          constant="$(grep -oE 'export const VERSION = "[^"]+"' src/version.ts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [ -z "$constant" ]; then
+            echo "::error::could not parse VERSION out of src/version.ts"
+            exit 1
+          fi
+          if [ "$constant" != "$version" ]; then
+            echo "::error::src/version.ts reports $constant but package.json says $version; bump both"
+            exit 1
+          fi
+          echo "src/version.ts reports $constant, matching package.json and the tag"
+
       # `linux/arm64` is built under emulation on the amd64 runner, so QEMU has
       # to be registered before Buildx creates the builder.
       - name: Set up QEMU

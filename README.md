@@ -493,31 +493,48 @@ Query `GET /v1/models` instead of guessing.
 | --- | --- | --- |
 | `HOST` / `PORT` | `127.0.0.1` / `20123` | Listen address. |
 | `OPENCODE_API_KEYS` | `sk-dummy-123` | Accepted caller keys (comma separated). Replace the built-in default before exposing the port. |
+| `OPENCODE_API_KEY` | *(unset)* | Single-key alias appended to `OPENCODE_API_KEYS`; convenient for local use. |
 | `OPENCODE_ALLOW_NO_AUTH` | `false` | Start without keys (dangerous). |
 | `OPENCODE_ADMIN_API_KEYS` | *(unset)* | Operator keys accepted on `/admin/*`; when set, general API keys are rejected there. |
 | `OPENCODE_METRICS_TOKEN` | *(unset)* | Dedicated scrape token for `GET /metrics`; configuring it keeps that endpoint authenticated even with `OPENCODE_METRICS_PUBLIC=true`. |
+| `OPENCODE_METRICS_PUBLIC` | `false` | Exempt `GET /metrics` from authentication. Metrics expose model names and traffic, so only use it on a loopback bind or behind a proxy. |
 | `OPENCODE_BODY_TIMEOUT_MS` | `300000` | Wall-clock budget for receiving one request body; a streaming response is never cut short by it. |
+| `OPENCODE_MAX_BODY_BYTES` | `67108864` | Maximum request body size (1 KiB–1 GiB); a larger body answers `413`. |
 | `OPENCODE_DRAIN_MS` | `10000` | Graceful HTTP drain bound during shutdown; when it expires the remaining connections are force-closed so a hung stream cannot keep the upstream child alive. |
 | `OPENCODE_RATE_LIMIT_RPM` | `0` (disabled) | Per-minute request budget per API key; `0` turns rate limiting off. |
 | `OPENCODE_RATE_LIMIT_BURST` | `0` | Burst capacity allowed on top of the per-minute budget; `0` derives `max(1, ceil(rpm/6))`. The limiter is off only when `OPENCODE_RATE_LIMIT_RPM=0`. |
+| `OPENCODE_TRUST_PROXY` | `false` | Trust `x-forwarded-*` for the client address: `true` trusts every hop, a positive integer is a hop count, and a CSV list is an IP/CIDR allow-list (the supported form). An unrecognised value warns and falls back to `false`. |
 | `OPENCODE_CORS_ORIGINS` | *(empty)* | Browser origins allowed to call the gateway; `*` allows every origin. |
 | `OPENCODE_SERVER_URL` / `OPENCODE_SERVER_PASSWORD` | *(unset)* | Explicit upstream server. |
+| `OPENCODE_INTERNAL_HOST` / `OPENCODE_INTERNAL_PORT` | `127.0.0.1` / `20124` | Bind for the private `opencode serve` the gateway spawns; the next nine ports are tried when one is busy. |
+| `OPENCODE_SERVER_ARGS` | *(empty)* | Extra arguments appended to `opencode serve --hostname … --port …`; `--standalone` breaks startup. |
 | `OPENCODE_AUTOSTART` | `true` | Spawn a private `opencode serve`. |
 | `OPENCODE_BIN` | *(unset)* | Path to the OpenCode CLI executable. |
 | `OPENCODE_START_TIMEOUT_MS` | `30000` | Time allowed for the private upstream server to report readiness. |
 | `OPENCODE_REQUEST_TIMEOUT_MS` | `600000` | Wall-clock budget for one upstream turn. |
+| `OPENCODE_FIRST_TOKEN_TIMEOUT_MS` | `180000` | Budget for the first output of a turn; re-armed by every liveness frame, so a turn running native tools is not killed for "producing no output". |
+| `OPENCODE_DATA_DIR` | `./.opencode-api` | Gateway state directory: upstream logs and the optional session file. |
 | `OPENCODE_UPSTREAM_LOG_MAX_BYTES` | `33554432` | Cap on `<data dir>/logs/opencode-<port>.log`; the file is truncated and reopened past it, `0` keeps it unbounded. |
 | `OPENCODE_UPSTREAM_RESTART_COOLDOWN_MS` | `5000` | Minimum spacing between two `POST /admin/upstream/restart` calls; inside the window the route answers `429` with `retry-after`. `0` disables the cooldown. |
 | `OPENCODE_WORKDIR` | `<data dir>/workspace` | Directory the agent may work in. |
 | `OPENCODE_AGENT` | `build` | Default agent for API turns. |
 | `OPENCODE_AGENT_MAX_STEPS` | *(unset)* | Maximum agent steps per turn. |
+| `OPENCODE_AGENT_PERMISSIONS` | *(unset)* | JSON array of `{action, resource, effect}` rules applied to every API session; a rule without `effect` defaults to `ask`, and a non-array value refuses to start. |
 | `OPENCODE_ALLOW_LOCAL_FILES` | `false` | Accept local-path attachments. |
+| `OPENCODE_ALLOWED_FILE_ROOTS` | `OPENCODE_WORKDIR` | Roots a local path must resolve inside after `realpath`; widen it only to directories with no untrusted writers. |
 | `OPENCODE_ALLOW_PRIVATE_MEDIA_URLS` | `false` | Allow remote media on private hosts (enabling it re-opens SSRF). |
+| `OPENCODE_ALLOW_REMOTE_MEDIA_URLS` | `true` | Fetch `http(s)://` media server-side and inline it as a data URI. |
 | `OPENCODE_MAX_ATTACHMENT_BYTES` | `20971520` | Per-request media budget. |
+| `OPENCODE_MAX_ATTACHMENTS` | `16` | Maximum attachments resolved and forwarded per request; media beyond the cap is never fetched. |
+| `OPENCODE_MEDIA_FETCH_TIMEOUT_MS` | `15000` | Timeout for one remote media download. |
 | `OPENCODE_REASONING_DEFAULT` | `on-request` | Global reasoning policy. |
+| `OPENCODE_REASONING_FIELD` | `reasoning_content` | `/v1/chat/completions` only: `both` adds a `reasoning` alias next to `reasoning_content`; the default emits one field. |
 | `OPENCODE_SESSION_CACHE` | `true` | Reuse upstream sessions. |
+| `OPENCODE_SESSION_TTL_MS` | `1800000` | Idle lifetime of a cached session. |
+| `OPENCODE_SESSION_MAX` | `500` | Maximum cached sessions; the least recently used are evicted. |
 | `OPENCODE_SESSION_PERSIST` | `false` | Persist the session cache to `<data dir>/sessions.json`. |
 | `OPENCODE_MODEL_CACHE_TTL_MS` | `300000` | Model catalog cache lifetime. |
+| `OPENCODE_MODEL_ALIASES` | *(unset)* | JSON object alias map applied before model resolution, e.g. `{"gpt-4o":"opencode/big-pickle"}`. |
 | `OPENCODE_ALLOWED_MODELS` | *(empty = all)* | Model ids/aliases this deployment serves; a model outside the list answers `400 model_disabled` (`param: model`), and `GET /v1/models` lists only the allowed set. |
 | `OPENCODE_SSE_HEARTBEAT_MS` | `15000` | SSE keep-alive comment interval; `0` disables it (lower it for a proxy whose idle timeout is below 15 s). |
 | `OPENCODE_SSE_DRAIN_TIMEOUT_MS` | `5000` | Longest one backpressure `drain()` waits before the SSE writer stalls, closes itself and destroys the socket. |
@@ -629,9 +646,12 @@ Every variable, with types, defaults and security notes:
   endpoint closed.
 * Put the gateway behind TLS, keep CORS origins explicit, and do not enable
   `OPENCODE_TRUST_PROXY` unless a proxy you control overwrites the forwarded
-  headers: with a bare `true` the client address is caller-controlled, which also
-  makes the per-address rate-limit bucket spoofable. Prefer a hop count
-  (`OPENCODE_TRUST_PROXY=1`) or a CIDR list.
+  headers. A bare `true` trusts every hop, so the client address — and with it
+  the per-address rate-limit bucket — is caller-controlled; `OPENCODE_TRUST_PROXY=1`
+  is narrower but still trusts the immediate peer, which for a direct caller *is*
+  the caller, so its own `x-forwarded-for` entry becomes `request.ip`. Use the
+  comma-separated **CIDR allow-list** form (`OPENCODE_TRUST_PROXY=10.0.0.0/8`),
+  which only resolves an address through a declared proxy.
 * **Admin routes restart the world.** `/admin/upstream/restart` kills the shared
   upstream (every in-flight turn fails) and `DELETE /admin/sessions` drops the
   sticky cache for all callers. `DELETE /admin/sessions/{key}` is the targeted

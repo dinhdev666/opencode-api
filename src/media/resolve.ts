@@ -382,10 +382,15 @@ export async function resolveAttachment(
  * - At most `budget.maxCount` entries are fetched. A source is skipped without a
  *   fetch once no count slot is free or the byte budget is already spent, and it
  *   is reported in `omitted` — so its own validation errors no longer surface.
- * - Admission is decided in declaration order (the pool hands out indexes
- *   monotonically and a small ledger admits them in order), so the accepted set
- *   is deterministic: `usedBytes <= budget.maxBytes` holds after every decision
- *   and a payload that does not fit is dropped whole rather than truncated.
+ * - Admission is decided when a download *settles*, not when the ordered ledger
+ *   reaches its index, so the accepted set can depend on which download finishes
+ *   first once the combined budget is exceeded. Deferring the charge let every
+ *   remaining source download in full behind one stalled head (measured 16x the
+ *   byte budget in traffic and 4.4x in retained memory). What is deterministic is
+ *   the *reporting* order: the pool hands out indexes monotonically and the
+ *   ledger emits accepted attachments and omissions in declaration order.
+ *   `usedBytes <= budget.maxBytes` holds after every decision and a payload that
+ *   does not fit is dropped whole rather than truncated.
  * - Downloads run through a small worker pool (`concurrency`, default 4, hard
  *   ceiling 8) instead of one unbounded `Promise.all` per message.
  * - The first hard failure aborts the request-level controller, so siblings stop
@@ -449,12 +454,20 @@ export async function resolveAttachments(
       decisions.delete(nextAdmit);
 
       if (decision.kind === "omitted") {
-        recordOmission(nextAdmit, decision.reason);
-      } else {
-        // Already charged by the worker that resolved it; `drain()` walks indexes
-        // in order, so this array stays ordered.
-        attachments.push(decision.attachment);
+        // The ledger advances *before* the caller-supplied sink runs. `onOmit` is
+        // documented API and may throw, and it is invoked from inside the worker's
+        // try block; leaving `nextAdmit` pointing at this index while the decision
+        // was already deleted made the next `drain()` re-report the same omission
+        // and stop admitting every later index — a throwing instrumentation sink
+        // corrupted the batch it was only meant to observe.
+        const index = nextAdmit;
+        nextAdmit += 1;
+        recordOmission(index, decision.reason);
+        continue;
       }
+      // Already charged by the worker that resolved it; `drain()` walks indexes
+      // in order, so this array stays ordered.
+      attachments.push(decision.attachment);
       nextAdmit += 1;
     }
   };

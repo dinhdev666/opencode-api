@@ -468,6 +468,33 @@ export const MAX_QUEUED_EVENTS = 10_000;
  */
 const EPOCH_MS_FLOOR = 1_000_000_000_000;
 
+/**
+ * Event types that can only *end* a turn, and that a previous turn can emit too.
+ *
+ * Used by the consume loop's ownership guard: such a frame is held until a frame
+ * that can only belong to a running turn signals that this turn has started,
+ * because the `created` ordering check cannot attribute an unorderable frame.
+ * `session.step.ended`/`session.step.failed` belong here as well: the terminal
+ * finishes (`stop`, `length`, `content-filter`, `error`) are produced by the last
+ * step of the *previous* turn, and a genuine next step is always announced by a
+ * `session.step.started` frame first — which is not in this set, so it both
+ * starts the turn and releases the hold.
+ */
+function isTerminalOnlyFrame(type: string): boolean {
+  switch (type) {
+    case "session.execution.succeeded":
+    case "session.execution.failed":
+    case "session.execution.interrupted":
+    case "session.execution.stopped":
+    case "session.idle":
+    case "session.step.ended":
+    case "session.step.failed":
+      return true;
+    default:
+      return false;
+  }
+}
+
 async function* execute(
   prepared: Prepared,
   deps: CompletionDeps,
@@ -671,6 +698,16 @@ async function* execute(
     let sawText = false;
     let stepCount = 0;
     let bridgedToolCalls = 0;
+    /**
+     * True once a frame that can only belong to a *running* turn has arrived.
+     *
+     * Set by the consume loop before dispatch. `sawFrame` cannot serve this
+     * purpose: it flips for every non-stale frame, including one that only ends a
+     * turn and that a previous turn could have emitted.
+     */
+    let sawTurnOwnedFrame = false;
+    /** A frame that only ends a turn, held until the turn is proven to have started. */
+    let heldTerminal: OpencodeEvent | undefined;
     /** Provider cost summed over the steps of this turn, when reported. */
     /**
      * Text of the *current step* that has already been delivered as a delta.
@@ -714,6 +751,9 @@ async function* execute(
     const refreshFirstTokenDeadline = (): void => {
       firstTokenDeadline = Date.now() + config.upstreamFirstTokenTimeoutMs;
     };
+
+    /** The frame the current iteration dispatches: the pending one, or a held terminal. */
+    let current: OpencodeEvent;
 
     for (;;) {
       const remaining = deadline - Date.now();
@@ -774,7 +814,40 @@ async function* execute(
       }
       if (next === "timeout") continue;
 
-      const event = next;
+      // A frame that can only *end* a turn is not enough to prove the frame
+      // belongs to this turn. The stale check below is necessarily fail-open for
+      // a frame with no usable `created` (the field is optional, and a
+      // seconds-based value must keep its turn alive), so a previous turn's
+      // terminal frame — still in flight because an interrupted turn keeps its
+      // record committed for reuse — was otherwise accepted and finalised this
+      // turn with empty text and `finishReason: "cancelled"`, i.e. a silently
+      // wrong answer carrying a success status.
+      //
+      // So such a frame is held, not accepted, until a frame that can only belong
+      // to a running turn arrives. The hold is then *discarded*, never replayed:
+      // it arrived before this turn produced anything, so it belongs to whatever
+      // came before — replaying it would finalise this turn on the very frame the
+      // hold exists to reject. Only the frame types that signal the *end* of a
+      // turn, and that a previous turn can therefore also emit, are held, so a
+      // provider that answers with a terminal frame and nothing else is
+      // unaffected: that frame is a `session.step.*` frame, which is not held.
+      if (heldTerminal !== undefined && sawTurnOwnedFrame) {
+        metrics.eventFramesDropped.inc({ reason: "stale" });
+        log.debug(
+          { sessionId, type: heldTerminal.type },
+          "dropping an unattributable terminal frame from an earlier turn",
+        );
+        heldTerminal = undefined;
+        current = next;
+      } else if (!sawTurnOwnedFrame && isTerminalOnlyFrame(next.type)) {
+        heldTerminal = next;
+        continue;
+      } else {
+        sawTurnOwnedFrame = true;
+        current = next;
+      }
+
+      const event = current;
       const data = event.data as Record<string, unknown>;
       const eventMessageId = typeof data["assistantMessageID"] === "string" ? data["assistantMessageID"] : undefined;
 
