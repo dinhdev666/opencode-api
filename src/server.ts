@@ -254,10 +254,10 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     requestTimeout: 0,
     connectionTimeout: 0,
     // Shutdown must not wait for an in-flight SSE stream to finish, and an
-    // in-flight buffered completion must not be cut off either. `"idle"` closes
-    // keep-alive sockets immediately but lets active requests run, so the
-    // bounded drain in `http/shutdown.ts` is what force-closes the remainder
-    // (including hijacked SSE sockets) once the deadline expires.
+    // in-flight buffered completion must not be cut off either: `"idle"` lets
+    // Fastify's `close()` release idle keep-alive sockets while active requests
+    // keep running, so the deadline in `http/shutdown.ts` is what force-closes
+    // the remainder (including hijacked SSE sockets) when it expires.
     forceCloseConnections: "idle",
   }) as unknown as FastifyInstance;
 
@@ -526,6 +526,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
       "DELETE /admin/sessions",
       "DELETE /admin/sessions/{key}",
       "POST /admin/upstream/restart",
+      "POST /admin/events/reconnect",
     ],
   }));
 

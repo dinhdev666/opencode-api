@@ -332,3 +332,30 @@ describe("P-20 the repository gate and the release tag", () => {
     expect(workflow).toContain('"v$version" != "$TAG"');
   });
 });
+
+// ------------------------------------------------------------------- P-21 ---
+
+describe("P-21 `pnpm test:all` refuses to degrade to a unit-only run", () => {
+  it("exits 1 and names both variables when the integration environment is unset", () => {
+    // The wrapper exists so a full run can never be mistaken for a unit-only one.
+    // Nothing asserted the refusal, so a regression that made it exit 0 on a
+    // missing gateway would have gone unnoticed while CI stayed green.
+    const env = { ...process.env };
+    env["OPENCODE_API_URL"] = "";
+    env["OPENCODE_API_KEY"] = "";
+
+    const result = spawnSync(process.execPath, [path.join(REPO_ROOT, "scripts", "test-all.mjs")], {
+      cwd: REPO_ROOT,
+      env,
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("OPENCODE_API_URL");
+    expect(result.stderr).toContain("OPENCODE_API_KEY");
+    // It must stop before running anything: no vitest output on stdout.
+    expect(result.stdout).not.toContain("Test Files");
+  });
+});

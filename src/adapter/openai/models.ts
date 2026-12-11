@@ -7,6 +7,7 @@
  * `status`, `enabled`) that make the catalogue directly usable by clients.
  */
 import type { FastifyInstance, FastifyReply } from "fastify";
+import { unixSeconds } from "../common/openai.js";
 import { EFFORT_ORDER, normaliseEffort, type Effort } from "../common/reasoning.js";
 import type { AppContext } from "../../context.js";
 import { ApiError } from "../../errors.js";
@@ -198,10 +199,6 @@ function releasedSeconds(released: number | undefined, now: number): number {
 
 function numberOr(value: number | undefined, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
-
-function unixSeconds(): number {
-  return Math.floor(Date.now() / 1000);
 }
 
 /** Stable, locale-independent ordering by canonical model id. */

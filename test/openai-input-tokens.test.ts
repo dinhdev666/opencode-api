@@ -82,6 +82,19 @@ describe("POST /v1/responses/input_tokens", () => {
     expect((missing.json() as { error: { code: string } }).error.code).toBe("model_not_found");
   });
 
+  it("rejects a body without input instead of estimating one token", async () => {
+    // `input` used to be optional and the estimate was floored at `1`, so a client
+    // that mis-serialised the field got a plausible-looking number back. The real
+    // endpoint requires `input`, and `/v1/responses` here rejects a missing one.
+    for (const payload of [{ model: "big-pickle" }, { model: "big-pickle", input: "" }, { model: "big-pickle", input: [] }]) {
+      const response = await post(payload);
+      expect(response.statusCode, JSON.stringify(payload)).toBe(400);
+      const body = response.json() as { error: { code: string; param?: string } };
+      expect(body.error.code).toBe("invalid_request");
+      expect(body.error.param).toBe("input");
+    }
+  });
+
   it("requires a credential like every other /v1 route", async () => {
     const ctx = createTestContext();
     const app = await buildServer(ctx);

@@ -9,8 +9,13 @@ export type { Logger };
  * The list covers the secret vocabulary of the whole codebase: caller
  * credentials (`authorization`, `x-api-key`), the upstream server password
  * (`upstreamPassword`, `OPENCODE_SERVER_PASSWORD`) and generic `password` /
- * `apiKey` fields. `*` matches one level, so `*.*.authorization` covers an
- * `{ context: { headers: { authorization } } }` callback-style log argument.
+ * `apiKey` fields. `*` matches exactly one level, so each credential spelling is
+ * listed at every depth the logger is known to see: `authorization` at the top
+ * level, `*.authorization` inside a one-level object, and `*.*.authorization`
+ * and `*.*.*.authorization` for the `{ context: { headers: {...} } }` /
+ * `{ context: { req: { headers: {...} } } }` shapes a callback-style log argument
+ * produces. Depth is bounded on purpose — a path list is not a substitute for
+ * never logging a secret, and pino has no wildcard-recursive form.
  */
 export const REDACT_PATHS: readonly string[] = [
   "req.headers.authorization",
@@ -19,16 +24,22 @@ export const REDACT_PATHS: readonly string[] = [
   "headers['x-api-key']",
   "password",
   "apiKey",
+  "authorization",
+  "upstreamPassword",
   "*.password",
   "*.apiKey",
   "*.authorization",
   "*.upstreamPassword",
-  "upstreamPassword",
   "*.*.authorization",
   "*.*['x-api-key']",
   "*.*.password",
   "*.*.apiKey",
   "*.*.upstreamPassword",
+  "*.*.*.authorization",
+  "*.*.*['x-api-key']",
+  "*.*.*.password",
+  "*.*.*.apiKey",
+  "*.*.*.upstreamPassword",
 ];
 
 /** Build the pino options shared by every destination. */

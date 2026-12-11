@@ -24,7 +24,7 @@ operational; it is summarised at the end of this document and in the README.
 
 | Name | Kind | Meaning |
 | --- | --- | --- |
-| `x_opencode` | response field | Non-standard object carried by every buffered completion payload and by the `response` object of the `/v1/responses` SSE events (`response.created`, `response.in_progress`, `response.completed`, `response.incomplete`, `response.failed`): `session_id`, `agent`, `variant`, `reused_session`, `interrupted`, and `native_tool_calls` (an array on the OpenAI surfaces, a count on the Anthropic surface) plus `reasoning: {enabled, note}` on the two OpenAI completion surfaces (`/v1/chat/completions`, `/v1/completions`). `unapplied` (array) names the generation knobs the request supplied that the gateway recorded but could not apply, in the fixed order `temperature, top_p, presence_penalty, frequency_penalty, seed, logit_bias, max_tokens, max_completion_tokens, max_output_tokens, service_tier`; the key is omitted when none were supplied. `cost` (number) is the spend the upstream provider reported for the turn, summed over its steps, and is omitted when no step reported a positive value. `interrupted` is `true` on a cancelled turn (the orchestrator gave up on it), `false` otherwise. The two OpenAI streamed sequences carry `x_opencode` on their **terminal chunk only** (the finish/usage chunk, or the closing `response.completed` / `response.incomplete` / `response.failed` object), and the Anthropic streamed sequence carries it on `message_start` (the ignored knobs) and on `message_delta` (the ignored knobs, the provider cost and `interrupted`), because the stop reason alone cannot express an interruption. |
+| `x_opencode` | response field | Non-standard object carried by every buffered completion payload and by the `response` object of the `/v1/responses` SSE events (`response.created`, `response.in_progress`, `response.completed`, `response.incomplete`, `response.failed`): `session_id`, `agent`, `variant`, `reused_session`, `interrupted`, and `native_tool_calls` (an array on the OpenAI surfaces, a count on the Anthropic surface) plus `reasoning: {enabled, note}` on the two OpenAI completion surfaces (`/v1/chat/completions`, `/v1/completions`) and `reasoning: {requested, enabled, effort?, note?}` on `/v1/messages`. `unapplied` (array) names the generation knobs the request supplied that the gateway recorded but could not apply, in the fixed order `temperature, top_p, presence_penalty, frequency_penalty, seed, logit_bias, max_tokens, max_completion_tokens, max_output_tokens, service_tier`; the key is omitted when none were supplied. `cost` (number) is the spend the upstream provider reported for the turn, summed over its steps, and is omitted when no step reported a positive value. `interrupted` is `true` on a cancelled turn (the orchestrator gave up on it), `false` otherwise. The two OpenAI streamed sequences carry `x_opencode` on their **terminal chunk only** (the finish/usage chunk, or the closing `response.completed` / `response.incomplete` / `response.failed` object), and the Anthropic streamed sequence carries it on `message_start` (the ignored knobs) and on `message_delta` (the ignored knobs, the provider cost and `interrupted`), because the stop reason alone cannot express an interruption. |
 | `x-conversation-id` | request header | Explicit sticky-session key. Requests carrying the same value reuse the same upstream OpenCode session only while the model, agent, variant, tool set, permission profile and message prefix all still match. |
 | `x-opencode-agent` | request header | Run this request with a specific OpenCode agent instead of `OPENCODE_AGENT`. |
 | `x-request-id` | request/response header | Caller-supplied correlation id, echoed on every response (JSON and SSE). Accepted when it matches `[A-Za-z0-9._:-]{1,128}`; anything else is replaced by a generated id. The same value is used as the request id in the gateway logs. |
@@ -737,6 +737,13 @@ Anthropic Messages API.
 * `x_opencode.cost` is the spend the upstream provider reported for the turn,
   summed over its agent steps; the key is omitted when no step reported a positive
   value. The streamed form carries it on the closing `message_delta`.
+* `x_opencode.reasoning` reports what happened to the caller's `thinking` request:
+  `{requested, enabled}` always, plus `effort` (the effective thinking-effort
+  variant) and `note` (why reasoning is off) when the orchestrator supplied them.
+  A model with no thinking-effort variants, a deployment that disabled reasoning
+  and an effort the model does not expose all produce `enabled: false`, so a
+  caller can tell those apart from a request whose thinking block was honoured.
+  The streamed form carries it on the closing `message_delta`.
 * Bridged tool calls become `tool_use` blocks `{type:"tool_use",id,name,input}`
   where `input` is the parsed arguments object (an empty object when the
   arguments are not a JSON object).
@@ -885,9 +892,11 @@ The number is an **approximation**: OpenCode exposes no tokenizer endpoint, so
 the gateway estimates one token per CJK character and `characters / 4` for the
 rest over every message, the system prompt, and — only when the tool bridge is
 active, so a `tool_choice` that disables tool use charges neither — the
-tool-bridge instructions that will be prepended to the real prompt and the tool
-JSON schemas, plus a small per-message overhead, and never reports less than
-`1`. Media blocks are not downloaded for this endpoint: an inline `base64` block
+tool-bridge instructions that will be prepended to the real prompt, plus a small
+per-tool overhead and a small per-message overhead, and never reports less than
+`1`. Each declared tool is charged **once**: its JSON Schema is rendered inside
+the bridge instructions, so counting the schema separately would double it.
+Media blocks are not downloaded for this endpoint: an inline `base64` block
 is charged `ceil(decodedBytes / 750)` bytes-per-token, while a `url` block
 contributes only a short placeholder because its size is unknown.
 The encoded shape of every media source is validated even though no bytes are
@@ -1066,7 +1075,8 @@ same model instead:
     "GET  /admin/sessions",
     "DELETE /admin/sessions",
     "DELETE /admin/sessions/{key}",
-    "POST /admin/upstream/restart"
+    "POST /admin/upstream/restart",
+    "POST /admin/events/reconnect"
   ]
 }
 ```
@@ -1078,16 +1088,17 @@ These are not model surfaces; they report or control gateway state.
 | Method | Path | Auth | Response |
 | --- | --- | --- | --- |
 | `GET` | `/health` | public | `{status:"ok", service, version, uptimeSeconds, upstream:{ready, source}}` — liveness only, never calls upstream. |
-| `GET` | `/ready` | public | `200 {status:"ready", ..., upstream:{ready,source,url,models,event_stream}}` only when an upstream endpoint is resolved **and** a model catalogue with at least one model is already cached **and** the started upstream event stream is connected (a stream that was never started, as in the unit-test harness, does not gate the probe); otherwise `503 {status:"unavailable", ..., upstream:{ready:false,...,event_stream,error}}`. Reads cached state only, so an anonymous probe cannot trigger upstream work. Force a refresh with `POST /admin/models/refresh`. |
+| `GET` | `/ready` | public | `200 {status:"ready", ..., upstream:{ready,source,url,models,models_age_ms,event_stream}}` only when an upstream endpoint is resolved **and** a model catalogue with at least one model is already cached **and** the started upstream event stream is connected (a stream that was never started, as in the unit-test harness, does not gate the probe); otherwise `503 {status:"unavailable", ..., upstream:{ready:false,...,event_stream,error}}`. `models_age_ms` is how long ago the cached catalogue was fetched (`null` when none is cached), which is what tells a live list from one still inside its `OPENCODE_MODEL_CACHE_TTL_MS` retention window. Reads cached state only, so an anonymous probe cannot trigger upstream work. Force a refresh with `POST /admin/models/refresh`. |
 | `GET` | `/healthz` | public | Minimal liveness alias `{status:"ok", service, version}`. |
 | `GET` | `/metrics` | key or `OPENCODE_METRICS_TOKEN`, unless `OPENCODE_METRICS_PUBLIC=true` **and** no token is configured | Prometheus text exposition (`opencode_api_*`). `404 metrics_disabled` when `OPENCODE_METRICS_ENABLED=false`. |
-| `GET` | `/admin/status` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Service version, uptime, a config subset, upstream status (URL/pid/last error/`stderrTail` — the last 50 stderr lines of the supervised server, with any `server password` value redacted), catalogue counts and session-cache counts (`entries` plus `serialisedCharacters`, the characters the one-pass conversation-prefix hashing has serialised since startup). |
+| `GET` | `/admin/status` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Service version, uptime, a config subset, upstream status (URL/pid/last error/`stderrTail` — the last 50 stderr lines of the supervised server, with any `server password` value redacted), catalogue counts and age (`models.cached`, `models.agents`, `models.fetchedAt`, `models.ageMs`), event-stream state (`eventStream.started`, `.connected`, `.reconnectDelayMs`, `.generation`) and session-cache counts (`entries` plus `serialisedCharacters`, the characters the one-pass conversation-prefix hashing has serialised since startup). |
 | `GET` | `/admin/config` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | The effective configuration, with `auth.apiKeyCount`, `auth.adminKeyCount`, `auth.usingDefaultApiKey`, `auth.metricsTokenConfigured` and `upstream.passwordConfigured` instead of the secrets themselves. `host`/`port`, both body and drain budgets, `rateLimit.rpm`/`burst` (`burst` is the capacity actually enforced, i.e. `max(1, ceil(rpm / 6))` when `OPENCODE_RATE_LIMIT_BURST=0`), `trustProxy`, the upstream url/timeouts/log cap/restart cooldown, the agent settings, the media limits, the session settings and the reasoning defaults are included. |
 | `POST` | `/admin/models/refresh` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Forces a catalogue reload and returns `{refreshedAt, models, providers, agents}`. |
 | `GET` | `/admin/sessions` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Every cached sticky session: key, session id, model, agent, variant, delivered/reused counts, `busy`, timestamps. |
 | `DELETE` | `/admin/sessions` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Drops every cached session; returns `{cleared}`. |
 | `DELETE` | `/admin/sessions/{key}` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Drops one conversation's cached session, using the `key` `GET /admin/sessions` reports. Returns `{key, cleared}` where `cleared` is `1` or `0`; idempotent, so an unknown key is `200 {cleared: 0}` rather than `404`. Use this instead of the collection delete when one caller's session is stale, so every other caller's next turn still reuses its own. |
 | `POST` | `/admin/upstream/restart` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Invalidates the endpoint, stops the spawned server if there is one, and resolves a new one; returns `{url, source, pid}`. A second call inside `OPENCODE_UPSTREAM_RESTART_COOLDOWN_MS` (5 s by default) answers `429 rate_limit_exceeded` with `retry-after`. |
+| `POST` | `/admin/events/reconnect` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Forces a fresh upstream event-stream subscription (`stop()` then `start()`) without touching the upstream process, so a wedged hub is recoverable while other turns stay in flight; returns `{reconnected, generation, previousGeneration}`. Shares the `/admin/upstream/restart` cooldown and answers `429 rate_limit_exceeded` with `retry-after` inside it. |
 
 When `OPENCODE_RATE_LIMIT_RPM` is non-zero every authenticated request is charged
 against a per-key token bucket (with a separate bucket for `/admin/*`). A
@@ -1126,6 +1137,8 @@ body; a request that never finishes is disconnected. It does not apply to a
 | `event_stream_reconnects_total` | counter | `reason` ∈ `idle` \| `ended` \| `rejected` |
 | `event_frames_dropped_total` | counter | `reason` ∈ `no_session` \| `no_subscriber` \| `malformed` \| `stale` |
 | `rate_limit_rejections_total` | counter | `scope` ∈ `api` \| `admin` \| `metrics` \| `auth` \| `auth_global` |
+| `attachment_omissions_total` | counter | `reason` ∈ `count` (the attachment cap) \| `bytes` (the byte cap); counted when the request media budget drops a block before downloading it |
+| `session_cache_lookups_total` | counter | `result` ∈ the store's own acquire reasons (`no-record`, `prefix-match`, `session-busy`, `model-or-agent-changed`, `permission-profile-changed`, `tool-set-changed`, `conversation-shrank`, `prefix-mismatch`, `cache-disabled`, `empty-conversation`, `forced-fresh`); one per turn |
 
 `completions_total` counts **every** exit, including failures:
 `finish_reason` stays within the documented finish reasons (`stop`, `length`,

@@ -72,19 +72,24 @@ afterEach(() => {
 
 // ---------------------------------------------------------------------- H1 ---
 
-describe("H1 /metrics is charged to the api bucket", () => {
+describe("H1 /metrics is charged to its own anonymous bucket", () => {
   it("throttles an anonymous scrape loop but keeps the liveness probes exempt", async () => {
     const ctx = createTestContext({
       config: { metricsEnabled: true, metricsPublic: true, rateLimitRpm: 1, rateLimitBurst: 1 },
     });
     const app = await buildServer(ctx);
     try {
-      const first = await app.inject({ method: "GET", url: "/metrics" });
-      expect(first.statusCode).toBe(200);
+      // The anonymous bucket is the documented 60 rpm / burst 10 one, independent
+      // of the (drained) per-key limiter, so the eleventh scrape is over budget.
+      let throttled: { statusCode: number; json(): unknown } | undefined;
+      for (let index = 0; index < 15 && throttled === undefined; index += 1) {
+        const response = await app.inject({ method: "GET", url: "/metrics" });
+        if (response.statusCode === 429) throttled = response;
+        else expect(response.statusCode, `scrape ${index + 1}`).toBe(200);
+      }
 
-      const second = await app.inject({ method: "GET", url: "/metrics" });
-      expect(second.statusCode).toBe(429);
-      expect((second.json() as { error: { type: string } }).error.type).toBe("rate_limit_error");
+      if (throttled === undefined) throw new Error("expected an anonymous scrape to be throttled");
+      expect((throttled.json() as { error: { type: string } }).error.type).toBe("rate_limit_error");
 
       for (const url of ["/", "/health", "/healthz"]) {
         const probe = await app.inject({ method: "GET", url });
@@ -449,6 +454,32 @@ function framesFrom(data: string | object, event?: string): string[] {
 }
 
 describe("P3b: SseWriter.send() cannot be used to inject SSE framing", () => {
+  it("contains a throwing onClose hook instead of turning it into an uncaught exception", () => {
+    // `onClose` runs from the socket's `close`/`error` listeners and from the
+    // drain-deadline timer, so a throw lands in a `node:http` emitter or a
+    // `Timeout` callback — an `uncaughtException` the entry point answers with
+    // `process.exit(1)`. One slow reader plus one throwing observer used to take
+    // the whole gateway (and every other in-flight turn) down with it.
+    const raw = new RecordingRaw();
+    const reply = {
+      raw,
+      getHeaders: () => ({}),
+      hijack: () => undefined,
+    } as unknown as FastifyReply;
+    const writer = new SseWriter(reply, {
+      heartbeatMs: 0,
+      onClose: () => {
+        throw new Error("observer exploded");
+      },
+    });
+    writer.open();
+
+    // Simulate the socket dying: the listener must not rethrow.
+    expect(() => raw.emit("close")).not.toThrow();
+    expect(writer.closed).toBe(true);
+    expect(writer.closedSignal.aborted).toBe(true);
+  });
+
   it("splits a lone CR into its own data line", () => {
     // SSE ends a line at a lone CR as well as at LF: emitting it verbatim let a
     // payload open a field of its own inside the frame.

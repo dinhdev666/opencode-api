@@ -80,6 +80,17 @@ export interface Config {
   readonly rateLimitRpm: number;
   /** Burst capacity per API key; `0` derives `max(1, ceil(rpm / 6))`. */
   readonly rateLimitBurst: number;
+  /**
+   * Sustained scrapes per minute allowed for an anonymous `GET /metrics`.
+   *
+   * Independent of `rateLimitRpm` on purpose: an operator who lowers the request
+   * limit to protect upstream quota must not also throttle metrics collection,
+   * which is the one caller the dedicated `OPENCODE_METRICS_TOKEN` exists to keep
+   * out of the general-key budget. `0` (the default) keeps the documented floor of
+   * 60 rpm; any non-zero value is clamped up to that floor, so the bucket can
+   * never become weaker than the documented always-on limiter.
+   */
+  readonly metricsRateLimitRpm: number;
   readonly corsOrigins: readonly string[];
 
   /** Explicit upstream server. When unset the gateway spawns or discovers one. */
@@ -93,6 +104,30 @@ export interface Config {
   readonly upstreamStartTimeoutMs: number;
   readonly upstreamRequestTimeoutMs: number;
   readonly upstreamFirstTokenTimeoutMs: number;
+  /**
+   * How long a turn keeps consuming after the upstream event stream reconnected.
+   *
+   * The stream is volatile and a mid-turn gap may still deliver the terminal frame
+   * inside this window, so the turn completes normally instead of failing with
+   * `503 event_stream_lost`. Bounded by the remaining request budget.
+   */
+  readonly eventGraceMs: number;
+  /**
+   * Frames one completion may hold for a consumer that stopped reading.
+   *
+   * Past this bound the turn fails through the `event_stream_lost` path, because a
+   * frame that was not queued leaves a gap. Far above any legitimate burst.
+   */
+  readonly queueMaxEvents: number;
+  /**
+   * Largest `thinking.budget_tokens` `/v1/messages` accepts; `0` (the default)
+   * accepts any value.
+   *
+   * The budget is only consumed as an effort bucket, so an absurd figure is
+   * silently treated as `max` unless the operator caps it; a value above the cap
+   * answers `400 invalid_request` naming `thinking.budget_tokens`.
+   */
+  readonly maxThinkingBudgetTokens: number;
   /**
    * Cap, in bytes, on `<dataDir>/logs/opencode-<port>.log`; `0` keeps the file
    * unbounded. The file is appended to for the whole life of the supervised
@@ -310,23 +345,29 @@ function envList(name: string): string[] {
  * `node:net`'s own address parser. A zone-qualified IPv6 literal is rejected
  * because `proxy-addr` does not understand the `%zone` suffix.
  *
- * A `/0` prefix is rejected as well: it matches every address of that family, so
- * the leftmost `x-forwarded-for` entry of any peer becomes the client address and
- * both the rate-limit bucket and every access-log line are caller-controlled.
+ * A prefix has to stay narrow as well: `/0` was already rejected, but `0.0.0.0/1`
+ * and `::/1` were not, and `proxy-addr` reads those as trusting half the address
+ * space — the leftmost `x-forwarded-for` entry of any peer would become the
+ * client address, and both the rate-limit bucket and every access-log line would
+ * be caller-controlled. The floor is a quarter of the family (`/2` IPv4, `/2`
+ * IPv6), so every service range an operator really fronts (`10.0.0.0/8`,
+ * `172.16.0.0/12`, `fd00::/8`, `2600:1f18::/33`) stays usable while a range that
+ * stops constraining anything is refused.
  */
 function isTrustedProxyEntry(entry: string): boolean {
   if (entry.includes("%")) return false;
   const parts = entry.split("/");
   const address = parts[0];
-  if (address === undefined || parts.length > 2) return false;
+  if (address === undefined || address === "" || parts.length > 2) return false;
   const family = isIP(address);
   if (family === 0) return false;
   const prefix = parts[1];
   if (prefix === undefined) return true;
   if (!/^\d{1,3}$/.test(prefix)) return false;
   const length = Number(prefix);
-  if (length <= 0) return false;
-  return length <= (family === 4 ? 32 : 128);
+  const width = family === 4 ? 32 : 128;
+  if (length < 2 || length > width) return false;
+  return true;
 }
 
 /**
@@ -674,6 +715,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     // Burst `0` derives `max(1, ceil(rpm / 6))` from the effective rpm, so it is a
     // meaningful fallback and needs no override.
     rateLimitBurst: envInt("OPENCODE_RATE_LIMIT_BURST", 0, 0, MAX_RATE_LIMIT_RPM),
+    metricsRateLimitRpm: envInt("OPENCODE_METRICS_RATE_LIMIT_RPM", 0, 0, MAX_RATE_LIMIT_RPM),
     corsOrigins: Object.freeze(envList("OPENCODE_CORS_ORIGINS")),
 
     upstreamUrl: parseUpstreamUrl(),
@@ -686,6 +728,9 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     upstreamStartTimeoutMs: envInt("OPENCODE_START_TIMEOUT_MS", 30_000, 1000, MAX_TIMER_MS),
     upstreamRequestTimeoutMs: envInt("OPENCODE_REQUEST_TIMEOUT_MS", 600_000, 1000, MAX_TIMER_MS),
     upstreamFirstTokenTimeoutMs: envInt("OPENCODE_FIRST_TOKEN_TIMEOUT_MS", 180_000, 1000, MAX_TIMER_MS),
+    eventGraceMs: envInt("OPENCODE_EVENT_GRACE_MS", 5_000, 0, MAX_TIMER_MS),
+    queueMaxEvents: envInt("OPENCODE_QUEUE_MAX_EVENTS", 10_000, 1, Number.MAX_SAFE_INTEGER),
+    maxThinkingBudgetTokens: envInt("OPENCODE_MAX_THINKING_BUDGET_TOKENS", 0, 0, 1_000_000_000),
     upstreamLogMaxBytes: envInt("OPENCODE_UPSTREAM_LOG_MAX_BYTES", 32 * 1024 * 1024, 0, Number.MAX_SAFE_INTEGER),
     upstreamRestartCooldownMs: envInt("OPENCODE_UPSTREAM_RESTART_COOLDOWN_MS", 5_000, 0, 3_600_000),
 

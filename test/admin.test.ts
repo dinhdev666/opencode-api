@@ -245,10 +245,14 @@ describe("rate limiting", () => {
         expect(response.statusCode, `${url} must not be rate limited`).toBe(200);
       }
 
-      // `/metrics` is charged to the same bucket (H1): an anonymous scraper must
-      // not be able to walk every collector without limit.
-      const metrics = await app.inject({ method: "GET", url: "/metrics" });
-      expect(metrics.statusCode).toBe(429);
+      // An anonymous `/metrics` is charged to its own always-on bucket, so the
+      // drained per-key bucket above does not apply to it: its own burst 10 does,
+      // and the eleventh scrape is over budget (H1).
+      for (let index = 0; index < 11; index += 1) {
+        const metrics = await app.inject({ method: "GET", url: "/metrics" });
+        if (index < 10) expect(metrics.statusCode, `scrape ${index + 1}`).toBe(200);
+        else expect(metrics.statusCode).toBe(429);
+      }
 
       // `/ready` may answer 503 when no catalogue is cached; what matters is
       // that the limiter never answers 429 for it.
@@ -622,6 +626,33 @@ describe("the body deadline never outlives body receipt (SEC-14)", () => {
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(destroy).not.toHaveBeenCalled();
   });
+
+  it("does not extend the budget when a second path arms an already-armed request", async () => {
+    // `armBodyDeadline()` runs from the first `onRequest` hook and again from
+    // `frameworkErrors`. Re-arming cleared the timer and installed a fresh full
+    // budget, so the second call silently extended the bound.
+    const destroy = vi.fn();
+    let closeListeners = 0;
+    const request = {
+      raw: { socket: { destroy }, complete: false },
+    } as unknown as Parameters<typeof armBodyDeadline>[0];
+    const reply = {
+      raw: {
+        once: () => {
+          closeListeners += 1;
+        },
+      },
+    } as unknown as Parameters<typeof armBodyDeadline>[1];
+
+    armBodyDeadline(request, reply, { bodyTimeoutMs: 30 });
+    // A second arm 20 ms later must not restart the 30 ms budget.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    armBodyDeadline(request, reply, { bodyTimeoutMs: 30 });
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(destroy).toHaveBeenCalledTimes(1);
+    expect(closeListeners).toBe(1);
+  });
 });
 
 // ------------------------------------------------------- remaining admin routes ---
@@ -633,6 +664,7 @@ const ADMIN_ROUTES: Array<{ method: "GET" | "POST" | "DELETE"; url: string }> = 
   { method: "DELETE", url: "/admin/sessions" },
   { method: "DELETE", url: "/admin/sessions/conv-a" },
   { method: "POST", url: "/admin/upstream/restart" },
+  { method: "POST", url: "/admin/events/reconnect" },
 ];
 
 describe("admin route authentication", () => {
@@ -653,6 +685,51 @@ describe("admin route authentication", () => {
 });
 
 describe("GET /admin/status", () => {
+  it("reports the event-stream state so a wedged hub is visible", async () => {
+    const ctx = createTestContext();
+    const app = await buildServer(ctx);
+    try {
+      const response = await app.inject({ method: "GET", url: "/admin/status", headers: AUTH });
+      expect(response.statusCode).toBe(200);
+      const body = response.json() as { eventStream: Record<string, unknown> };
+      expect(body.eventStream).toEqual({
+        started: false,
+        connected: false,
+        reconnectDelayMs: expect.any(Number),
+        generation: expect.any(Number),
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("forces a fresh subscription without touching the upstream process", async () => {
+    // A wedged hub was otherwise only recoverable by restarting the shared
+    // upstream, which fails every in-flight turn: this reuses the same
+    // stop/start pair the process-exit path uses and reports the generation.
+    const ctx = createTestContext();
+    const app = await buildServer(ctx);
+
+    const stop = vi.spyOn(ctx.events, "stop").mockResolvedValue(undefined);
+    const start = vi.spyOn(ctx.events, "start").mockImplementation(() => undefined);
+    const upstreamStop = vi.spyOn(ctx.upstream, "stop");
+
+    try {
+      const response = await app.inject({ method: "POST", url: "/admin/events/reconnect", headers: AUTH });
+      expect(response.statusCode).toBe(200);
+      const body = response.json() as { reconnected: boolean; generation: number };
+      expect(body.reconnected).toBe(true);
+      expect(typeof body.generation).toBe("number");
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(start).toHaveBeenCalledTimes(1);
+      // The upstream process is deliberately untouched: that is what makes this
+      // safe to call while other turns are in flight.
+      expect(upstreamStop).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
   it("returns the documented sections and the upstream stderr tail", async () => {
     const ctx = contextWithUpstreamStatus({
       ready: true,
@@ -799,6 +876,26 @@ describe("sticky session administration", () => {
       const body = after.json() as { count: number; sessions: Array<{ key: string }> };
       expect(body.count).toBe(1);
       expect(body.sessions.map((session) => session.key)).toEqual(["conv-b"]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("drops one record without materialising the whole cache", async () => {
+    // The route only needs a boolean. `list()` flattens and sorts every cached
+    // record (up to `OPENCODE_SESSION_MAX`), so the route must not call it.
+    const ctx = createTestContext();
+    for (let index = 0; index < 50; index += 1) seedSession(ctx, `conv-${index}`, `ses_${index}`);
+    const list = vi.spyOn(ctx.sessions, "list");
+    const app = await buildServer(ctx);
+    try {
+      const dropped = await app.inject({ method: "DELETE", url: "/admin/sessions/conv-7", headers: AUTH });
+      expect(dropped.json()).toEqual({ key: "conv-7", cleared: 1 });
+      expect(list).not.toHaveBeenCalled();
+
+      const missing = await app.inject({ method: "DELETE", url: "/admin/sessions/never-seen", headers: AUTH });
+      expect(missing.json()).toEqual({ key: "never-seen", cleared: 0 });
+      expect(list).not.toHaveBeenCalled();
     } finally {
       await app.close();
     }

@@ -736,6 +736,24 @@ describe("hashing helpers", () => {
     expect(hashTools([])).toBe("none");
     expect(hashTools([a])).not.toBe(hashTools([b]));
   });
+
+  it("orders tool names by code unit so the digest cannot depend on the host locale", () => {
+    // `localeCompare` sorts ["Bash", "apple"] as ["apple", "Bash"] under English
+    // collation but ["Bash", "apple"] by code unit, and the digest is persisted in
+    // `sessions.json`, so a locale/ICU difference silently invalidated the cache.
+    const upper: ToolDefinition = { name: "Bash", parameters: {} };
+    const lower: ToolDefinition = { name: "apple", parameters: {} };
+
+    expect(hashTools([upper, lower])).toBe(hashTools([lower, upper]));
+    // The digest is asserted against the code-unit order explicitly, so a
+    // comparator change cannot pass by merely being order-independent.
+    const codeUnitSorted = [
+      { name: "Bash", description: "", parameters: {} },
+      { name: "apple", description: "", parameters: {} },
+    ];
+    const expected = createHash("sha256").update(JSON.stringify(codeUnitSorted)).digest("hex").slice(0, 16);
+    expect(hashTools([upper, lower])).toBe(expected);
+  });
 });
 
 describe("session persistence debounce", () => {

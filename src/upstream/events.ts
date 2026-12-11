@@ -118,6 +118,17 @@ export class EventHub {
     return this.#reconnectDelayMs;
   }
 
+  /**
+   * Monotonic connection-loop generation.
+   *
+   * `stop()` retires the running loop by bumping this, so the counter makes the
+   * "two loops consuming the same stream" class directly observable from
+   * `/admin/status` instead of only through debug logs.
+   */
+  get generation(): number {
+    return this.#generation;
+  }
+
   /** Start the background subscription. Idempotent. */
   start(): void {
     if (this.#running) return;

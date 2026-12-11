@@ -202,6 +202,7 @@ When nothing is found the request fails with:
 | `DELETE` | `/admin/sessions` | Drop every sticky session. |
 | `DELETE` | `/admin/sessions/{key}` | Drop one sticky session by the `key` the list reports (`{key, cleared}`, idempotent). |
 | `POST` | `/admin/upstream/restart` | Restart or re-resolve the upstream server. |
+| `POST` | `/admin/events/reconnect` | Force a fresh upstream event-stream subscription without touching the server. |
 | `GET` | `/` | Unauthenticated endpoint index. |
 
 Request and response shapes, SSE frames and error bodies: [docs/API.md](docs/API.md).
@@ -503,6 +504,7 @@ Query `GET /v1/models` instead of guessing.
 | `OPENCODE_DRAIN_MS` | `10000` | Graceful HTTP drain bound during shutdown; when it expires the remaining connections are force-closed so a hung stream cannot keep the upstream child alive. |
 | `OPENCODE_RATE_LIMIT_RPM` | `0` (disabled) | Per-minute request budget per API key; `0` turns rate limiting off. |
 | `OPENCODE_RATE_LIMIT_BURST` | `0` | Burst capacity allowed on top of the per-minute budget; `0` derives `max(1, ceil(rpm/6))`. The limiter is off only when `OPENCODE_RATE_LIMIT_RPM=0`. |
+| `OPENCODE_METRICS_RATE_LIMIT_RPM` | `0` | Scrapes per minute allowed for an **anonymous** `GET /metrics`; `0` (and anything below 60) keeps the always-on floor of 60 rpm / burst 10 per client address, independent of `OPENCODE_RATE_LIMIT_RPM`. |
 | `OPENCODE_TRUST_PROXY` | `false` | Trust `x-forwarded-*` for the client address: `true` trusts every hop, a positive integer is a hop count, and a CSV list is an IP/CIDR allow-list (the supported form). An unrecognised value warns and falls back to `false`. |
 | `OPENCODE_CORS_ORIGINS` | *(empty)* | Browser origins allowed to call the gateway; `*` allows every origin. |
 | `OPENCODE_SERVER_URL` / `OPENCODE_SERVER_PASSWORD` | *(unset)* | Explicit upstream server. |
@@ -513,6 +515,9 @@ Query `GET /v1/models` instead of guessing.
 | `OPENCODE_START_TIMEOUT_MS` | `30000` | Time allowed for the private upstream server to report readiness. |
 | `OPENCODE_REQUEST_TIMEOUT_MS` | `600000` | Wall-clock budget for one upstream turn. |
 | `OPENCODE_FIRST_TOKEN_TIMEOUT_MS` | `180000` | Budget for the first output of a turn; re-armed by every liveness frame, so a turn running native tools is not killed for "producing no output". |
+| `OPENCODE_EVENT_GRACE_MS` | `5000` | How long a turn keeps consuming after the upstream event stream reconnected before it fails with `503 event_stream_lost`. |
+| `OPENCODE_QUEUE_MAX_EVENTS` | `10000` | Frames one completion may hold for a consumer that stopped reading; past it the turn fails through the same `event_stream_lost` path. |
+| `OPENCODE_MAX_THINKING_BUDGET_TOKENS` | `0` (no cap) | Largest `thinking.budget_tokens` `/v1/messages` accepts; above it the request answers `400 invalid_request` naming `thinking.budget_tokens`. |
 | `OPENCODE_DATA_DIR` | `./.opencode-api` | Gateway state directory: upstream logs and the optional session file. |
 | `OPENCODE_UPSTREAM_LOG_MAX_BYTES` | `33554432` | Cap on `<data dir>/logs/opencode-<port>.log`; the file is truncated and reopened past it, `0` keeps it unbounded. |
 | `OPENCODE_UPSTREAM_RESTART_COOLDOWN_MS` | `5000` | Minimum spacing between two `POST /admin/upstream/restart` calls; inside the window the route answers `429` with `retry-after`. `0` disables the cooldown. |
@@ -564,18 +569,20 @@ Every variable, with types, defaults and security notes:
   `upstream_requests_total`, `upstream_request_duration_seconds`,
   `tokens_total`, `cost_total`, `completions_total`, `active_streams`, `upstream_restarts_total`,
   `session_cache_entries`, `event_stream_connected`, `event_stream_reconnects_total`,
-  `event_frames_dropped_total`, `rate_limit_rejections_total`, plus process
+  `event_frames_dropped_total`, `rate_limit_rejections_total`,
+  `attachment_omissions_total`, `session_cache_lookups_total`, plus process
   defaults. Requires a key unless `OPENCODE_METRICS_PUBLIC=true` is set **and** no
   `OPENCODE_METRICS_TOKEN` is configured. With a token configured the endpoint is
   never anonymous: the token is accepted (and checked first), and a valid general
-  API key is still accepted, so a scraper can be given either. While
-  `OPENCODE_RATE_LIMIT_RPM` is non-zero `/metrics` is charged to the same
-  rate-limit bucket as the API routes. With the default
-  `OPENCODE_RATE_LIMIT_RPM=0` the request limiter is off for every route **except**
-  the anonymous `/metrics` case: while that endpoint is public and has no token, a
-  dedicated floor of 60 scrapes per minute (burst 10) per client address still
-  applies, so a credential-less deployment cannot be walked for free. Only the
-  liveness probes and `OPTIONS` stay exempt.
+  API key is still accepted, so a scraper can be given either. An anonymous
+  `/metrics` is always charged to its own bucket, independently of
+  `OPENCODE_RATE_LIMIT_RPM`: a floor of 60 scrapes per minute (burst 10) per client
+  address applies, and `OPENCODE_METRICS_RATE_LIMIT_RPM` raises it, so a
+  credential-less deployment cannot be walked for free and lowering the request
+  limit for upstream quota never throttles metrics collection. A request that
+  carries a key, or a private `/metrics`, is charged to the same rate-limit bucket
+  as the API routes while `OPENCODE_RATE_LIMIT_RPM` is non-zero. Only the liveness
+  probes and `OPTIONS` stay exempt.
 * **`/admin/*`** — `/admin/status` (config, upstream binary and URL, catalog
   counts, session count), `/admin/config` (effective configuration with API keys
   and the upstream password redacted), `/admin/models/refresh`, `/admin/sessions`

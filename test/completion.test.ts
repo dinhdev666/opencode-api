@@ -1076,8 +1076,54 @@ describe("completion outcome metrics", () => {
     expect(series[0]?.labels["error_code"]).toBe("");
   });
 
+  it("counts a turn the provider finished with `error` under the gateway's own code", async () => {
+    // `mapFinish()` turns upstream `finish: "error"` into `FinishReason "error"`,
+    // and every surface renders that turn as `502 upstream_error`. Without a code
+    // the counter reported the empty label the docs reserve for success, so a
+    // panel filtering on a non-empty `error_code` missed the whole class.
+    const { deps, metrics } = harness(() => [
+      event("session.step.started", { assistantMessageID: "msg_a1" }),
+      event("session.step.ended", {
+        assistantMessageID: "msg_a1",
+        finish: "error",
+        tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
+      }),
+      event("session.execution.succeeded", { assistantMessageID: "msg_a1" }),
+    ]);
+
+    await collectCompletion(request(), deps);
+
+    const failure = (await metricSeries(metrics, "opencode_api_completions_total")).find((entry) =>
+      matches(entry.labels, { finish_reason: "error" }),
+    );
+    expect(failure?.value).toBe(1);
+    expect(failure?.labels["error_code"]).toBe("upstream_error");
+  });
+
+  it("meters why the sticky session was or was not reused", async () => {
+    // The store computed the reason on every turn and nothing read it, so a cache
+    // that silently stopped matching (a tool-hash or prefix drift) had no signal.
+    const { deps, metrics } = harness(() => simpleTurn("Hi there"));
+
+    await collectCompletion(request({ conversationKey: "conv-metric", messages: [{ role: "user", text: "Hello" }] }), deps);
+    await collectCompletion(
+      request({
+        conversationKey: "conv-metric",
+        messages: [
+          { role: "user", text: "Hello" },
+          { role: "assistant", text: "Hi there" },
+          { role: "user", text: "More" },
+        ],
+      }),
+      deps,
+    );
+
+    const lookups = await metricSeries(metrics, "opencode_api_session_cache_lookups_total");
+    const labels = lookups.map((entry) => entry.labels["result"]).sort();
+    expect(labels).toEqual(["no-record", "prefix-match"]);
+  });
+
   it("lands every upstream-controlled error code on the same bounded label", async () => {
-    // The closed `error_code` allow-list is a documented contract
     // (`docs/ARCHITECTURE.md` §4.3), so these are the only values a failure may
     // put in the label. Two arbitrary upstream `type` values must not each become
     // a new time series in the prom-client registry.
@@ -1546,6 +1592,39 @@ describe("runCompletion streaming", () => {
     expect(reasoningEnd?.messageId).toBe("msg_step");
     expect(textEnd?.text).toBe("answer");
     expect(textEnd?.messageId).toBe("msg_step");
+  });
+
+  it("carries the assistant id on the consolidated frame when a turn only sent deltas", async () => {
+    // No `session.text.ended` frame: `finalise()`'s consolidated `text_end` is the
+    // only one the turn emits, so without the id a streamed surface could never
+    // obtain the identifier the buffered aggregate reads from `end`.
+    const { deps } = harness(() => [
+      event("session.step.started", { assistantMessageID: "msg_only_deltas", agent: "build" }),
+      event("session.text.delta", { assistantMessageID: "msg_only_deltas", ordinal: 0, delta: "just deltas" }),
+      event("session.step.ended", {
+        assistantMessageID: "msg_only_deltas",
+        finish: "stop",
+        tokens: { input: 3, output: 2, reasoning: 0, cache: { read: 0, write: 0 } },
+      }),
+      event("session.execution.succeeded", { assistantMessageID: "msg_only_deltas" }),
+    ]);
+
+    const events: CompletionEvent[] = [];
+    for await (const item of runCompletion(request({ stream: true }), deps)) {
+      events.push(item);
+    }
+
+    const textEnds = events.filter(
+      (item): item is Extract<CompletionEvent, { kind: "text_end" }> => item.kind === "text_end",
+    );
+    expect(textEnds).toHaveLength(1);
+    expect(textEnds[0]?.text).toBe("just deltas");
+    expect(textEnds[0]?.messageId).toBe("msg_only_deltas");
+
+    const end = events.find(
+      (item): item is Extract<CompletionEvent, { kind: "end" }> => item.kind === "end",
+    );
+    expect(end?.messageId).toBe("msg_only_deltas");
   });
 
   it("reuses a sticky session for the next turn and only sends the new message", async () => {

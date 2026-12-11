@@ -17,6 +17,8 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
    * default). `0` disables the cooldown.
    */
   let lastRestartAt = 0;
+  /** Last forced event-stream reconnect, for the same cooldown. */
+  let lastEventReconnectAt = 0;
   app.get("/admin/status", async () => {
     const upstream = ctx.upstream.status();
     const catalog = ctx.models.cached;
@@ -41,6 +43,10 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
         cached: catalog?.models.length ?? 0,
         agents: catalog?.agents.length ?? 0,
         fetchedAt: catalog ? new Date(catalog.fetchedAt).toISOString() : null,
+        // The age of that timestamp: `OPENCODE_MODEL_CACHE_TTL_MS` decides when a
+        // retained catalogue is replaced, so the age is what tells a live list
+        // from one still being served inside its retention window.
+        ageMs: catalog ? Math.max(0, Date.now() - catalog.fetchedAt) : null,
       },
       sessions: {
         entries: ctx.sessions.size(),
@@ -50,6 +56,15 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
         // series — a global monotonic total has no useful label set and would
         // only add cardinality to a registry that bounds every label.
         serialisedCharacters: sessionHashStats.serialisedCharacters,
+      },
+      eventStream: {
+        started: ctx.events.started,
+        connected: ctx.events.connected,
+        reconnectDelayMs: ctx.events.reconnectDelayMs,
+        // A racing `stop()`+`start()` that left two loops consuming the same
+        // stream is visible here as a generation that moved without the previous
+        // loop having retired.
+        generation: ctx.events.generation,
       },
     };
   });
@@ -172,7 +187,9 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
   // should not have to first probe whether the conversation was still cached.
   app.delete<{ Params: { key: string } }>("/admin/sessions/:key", async (request) => {
     const { key } = request.params;
-    const existed = ctx.sessions.list().some((record) => record.key === key);
+    // `has()` instead of `list().some(...)`: the listing flattens and sorts every
+    // cached record to answer one boolean.
+    const existed = ctx.sessions.has(key);
     if (existed) ctx.sessions.invalidate(key, "admin request");
     return { key, cleared: existed ? 1 : 0 };
   });
@@ -194,5 +211,28 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
     await ctx.upstream.stop();
     const endpoint = await ctx.upstream.resolve();
     return { url: endpoint.url, source: endpoint.source, pid: endpoint.pid ?? null };
+  });
+
+  // Force a fresh subscription without touching the upstream process. A wedged hub
+  // (a half-open socket that never rejects `read()`) was otherwise only
+  // recoverable by restarting the shared upstream, which fails every in-flight
+  // turn; this reuses the same stop/start pair the process-exit path uses.
+  app.post("/admin/events/reconnect", async () => {
+    const cooldownMs = ctx.config.upstreamRestartCooldownMs;
+    const sinceLast = Date.now() - lastEventReconnectAt;
+    if (cooldownMs > 0 && lastEventReconnectAt > 0 && sinceLast < cooldownMs) {
+      const retryAfterMs = cooldownMs - sinceLast;
+      throw new ApiError(
+        429,
+        "rate_limit_error",
+        `The event stream was reconnected ${Math.round(sinceLast / 1000)}s ago; retry in ${Math.ceil(retryAfterMs / 1000)}s.`,
+        { code: "rate_limit_exceeded", retryAfterMs },
+      );
+    }
+    lastEventReconnectAt = Date.now();
+    const before = ctx.events.generation;
+    await ctx.events.stop();
+    ctx.events.start();
+    return { reconnected: true, generation: ctx.events.generation, previousGeneration: before };
   });
 }

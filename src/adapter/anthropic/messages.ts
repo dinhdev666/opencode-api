@@ -13,7 +13,7 @@
  *   - the `x_opencode` object attached to the response payload.
  */
 import { randomBytes } from "node:crypto";
-import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import { z } from "zod";
 
 import { completionDeps, type AppContext } from "../../context.js";
@@ -40,8 +40,10 @@ import type {
   Usage,
 } from "../../types/internal.js";
 import { EMPTY_USAGE } from "../../types/internal.js";
+import { headerValue } from "../common/http.js";
+import { recordAttachmentOmission } from "../common/media.js";
 import { reasoningFromEffort, reasoningFromThinking } from "../common/reasoning.js";
-import { normaliseStopSequences } from "../common/stop.js";
+import { normaliseStopSequences, StopSequenceFilter } from "../common/stop.js";
 
 /**
  * Payload of a base64 `data:` URI, or `undefined` for any other URL.
@@ -322,17 +324,41 @@ export interface AnthropicOpenCodeExtension {
    * the OpenAI surfaces give through `x_opencode.unapplied`. Omitted when empty.
    */
   unapplied?: string[];
+  /** Delimiters the adapter applied to the visible text, when the request named any. */
+  stop?: string[];
   /** Spend the provider reported for the turn; omitted when it reported none. */
   cost?: number;
+  /**
+   * What actually happened to the caller's thinking request.
+   *
+   * The OpenAI surfaces report `x_opencode.reasoning.{enabled,note}`, but this is
+   * the surface Anthropic SDKs use for `thinking`: without it a request whose
+   * thinking block could not be honoured (no variants, reasoning disabled by
+   * configuration, an effort the model does not expose) looked identical to one
+   * that was. Purely additive to the non-standard extension object.
+   */
+  reasoning?: {
+    requested: boolean;
+    enabled: boolean;
+    /** Effective thinking-effort variant, when one was selected. */
+    effort?: string;
+    /** Why reasoning is off, when the orchestrator explained it. */
+    note?: string;
+  };
 }
 
 /**
- * The generation knobs of this request the gateway cannot apply.
+ * Generation knobs this gateway accepts for client compatibility but cannot
+ * apply, in the order the reference documents them.
  *
  * Read from the normalised request rather than the raw body so the buffered and
- * the streamed path agree by construction.
+ * the streamed path agree by construction, and `/v1/messages/count_tokens` uses
+ * the same helper so the two endpoints cannot report a different list for the
+ * same body — the count request schema accepts those fields too, and silently
+ * dropping them there was the same accept-and-ignore defect this list exists to
+ * expose.
  */
-function unappliedGenerationKnobs(request: InternalRequest): string[] {
+export function unappliedGenerationKnobs(request: InternalRequest): string[] {
   const unapplied: string[] = [];
   if (request.temperature !== undefined) unapplied.push("temperature");
   if (request.topP !== undefined) unapplied.push("top_p");
@@ -477,11 +503,28 @@ function argumentsFromInput(input: unknown): string {
  * `effort` alias stays exempt because it is the gateway's own convenience
  * spelling. `docs/API.md` §4 documents this rule.
  */
-function assertThinkingBudget(thinking: AnthropicRequestInput["thinking"]): void {
+function assertThinkingBudget(
+  thinking: AnthropicRequestInput["thinking"],
+  maxBudgetTokens: number | undefined,
+): void {
   if (thinking === undefined || thinking.type !== "enabled") return;
   if (thinking.budget_tokens === undefined && thinking.effort === undefined) {
     throw ApiError.badRequest(
       "`thinking.type: \"enabled\"` requires an integer `budget_tokens` (or the non-standard `effort` alias).",
+      { code: "invalid_request", param: "thinking.budget_tokens" },
+    );
+  }
+  // Optional deployment policy: the budget is only consumed as an effort bucket, so
+  // a huge value is accepted as `max` (and perturbs the sticky-session key) unless
+  // the operator caps it. `0`/unset keeps the previous accept-anything behaviour.
+  if (
+    maxBudgetTokens !== undefined &&
+    maxBudgetTokens > 0 &&
+    thinking.budget_tokens !== undefined &&
+    thinking.budget_tokens > maxBudgetTokens
+  ) {
+    throw ApiError.badRequest(
+      `\`thinking.budget_tokens\` is ${thinking.budget_tokens}, above the ${maxBudgetTokens} this deployment allows.`,
       { code: "invalid_request", param: "thinking.budget_tokens" },
     );
   }
@@ -687,6 +730,7 @@ async function resolveBlockMedia(
           field: "messages",
           ...(options.signal !== undefined ? { signal: options.signal } : {}),
           ...(options.budget !== undefined ? { budget: options.budget } : {}),
+          onOmit: (omission) => recordAttachmentOmission(options.ctx, omission),
         })
       : { attachments: [] as Attachment[], omitted: [] as OmittedAttachment[] };
 
@@ -756,7 +800,7 @@ export async function toInternalRequest(
   body: AnthropicRequestInput,
   options: ToInternalOptions,
 ): Promise<InternalRequest> {
-  assertThinkingBudget(body.thinking);
+  assertThinkingBudget(body.thinking, options.ctx.config.maxThinkingBudgetTokens);
   const messages: InternalMessage[] = [];
   const systemText = systemToText(body.system);
   if (systemText.length > 0) messages.push({ role: "system", text: systemText });
@@ -1054,6 +1098,20 @@ function thinkingSignature(id: string): string {
   return Buffer.from(`opencode-api:${id}`).toString("base64");
 }
 
+function reasoningExtension(
+  requested: boolean,
+  enabled: boolean,
+  variant: string | undefined,
+  note: string | undefined,
+): NonNullable<AnthropicOpenCodeExtension["reasoning"]> {
+  return {
+    requested,
+    enabled,
+    ...(variant !== undefined && variant !== "" ? { effort: variant } : {}),
+    ...(note !== undefined && note !== "" ? { note } : {}),
+  };
+}
+
 function usagePayload(usage: Usage): AnthropicUsagePayload {
   return {
     input_tokens: usage.inputTokens,
@@ -1101,83 +1159,6 @@ function stopReasonFor(
 }
 
 /**
- * Streaming filter for `stop_sequences`.
- *
- * Text deltas arrive in arbitrary chunks, so a sequence can straddle a delta
- * boundary ("hello E" + "ND world"). The filter emits everything that cannot be
- * part of a sequence and holds back the longest sequence minus one character —
- * the only suffix that can still become a match. When a sequence completes it
- * records the match and suppresses every later delta. `flush()` releases a
- * withheld suffix that never completed, so text is never lost. Only assistant
- * text is filtered: reasoning and tool arguments are never truncated.
- *
- * The hold rule is the O(1) one `StopSequenceFilter` in
- * `src/adapter/openai/chat.ts` already uses. The previous version walked every
- * suffix length of `#pending` and sliced at each step, so a 64 KiB tail that
- * shares a long prefix with a sequence cost ~5 s of blocked event loop (P-24).
- */
-class StopSequenceFilter {
-  readonly #sequences: readonly string[];
-  readonly #hold: number;
-  #pending = "";
-  #matched: string | undefined;
-
-  constructor(sequences: readonly string[]) {
-    this.#sequences = sequences.filter((sequence) => sequence.length > 0);
-    // A sequence can only be completed by a suffix that starts within the last
-    // `longest - 1` characters, so everything before that is safe to emit.
-    this.#hold = Math.max(0, this.#sequences.reduce((longest, entry) => Math.max(longest, entry.length), 0) - 1);
-  }
-
-  /** The sequence that ended the turn, once one has matched. */
-  get matched(): string | undefined {
-    return this.#matched;
-  }
-
-  /** Feed a text delta; returns the text that is safe to emit. */
-  push(delta: string): string {
-    if (this.#matched !== undefined || delta.length === 0) return "";
-    this.#pending += delta;
-
-    const hit = this.#earliestMatch();
-    if (hit !== undefined) {
-      const safe = this.#pending.slice(0, hit.index);
-      this.#pending = "";
-      this.#matched = hit.sequence;
-      return safe;
-    }
-
-    if (this.#pending.length <= this.#hold) return "";
-    const safe = this.#pending.slice(0, this.#pending.length - this.#hold);
-    this.#pending = this.#pending.slice(this.#pending.length - this.#hold);
-    return safe;
-  }
-
-  /** Release what is still withheld; a matched sequence itself is never emitted. */
-  flush(): string {
-    const tail = this.#matched === undefined ? this.#pending : "";
-    this.#pending = "";
-    return tail;
-  }
-
-  /** Earliest match; the longest sequence breaks a tie so the match is specific. */
-  #earliestMatch(): { index: number; sequence: string } | undefined {
-    let best: { index: number; sequence: string } | undefined;
-    for (const sequence of this.#sequences) {
-      const index = this.#pending.indexOf(sequence);
-      if (index === -1) continue;
-      if (
-        best === undefined ||
-        index < best.index ||
-        (index === best.index && sequence.length > best.sequence.length)
-      ) {
-        best = { index, sequence };
-      }
-    }
-    return best;
-  }
-}
-
 /**
  * Apply `stop_sequences` to a complete assistant text.
  *
@@ -1189,8 +1170,8 @@ export function truncateAtStopSequence(
   sequences: readonly string[] | undefined,
 ): { text: string; stopSequence: string | null } {
   const filter = new StopSequenceFilter(sequences ?? []);
-  const kept = `${filter.push(text)}${filter.flush()}`;
-  return { text: kept, stopSequence: filter.matched ?? null };
+  const kept = `${filter.push(text)}${filter.finish()}`;
+  return { text: kept, stopSequence: filter.matchedSequence ?? null };
 }
 
 /** Parse model-supplied tool arguments into the JSON object Anthropic expects. */
@@ -1272,6 +1253,16 @@ export function renderAnthropicMessage(
       // `cancelled` is not a normal finish: the answer is incomplete, and the
       // caller needs to be able to tell that from a complete `end_turn`.
       interrupted: collected.finishReason === "cancelled",
+      reasoning: reasoningExtension(
+        request.reasoning !== undefined && request.reasoning.disabled !== true,
+        collected.reasoningEnabled,
+        collected.variant,
+        collected.note,
+      ),
+      // The delimiters the adapter actually applied. `stop_sequences` truncation
+      // happens after the upstream turn, so the upstream `usage` counts a longer
+      // answer than the caller sees; naming the effective list makes that visible.
+      ...(request.stop !== undefined && request.stop.length > 0 ? { stop: [...request.stop] } : {}),
       ...(unapplied.length > 0 ? { unapplied } : {}),
       ...(collected.cost !== undefined ? { cost: collected.cost } : {}),
     },
@@ -1280,12 +1271,6 @@ export function renderAnthropicMessage(
 
 // ------------------------------------------------------------- streaming ---
 
-function headerValue(request: FastifyRequest, name: string): string | undefined {
-  const value = request.headers[name];
-  if (typeof value === "string" && value.length > 0) return value;
-  if (Array.isArray(value) && typeof value[0] === "string" && value[0].length > 0) return value[0];
-  return undefined;
-}
 
 /**
  * Stream one completion as Anthropic SSE.
@@ -1318,6 +1303,10 @@ async function streamAnthropicMessage(
     let openIndex = -1;
     let openKind: "thinking" | "text" | null = null;
     let reasoningEnabled = request.reasoning?.enabled === true && request.reasoning.disabled !== true;
+    /** Why reasoning is off, when the orchestrator explained it on `start`. */
+    let reasoningNote: string | undefined;
+    /** Effective thinking-effort variant the orchestrator selected, if any. */
+    let reasoningEffort: string | undefined;
     let finishReason: FinishReason = "stop";
     let usage: Usage = { ...EMPTY_USAGE };
     /** Provider cost of the turn, when the terminal event carried one. */
@@ -1430,6 +1419,8 @@ async function streamAnthropicMessage(
           case "start": {
             model = event.model.length > 0 ? event.model : model;
             reasoningEnabled = reasoningEnabled || event.reasoningEnabled;
+            if (event.note !== undefined && event.note !== "") reasoningNote = event.note;
+            if (event.variant !== undefined && event.variant !== "") reasoningEffort = event.variant;
             send(
               {
                 type: "message_start",
@@ -1518,7 +1509,7 @@ async function streamAnthropicMessage(
             // Anthropic `error` frame carries no partial message: returning
             // before the flush and the block stop left the client with a block
             // it could never close. Mirror the `finishReason: "error"` path.
-            sendText(stopFilter.flush());
+            sendText(stopFilter.finish());
             closeOpen();
             send(anthropicErrorFrame(event.error), "error");
             return reply;
@@ -1536,7 +1527,7 @@ async function streamAnthropicMessage(
       // The response head is committed and a block may still be open: close it
       // before the terminal `error` frame, exactly like the in-band failure
       // paths above, so the client can assemble the partial message.
-      sendText(stopFilter.flush());
+      sendText(stopFilter.finish());
       closeOpen();
       send(anthropicErrorFrame(toApiError(error, "OpenCode completion failed.")), "error");
       return reply;
@@ -1550,7 +1541,7 @@ async function streamAnthropicMessage(
       // accumulate `content_block_stop` to assemble the message. Returning
       // before this left every block opened during the turn dangling, so a
       // failure after a text delta produced a stream the SDK could not close.
-      sendText(stopFilter.flush());
+      sendText(stopFilter.finish());
       closeOpen();
       send(
         anthropicErrorFrame(
@@ -1567,7 +1558,7 @@ async function streamAnthropicMessage(
     // so it is flushed before the text block closes. A matched sequence is never
     // emitted. No text block is opened for a turn that produced none: the
     // buffered path contains no text block either.
-    sendText(stopFilter.flush());
+    sendText(stopFilter.finish());
     closeOpen();
 
     for (const call of calls) {
@@ -1596,8 +1587,8 @@ async function streamAnthropicMessage(
       {
         type: "message_delta",
         delta: {
-          stop_reason: stopReasonFor(stopFilter.matched, finishReason, calls, request.tools.length > 0),
-          stop_sequence: stopFilter.matched ?? null,
+          stop_reason: stopReasonFor(stopFilter.matchedSequence, finishReason, calls, request.tools.length > 0),
+          stop_sequence: stopFilter.matchedSequence ?? null,
         },
         usage: {
           // Anthropic counts thinking tokens inside `output_tokens`.
@@ -1607,18 +1598,22 @@ async function streamAnthropicMessage(
           cache_creation_input_tokens: usage.cacheWriteTokens,
         },
         // `cancelled` keeps `end_turn` but is flagged, so a client can tell an
-        // interrupted answer from a complete one. The ignored generation knobs
-        // and the provider cost travel on the same closing frame, which is where
-        // a streamed Anthropic client can read them.
-        ...(finishReason === "cancelled" || unapplied.length > 0 || cost !== undefined
-          ? {
-              x_opencode: {
-                ...(finishReason === "cancelled" ? { interrupted: true } : {}),
-                ...(unapplied.length > 0 ? { unapplied } : {}),
-                ...(cost !== undefined ? { cost } : {}),
-              },
-            }
-          : {}),
+        // interrupted answer from a complete one. The ignored generation knobs,
+        // the provider cost and what happened to the thinking request travel on
+        // the same closing frame, which is where a streamed Anthropic client can
+        // read them.
+        x_opencode: {
+          ...(finishReason === "cancelled" ? { interrupted: true } : {}),
+          reasoning: reasoningExtension(
+            request.reasoning !== undefined && request.reasoning.disabled !== true,
+            reasoningEnabled,
+            reasoningEffort,
+            reasoningNote,
+          ),
+          ...(request.stop !== undefined && request.stop.length > 0 ? { stop: [...request.stop] } : {}),
+          ...(unapplied.length > 0 ? { unapplied } : {}),
+          ...(cost !== undefined ? { cost } : {}),
+        },
       },
       "message_delta",
     );

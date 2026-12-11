@@ -25,6 +25,7 @@ import {
   estimateMediaTokens,
   parseAnthropicCountTokensBody,
   toInternalRequest,
+  unappliedGenerationKnobs,
   type AnthropicCountTokensBody,
 } from "./messages.js";
 
@@ -95,9 +96,18 @@ export function registerAnthropicCountTokenRoutes(app: FastifyInstance, ctx: App
     // looks like a five-token placeholder.
     const mediaTokens = estimateMediaTokens(body);
 
+    // The same `x_opencode.unapplied` list `/v1/messages` reports: this endpoint
+    // accepts the identical request schema, so `temperature`, `top_p`,
+    // `max_tokens` and `service_tier` are just as inert here and the caller must
+    // be able to see that instead of assuming they were applied.
+    const unapplied = unappliedGenerationKnobs(internal);
     return reply.status(200).send({
       input_tokens: Math.max(1, estimateRequestTokens(internal) + mediaTokens),
-      x_opencode: { estimated: true, method: mediaTokens > 0 ? "mixed+media" : "mixed" },
+      x_opencode: {
+        estimated: true,
+        method: mediaTokens > 0 ? "mixed+media" : "mixed",
+        ...(unapplied.length > 0 ? { unapplied } : {}),
+      },
     });
   });
 }

@@ -310,6 +310,35 @@ describe("SEC3 an anonymous public /metrics is throttled with the request limite
     }
   });
 
+  it("keeps the anonymous bucket when the request limiter is enabled", async () => {
+    // The bucket used to be selected only when `api.enabled` was false, so with a
+    // non-zero `OPENCODE_RATE_LIMIT_RPM` an anonymous scrape was charged to the
+    // api bucket instead: the documented 60 rpm / burst 10 policy never applied
+    // and the rejection reported itself as `scope="api"` with the api message.
+    const ctx = createTestContext({
+      config: { metricsEnabled: true, metricsPublic: true, rateLimitRpm: 600, rateLimitBurst: 600 },
+    });
+    const app = await buildServer(ctx);
+    try {
+      let throttled: LightMyRequestResponse | undefined;
+      for (let index = 0; index < 20 && throttled === undefined; index += 1) {
+        const response = await app.inject({ method: "GET", url: "/metrics", remoteAddress: "198.51.100.23" });
+        if (response.statusCode === 429) throttled = response;
+        else expect(response.statusCode, `scrape ${index + 1}`).toBe(200);
+      }
+
+      if (throttled === undefined) throw new Error("expected the dedicated metrics bucket to throttle");
+      const body = openAiError(throttled).error;
+      expect(body.code).toBe("rate_limit_exceeded");
+      expect(body.message).toContain("anonymous scrapes");
+
+      const series = await ctx.metrics.registry.metrics();
+      expect(series).toContain('opencode_api_rate_limit_rejections_total{scope="metrics"} 1');
+    } finally {
+      await app.close();
+    }
+  });
+
   it("leaves authenticated scrapes unthrottled when the api limiter is disabled", async () => {
     const ctx = createTestContext({
       config: { metricsEnabled: true, metricsPublic: false, rateLimitRpm: 0 },

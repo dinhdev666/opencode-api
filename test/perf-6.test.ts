@@ -249,7 +249,10 @@ describe("PERF-A2 count_tokens charges the conversation once, not once plus a re
     const response = await post(app, "/v1/messages/count_tokens", body);
     expect(response.statusCode).toBe(200);
     const wire = JSON.parse(response.body) as CountTokensResponse;
-    expect(wire.x_opencode).toEqual({ estimated: true, method: "mixed" });
+    // `max_tokens` travels in `unapplied` because this endpoint shares the
+    // `/v1/messages` request schema and cannot apply the knob either; the two
+    // endpoints must report the same list for the same body.
+    expect(wire.x_opencode).toEqual({ estimated: true, method: "mixed", unapplied: ["max_tokens"] });
 
     // Rebuild exactly what `estimateRequestTokens()` charges, through the same
     // normalisation the route uses (`resolveMedia: false`).

@@ -214,8 +214,9 @@ describe("mid-stream failure closes the open block (A-02)", () => {
     ];
     const app = await serverWith({ script: () => events });
 
-    // "END" makes the filter hold the two-character suffix "lo"; the failure
-    // must release it before the block closes instead of losing it.
+    // "END" makes the filter withhold the "lo" suffix that could still grow into
+    // the delimiter. The failure must release it before the block closes instead
+    // of losing it, and the caller still sees every character exactly once.
     const response = await post(app, messageBody({ stop_sequences: ["END"] }, true));
 
     expect(response.statusCode).toBe(200);

@@ -102,7 +102,44 @@ describe("health routes", () => {
       expect(health.statusCode).toBe(200);
       expect(health.json()).toMatchObject({ status: "ok", upstream: { ready: true } });
       expect(healthz.statusCode).toBe(200);
+      // The alias shares one payload builder, so a service/version change cannot
+      // reach one route and miss the other.
+      expect(healthz.json()).toMatchObject({
+        status: health.json().status,
+        service: health.json().service,
+        version: health.json().version,
+      });
       expect(listModels).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("reports how old the cached catalogue is", async () => {
+    // `/ready` and `/admin/status` reported the model count but not the age of the
+    // cached answer, so an operator could not tell a live catalogue from one still
+    // being served inside its `OPENCODE_MODEL_CACHE_TTL_MS` window.
+    const ctx = createTestContext();
+    const app = await buildServer(ctx);
+
+    try {
+      await ctx.models.catalog();
+
+      const ready = await app.inject({ method: "GET", url: "/ready" });
+      expect(ready.statusCode).toBe(200);
+      const body = ready.json() as { upstream: { models_age_ms: number | null } };
+      expect(body.upstream.models_age_ms).toBeTypeOf("number");
+      expect(body.upstream.models_age_ms).toBeGreaterThanOrEqual(0);
+
+      const status = await app.inject({
+        method: "GET",
+        url: "/admin/status",
+        headers: { authorization: "Bearer test-key" },
+      });
+      expect(status.statusCode).toBe(200);
+      const admin = status.json() as { models: { ageMs: number | null } };
+      expect(admin.models.ageMs).toBeTypeOf("number");
+      expect(admin.models.ageMs).toBeGreaterThanOrEqual(0);
     } finally {
       await app.close();
     }

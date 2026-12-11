@@ -97,6 +97,30 @@ export interface AcquireInput {
   fresh?: boolean;
 }
 
+/**
+ * Every reason `acquire()` can report, as a closed set.
+ *
+ * Exported so the metric label stays bounded: the reasons are an implementation
+ * detail of this store, and a future branch that forgets to extend the list must
+ * fail the metrics test rather than mint a new time series per request.
+ */
+export const ACQUIRE_REASONS = Object.freeze([
+  "cache-disabled",
+  "empty-conversation",
+  "forced-fresh",
+  "no-record",
+  "prefix-match",
+  "session-busy",
+  "model-or-agent-changed",
+  "permission-profile-changed",
+  "tool-set-changed",
+  "conversation-shrank",
+  "prefix-mismatch",
+] as const);
+
+/** Why `acquire()` reused or refused a cached upstream session. */
+export type AcquireReason = (typeof ACQUIRE_REASONS)[number];
+
 export interface AcquireResult {
   sessionId?: string;
   reused: boolean;
@@ -106,7 +130,7 @@ export interface AcquireResult {
   messages: InternalMessage[];
   key: string;
   /** Why the cached session was or was not used. */
-  reason: string;
+  reason: AcquireReason;
 }
 
 export class SessionStore {
@@ -190,6 +214,17 @@ export class SessionStore {
     const flat: SessionRecord[] = [];
     for (const candidates of this.#records.values()) flat.push(...candidates);
     return flat.sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+  }
+
+  /**
+   * True when this conversation key has at least one cached record.
+   *
+   * `DELETE /admin/sessions/{key}` only needs the boolean, and `list()` would
+   * flatten and sort every record (up to `OPENCODE_SESSION_MAX`) to answer it.
+   */
+  has(key: string): boolean {
+    const candidates = this.#records.get(key);
+    return candidates !== undefined && candidates.length > 0;
   }
 
   /**
@@ -841,6 +876,10 @@ export function hashTools(tools: { name: string; description?: string; parameter
   if (tools.length === 0) return "none";
   const normalised = tools
     .map((tool) => ({ name: tool.name, description: tool.description ?? "", parameters: tool.parameters }))
-    .sort((a, b) => a.name.localeCompare(b.name));
+    // Compared by code unit, never with `localeCompare`: the digest is folded into
+    // `deriveKey()` and persisted in `sessions.json`, so a locale- or ICU-dependent
+    // ordering would make two gateways (or one gateway after a Node upgrade) hash
+    // the same tool set differently and silently lose the sticky cache.
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return createHash("sha256").update(JSON.stringify(normalised)).digest("hex").slice(0, 16);
 }
