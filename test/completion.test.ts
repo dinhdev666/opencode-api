@@ -759,6 +759,23 @@ describe("collectCompletion", () => {
           }
           send(200, { data: { id: "msg_1" } });
           // Complete the turn on the event stream, exactly like the real server.
+          // The step frame matters: a turn always announces `session.step.started`
+          // before it can end, and the orchestrator holds a frame that can only
+          // *end* a turn until one that can only *belong to* it has arrived — a
+          // terminal frame alone cannot be attributed to this turn rather than to
+          // a previous one of the same reused session.
+          queueMicrotask(() => {
+            for (const listener of listeners.get(sessionId) ?? []) {
+              listener(
+                event("session.step.started", {
+                  assistantMessageID: "msg_2",
+                  agent: "build",
+                  model: { providerID: "opencode", id: "seaglass-alpha-free" },
+                  started: 0,
+                }),
+              );
+            }
+          });
           queueMicrotask(() => {
             for (const listener of listeners.get(sessionId) ?? []) {
               listener(event("session.execution.succeeded", { assistantMessageID: "msg_2" }));
@@ -1908,6 +1925,51 @@ describe("turn-scoped event handling", () => {
     const second = await collectCompletion(request(), deps);
     expect(second.text).toBe("Second");
     expect(second.finishReason).toBe("stop");
+  });
+
+  it("does not let an unorderable leftover terminal frame end the next turn", async () => {
+    // The stale check can only order a frame whose `created` is recognisably epoch
+    // milliseconds, and it deliberately fails open otherwise (the test above).
+    // A previous turn's terminal frame can therefore arrive with no usable stamp;
+    // because an interrupted turn keeps its record committed for reuse, that frame
+    // reaches the next turn of the same session. Accepting it finalised the turn
+    // with empty text and `finishReason: "cancelled"` — a wrong answer reported as
+    // a success. A terminal frame is held until a frame that can only belong to a
+    // running turn (`session.step.started`, here) proves the turn has started.
+    const { deps } = harness((_sessionId, call) =>
+      call === 0
+        ? simpleTurn("First")
+        : [
+            event("session.execution.interrupted", { assistantMessageID: "msg_a1" }),
+            ...simpleTurn("Second"),
+          ],
+    );
+
+    const first = await collectCompletion(request(), deps);
+    expect(first.text).toBe("First");
+    expect(first.finishReason).toBe("stop");
+
+    const second = await collectCompletion(request(), deps);
+    expect(second.text).toBe("Second");
+    expect(second.finishReason).toBe("stop");
+  });
+
+  it("still ends a turn whose only frame is a terminal one", async () => {
+    // The hold must not strand a legitimate terminal frame. `session.step.ended`
+    // is not held at all, so a turn that ends with a terminal step is unaffected —
+    // and the terminal frame that follows it is released by that step frame.
+    const { deps } = harness(() => [
+      event("session.step.started", {
+        assistantMessageID: "msg_t1",
+        agent: "build",
+        model: { providerID: "opencode", id: "seaglass-alpha-free" },
+        started: 0,
+      }),
+      event("session.execution.succeeded", { assistantMessageID: "msg_t1" }),
+    ]);
+
+    const turn = await collectCompletion(request(), deps);
+    expect(turn.finishReason).toBe("stop");
   });
 });
 
