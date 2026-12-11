@@ -84,6 +84,16 @@ jobs:
       # The range is the commits the event actually introduced: the PR's
       # base..head, or everything a push added.
       #
+      # Neither revision is guaranteed to form a range. `github.event.before` is
+      # all zeros for the first push of a branch and names the tag object it
+      # replaced for a tag push — an object a `fetch-depth: 0` clone never
+      # fetches — and even a revision the clone has can introduce nothing, as the
+      # `v1.0.0` tag re-created on a commit `main` already carried did: `git
+      # merge-base origin/main <head>` answered `<head>` itself and `commitlint`
+      # exited 9 with "Invalid input flags: --from and --to point to the same
+      # commit" instead of linting anything. `scripts/lint-commit-base.mjs` owns
+      # that decision now and always answers a floor that forms a real range.
+      #
       # `commitlint`'s built-in default ignores skip `Merge branch …`,
       # `Merge pull request …`, `Revert …` and other non-conventional subjects.
       # That is deliberate for third-party history, and it is why a merge commit
@@ -101,38 +111,25 @@ jobs:
           if [ "$EVENT_NAME" = "pull_request" ]; then
             from="$PR_BASE_SHA"
             to="$PR_HEAD_SHA"
-          elif [ -n "${PUSH_BEFORE_SHA:-}" ] \
-            && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] \
-            && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
-            from="$PUSH_BEFORE_SHA"
-            to="$PUSH_HEAD_SHA"
           else
-            # No usable base revision: the first push of a branch. Lint only the
-            # commits that push introduces, never the whole history — history
-            # already on `main` was gated when it landed, and third-party
-            # Dependabot messages are not this repository's to reformat.
-            base=""
-            for candidate in origin/main main; do
-              if git rev-parse --verify --quiet "$candidate" >/dev/null; then
-                base="$(git merge-base "$candidate" "$PUSH_HEAD_SHA" || true)"
-                [ -n "$base" ] && break
-              fi
-            done
-            if [ -z "$base" ]; then
-              # Last resort: the pushed commit itself, not its ancestors.
-              base="$(git rev-parse "$PUSH_HEAD_SHA^" 2>/dev/null || true)"
-            fi
-            if [ -n "$base" ]; then
-              echo "No push base; linting the commits introduced since $base"
-              pnpm exec commitlint --from "$base" --to "$PUSH_HEAD_SHA" --verbose
-              exit 0
-            fi
-            echo "No usable base revision; linting the pushed commit only."
-            pnpm exec commitlint --to "$PUSH_HEAD_SHA" --verbose
-            exit 0
+            from="${PUSH_BEFORE_SHA:-}"
+            to="$PUSH_HEAD_SHA"
           fi
-          echo "Linting the commit range $from..$to"
-          pnpm exec commitlint --from "$from" --to "$to" --verbose
+
+          # `from` is a hint, never a promise: it may be empty, all zeros, a
+          # revision this clone never fetched, or one that introduces nothing.
+          # The resolver answers the floor of a real range, and nothing at all
+          # when the pushed revision is a root commit whose parent cannot serve.
+          base="$(node scripts/lint-commit-base.mjs "$from" "$to")"
+          if [ -n "$base" ]; then
+            echo "Linting the commit range $base..$to"
+            pnpm exec commitlint --from "$base" --to "$to" --verbose
+          else
+            # `--last` lints the pushed revision alone, where a bare `--to` would
+            # lint every commit that revision carries.
+            echo "No usable base revision; linting the pushed commit only."
+            pnpm exec commitlint --last --verbose
+          fi
 
       # A direct push to `main` is the merge this workflow used to skip
       # altogether. The step above would not have caught a bad merge message
