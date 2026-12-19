@@ -15,12 +15,12 @@ import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { z } from "zod";
 import { headerValue } from "../common/http.js";
-import { failedTurnError, invalidRequestFromZod, openAiErrorFrame, unixSeconds } from "../common/openai.js";
+import { stripNullFields } from "../common/request.js";
 import { normaliseStopSequences, StopSequenceFilter, truncateAtStopSequences } from "../common/stop.js";
 import { completionDeps, type AppContext } from "../../context.js";
 import { ApiError, toApiError } from "../../errors.js";
 import { createDisconnectSignal } from "../../http/disconnect.js";
-import { SseWriter } from "../../http/sse.js";
+import { SseWriter, combineStreamSignal, sseWriterOptions } from "../../http/sse.js";
 import {
   EMPTY_USAGE,
   type FinishReason,
@@ -32,17 +32,49 @@ import type { CollectedCompletion } from "../../upstream/completion.js";
 import type { ResolvedModel } from "../../upstream/models.js";
 import {
   assertHonouredParameters,
+  assertSingleCompletion,
   completionCost,
+  failedTurnError,
+  invalidRequestFromZod,
   mapFinishReason,
-  normaliseNullFields,
+  openAiErrorFrame,
   openAiUsage,
   openCodeExtension,
   streamOpenCodeExtension,
   unappliedParameters,
-} from "./chat.js";
+  unixSeconds,
+} from "./shared.js";
 
 /** Metric label for this surface. */
 const SURFACE = "openai.completions";
+
+/** Optional fields OpenAI SDKs commonly serialise as an explicit `null`. */
+const NULLABLE_TOP_LEVEL_FIELDS: ReadonlySet<string> = new Set([
+  "stream",
+  "stream_options",
+  "temperature",
+  "top_p",
+  "max_tokens",
+  "stop",
+  "n",
+  "service_tier",
+  "user",
+  "presence_penalty",
+  "frequency_penalty",
+  "seed",
+  "logit_bias",
+  "logprobs",
+  "top_logprobs",
+  "best_of",
+  "suffix",
+  "modalities",
+  "audio",
+  "prediction",
+  "store",
+  "web_search_options",
+  "functions",
+  "function_call",
+]);
 
 // --------------------------------------------------------------- validation ---
 
@@ -91,7 +123,7 @@ type CompletionRequest = z.infer<typeof completionRequestSchema>;
 
 /** Validate a legacy-completions body, treating `null` optionals as absent. */
 function parseCompletionRequest(body: unknown): CompletionRequest {
-  const parsed = completionRequestSchema.safeParse(normaliseNullFields(body));
+  const parsed = completionRequestSchema.safeParse(stripNullFields(body, NULLABLE_TOP_LEVEL_FIELDS));
   if (!parsed.success) throw invalidRequestFromZod(parsed.error);
   return parsed.data;
 }
@@ -113,12 +145,7 @@ export function registerOpenAiCompletionRoutes(app: FastifyInstance, ctx: AppCon
       });
     }
 
-    if (body.n !== undefined && body.n !== 1) {
-      throw ApiError.badRequest("Only `n: 1` is supported by this gateway.", {
-        code: "invalid_request",
-        param: "n",
-      });
-    }
+    assertSingleCompletion(body.n);
 
     // An array `prompt` is only accepted when it holds exactly one element: the
     // gateway produces one completion per request (`n` must be 1), so a longer
@@ -265,10 +292,7 @@ async function streamCompletion(
   const base = { id, object: "text_completion", created, model: request.model };
   const stopFilter = new StopSequenceFilter(request.stop ?? []);
 
-  const writer = new SseWriter(reply, {
-    heartbeatMs: ctx.config.sseHeartbeatMs,
-    drainTimeoutMs: ctx.config.sseDrainTimeoutMs,
-  });
+  const writer = new SseWriter(reply, sseWriterOptions(ctx.config));
   let startEmitted = false;
   let finishReason: FinishReason = "stop";
   let failure: ApiError | undefined;
@@ -292,9 +316,7 @@ async function streamCompletion(
     return writer;
   };
 
-  const runSignal = AbortSignal.any(
-    options.signal === undefined ? [writer.closedSignal] : [options.signal, writer.closedSignal],
-  );
+  const runSignal = combineStreamSignal(options.signal, writer);
 
   const chunk = (text: string, reason: string | null): Record<string, unknown> => ({
     ...base,
@@ -403,4 +425,3 @@ async function streamCompletion(
 }
 
 // ------------------------------------------------------------------ helpers ---
-

@@ -13,16 +13,8 @@
  * workflows and the documentation, not a loaded module. They deliberately do
  * not build an image — unit tests here never need Docker or the network.
  */
-import { readFileSync } from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-
-function read(relativePath: string): string {
-  return readFileSync(path.join(repoRoot, relativePath), "utf8");
-}
+import { readRepoFile as read } from "./helpers/source-inventory.js";
 
 const dockerfile = read("Dockerfile");
 const ci = read(".github/workflows/ci.yml");

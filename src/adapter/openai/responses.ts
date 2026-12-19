@@ -43,11 +43,19 @@ import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { headerValue } from "../common/http.js";
-import { recordAttachmentOmission } from "../common/media.js";
-import { unixSeconds } from "../common/openai.js";
+import {
+  assertImageDetailAuto,
+  isDataUri,
+  mediaMarker,
+  mediaSourceFromUrl,
+  recordAttachmentOmission,
+  resolveMessageMedia,
+  type MessageMediaDraft,
+} from "../common/media.js";
 import { reasoningFromEffort } from "../common/reasoning.js";
+import { stripNullFields } from "../common/request.js";
 import { normaliseArguments } from "../common/tools.js";
-import { EMPTY_USAGE } from "../common/usage.js";
+import { EMPTY_USAGE, openAiTokenTotals } from "../common/usage.js";
 import {
   assertHonouredParameters,
   assertMediaRole,
@@ -55,14 +63,13 @@ import {
   completionCost,
   hasRenderableContent,
   rejectUnsupported,
-  resolveMessageMedia,
   unappliedParameters,
-  type MessageMediaDraft,
-} from "./chat.js";
+  unixSeconds,
+} from "./shared.js";
 import { completionDeps, type AppContext } from "../../context.js";
 import { ApiError, toApiError } from "../../errors.js";
 import { createDisconnectSignal } from "../../http/disconnect.js";
-import { SseWriter } from "../../http/sse.js";
+import { SseWriter, combineStreamSignal, sseWriterOptions } from "../../http/sse.js";
 import {
   createMediaBudget,
   type MediaBudget,
@@ -407,18 +414,6 @@ const NULL_MEANS_UNSET_FIELDS: ReadonlySet<string> = new Set([
   "safety_identifier",
 ]);
 
-/** Drop top-level `null` values for the optional request fields above. */
-function normaliseNullOptionals(body: unknown): unknown {
-  if (typeof body !== "object" || body === null || Array.isArray(body)) return body;
-  const record = body as Record<string, unknown>;
-  const cleaned: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(record)) {
-    if (value === null && NULL_MEANS_UNSET_FIELDS.has(key)) continue;
-    cleaned[key] = value;
-  }
-  return cleaned;
-}
-
 // ------------------------------------------------------------- wire payloads ---
 
 interface SummaryTextPart {
@@ -656,7 +651,7 @@ function assertInputMediaRoles(input: ResponsesRequest["input"]): void {
 
 export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppContext): void {
   app.post("/v1/responses", async (request: FastifyRequest, reply: FastifyReply) => {
-    const parsed = responsesRequest.safeParse(normaliseNullOptionals(request.body ?? {}));
+    const parsed = responsesRequest.safeParse(stripNullFields(request.body ?? {}, NULL_MEANS_UNSET_FIELDS));
     if (!parsed.success) {
       const invalidChoice = parsed.error.issues.find((issue) => issue.path[0] === "tool_choice");
       if (invalidChoice !== undefined) {
@@ -959,7 +954,7 @@ function messageDraft(
         text.push(part.refusal);
         break;
       case "input_image": {
-        assertImageDetail(part.detail);
+        assertImageDetailAuto(part.detail, "input_image.detail", "input");
         // Same rule as `input_file`: the gateway has no Files API, so a
         // `file_id`-only image gets the documented `unsupported_file_reference`
         // instead of the generic malformed-body error an undeclared field used to
@@ -970,7 +965,7 @@ function messageDraft(
             { code: "unsupported_file_reference", param: "input" },
           );
         }
-        media.push(urlSource(urlOf(part.image_url)));
+        media.push(mediaSourceFromUrl(urlOf(part.image_url)));
         break;
       }
       case "input_file": {
@@ -1015,7 +1010,7 @@ function messageDraft(
         break;
       }
       case "video_url":
-        media.push(urlSource(urlOf(part.video_url)));
+        media.push(mediaSourceFromUrl(urlOf(part.video_url)));
         break;
       default:
         break;
@@ -1054,27 +1049,16 @@ function mimeOfDataUri(value: string | undefined): string | undefined {
  * Anthropic surface's `mediaPlaceholder()`.
  */
 function mediaPlaceholder(part: MediaContentPart): string {
-  const marker = (kind: string, hint: string | undefined): string =>
-    hint === undefined ? `[${kind}]` : `[${kind}: ${hint}]`;
   switch (part.type) {
     case "input_image":
-      return marker("image", part.image_url === undefined ? undefined : mimeOfDataUri(urlOf(part.image_url)));
+      return mediaMarker("image", part.image_url === undefined ? undefined : mimeOfDataUri(urlOf(part.image_url)));
     case "input_file":
-      return marker("document", mimeOfDataUri(part.file_data));
+      return mediaMarker("document", mimeOfDataUri(part.file_data));
     case "input_audio":
-      return marker("audio", audioMime(part.input_audio.format));
+      return mediaMarker("audio", audioMime(part.input_audio.format));
     case "video_url":
-      return marker("video", mimeOfDataUri(urlOf(part.video_url)));
+      return mediaMarker("video", mimeOfDataUri(urlOf(part.video_url)));
   }
-}
-
-/** `input_image.detail` values the gateway can honour: it always sends full media. */
-function assertImageDetail(detail: string | undefined): void {
-  if (detail === undefined || detail === "auto") return;
-  throw ApiError.badRequest('`input_image.detail` must be "auto": this gateway cannot downscale media.', {
-    code: "unsupported_parameter",
-    param: "input",
-  });
 }
 
 /**
@@ -1088,21 +1072,6 @@ function assertImageDetail(detail: string | undefined): void {
 function urlOf(value: string | { url: string } | undefined): string {
   if (value === undefined) return "";
   return typeof value === "string" ? value : value.url;
-}
-
-/** URI schemes are case-insensitive, so `DATA:` is an inline payload too. */
-function isDataUri(value: string): boolean {
-  return /^data:/i.test(value);
-}
-
-/**
- * Build a media source from a URL-ish field.
- *
- * `resolveAttachment` keeps `dataUri` and `url` mutually exclusive, and treats
- * `url` as http(s)-only, so inline data URIs must not be routed through `url`.
- */
-function urlSource(value: string): MediaSource {
-  return isDataUri(value) ? { dataUri: value } : { url: value };
 }
 
 /** Flatten text-ish content; used for `function_call_output`. */
@@ -1200,12 +1169,11 @@ function toResponseUsage(usage: Usage): ResponseUsage {
   // so summing all three is what keeps
   // `input_tokens_details.cached_tokens` a subset of `input_tokens` and
   // `total_tokens` honest (P4). The Anthropic surface is deliberately different.
-  const inputTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
-  const outputTokens = usage.outputTokens + usage.reasoningTokens;
+  const totals = openAiTokenTotals(usage);
   return {
-    input_tokens: inputTokens,
-    output_tokens: outputTokens,
-    total_tokens: inputTokens + outputTokens,
+    input_tokens: totals.promptTokens,
+    output_tokens: totals.completionTokens,
+    total_tokens: totals.totalTokens,
     input_tokens_details: { cached_tokens: usage.cacheReadTokens },
     output_tokens_details: { reasoning_tokens: usage.reasoningTokens },
   };
@@ -1423,14 +1391,11 @@ async function streamResponse(
   ctx: AppContext,
   signal: AbortSignal,
 ): Promise<void> {
-  const writer = new SseWriter(reply, {
-    heartbeatMs: ctx.config.sseHeartbeatMs,
-    drainTimeoutMs: ctx.config.sseDrainTimeoutMs,
-  });
+  const writer = new SseWriter(reply, sseWriterOptions(ctx.config));
   // A writer that closed on a drain-deadline expiry must end the upstream turn
   // too: the reader is gone, so continuing to consume provider quota only bills
   // frames into a closed socket.
-  const runSignal = AbortSignal.any([signal, writer.closedSignal]);
+  const runSignal = combineStreamSignal(signal, writer);
   ctx.metrics.activeStreams.inc({ surface: SURFACE });
   let opened = false;
   const ensureOpen = (): void => {
@@ -1518,6 +1483,84 @@ function emitFrame(
   state.ensureOpen();
   writer.send(build(sequence), event);
   state.sequence = sequence + 1;
+}
+
+/**
+ * Announce the reasoning item and its summary part on first use.
+ *
+ * The output index is fixed here and reused by every later frame and by the
+ * terminal `output[]`; recomputing it would collide with an item opened first.
+ * Both announcements precede any content, so a client building `output[]` from
+ * the stream never sees content or a `.done` for an unannounced item.
+ */
+function announceReasoning(writer: SseWriter, state: StreamState): void {
+  if (state.reasoningStarted) return;
+  state.reasoningStarted = true;
+  state.reasoningVisible = true;
+  const index = state.messageIndex === undefined ? 0 : state.messageIndex + 1;
+  state.reasoningIndex = index;
+  emitFrame(writer, state, "response.output_item.added", (sequence) => ({
+    type: "response.output_item.added",
+    sequence_number: sequence,
+    output_index: index,
+    item: reasoningItem(state.reasoningId, "", "in_progress"),
+  }));
+  emitFrame(writer, state, "response.reasoning_summary_part.added", (sequence) => ({
+    type: "response.reasoning_summary_part.added",
+    sequence_number: sequence,
+    item_id: state.reasoningId,
+    output_index: index,
+    summary_index: 0,
+    part: { type: "summary_text", text: "" },
+  }));
+}
+
+/** Emit one reasoning-summary delta on the summary part announced above. */
+function emitReasoningDelta(writer: SseWriter, state: StreamState, delta: string): void {
+  emitFrame(writer, state, "response.reasoning_summary_text.delta", (sequence) => ({
+    type: "response.reasoning_summary_text.delta",
+    sequence_number: sequence,
+    item_id: state.reasoningId,
+    output_index: state.reasoningIndex ?? 0,
+    summary_index: 0,
+    delta,
+  }));
+}
+
+/** Announce the assistant message item and its content part on first use. */
+function announceMessage(writer: SseWriter, state: StreamState): void {
+  if (state.messageStarted) return;
+  state.messageStarted = true;
+  // The index is fixed at the announcement and reused everywhere, so a
+  // reasoning item that arrives afterwards cannot steal index 0.
+  const index = state.reasoningIndex === undefined ? 0 : state.reasoningIndex + 1;
+  state.messageIndex = index;
+  emitFrame(writer, state, "response.output_item.added", (sequence) => ({
+    type: "response.output_item.added",
+    sequence_number: sequence,
+    output_index: index,
+    item: messageItem(state.messageId, "", "in_progress"),
+  }));
+  emitFrame(writer, state, "response.content_part.added", (sequence) => ({
+    type: "response.content_part.added",
+    sequence_number: sequence,
+    item_id: state.messageId,
+    output_index: index,
+    content_index: 0,
+    part: { type: "output_text", text: "", annotations: [] },
+  }));
+}
+
+/** Emit one visible-text delta on the message content part announced above. */
+function emitTextDelta(writer: SseWriter, state: StreamState, delta: string): void {
+  emitFrame(writer, state, "response.output_text.delta", (sequence) => ({
+    type: "response.output_text.delta",
+    sequence_number: sequence,
+    item_id: state.messageId,
+    output_index: state.messageIndex ?? 0,
+    content_index: 0,
+    delta,
+  }));
 }
 
 /** Join the visible text fragments accumulated by the stream. */
@@ -1677,42 +1720,10 @@ async function pipeEvents(
 
         case "reasoning_delta": {
           if (!state.reasoningEnabled && !state.reasoningRequested) break;
-          state.reasoningVisible = true;
-          if (!state.reasoningStarted) {
-            state.reasoningStarted = true;
-            // The index is fixed here and reused by every later frame and by the
-            // terminal `output[]`; recomputing it would collide with the index of
-            // an item that was opened first.
-            const index = state.messageIndex === undefined ? 0 : state.messageIndex + 1;
-            state.reasoningIndex = index;
-            // Every output item is announced before its content: without this
-            // frame a client building `output[]` from the stream sees a `.done`
-            // for an index it never saw opened.
-            emitFrame(writer, state, "response.output_item.added", (sequence) => ({
-              type: "response.output_item.added",
-              sequence_number: sequence,
-              output_index: index,
-              item: reasoningItem(state.reasoningId, "", "in_progress"),
-            }));
-            emitFrame(writer, state, "response.reasoning_summary_part.added", (sequence) => ({
-              type: "response.reasoning_summary_part.added",
-              sequence_number: sequence,
-              item_id: state.reasoningId,
-              output_index: index,
-              summary_index: 0,
-              part: { type: "summary_text", text: "" },
-            }));
-          }
+          announceReasoning(writer, state);
           state.reasoningParts.push(event.text);
           state.reasoningLength += event.text.length;
-          emitFrame(writer, state, "response.reasoning_summary_text.delta", (sequence) => ({
-            type: "response.reasoning_summary_text.delta",
-            sequence_number: sequence,
-            item_id: state.reasoningId,
-            output_index: state.reasoningIndex ?? 0,
-            summary_index: 0,
-            delta: event.text,
-          }));
+          emitReasoningDelta(writer, state, event.text);
           break;
         }
 
@@ -1732,37 +1743,11 @@ async function pipeEvents(
             // `response.reasoning_summary_text.delta` renders a truncated summary
             // while `response.reasoning_summary_text.done` carries the full text.
             const delta = event.text.slice(state.reasoningLength);
-            if (!state.reasoningStarted) {
-              // The provider sent the consolidated summary without deltas.
-              state.reasoningStarted = true;
-              state.reasoningVisible = true;
-              const index = state.messageIndex === undefined ? 0 : state.messageIndex + 1;
-              state.reasoningIndex = index;
-              emitFrame(writer, state, "response.output_item.added", (sequence) => ({
-                type: "response.output_item.added",
-                sequence_number: sequence,
-                output_index: index,
-                item: reasoningItem(state.reasoningId, "", "in_progress"),
-              }));
-              emitFrame(writer, state, "response.reasoning_summary_part.added", (sequence) => ({
-                type: "response.reasoning_summary_part.added",
-                sequence_number: sequence,
-                item_id: state.reasoningId,
-                output_index: index,
-                summary_index: 0,
-                part: { type: "summary_text", text: "" },
-              }));
-            }
+            // The provider may have sent the consolidated summary without deltas.
+            announceReasoning(writer, state);
             state.reasoningParts = [event.text];
             state.reasoningLength = event.text.length;
-            emitFrame(writer, state, "response.reasoning_summary_text.delta", (sequence) => ({
-              type: "response.reasoning_summary_text.delta",
-              sequence_number: sequence,
-              item_id: state.reasoningId,
-              output_index: state.reasoningIndex ?? 0,
-              summary_index: 0,
-              delta,
-            }));
+            emitReasoningDelta(writer, state, delta);
           }
           // The summary is closed once, by `finaliseStream`, when the turn is
           // over: closing it here would emit one `.done` per step for the same
@@ -1772,37 +1757,10 @@ async function pipeEvents(
         }
 
         case "text_delta": {
-          if (!state.messageStarted) {
-            state.messageStarted = true;
-            // The index is fixed at the announcement and reused everywhere, so a
-            // reasoning item that arrives afterwards cannot steal index 0.
-            const index = state.reasoningIndex === undefined ? 0 : state.reasoningIndex + 1;
-            state.messageIndex = index;
-            emitFrame(writer, state, "response.output_item.added", (sequence) => ({
-              type: "response.output_item.added",
-              sequence_number: sequence,
-              output_index: index,
-              item: messageItem(state.messageId, "", "in_progress"),
-            }));
-            emitFrame(writer, state, "response.content_part.added", (sequence) => ({
-              type: "response.content_part.added",
-              sequence_number: sequence,
-              item_id: state.messageId,
-              output_index: index,
-              content_index: 0,
-              part: { type: "output_text", text: "", annotations: [] },
-            }));
-          }
+          announceMessage(writer, state);
           state.textParts.push(event.text);
           state.textLength += event.text.length;
-          emitFrame(writer, state, "response.output_text.delta", (sequence) => ({
-            type: "response.output_text.delta",
-            sequence_number: sequence,
-            item_id: state.messageId,
-            output_index: state.messageIndex ?? 0,
-            content_index: 0,
-            delta: event.text,
-          }));
+          emitTextDelta(writer, state, event.text);
           break;
         }
 
@@ -1812,25 +1770,7 @@ async function pipeEvents(
           // addition to) deltas: the message item and its content part still have
           // to be announced, or the final payload would carry `output_text` with
           // an empty `output`.
-          if (!state.messageStarted) {
-            state.messageStarted = true;
-            const index = state.reasoningIndex === undefined ? 0 : state.reasoningIndex + 1;
-            state.messageIndex = index;
-            emitFrame(writer, state, "response.output_item.added", (sequence) => ({
-              type: "response.output_item.added",
-              sequence_number: sequence,
-              output_index: index,
-              item: messageItem(state.messageId, "", "in_progress"),
-            }));
-            emitFrame(writer, state, "response.content_part.added", (sequence) => ({
-              type: "response.content_part.added",
-              sequence_number: sequence,
-              item_id: state.messageId,
-              output_index: index,
-              content_index: 0,
-              part: { type: "output_text", text: "", annotations: [] },
-            }));
-          }
+          announceMessage(writer, state);
           // Only the suffix the deltas have not produced yet is emitted, so a
           // step-level snapshot can neither truncate the answer nor duplicate it.
           // Without this frame a client accumulating `response.output_text.delta`
@@ -1845,14 +1785,7 @@ async function pipeEvents(
           const delta = event.text.slice(state.textLength);
           state.textParts.push(delta);
           state.textLength += delta.length;
-          emitFrame(writer, state, "response.output_text.delta", (sequence) => ({
-            type: "response.output_text.delta",
-            sequence_number: sequence,
-            item_id: state.messageId,
-            output_index: state.messageIndex ?? 0,
-            content_index: 0,
-            delta,
-          }));
+          emitTextDelta(writer, state, delta);
           break;
         }
 

@@ -2,9 +2,9 @@
 
 > **This document is a layered record.** Sections 1–5 and the addenda below
 > describe each audit and the remediation pass that followed, in their own
-> numbers. The **last addendum** ("seventh audit-and-fix pass of 2026-12-11")
-> is the authoritative current state: where any earlier count or line reference
-> disagrees with it, the last addendum is correct.
+> numbers. The **last addendum** ("behavior-preserving refactor pass of
+> 2026-12-19") is the authoritative current state: where any earlier count or
+> line reference disagrees with it, the last addendum is correct.
 
 * **Date of audit:** 2026-12-02 (Asia/Saigon, UTC+07:00)
 * **Auditor:** independent adversarial verifier (did not write the code)
@@ -958,3 +958,59 @@ New capabilities: `attachment_omissions_total` and `session_cache_lookups_total`
 `x_opencode.reasoning` on `/v1/messages`, `x_opencode.stop` on every surface that
 honours a delimiter, catalogue age on `/ready` and `/admin/status`, and a required
 non-empty `input` on `/v1/responses/input_tokens`.
+
+### Addendum — behavior-preserving refactor pass of 2026-12-19
+
+This pass changed code organization only. Routes, wire shapes, SSE ordering,
+error statuses and bodies, environment variables, CLI scripts and public
+extension fields are unchanged. The baseline was `main` at `6da7c0b` with a clean
+worktree; `pnpm test` passed **54 files, 1206 passed, 3 skipped (1209)** and
+`pnpm typecheck` / `pnpm build` exited 0.
+
+Removed dead code: the unused `ApiError.retryable` getter, eleven unreferenced
+OpenCode event-payload interfaces in `src/types/opencode.ts`, the uncalled
+`TokenBucketLimiter.reset()` method and the unread `StderrTail.length` getter.
+The frozen `src/errors.ts` method list is unchanged.
+
+Duplication removed and ownership clarified:
+
+* `src/adapter/common/openai.ts` moved to `src/adapter/openai/shared.ts`, which
+  now owns every OpenAI wire helper previously exported by
+  `src/adapter/openai/chat.ts`: finish-reason and usage mapping, token totals,
+  `x_opencode` extensions, unsupported-field checks, media-role checks, audio
+  MIME aliases and the single-completion guard. `chat.ts` re-exports the
+  historical helper names; `completions.ts` and `responses.ts` no longer import
+  helpers from the chat route module.
+* `src/adapter/common/media.ts` now owns URL-to-media-source normalisation,
+  `data:` URI detection, media placeholder markers, the image-detail guard and
+  `resolveMessageMedia()` / `MessageMediaDraft`. Chat re-exports the media names
+  used by existing callers.
+* `src/adapter/common/request.ts` holds the shared null-optional stripping
+  algorithm; each surface keeps its own field-name set. `stripNullFields()`
+  returns the original object when there is nothing to remove.
+* `src/adapter/common/usage.ts` owns the OpenAI prompt/completion/total
+  arithmetic used by chat, completions and Responses. `nearestByEffort()` in
+  `src/adapter/common/reasoning.ts` is the one tie-break rule for runtime
+  variant selection and the catalogue's `default_effort`.
+* `sseWriterOptions()` and `combineStreamSignal()` in `src/http/sse.ts` replace
+  four copies of writer configuration and signal composition. The constructor
+  remains the mocked instrumentation point for streaming tests.
+* `src/adapter/openai/responses.ts` extracts its repeated reasoning/message
+  announcement and delta emitters, `src/adapter/anthropic/messages.ts` shares one
+  post-head stream-failure path, and `src/routes/admin.ts` shares one cooldown
+  guard.
+* Five CI/documentation tests now use `test/helpers/source-inventory.ts` for
+  repository reads; one recursive scanner replaces two divergent route
+  inventories.
+
+Documentation was checked against the tree: `docs/ARCHITECTURE.md` §4.4/§4.6 and
+the README project layout now name the actual owners, and stale references to
+the removed chat/OpenAI helper locations were corrected. Historical audit
+sections above remain snapshots of their own revisions.
+
+| Command | Result |
+| --- | --- |
+| `pnpm typecheck` | **PASS** — exit 0 |
+| `pnpm build` | **PASS** — clean emit into `dist/` |
+| `pnpm test` | **PASS** — **54** files, **1206 passed**, 3 skipped (1209), identical to baseline |
+| `pnpm verify` | **PASS** — typecheck, build, unit tests, `smoke:dist`, `audit --prod` |

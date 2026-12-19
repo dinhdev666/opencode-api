@@ -88,11 +88,6 @@ export class ApiError extends Error {
   static unavailable(message: string, options: ApiErrorOptions = {}): ApiError {
     return new ApiError(503, "overloaded_error", message, options);
   }
-
-  /** True when the caller should retry the identical request later. */
-  get retryable(): boolean {
-    return this.status === 408 || this.status === 409 || this.status === 429 || this.status >= 500;
-  }
 }
 
 /** Serialised shape used by the OpenAI-compatible error body. */

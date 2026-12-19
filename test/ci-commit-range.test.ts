@@ -19,13 +19,12 @@
  * OpenCode CLI.
  */
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { readRepoFile as read, repoRoot } from "./helpers/source-inventory.js";
 
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const resolver = path.join(repoRoot, "scripts/lint-commit-base.mjs");
 const absentRevision = "fcb84df511821ae1ca7562147a8bdd16d96a142d";
 const zeroRevision = "0000000000000000000000000000000000000000";
@@ -35,10 +34,6 @@ const scratchRoots: string[] = [];
 afterEach(() => {
   for (const root of scratchRoots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
-
-function read(relativePath: string): string {
-  return readFileSync(path.join(repoRoot, relativePath), "utf8");
-}
 
 /** `git` in `cwd`, with an identity of its own so no global config is needed. */
 function git(cwd: string, ...args: string[]): string {

@@ -905,14 +905,14 @@ opencode-api/                 # package name; the project is "OpenCode API"
 ├── src/
 │   ├── adapter/
 │   │   ├── anthropic/       # /v1/messages, /v1/messages/count_tokens
-│   │   ├── common/          # reasoning mapping, tool bridge, stop delimiters, usage maths
-│   │   └── openai/          # /v1/chat/completions, /v1/responses, /v1/completions, /v1/models, /v1/embeddings
-│   ├── http/                # SSE writer, client-disconnect signal
+│   │   ├── common/          # request/media helpers, reasoning, tool bridge, stop filters, usage maths
+│   │   └── openai/          # OpenAI routes plus their shared wire-shaping helpers
+│   ├── http/                # SSE, rate limiting, request timeouts and shutdown
 │   ├── media/               # data URI, remote fetch, local path resolution
 │   ├── metrics/             # Prometheus registry
 │   ├── routes/              # health, metrics, admin
 │   ├── types/               # internal + OpenCode wire types
-│   ├── upstream/            # process supervision, client, event hub, models, sessions, completion
+│   ├── upstream/            # discovery, process supervision, client, events, models, sessions, completion
 │   ├── auth.ts              # API-key authentication
 │   ├── config.ts            # every environment variable
 │   ├── context.ts           # shared application context

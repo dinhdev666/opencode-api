@@ -18,19 +18,11 @@
  * loaded configuration; the route and metric inventories are likewise read from
  * their declaring modules.
  */
-import { readFileSync, readdirSync } from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { buildServer } from "../src/server.js";
 import { SERVICE_NAME, VERSION } from "../src/version.js";
 import { createTestContext } from "./helpers/context.js";
-
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-
-function read(relativePath: string): string {
-  return readFileSync(path.join(repoRoot, relativePath), "utf8");
-}
+import { readRepoFile as read, registeredRoutes } from "./helpers/source-inventory.js";
 
 /**
  * A name read through one of `src/config.ts`'s `env*` helpers. The helper
@@ -161,45 +153,6 @@ function documentedEndpoints(markdown: string): string[] {
     throw new Error("docs/API.md 'Gateway root' example has no endpoints array");
   }
   return parsed.endpoints.map((entry) => String(entry).replace(/\s+/g, " ").trim());
-}
-
-/** Every route `src/` registers, as `METHOD /path` strings. */
-function registeredRoutes(): string[] {
-  const files: string[] = [];
-  const walk = (directory: string): void => {
-    for (const entry of readdirSync(path.join(repoRoot, directory), { withFileTypes: true })) {
-      const relative = `${directory}/${entry.name}`;
-      if (entry.isDirectory()) walk(relative);
-      else if (entry.name.endsWith(".ts")) files.push(relative);
-    }
-  };
-  walk("src");
-
-  const routes = new Set<string>();
-  // `app.get<{ Params: ... }>("...")` declares a generic before the path, so the
-  // typed registrations have to match too.
-  const pattern = /\bapp\.(get|post|delete|put|patch)(?:<[^>]*>)?\(\s*"([^"]+)"/g;
-  // `app.route({ method, url })` is the other registration Fastify offers; the
-  // literal-verb pattern above cannot see it, so a route registered that way
-  // could drift out of the documented index unnoticed.
-  const objectPattern = /\bapp\.route\(\s*\{[^}]*?\bmethod:\s*"([A-Za-z]+)"[^}]*?\burl:\s*"([^"]+)"/gs;
-  for (const file of files) {
-    const source = readFileSync(path.join(repoRoot, file), "utf8");
-    for (const match of source.matchAll(pattern)) {
-      const method = match[1];
-      const routePath = match[2];
-      if (method === undefined || routePath === undefined) continue;
-      // Fastify spells a parameter `:id`; the documented index spells it `{id}`.
-      routes.add(`${method.toUpperCase()} ${routePath.replace(/:([A-Za-z0-9_]+)/g, "{$1}")}`);
-    }
-    for (const match of source.matchAll(objectPattern)) {
-      const method = match[1];
-      const routePath = match[2];
-      if (method === undefined || routePath === undefined) continue;
-      routes.add(`${method.toUpperCase()} ${routePath.replace(/:([A-Za-z0-9_]+)/g, "{$1}")}`);
-    }
-  }
-  return [...routes].sort();
 }
 
 describe("the GET / endpoint index (docs/API.md)", () => {

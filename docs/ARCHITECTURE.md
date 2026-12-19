@@ -510,7 +510,8 @@ classified once per published server (`initial`, `stale`, `invalidated`,
 // reasoning.ts
 EFFORT_ORDER, normaliseEffort(v), effortFromBudget(n), budgetFromEffort(e),
 supportsReasoning(variants), resolveVariant(input): VariantDecision,
-reasoningFromEffort(v), reasoningFromThinking(obj)
+reasoningFromEffort(v), reasoningFromThinking(obj),
+nearestByEffort(items, effortOf, target)
 
 // tools.ts
 TOOL_CALL_OPEN, TOOL_CALL_CLOSE,
@@ -556,6 +557,27 @@ renderToolResult(message): string, class ToolCallFilter(allowedNames?: Iterable<
 // reasoning`; the wire `total_tokens` is wider, because each surface folds
 // `cache_read`/`cache_write` into its prompt (or keeps the Anthropic split).
 EMPTY_USAGE, toUsage(tokens), addUsage(a, b), estimateTokens(text), estimateConversationTokens(parts)
+openAiTokenTotals(usage): { promptTokens, completionTokens, totalTokens }
+
+// request.ts
+// Optional request fields serialised as an explicit `null` by an SDK mean
+// "unset". Each surface owns its field-name set; the stripping algorithm is
+// shared so the four adapters cannot drift.
+stripNullFields(body, unsetFields): unknown
+
+// media.ts
+// Media-source normalisation and the request-wide attachment pool shared by the
+// OpenAI and Anthropic adapters. `MessageMediaDraft` / `resolveMessageMedia()`
+// were moved here from `openai/chat.ts`; chat re-exports them so an existing
+// caller keeps working.
+recordAttachmentOmission(ctx, omission), isDataUri(value),
+mediaSourceFromUrl(url, extra?), mediaMarker(kind, hint),
+assertImageDetailAuto(detail, field, param),
+interface MessageMediaDraft { message: InternalMessage; sources: MediaSource[] }
+resolveMessageMedia(drafts, config, options): Promise<InternalMessage[]>
+
+// http.ts
+headerValue(request, name)
 
 // stop.ts
 // Caller-supplied stop delimiters, shared by `/v1/chat/completions`,
@@ -725,7 +747,10 @@ prefix. `/v1/responses` applies the same rule to media inside
 
 ### 4.6 Surface adapters
 
-Each module exports exactly one registration function and owns its whole file.
+Each route module exports one registration function and owns its wire
+translation. OpenAI wire helpers shared by more than one route live in
+`src/adapter/openai/shared.ts`; `openai/chat.ts` re-exports the historical
+helper names so existing internal imports keep working.
 
 ```ts
 // src/adapter/openai/chat.ts
@@ -753,21 +778,25 @@ export function registerAnthropicMessageRoutes(app: FastifyInstance, ctx: AppCon
 export function registerAnthropicCountTokenRoutes(app: FastifyInstance, ctx: AppContext): void; // POST /v1/messages/count_tokens
 ```
 
-`src/adapter/openai/chat.ts` additionally exports the helpers the Responses
-adapter imports for the same behaviour: `MessageMediaDraft`, `resolveMessageMedia`
-(one request-wide `resolveAttachments()` call shared by chat and responses, so
-attachments of different messages download concurrently while the budget and the
-omission report keep their declaration-order semantics), and
-`StopSequenceFilter` / `truncateAtStopSequences` (the `stop` truncation used by
-both OpenAI paths).
+`src/adapter/openai/shared.ts` owns the response-shaping rules every OpenAI
+surface shares: error frames, finish-reason and usage mapping, the
+`x_opencode` extension, unsupported-field checks, media-role checks and audio
+MIME normalisation. `src/adapter/common/media.ts` owns
+`MessageMediaDraft` / `resolveMessageMedia()` (one request-wide
+`resolveAttachments()` call shared by chat and responses, so attachments of
+different messages download concurrently while the budget and the omission
+report keep their declaration-order semantics). `src/adapter/openai/chat.ts`
+re-exports those media names for compatibility. The stop filter and buffered
+truncation live in `src/adapter/common/stop.ts` and are imported directly.
 
 Shared helpers each adapter may use:
 
 * `ctx.completion.run(request, completionDeps(ctx), { signal })` → `AsyncGenerator<CompletionEvent>`
 * `ctx.completion.collect(request, completionDeps(ctx), { signal })` → `Promise<CollectedCompletion>`
 * `completionDeps(ctx)` from `src/context.ts`
-* `SseWriter` from `src/http/sse.ts` (its head merges `reply.getHeaders()`,
-  because `reply.hijack()` bypasses Fastify's serialiser)
+* `SseWriter`, `sseWriterOptions(config)` and `combineStreamSignal(signal, writer)`
+  from `src/http/sse.ts` (its head merges `reply.getHeaders()`, because
+  `reply.hijack()` bypasses Fastify's serialiser)
 * `createDisconnectSignal(request, reply)` from `src/http/disconnect.ts` — the
   only supported way to turn a client disconnect into an `AbortSignal`
 * `ApiError` from `src/errors.ts` (throw it; the global error handler renders the

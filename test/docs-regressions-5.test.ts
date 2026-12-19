@@ -5,19 +5,11 @@
  * The workflow and document checks read the files as text: the point is the
  * shipped contract, not a loaded module.
  */
-import { readFileSync } from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { UpstreamStatus } from "../src/upstream/process.js";
 import { buildServer } from "../src/server.js";
 import { createTestContext } from "./helpers/context.js";
-
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-
-function read(relativePath: string): string {
-  return readFileSync(path.join(repoRoot, relativePath), "utf8");
-}
+import { readRepoFile as read } from "./helpers/source-inventory.js";
 
 describe("D1 the CI merge gate is the documented command", () => {
   it("runs `pnpm verify` instead of re-listing its five steps", () => {

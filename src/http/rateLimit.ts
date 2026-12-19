@@ -115,11 +115,6 @@ export class TokenBucketLimiter {
     }
     return Math.max(1, Math.ceil((1 - bucket.tokens) / refillPerMs));
   }
-
-  /** Drop every bucket; used by tests. */
-  reset(): void {
-    this.#buckets.clear();
-  }
 }
 
 /** Hash a bucket identity so neither a raw API key nor a client address is retained. */

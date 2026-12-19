@@ -219,10 +219,6 @@ export class StderrTail {
     return [...this.#lines];
   }
 
-  get length(): number {
-    return this.#lines.length;
-  }
-
   clear(): void {
     this.#lines.length = 0;
     this.#partial = "";

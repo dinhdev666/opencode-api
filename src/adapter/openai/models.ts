@@ -7,11 +7,11 @@
  * `status`, `enabled`) that make the catalogue directly usable by clients.
  */
 import type { FastifyInstance, FastifyReply } from "fastify";
-import { unixSeconds } from "../common/openai.js";
-import { EFFORT_ORDER, normaliseEffort, type Effort } from "../common/reasoning.js";
+import { EFFORT_ORDER, nearestByEffort, normaliseEffort, type Effort } from "../common/reasoning.js";
 import type { AppContext } from "../../context.js";
 import { ApiError } from "../../errors.js";
 import type { OpencodeModelInfo } from "../../types/opencode.js";
+import { unixSeconds } from "./shared.js";
 
 /** Reasoning metadata derived from a model's thinking-effort variants. */
 export interface OpenAiModelReasoning {
@@ -168,21 +168,7 @@ function modelEntry(info: OpencodeModelInfo, now: number): OpenAiModelEntry {
  * effort: the variant nearest to `medium`, mirroring `resolveVariant`.
  */
 function defaultEffort(efforts: Effort[]): Effort | null {
-  const first = efforts[0];
-  if (first === undefined) return null;
-
-  const target = EFFORT_ORDER.indexOf("medium");
-  let best: Effort = first;
-  let bestDistance = Number.POSITIVE_INFINITY;
-  for (const effort of efforts) {
-    const distance = Math.abs(EFFORT_ORDER.indexOf(effort) - target);
-    if (distance < bestDistance) {
-      best = effort;
-      bestDistance = distance;
-    }
-  }
-  const tied = efforts.filter((effort) => Math.abs(EFFORT_ORDER.indexOf(effort) - target) === bestDistance);
-  return tied.find((effort) => EFFORT_ORDER.indexOf(effort) >= target) ?? best;
+  return nearestByEffort(efforts, (effort) => effort, "medium") ?? null;
 }
 
 /**
