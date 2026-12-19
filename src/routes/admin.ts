@@ -19,6 +19,21 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
   let lastRestartAt = 0;
   /** Last forced event-stream reconnect, for the same cooldown. */
   let lastEventReconnectAt = 0;
+
+  /** Reject a privileged operation that is still inside its cooldown window. */
+  const assertCooldown = (lastAt: number, cooldownMs: number, subject: string): void => {
+    const sinceLast = Date.now() - lastAt;
+    if (cooldownMs > 0 && lastAt > 0 && sinceLast < cooldownMs) {
+      const retryAfterMs = cooldownMs - sinceLast;
+      throw new ApiError(
+        429,
+        "rate_limit_error",
+        `${subject} ${Math.round(sinceLast / 1000)}s ago; retry in ${Math.ceil(retryAfterMs / 1000)}s.`,
+        { code: "rate_limit_exceeded", retryAfterMs },
+      );
+    }
+  };
+
   app.get("/admin/status", async () => {
     const upstream = ctx.upstream.status();
     const catalog = ctx.models.cached;
@@ -196,16 +211,7 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
 
   app.post("/admin/upstream/restart", async () => {
     const cooldownMs = ctx.config.upstreamRestartCooldownMs;
-    const sinceLast = Date.now() - lastRestartAt;
-    if (cooldownMs > 0 && lastRestartAt > 0 && sinceLast < cooldownMs) {
-      const retryAfterMs = cooldownMs - sinceLast;
-      throw new ApiError(
-        429,
-        "rate_limit_error",
-        `The upstream was restarted ${Math.round(sinceLast / 1000)}s ago; retry in ${Math.ceil(retryAfterMs / 1000)}s.`,
-        { code: "rate_limit_exceeded", retryAfterMs },
-      );
-    }
+    assertCooldown(lastRestartAt, cooldownMs, "The upstream was restarted");
     lastRestartAt = Date.now();
     await ctx.upstream.invalidate("manual restart requested");
     await ctx.upstream.stop();
@@ -219,16 +225,7 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
   // turn; this reuses the same stop/start pair the process-exit path uses.
   app.post("/admin/events/reconnect", async () => {
     const cooldownMs = ctx.config.upstreamRestartCooldownMs;
-    const sinceLast = Date.now() - lastEventReconnectAt;
-    if (cooldownMs > 0 && lastEventReconnectAt > 0 && sinceLast < cooldownMs) {
-      const retryAfterMs = cooldownMs - sinceLast;
-      throw new ApiError(
-        429,
-        "rate_limit_error",
-        `The event stream was reconnected ${Math.round(sinceLast / 1000)}s ago; retry in ${Math.ceil(retryAfterMs / 1000)}s.`,
-        { code: "rate_limit_exceeded", retryAfterMs },
-      );
-    }
+    assertCooldown(lastEventReconnectAt, cooldownMs, "The event stream was reconnected");
     lastEventReconnectAt = Date.now();
     const before = ctx.events.generation;
     await ctx.events.stop();

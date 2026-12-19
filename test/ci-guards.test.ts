@@ -21,16 +21,10 @@
  *   operator is told to use is the one the suite actually exercises.
  */
 import { execFileSync } from "node:child_process";
-import { readFileSync, readdirSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-
-function read(relativePath: string): string {
-  return readFileSync(path.join(repoRoot, relativePath), "utf8");
-}
+import { readRepoFile as read, registeredRoutes, repoRoot } from "./helpers/source-inventory.js";
 
 const workflowDir = path.join(repoRoot, ".github/workflows");
 const workflowFiles = readdirSync(workflowDir).filter((name) => name.endsWith(".yml"));
@@ -41,31 +35,6 @@ function activeEnvAssignments(): string[] {
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => /^[A-Z][A-Z0-9_]*=/.test(line));
-}
-
-/** `METHOD /path` for every route the adapters and route modules register. */
-function registeredRoutes(): string[] {
-  const sources = [
-    "src/server.ts",
-    ...readdirSync(path.join(repoRoot, "src/routes")).map((name) => `src/routes/${name}`),
-    ...readdirSync(path.join(repoRoot, "src/adapter/openai")).map((name) => `src/adapter/openai/${name}`),
-    ...readdirSync(path.join(repoRoot, "src/adapter/anthropic")).map((name) => `src/adapter/anthropic/${name}`),
-  ];
-  const routes = new Set<string>();
-  for (const source of sources) {
-    if (!source.endsWith(".ts")) continue;
-    const text = read(source);
-    // The generic parameter is optional: `app.get<{ Params: … }>("/v1/models/:id", …)`.
-    // A parameter is documented with braces, and `*` is Fastify's own wildcard
-    // spelling, so both survive verbatim.
-    for (const match of text.matchAll(/app\.(get|post|put|delete|patch)(?:<[^>]*>)?\(\s*"([^"]+)"/g)) {
-      const method = match[1];
-      const routePath = match[2];
-      if (method === undefined || routePath === undefined) continue;
-      routes.add(`${method.toUpperCase()} ${routePath.replace(/:([A-Za-z0-9_]+)/g, "{$1}")}`);
-    }
-  }
-  return [...routes].sort();
 }
 
 /** Every `| \`METHOD\` | \`/path\` | …` row of `docs/API.md`'s opening table. */

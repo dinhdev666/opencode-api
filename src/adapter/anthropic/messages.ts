@@ -19,7 +19,7 @@ import { z } from "zod";
 import { completionDeps, type AppContext } from "../../context.js";
 import { ApiError, toAnthropicError, toApiError } from "../../errors.js";
 import { createDisconnectSignal } from "../../http/disconnect.js";
-import { SseWriter } from "../../http/sse.js";
+import { SseWriter, combineStreamSignal, sseWriterOptions } from "../../http/sse.js";
 import {
   assertEncodedSourceValid,
   createMediaBudget,
@@ -41,8 +41,13 @@ import type {
 } from "../../types/internal.js";
 import { EMPTY_USAGE } from "../../types/internal.js";
 import { headerValue } from "../common/http.js";
-import { recordAttachmentOmission } from "../common/media.js";
+import {
+  mediaMarker,
+  mediaSourceFromUrl,
+  recordAttachmentOmission,
+} from "../common/media.js";
 import { reasoningFromEffort, reasoningFromThinking } from "../common/reasoning.js";
+import { stripNullFields } from "../common/request.js";
 import { normaliseStopSequences, StopSequenceFilter } from "../common/stop.js";
 
 /**
@@ -411,8 +416,8 @@ export interface ToInternalOptions {
  * Anthropic SDKs and the proxies in front of them serialise an untouched option
  * as `null`, and the real API accepts that; zod rejects `null` for a plain
  * `.optional()`, so without this the same request that `/v1/chat/completions`
- * accepts (the OpenAI surfaces strip these too, see `normaliseNullFields` in
- * `src/adapter/openai/chat.ts`) was answered `400 invalid_request` here.
+ * accepts (every surface strips these through `stripNullFields()` in
+ * `src/adapter/common/request.ts`) was answered `400 invalid_request` here.
  * Required fields (`model`, `messages`) and per-message `content` are
  * deliberately absent: a `null` there is a genuine defect.
  */
@@ -435,29 +440,8 @@ const NULL_MEANS_UNSET_FIELDS: ReadonlySet<string> = new Set([
   "mcp_servers",
 ]);
 
-/**
- * Drop explicit `null` values for the optional top-level request fields.
- *
- * Every other key (including unknown ones) is passed through untouched, so
- * nothing else about validation changes. The original object is returned when
- * there is nothing to strip.
- */
-export function normaliseNullOptionals(body: unknown): unknown {
-  if (typeof body !== "object" || body === null || Array.isArray(body)) return body;
-  let changed = false;
-  const normalised: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(body)) {
-    if (value === null && NULL_MEANS_UNSET_FIELDS.has(key)) {
-      changed = true;
-      continue;
-    }
-    normalised[key] = value;
-  }
-  return changed ? normalised : body;
-}
-
 function parseOrThrow<S extends z.ZodType>(schema: S, body: unknown, label: string): z.output<S> {
-  const parsed = schema.safeParse(normaliseNullOptionals(body));
+  const parsed = schema.safeParse(stripNullFields(body, NULL_MEANS_UNSET_FIELDS));
   if (parsed.success) return parsed.data;
   const issue = parsed.error.issues[0];
   const path = issue ? issue.path.map((segment) => String(segment)).join(".") : "";
@@ -595,7 +579,7 @@ function urlPlaceholderHint(url: string): string {
 function mediaPlaceholder(block: MediaBlock): string {
   const source = block.source;
   const hint = source.type === "url" ? urlPlaceholderHint(source.url) : (source.media_type ?? "");
-  return `[${block.type}${hint.length > 0 ? `: ${hint}` : ""}]`;
+  return mediaMarker(block.type, hint);
 }
 
 /**
@@ -607,13 +591,9 @@ function mediaPlaceholder(block: MediaBlock): string {
 function mediaSourceOf(block: MediaBlock): MediaSource | undefined {
   const source = block.source;
   if (source.type === "base64") return { base64: source.data, mime: source.media_type };
-  if (source.type === "url") {
-    // README.md documents `source.url` as "a `data:` URI or an `http(s)://`
-    // URL". The remote resolver only accepts http(s), so a data URI is routed to
-    // the inline path instead of being rejected as an unsupported scheme (P-14).
-    if (/^data:/i.test(source.url)) return { dataUri: source.url };
-    return { url: source.url };
-  }
+  // README.md documents `source.url` as "a `data:` URI or an `http(s)://` URL";
+  // the shared helper keeps a data URI on the inline path.
+  if (source.type === "url") return mediaSourceFromUrl(source.url);
   return undefined;
 }
 
@@ -1159,7 +1139,6 @@ function stopReasonFor(
 }
 
 /**
-/**
  * Apply `stop_sequences` to a complete assistant text.
  *
  * Shared by the buffered route and the streaming filter so both paths truncate
@@ -1192,6 +1171,13 @@ function reasoningRequested(request: InternalRequest, fromUpstream: boolean): bo
   return fromUpstream;
 }
 
+/** Stable surrogate error for a turn the upstream reported as failed. */
+function turnFailureError(): ApiError {
+  return new ApiError(502, "upstream_error", "The OpenCode turn failed before it could complete.", {
+    code: "upstream_error",
+  });
+}
+
 /**
  * Build the non-streaming Anthropic response payload.
  *
@@ -1207,9 +1193,7 @@ function renderAnthropicMessage(
   // A turn the upstream reported as failed is not a normal `end_turn`: the
   // caller must see a real error instead of a 200 carrying partial text.
   if (collected.finishReason === "error") {
-    throw new ApiError(502, "upstream_error", "The OpenCode turn failed before it could complete.", {
-      code: "upstream_error",
-    });
+    throw turnFailureError();
   }
 
   const id = newMessageId();
@@ -1271,7 +1255,6 @@ function renderAnthropicMessage(
 
 // ------------------------------------------------------------- streaming ---
 
-
 /**
  * Stream one completion as Anthropic SSE.
  *
@@ -1285,14 +1268,11 @@ async function streamAnthropicMessage(
   request: InternalRequest,
   signal: AbortSignal,
 ): Promise<FastifyReply> {
-  const writer = new SseWriter(reply, {
-    heartbeatMs: ctx.config.sseHeartbeatMs,
-    drainTimeoutMs: ctx.config.sseDrainTimeoutMs,
-  });
+  const writer = new SseWriter(reply, sseWriterOptions(ctx.config));
   ctx.metrics.activeStreams.inc({ surface: ANTHROPIC_MESSAGES_SURFACE });
   // The writer observes its own socket: a dead reader aborts the upstream turn
   // even though the disconnect signal is the primary cancellation source.
-  const runSignal = AbortSignal.any([signal, writer.closedSignal]);
+  const runSignal = combineStreamSignal(signal, writer);
 
   let opened = false;
   try {
@@ -1411,6 +1391,20 @@ async function streamAnthropicMessage(
       );
     };
 
+    /**
+     * Report a failure after the response head is committed.
+     *
+     * The partial answer is flushed and every open block is closed before the
+     * terminal `error` frame, so a client can assemble what it received and is
+     * not left with a content block it can never close.
+     */
+    const failStream = (error: ApiError): FastifyReply => {
+      sendText(stopFilter.finish());
+      closeOpen();
+      send(anthropicErrorFrame(error), "error");
+      return reply;
+    };
+
     const stream = ctx.completion.run(request, completionDeps(ctx), { signal: runSignal });
 
     try {
@@ -1505,14 +1499,7 @@ async function streamAnthropicMessage(
           }
           case "error": {
             if (!opened) throw event.error;
-            // Whatever the step already delivered is still real content, and an
-            // Anthropic `error` frame carries no partial message: returning
-            // before the flush and the block stop left the client with a block
-            // it could never close. Mirror the `finishReason: "error"` path.
-            sendText(stopFilter.finish());
-            closeOpen();
-            send(anthropicErrorFrame(event.error), "error");
-            return reply;
+            return failStream(event.error);
           }
           default:
             break;
@@ -1524,34 +1511,14 @@ async function streamAnthropicMessage(
       }
     } catch (error) {
       if (!opened) throw error;
-      // The response head is committed and a block may still be open: close it
-      // before the terminal `error` frame, exactly like the in-band failure
-      // paths above, so the client can assemble the partial message.
-      sendText(stopFilter.finish());
-      closeOpen();
-      send(anthropicErrorFrame(toApiError(error, "OpenCode completion failed.")), "error");
-      return reply;
+      return failStream(toApiError(error, "OpenCode completion failed."));
     }
 
     // The upstream reported a failed turn (`finishReason: "error"`). The HTTP
     // status is already committed, so the failure travels as an `error` event
     // instead of a synthetic `end_turn` the caller would read as success.
     if (finishReason === "error") {
-      // Whatever the step already delivered is still real content, and clients
-      // accumulate `content_block_stop` to assemble the message. Returning
-      // before this left every block opened during the turn dangling, so a
-      // failure after a text delta produced a stream the SDK could not close.
-      sendText(stopFilter.finish());
-      closeOpen();
-      send(
-        anthropicErrorFrame(
-          new ApiError(502, "upstream_error", "The OpenCode turn failed before it could complete.", {
-            code: "upstream_error",
-          }),
-        ),
-        "error",
-      );
-      return reply;
+      return failStream(turnFailureError());
     }
 
     // A withheld suffix that never completed a stop sequence is still real text,

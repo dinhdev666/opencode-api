@@ -11,26 +11,25 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { isRecord } from "../../util.js";
 import { headerValue } from "../common/http.js";
-import { recordAttachmentOmission } from "../common/media.js";
-import { failedTurnError, invalidRequestFromZod, openAiErrorFrame, unixSeconds } from "../common/openai.js";
+import {
+  assertImageDetailAuto,
+  isDataUri,
+  mediaSourceFromUrl,
+  recordAttachmentOmission,
+  resolveMessageMedia,
+  type MessageMediaDraft,
+} from "../common/media.js";
 import { reasoningFromEffort } from "../common/reasoning.js";
+import { stripNullFields } from "../common/request.js";
 import { normaliseStopSequences, StopSequenceFilter, truncateAtStopSequences } from "../common/stop.js";
 import type { Config } from "../../config.js";
 import { completionDeps, type AppContext } from "../../context.js";
 import { ApiError, toApiError } from "../../errors.js";
 import { createDisconnectSignal } from "../../http/disconnect.js";
-import { SseWriter } from "../../http/sse.js";
-import {
-  createMediaBudget,
-  formatOmissionNote,
-  resolveAttachments,
-  type MediaBudget,
-  type MediaSource,
-  type OmittedAttachment,
-} from "../../media/resolve.js";
+import { SseWriter, combineStreamSignal, sseWriterOptions } from "../../http/sse.js";
+import { createMediaBudget, type MediaSource } from "../../media/resolve.js";
 import {
   EMPTY_USAGE,
-  type Attachment,
   type FinishReason,
   type InternalMessage,
   type InternalRequest,
@@ -41,6 +40,39 @@ import {
 } from "../../types/internal.js";
 import type { CollectedCompletion } from "../../upstream/completion.js";
 import type { ResolvedModel } from "../../upstream/models.js";
+import {
+  assertHonouredParameters,
+  assertMediaRole,
+  assertSingleCompletion,
+  audioMime,
+  completionCost,
+  failedTurnError,
+  hasRenderableContent,
+  invalidRequestFromZod,
+  mapFinishReason,
+  openAiErrorFrame,
+  openAiUsage,
+  openCodeExtension,
+  rejectUnsupported,
+  streamOpenCodeExtension,
+  unappliedParameters,
+  unixSeconds,
+} from "./shared.js";
+
+export {
+  assertHonouredParameters,
+  assertMediaRole,
+  audioMime,
+  completionCost,
+  hasRenderableContent,
+  mapFinishReason,
+  openAiUsage,
+  openCodeExtension,
+  rejectUnsupported,
+  streamOpenCodeExtension,
+  unappliedParameters,
+} from "./shared.js";
+export { resolveMessageMedia, type MessageMediaDraft } from "../common/media.js";
 
 // --------------------------------------------------------------- validation ---
 
@@ -207,7 +239,7 @@ type ChatFile = z.infer<typeof filePartSchema>["file"];
  * explicit `null` when the caller did not set them.
  *
  * OpenAI treats such a value as "unset", so they are dropped before validation
- * instead of being rejected with a 400 (see `normaliseNullFields`).
+ * instead of being rejected with a 400 (see `stripNullFields`).
  * `messages[].content` is deliberately absent: it is already `.nullish()` and a
  * `null` content keeps its meaning (an assistant turn with only tool calls).
  */
@@ -247,188 +279,11 @@ const NULLABLE_TOP_LEVEL_FIELDS: ReadonlySet<string> = new Set([
   "suffix",
 ]);
 
-/**
- * Drop explicit `null` values for the optional top-level request fields.
- *
- * Known-but-null fields become absent; every other key (including unknown ones)
- * is passed through untouched, so nothing else about validation changes. The
- * original object is returned when there is nothing to strip.
- */
-export function normaliseNullFields(body: unknown): unknown {
-  if (!isRecord(body)) return body;
-  let changed = false;
-  const normalised: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(body)) {
-    if (value === null && NULLABLE_TOP_LEVEL_FIELDS.has(key)) {
-      changed = true;
-      continue;
-    }
-    normalised[key] = value;
-  }
-  return changed ? normalised : body;
-}
-
 /** Validate a chat-completions body, treating `null` optionals as absent. */
 function parseChatRequest(body: unknown): ChatRequest {
-  const parsed = chatRequestSchema.safeParse(normaliseNullFields(body));
+  const parsed = chatRequestSchema.safeParse(stripNullFields(body, NULLABLE_TOP_LEVEL_FIELDS));
   if (!parsed.success) throw invalidRequestFromZod(parsed.error);
   return parsed.data;
-}
-
-/**
- * Reject a request field the gateway accepts for compatibility but cannot honour.
- *
- * A 200 that silently drops what the caller asked for cannot be detected by the
- * client, so an unusable field is a `400 unsupported_parameter` — the same
- * policy `echo` follows on `/v1/completions`. Shared by the OpenAI surfaces so
- * chat, legacy completions and responses answer identically.
- *
- * Only fields that change the *shape* of the response are rejected here. The
- * generation knobs (`temperature`, `top_p`, `max_tokens`, the penalties, `seed`,
- * `logit_bias`) stay accepted and are reported through `x_opencode.unapplied`
- * instead: most SDK clients send them unconditionally, and a gateway that
- * answers 400 for `temperature` is not OpenAI-compatible in practice.
- */
-export function rejectUnsupported(param: string, reason: string): never {
-  throw ApiError.badRequest(`\`${param}\` is not supported: ${reason}.`, {
-    code: "unsupported_parameter",
-    param,
-  });
-}
-
-/** True when `modalities` asks for text output only. */
-function isTextOnlyModalities(modalities: readonly string[]): boolean {
-  return modalities.length === 1 && modalities[0] === "text";
-}
-
-/**
- * Generation knobs the gateway records but cannot apply, in a stable order.
- *
- * OpenCode's agent loop owns the sampling parameters and the generation budget,
- * so these values never reach the model; they are echoed back through
- * `x_opencode.unapplied` instead of being silently dropped or rejected.
- * `service_tier` has no OpenCode equivalent either, and it is listed here for
- * the same reason: a caller that asks for a tier must be able to see that the
- * gateway did not select one.
- */
-const UNAPPLIED_ORDER = [
-  "temperature",
-  "top_p",
-  "presence_penalty",
-  "frequency_penalty",
-  "seed",
-  "logit_bias",
-  "max_tokens",
-  "max_completion_tokens",
-  "max_output_tokens",
-  "service_tier",
-] as const;
-
-/**
- * Request fields that were supplied but could not be applied, in
- * `UNAPPLIED_ORDER`. Empty when the caller sent none of them.
- */
-export function unappliedParameters(body: object): string[] {
-  const record = body as Record<string, unknown>;
-  return UNAPPLIED_ORDER.filter((param) => record[param] !== undefined);
-}
-
-/**
- * Reject every request field that would change the shape of the response but
- * cannot be honoured.
- *
- * - `logprobs` / `top_logprobs` cannot be produced at all.
- * - `modalities`, `audio`, `prediction` and `web_search_options` require
- *   provider features OpenCode does not expose.
- * - `store: true` would promise a response store the gateway does not have, and
- *   the legacy `functions` / `function_call` pair is superseded by `tools` /
- *   `tool_choice`.
- * - `best_of` and `suffix` cannot be emulated: the gateway produces exactly one
- *   completion and cannot insert a suffix in the prompt.
- *
- * `stop` is deliberately absent: it is honoured by `truncateAtStopSequences`.
- * The generation knobs are absent too: they are recorded and listed in
- * `x_opencode.unapplied` (see `unappliedParameters`).
- */
-export function assertHonouredParameters(body: {
-  logprobs?: unknown;
-  top_logprobs?: unknown;
-  modalities?: unknown;
-  audio?: unknown;
-  prediction?: unknown;
-  store?: unknown;
-  web_search_options?: unknown;
-  functions?: unknown;
-  function_call?: unknown;
-  best_of?: unknown;
-  suffix?: unknown;
-}): void {
-  if (body.top_logprobs !== undefined) {
-    rejectUnsupported("top_logprobs", "the gateway cannot return token log probabilities");
-  }
-  // `logprobs: false` (and the legacy completions `logprobs: 0`) request nothing.
-  if (body.logprobs !== undefined && body.logprobs !== false && body.logprobs !== 0) {
-    rejectUnsupported("logprobs", "the gateway cannot return token log probabilities");
-  }
-  if (Array.isArray(body.modalities) && !isTextOnlyModalities(body.modalities as string[])) {
-    rejectUnsupported("modalities", "this gateway returns text only");
-  }
-  if (body.audio !== undefined) rejectUnsupported("audio", "this gateway cannot return audio output");
-  if (body.prediction !== undefined) {
-    rejectUnsupported("prediction", "predicted outputs cannot be passed to the OpenCode runtime");
-  }
-  if (body.store === true) rejectUnsupported("store", "the gateway keeps no response store");
-  if (body.web_search_options !== undefined) {
-    rejectUnsupported("web_search_options", "the gateway cannot run provider-side web search");
-  }
-  if (Array.isArray(body.functions) && body.functions.length > 0) {
-    rejectUnsupported("functions", "legacy `functions` are not supported; declare `tools` instead");
-  }
-  if (body.function_call !== undefined && body.function_call !== "none") {
-    rejectUnsupported("function_call", "legacy `function_call` is not supported; use `tool_choice` instead");
-  }
-  // `best_of` and `suffix` change the shape of the response and cannot be
-  // emulated; the legacy completions surface already rejects both, so all three
-  // OpenAI surfaces answer the same way.
-  if (body.best_of !== undefined) {
-    rejectUnsupported("best_of", "the gateway produces exactly one completion per request");
-  }
-  if (body.suffix !== undefined) {
-    rejectUnsupported("suffix", "the OpenCode runtime cannot insert a suffix");
-  }
-}
-
-/** `image_url.detail` values the gateway can honour: it always sends full media. */
-function assertImageDetail(detail: string | undefined): void {
-  if (detail === undefined || detail === "auto") return;
-  throw ApiError.badRequest('`image_url.detail` must be "auto": this gateway cannot downscale media.', {
-    code: "unsupported_parameter",
-    param: "messages",
-  });
-}
-
-/**
- * Reject media content parts on a role that cannot carry them.
- *
- * OpenAI chat messages only forward attachments for `role: "user"`; a `tool`
- * message's `content` is text-only, and `system` / `developer` / `assistant`
- * turns have no attachment slot either. The Responses adapter applies the same
- * rule to non-user input messages (see `messageDraft()` in `responses.ts`).
- *
- * `param` names the request field the caller has to change: `messages` on the
- * chat surface, `input` on the Responses surface, matching the `file_id` and
- * `detail` rejections of each.
- */
-export function assertMediaRole(
-  role: InternalMessage["role"],
-  mediaCount: number,
-  param: string = "messages",
-): void {
-  if (mediaCount === 0 || role === "user") return;
-  throw ApiError.badRequest(
-    `Media content parts are only supported on \`user\` messages (received a \`${role}\` message).`,
-    { code: "invalid_request", param },
-  );
 }
 
 /** `docs/API.md` requires a non-empty `tool_call_id` on every `role: "tool"` message. */
@@ -490,26 +345,6 @@ function assertMediaRoles(messages: ChatMessage[]): void {
   }
 }
 
-/**
- * True when a normalised message carries something the upstream prompt can use.
- *
- * A-03, the OpenAI twin of COR-05 on `/v1/messages`: a message whose normalised
- * form has no text, no attachment and no tool call is dropped before the turn
- * runs, so `content: ""`, `content: null` and `content: []` cannot turn into an
- * empty prompt answered 200. A `role: "tool"` message keeps its `toolCallId` as
- * content, because the transcript has to pair it with the assistant call that
- * produced it — the same reason the Anthropic surface always keeps a
- * `tool_result`.
- */
-export function hasRenderableContent(message: InternalMessage): boolean {
-  return (
-    message.text.trim().length > 0 ||
-    (message.attachments?.length ?? 0) > 0 ||
-    (message.toolCalls?.length ?? 0) > 0 ||
-    message.toolCallId !== undefined
-  );
-}
-
 // ----------------------------------------------------------------- routes ---
 
 export function registerOpenAiChatRoutes(app: FastifyInstance, ctx: AppContext): void {
@@ -524,12 +359,7 @@ export function registerOpenAiChatRoutes(app: FastifyInstance, ctx: AppContext):
     // and echoed back as `x_opencode.unapplied`.
     const unapplied = unappliedParameters(body);
 
-    if (body.n !== undefined && body.n !== 1) {
-      throw ApiError.badRequest("Only `n: 1` is supported by this gateway.", {
-        code: "invalid_request",
-        param: "n",
-      });
-    }
+    assertSingleCompletion(body.n);
 
     // Resolve before running so unknown/disabled models fail with an HTTP status
     // even when the completion runner would only report them mid-stream.
@@ -656,12 +486,6 @@ async function buildRequest(
   return internal;
 }
 
-/** One message whose media has been separated from its text, before resolution. */
-export interface MessageMediaDraft {
-  message: InternalMessage;
-  sources: MediaSource[];
-}
-
 /**
  * Build a message without resolving its media.
  *
@@ -681,7 +505,7 @@ function toInternalMessageDraft(message: ChatMessage): MessageMediaDraft {
         texts.push(part.text);
         continue;
       }
-      if (part.type === "image_url") assertImageDetail(part.image_url.detail);
+      if (part.type === "image_url") assertImageDetailAuto(part.image_url.detail, "image_url.detail", "messages");
       const source = mediaSourceOf(part);
       if (source !== undefined) sources.push(source);
     }
@@ -705,90 +529,13 @@ function toInternalMessageDraft(message: ChatMessage): MessageMediaDraft {
   return { message: internal, sources };
 }
 
-/**
- * Resolve the media of every message in one `resolveAttachments` call.
- *
- * The flat result is mapped back onto the messages it came from: attachment
- * order is the declaration order (the resolver preserves it), and an omission
- * carries its declaration index, which is remapped to the message-local index so
- * each message keeps the prompt note it had when it was resolved on its own.
- */
-export async function resolveMessageMedia(
-  drafts: readonly MessageMediaDraft[],
-  config: Config,
-  options: {
-    signal: AbortSignal;
-    budget: MediaBudget;
-    field: string;
-    /** Called for every source the budget dropped before downloading it. */
-    onOmit?: (omission: OmittedAttachment) => void;
-  },
-): Promise<InternalMessage[]> {
-  const limits = { maxCount: config.maxAttachments, maxBytes: config.maxAttachmentBytes };
-  const owners: number[] = [];
-  const allSources: MediaSource[] = [];
-  const starts: number[] = [];
-  for (const [index, draft] of drafts.entries()) {
-    starts.push(allSources.length);
-    // Appended one by one: `push(...array)` throws `RangeError` once the array
-    // grows past the engine's argument limit (~125 000 elements), which a body
-    // far below `bodyLimitBytes` can reach with minimal `image_url` parts.
-    for (const source of draft.sources) {
-      owners.push(index);
-      allSources.push(source);
-    }
-  }
-
-  const resolved =
-    allSources.length > 0
-      ? await resolveAttachments(allSources, config, {
-          signal: options.signal,
-          budget: options.budget,
-          field: options.field,
-          ...(options.onOmit === undefined ? {} : { onOmit: options.onOmit }),
-        })
-      : { attachments: [] as Attachment[], omitted: [] as OmittedAttachment[] };
-
-  const omittedIndexes = new Set(resolved.omitted.map((entry) => entry.index));
-  const attachmentsByMessage: Attachment[][] = drafts.map(() => []);
-  let attachmentIndex = 0;
-  for (let index = 0; index < allSources.length; index += 1) {
-    if (omittedIndexes.has(index)) continue;
-    const attachment = resolved.attachments[attachmentIndex];
-    attachmentIndex += 1;
-    if (attachment === undefined) break;
-    const owner = owners[index];
-    if (owner !== undefined) attachmentsByMessage[owner]?.push(attachment);
-  }
-
-  const omittedByMessage = new Map<number, OmittedAttachment[]>();
-  for (const omission of resolved.omitted) {
-    const owner = owners[omission.index];
-    if (owner === undefined) continue;
-    const local = omission.index - (starts[owner] ?? 0);
-    const list = omittedByMessage.get(owner) ?? [];
-    list.push({ ...omission, index: local });
-    omittedByMessage.set(owner, list);
-  }
-
-  return drafts.map((draft, index) => {
-    const message = draft.message;
-    const note = formatOmissionNote(omittedByMessage.get(index) ?? [], limits);
-    const text = [message.text, note].filter((part) => part.length > 0).join("\n");
-    if (text.length > 0) message.text = text;
-    const attachments = attachmentsByMessage[index] ?? [];
-    if (attachments.length > 0) message.attachments = attachments;
-    return message;
-  });
-}
-
 /** The media source a non-text content part carries, if any. */
 function mediaSourceOf(part: Exclude<ChatContentPart, z.infer<typeof textPartSchema>>): MediaSource | undefined {
   switch (part.type) {
     case "image_url":
-      return mediaUrlSource(part.image_url.url);
+      return mediaSourceFromUrl(part.image_url.url);
     case "video_url":
-      return mediaUrlSource(part.video_url.url);
+      return mediaSourceFromUrl(part.video_url.url);
     case "input_audio":
       return { base64: part.input_audio.data, mime: audioMime(part.input_audio.format) };
     case "file":
@@ -852,10 +599,10 @@ function fileSource(file: ChatFile): MediaSource {
   const name = file.filename;
   const data = file.file_data;
   if (data !== undefined && data.length > 0) {
-    if (/^data:/i.test(data)) return withName({ dataUri: data }, name);
+    if (isDataUri(data)) return withName({ dataUri: data }, name);
     return withName(file.mime_type !== undefined ? { base64: data, mime: file.mime_type } : { base64: data }, name);
   }
-  if (file.url !== undefined && file.url.length > 0) return withName(mediaUrlSource(file.url), name);
+  if (file.url !== undefined && file.url.length > 0) return withName(mediaSourceFromUrl(file.url), name);
   if (file.file_id !== undefined && file.file_id.length > 0) {
     throw ApiError.badRequest(
       "`file_id` references are not supported: send `file_data` as a base64 payload or a data URI.",
@@ -882,11 +629,11 @@ function documentSource(document: Record<string, unknown>): MediaSource {
   const mimePatch = mime !== undefined ? { mime } : {};
 
   if (data !== undefined) {
-    return /^data:/i.test(data)
+    return isDataUri(data)
       ? withName({ dataUri: data }, name)
       : withName({ base64: data, ...mimePatch }, name);
   }
-  if (url !== undefined) return withName(mediaUrlSource(url, mimePatch), name);
+  if (url !== undefined) return withName(mediaSourceFromUrl(url, mimePatch), name);
   if (path !== undefined) return withName({ path, ...mimePatch }, name);
   if (fileId !== undefined) {
     throw ApiError.badRequest(
@@ -902,43 +649,6 @@ function documentSource(document: Record<string, unknown>): MediaSource {
 
 function withName(source: MediaSource, name: string | undefined): MediaSource {
   return name !== undefined ? { ...source, name } : source;
-}
-
-/** `url` fields may carry a data URI, which must not be sent through the URL path. */
-function mediaUrlSource(url: string, extra: Partial<MediaSource> = {}): MediaSource {
-  // A URI scheme is case-insensitive (RFC 3986 §3.1), so `DATA:` is the same
-  // scheme as `data:`: a lowercase-only test sent a valid inline payload down the
-  // remote-URL path, which answered "Unsupported attachment URL protocol: data:".
-  return /^data:/i.test(url) ? { dataUri: url, ...extra } : { url, ...extra };
-}
-
-/**
- * OpenAI audio formats are short names (`wav`, `mp3`) or full MIME types.
- *
- * Exported so `/v1/responses` uses the same normalisation as
- * `/v1/chat/completions`: the two surfaces accept the same enum, so
- * `format: "mp3"` used to become `audio/mpeg` on one and `audio/mp3` on the
- * other, and the wrong value reached the upstream attachment.
- */
-export function audioMime(format: string | undefined): string {
-  if (format === undefined || format.trim() === "") return "audio/wav";
-  const token = format.trim().toLowerCase();
-  if (token.includes("/")) return token;
-  const aliases: Record<string, string> = {
-    wav: "audio/wav",
-    wave: "audio/wav",
-    mp3: "audio/mpeg",
-    mpeg: "audio/mpeg",
-    m4a: "audio/mp4",
-    mp4: "audio/mp4",
-    webm: "audio/webm",
-    ogg: "audio/ogg",
-    opus: "audio/ogg",
-    flac: "audio/flac",
-    aac: "audio/aac",
-    pcm: "audio/pcm",
-  };
-  return aliases[token] ?? `audio/${token}`;
 }
 
 // --------------------------------------------------------- non-streaming out ---
@@ -985,108 +695,6 @@ function messagePayload(collected: CollectedCompletion, field: ReasoningField): 
   return message;
 }
 
-/**
- * Native OpenCode activity, exposed as a non-standard extension object.
- * Shared with the legacy completions surface (`completions.ts`).
- *
- * `unapplied` lists the generation knobs the caller supplied that the gateway
- * could not apply, in a stable order; the key is omitted when there are none, so
- * a request that sends no such field keeps exactly its previous payload shape.
- * `cost` (P-22) is the spend the orchestrator accumulated for the turn and is
- * omitted the same way when no step reported one. `stop` (P-25) is the normalised
- * delimiter list the adapter applied to the visible text, so a caller can see why
- * the answer is shorter than the upstream turn: truncation happens here, after the
- * turn, so the upstream `usage` still counts the whole answer. The key is omitted
- * when the request declared no delimiter.
- */
-export function openCodeExtension(
-  collected: CollectedCompletion,
-  unapplied: readonly string[] = [],
-  stop: readonly string[] = [],
-): Record<string, unknown> {
-  const cost = completionCost(collected);
-  return {
-    session_id: collected.sessionId,
-    agent: collected.agent,
-    variant: collected.variant ?? null,
-    reused_session: collected.reusedSession,
-    // The buffered twin of the streamed terminal chunk: a cancelled turn is
-    // reported as `finish_reason: "stop"`, so without this flag a caller cannot
-    // tell a truncated answer from a completed one. `/v1/responses` and
-    // `/v1/messages` both carry it (`docs/API.md` documents it for every
-    // surface); chat and the legacy completions surface share this builder.
-    interrupted: collected.finishReason === "cancelled",
-    reasoning: { enabled: collected.reasoningEnabled, note: collected.note ?? null },
-    native_tool_calls: collected.nativeTools,
-    ...(cost === undefined ? {} : { cost }),
-    ...(stop.length > 0 ? { stop: [...stop] } : {}),
-    ...(unapplied.length > 0 ? { unapplied: [...unapplied] } : {}),
-  };
-}
-
-/**
- * The per-turn spend the orchestrator reported, when there is one.
- *
- * `session.step.ended.cost` is optional upstream and the orchestrator omits the
- * field when no step reported a positive cost (P-22), so the value is
- * normalised here: an absent or zero cost must add nothing to a payload.
- */
-export function completionCost(value: { cost?: number }): number | undefined {
-  const cost = value.cost;
-  return cost !== undefined && Number.isFinite(cost) && cost > 0 ? cost : undefined;
-}
-
-/**
- * The streamed twin of `openCodeExtension`.
- *
- * A streaming surface holds no `CollectedCompletion`, so the terminal frame
- * carries only the fields that are meaningful without one. The key is omitted
- * entirely when there is nothing to report, so a plain turn keeps exactly its
- * previous chunk shape.
- */
-export function streamOpenCodeExtension(
-  unapplied: readonly string[] = [],
-  cost?: number,
-  stop: readonly string[] = [],
-): Record<string, unknown> | undefined {
-  if (unapplied.length === 0 && cost === undefined && stop.length === 0) return undefined;
-  return {
-    ...(cost === undefined ? {} : { cost }),
-    ...(stop.length > 0 ? { stop: [...stop] } : {}),
-    ...(unapplied.length > 0 ? { unapplied: [...unapplied] } : {}),
-  };
-}
-
-/**
- * Map the internal usage onto OpenAI's shape.
- *
- * OpenAI counts thinking tokens inside `completion_tokens` (they are the
- * `reasoning_tokens` subset), so `completion = output + reasoning` and
- * `total = prompt + completion` always holds; `usage.totalTokens` is ignored
- * because it is the same sum and cannot disagree.
- *
- * `prompt_tokens` is the **whole** prompt the provider charged for: the
- * upstream reports `input` as the non-cached bucket only and carries the cache
- * hits in `cache.read` / `cache.write`, so summing all three is the only way
- * `prompt_tokens_details.cached_tokens` can stay a subset of `prompt_tokens`
- * (it used to exceed it) and `total_tokens` can count the cached prompt at all.
- * `/v1/messages` is deliberately different: Anthropic's `input_tokens` excludes
- * the cache buckets.
- *
- * Shared with the legacy completions surface (`completions.ts`).
- */
-export function openAiUsage(usage: Usage): Record<string, unknown> {
-  const prompt = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
-  const completion = usage.outputTokens + usage.reasoningTokens;
-  return {
-    prompt_tokens: prompt,
-    completion_tokens: completion,
-    total_tokens: prompt + completion,
-    completion_tokens_details: { reasoning_tokens: usage.reasoningTokens },
-    prompt_tokens_details: { cached_tokens: usage.cacheReadTokens },
-  };
-}
-
 // ------------------------------------------------------------- streaming out ---
 
 interface StreamOptions {
@@ -1120,10 +728,7 @@ async function streamChat(
   const chunk = options.includeUsage ? { ...base, usage: null } : base;
   const stopFilter = new StopSequenceFilter(request.stop ?? []);
 
-  const writer = new SseWriter(reply, {
-    heartbeatMs: ctx.config.sseHeartbeatMs,
-    drainTimeoutMs: ctx.config.sseDrainTimeoutMs,
-  });
+  const writer = new SseWriter(reply, sseWriterOptions(ctx.config));
   let started = false;
   let finishReason: FinishReason = "stop";
   let failure: ApiError | undefined;
@@ -1153,9 +758,7 @@ async function streamChat(
     return writer;
   };
 
-  const runSignal = AbortSignal.any(
-    options.signal === undefined ? [writer.closedSignal] : [options.signal, writer.closedSignal],
-  );
+  const runSignal = combineStreamSignal(options.signal, writer);
 
   ctx.metrics.activeStreams.inc({ surface: "openai.chat" });
   try {
@@ -1327,23 +930,6 @@ function streamToolCall(call: ToolCall, index: number): Record<string, unknown> 
 }
 
 // ------------------------------------------------------------------ helpers ---
-
-/** Map the internal finish reason onto the OpenAI wire value; shared with `completions.ts`. */
-export function mapFinishReason(reason: FinishReason): string {
-  switch (reason) {
-    case "length":
-      return "length";
-    case "tool_calls":
-      return "tool_calls";
-    case "content_filter":
-      return "content_filter";
-    case "stop":
-    case "error":
-    case "cancelled":
-    default:
-      return "stop";
-  }
-}
 
 /**
  * Where thinking output is reported, taken from `Config.reasoningField`

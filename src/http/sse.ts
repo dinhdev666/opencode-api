@@ -16,6 +16,7 @@
  * `createDisconnectSignal()`.
  */
 import type { FastifyReply } from "fastify";
+import type { Config } from "../config.js";
 
 export interface SseWriterOptions {
   /** Emit a comment frame every N ms to defeat idle proxies. Default 15000. */
@@ -33,6 +34,21 @@ export interface SseWriterOptions {
 
 /** Default bound for one backpressure wait. */
 export const DEFAULT_DRAIN_TIMEOUT_MS = 5_000;
+
+/** The writer options derived from the server config. */
+export function sseWriterOptions(
+  config: Pick<Config, "sseHeartbeatMs" | "sseDrainTimeoutMs">,
+): Pick<SseWriterOptions, "heartbeatMs" | "drainTimeoutMs"> {
+  return {
+    heartbeatMs: config.sseHeartbeatMs,
+    drainTimeoutMs: config.sseDrainTimeoutMs,
+  };
+}
+
+/** Compose the caller's disconnect signal with the writer's closed signal. */
+export function combineStreamSignal(signal: AbortSignal | undefined, writer: SseWriter): AbortSignal {
+  return AbortSignal.any(signal === undefined ? [writer.closedSignal] : [signal, writer.closedSignal]);
+}
 
 export class SseWriter {
   readonly #reply: FastifyReply;

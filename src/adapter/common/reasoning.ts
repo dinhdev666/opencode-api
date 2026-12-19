@@ -123,27 +123,41 @@ function reasoningVariants(available: string[]): Array<{ variant: string; effort
   return ladder;
 }
 
-/** Pick the closest variant a model actually offers. */
-function nearestVariant(available: string[], effort: Effort): string | undefined {
-  const ladder = reasoningVariants(available);
-  if (ladder.length === 0) return undefined;
-
-  const targetIndex = EFFORT_ORDER.indexOf(effort);
-  let best = ladder[0] as { variant: string; effort: Effort };
+/**
+ * Pick the item nearest `target` on the effort ladder.
+ *
+ * Distances are compared by ladder position, the first item wins an exact tie
+ * for the minimum, and a tie at or above the requested effort is preferred.
+ * Both runtime variant selection and the catalogue's `default_effort` use this
+ * one rule, so the advertised default cannot drift from the selected variant.
+ */
+export function nearestByEffort<T>(
+  items: readonly T[],
+  effortOf: (item: T) => Effort,
+  target: Effort,
+): T | undefined {
+  const targetIndex = EFFORT_ORDER.indexOf(target);
+  let best: T | undefined;
   let bestDistance = Number.POSITIVE_INFINITY;
-  for (const entry of ladder) {
-    const distance = Math.abs(EFFORT_ORDER.indexOf(entry.effort) - targetIndex);
+  for (const item of items) {
+    const distance = Math.abs(EFFORT_ORDER.indexOf(effortOf(item)) - targetIndex);
     if (distance < bestDistance) {
-      best = entry;
+      best = item;
       bestDistance = distance;
     }
   }
-  // Prefer a variant at or above the requested effort when tied.
-  const tied = ladder.filter(
-    (entry) => Math.abs(EFFORT_ORDER.indexOf(entry.effort) - targetIndex) === bestDistance,
-  );
-  const atOrAbove = tied.find((entry) => EFFORT_ORDER.indexOf(entry.effort) >= targetIndex);
-  return (atOrAbove ?? best).variant;
+  if (best === undefined) return undefined;
+  for (const item of items) {
+    const index = EFFORT_ORDER.indexOf(effortOf(item));
+    if (Math.abs(index - targetIndex) === bestDistance && index >= targetIndex) return item;
+  }
+  return best;
+}
+
+/** Pick the closest variant a model actually offers. */
+function nearestVariant(available: string[], effort: Effort): string | undefined {
+  const ladder = reasoningVariants(available);
+  return nearestByEffort(ladder, (entry) => entry.effort, effort)?.variant;
 }
 
 /** True when the model exposes at least one real thinking-effort variant. */

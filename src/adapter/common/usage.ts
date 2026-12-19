@@ -35,6 +35,31 @@ export function toUsage(tokens: OpencodeTokenUsage | undefined): Usage {
   };
 }
 
+/**
+ * Token totals in the shape OpenAI's usage objects report.
+ *
+ * The prompt includes both cache buckets and the completion includes reasoning,
+ * so `promptTokens + completionTokens === totalTokens` on every OpenAI surface.
+ * Anthropic's usage is deliberately different: its input excludes cache reads
+ * and writes, so it must not use these totals.
+ */
+export interface OpenAiTokenTotals {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+}
+
+/** Compute the shared OpenAI prompt/completion/total arithmetic once. */
+export function openAiTokenTotals(usage: Usage): OpenAiTokenTotals {
+  const promptTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
+  const completionTokens = usage.outputTokens + usage.reasoningTokens;
+  return {
+    promptTokens,
+    completionTokens,
+    totalTokens: promptTokens + completionTokens,
+  };
+}
+
 /** Sum two usage records (used to accumulate multi-step agent turns). */
 export function addUsage(left: Usage, right: Usage): Usage {
   return {
