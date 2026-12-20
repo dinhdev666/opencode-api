@@ -17,6 +17,7 @@ import type { FastifyInstance, FastifyReply } from "fastify";
 import { z } from "zod";
 
 import { completionDeps, type AppContext } from "../../context.js";
+import { requestKeyFingerprint } from "../../auth.js";
 import { ApiError, toAnthropicError, toApiError } from "../../errors.js";
 import { createDisconnectSignal } from "../../http/disconnect.js";
 import { SseWriter, combineStreamSignal, sseWriterOptions } from "../../http/sse.js";
@@ -333,6 +334,9 @@ export interface AnthropicOpenCodeExtension {
   stop?: string[];
   /** Spend the provider reported for the turn; omitted when it reported none. */
   cost?: number;
+  /** Model the caller requested when a pre-output fallback answered instead. */
+  fallback_from?: string;
+  fallback_attempts?: number;
   /**
    * What actually happened to the caller's thinking request.
    *
@@ -783,7 +787,7 @@ export async function toInternalRequest(
   assertThinkingBudget(body.thinking, options.ctx.config.maxThinkingBudgetTokens);
   const messages: InternalMessage[] = [];
   const systemText = systemToText(body.system);
-  if (systemText.length > 0) messages.push({ role: "system", text: systemText });
+  if (systemText.trim().length > 0) messages.push({ role: "system", text: systemText });
 
   const toolNames = new Map<string, string>();
   // One budget for the whole request: every media block — including the nested
@@ -796,6 +800,7 @@ export async function toInternalRequest(
       maxBytes: options.ctx.config.maxAttachmentBytes,
     });
   const scoped: ToInternalOptions = { ...options, budget };
+  let hasConversationContent = false;
 
   for (const message of body.messages) {
     if (typeof message.content === "string") {
@@ -804,6 +809,7 @@ export async function toInternalRequest(
       // reject a request whose messages are all empty.
       if (message.content.trim().length === 0) continue;
       messages.push({ role: message.role, text: message.content });
+      hasConversationContent = true;
       continue;
     }
 
@@ -901,13 +907,14 @@ export async function toInternalRequest(
       }
     }
 
-    const text = textParts.filter((part) => part.length > 0).join("\n\n");
+    const text = textParts.filter((part) => part.trim().length > 0).join("\n\n");
 
     if (message.role === "assistant") {
       if (text.length > 0 || toolCalls.length > 0) {
         const assistant: InternalMessage = { role: "assistant", text };
         if (toolCalls.length > 0) assistant.toolCalls = toolCalls;
         messages.push(assistant);
+        hasConversationContent = true;
       }
     } else if (text.length > 0 || attachments.length > 0 || toolResultAttachments.length > 0) {
       const user: InternalMessage = { role: "user", text };
@@ -915,16 +922,18 @@ export async function toInternalRequest(
       const carried = [...attachments, ...toolResultAttachments];
       if (carried.length > 0) user.attachments = carried;
       messages.push(user);
+      hasConversationContent = true;
     }
 
     messages.push(...toolResults);
+    if (toolResults.length > 0) hasConversationContent = true;
   }
 
   // Every declared message may be empty (no text, no media, no tool result), and
   // the normaliser silently deletes such a turn. That used to prompt the upstream
   // with an empty string and answer 200; the documented contract is
   // `400 invalid_request` (`docs/API.md` §4).
-  if (messages.length === 0) {
+  if (!hasConversationContent) {
     throw ApiError.badRequest("At least one message must carry text, media or a tool result.", {
       code: "invalid_request",
       param: "messages",
@@ -1234,6 +1243,8 @@ function renderAnthropicMessage(
       variant: collected.variant ?? null,
       reused_session: collected.reusedSession,
       native_tool_calls: collected.nativeTools.length,
+      ...(collected.fallbackFrom === undefined ? {} : { fallback_from: collected.fallbackFrom }),
+      ...(collected.fallbackAttempts === undefined ? {} : { fallback_attempts: collected.fallbackAttempts }),
       // `cancelled` is not a normal finish: the answer is incomplete, and the
       // caller needs to be able to tell that from a complete `end_turn`.
       interrupted: collected.finishReason === "cancelled",
@@ -1267,6 +1278,8 @@ async function streamAnthropicMessage(
   ctx: AppContext,
   request: InternalRequest,
   signal: AbortSignal,
+  requestId: string,
+  keyFingerprint: string,
 ): Promise<FastifyReply> {
   const writer = new SseWriter(reply, sseWriterOptions(ctx.config));
   ctx.metrics.activeStreams.inc({ surface: ANTHROPIC_MESSAGES_SURFACE });
@@ -1282,7 +1295,7 @@ async function streamAnthropicMessage(
     let index = 0;
     let openIndex = -1;
     let openKind: "thinking" | "text" | null = null;
-    let reasoningEnabled = request.reasoning?.enabled === true && request.reasoning.disabled !== true;
+    let reasoningEnabled = false;
     /** Why reasoning is off, when the orchestrator explained it on `start`. */
     let reasoningNote: string | undefined;
     /** Effective thinking-effort variant the orchestrator selected, if any. */
@@ -1291,6 +1304,8 @@ async function streamAnthropicMessage(
     let usage: Usage = { ...EMPTY_USAGE };
     /** Provider cost of the turn, when the terminal event carried one. */
     let cost: number | undefined;
+    let fallbackFrom: string | undefined;
+    let fallbackAttempts: number | undefined;
     const unapplied = unappliedGenerationKnobs(request);
     const calls: ToolCall[] = [];
     const stopFilter = new StopSequenceFilter(request.stop ?? []);
@@ -1405,16 +1420,22 @@ async function streamAnthropicMessage(
       return reply;
     };
 
-    const stream = ctx.completion.run(request, completionDeps(ctx), { signal: runSignal });
+    const stream = ctx.completion.run(request, completionDeps(ctx), {
+      signal: runSignal,
+      requestId,
+      keyFingerprint,
+    });
 
     try {
       for await (const event of stream) {
         switch (event.kind) {
           case "start": {
             model = event.model.length > 0 ? event.model : model;
-            reasoningEnabled = reasoningEnabled || event.reasoningEnabled;
+            reasoningEnabled = event.reasoningEnabled;
             if (event.note !== undefined && event.note !== "") reasoningNote = event.note;
             if (event.variant !== undefined && event.variant !== "") reasoningEffort = event.variant;
+            fallbackFrom = event.fallbackFrom;
+            fallbackAttempts = event.fallbackAttempts;
             send(
               {
                 type: "message_start",
@@ -1571,6 +1592,8 @@ async function streamAnthropicMessage(
         // read them.
         x_opencode: {
           ...(finishReason === "cancelled" ? { interrupted: true } : {}),
+          ...(fallbackFrom === undefined ? {} : { fallback_from: fallbackFrom }),
+          ...(fallbackAttempts === undefined ? {} : { fallback_attempts: fallbackAttempts }),
           reasoning: reasoningExtension(
             request.reasoning !== undefined && request.reasoning.disabled !== true,
             reasoningEnabled,
@@ -1612,10 +1635,21 @@ export function registerAnthropicMessageRoutes(app: FastifyInstance, ctx: AppCon
       const internal = await toInternalRequest(body, options);
 
       if (internal.stream) {
-        return await streamAnthropicMessage(reply, ctx, internal, abort.signal);
+        return await streamAnthropicMessage(
+          reply,
+          ctx,
+          internal,
+          abort.signal,
+          request.id,
+          requestKeyFingerprint(request),
+        );
       }
 
-      const collected = await ctx.completion.collect(internal, completionDeps(ctx), { signal: abort.signal });
+      const collected = await ctx.completion.collect(internal, completionDeps(ctx), {
+        signal: abort.signal,
+        requestId: request.id,
+        keyFingerprint: requestKeyFingerprint(request),
+      });
       // The same filter the streaming path uses, so both paths truncate
       // identically. The upstream turn is not interrupted: `usage` still reports
       // every token it produced, including the text after the stop sequence.

@@ -443,6 +443,21 @@ export async function resolveAttachments(
   // `Promise.all` (so the documented `ApiError` rethrow was skipped) while
   // sibling workers that had already passed the `failure` check kept running.
   let sinkFailure: unknown;
+  /**
+   * Workers with a claimed slot currently resolving a source. A count-blocked
+   * worker waits for this to change instead of dropping its source before a
+   * sibling that may fail byte admission has released its slot.
+   */
+  let inFlight = 0;
+  const slotWaiters: Array<() => void> = [];
+  const wakeSlotWaiters = (): void => {
+    const waiters = slotWaiters.splice(0, slotWaiters.length);
+    for (const wake of waiters) wake();
+  };
+  const waitForSlotChange = (): Promise<void> =>
+    new Promise<void>((resolve) => {
+      slotWaiters.push(resolve);
+    });
 
   const recordOmission = (index: number, reason: OmissionReason): void => {
     const name = sources[index]?.name;
@@ -507,48 +522,63 @@ export async function resolveAttachments(
         return;
       }
 
-      // Never dial a source that cannot be admitted: no count slot, or the byte
-      // budget is already fully spent.
-      if (!budget.claimSlot()) {
-        decisions.set(index, { kind: "omitted", reason: "count" });
-        drain();
-        continue;
-      }
-      if (budget.usedBytes >= budget.maxBytes) {
-        budget.releaseSlot();
-        decisions.set(index, { kind: "omitted", reason: "bytes" });
-        drain();
-        continue;
-      }
-
-      try {
-        // An inline source is resolved synchronously and never observes the
-        // request-level controller, so an abort that lands between two sources
-        // must be checked before this decode as well as up front.
-        throwIfAborted(controller.signal, field);
-        const attachment = await resolveSource(source, config, field, limitBytes, controller.signal);
-        // Admitted as soon as the download settles, not when the ordered ledger
-        // reaches this index: while the head of the list is stalled, deferring the
-        // charge let every remaining source download in full (measured 16x the
-        // byte budget of network traffic and 4.4x its retained memory) before all
-        // but one were dropped. The accepted set can therefore depend on which
-        // download finishes first, which is the trade-off for bounding the
-        // aggregate to one budget.
-        if (!budget.admit(retainedBytes(attachment))) {
+      for (;;) {
+        if (failure !== undefined || sinkFailure !== undefined) return;
+        // Never dial a source that cannot be admitted. If another worker still
+        // holds a count slot, wait: it may fail byte admission and release the
+        // slot, in which case this source deserves to be reconsidered.
+        if (!budget.claimSlot()) {
+          if (inFlight === 0) {
+            decisions.set(index, { kind: "omitted", reason: "count" });
+            drain();
+            break;
+          }
+          await waitForSlotChange();
+          continue;
+        }
+        if (budget.usedBytes >= budget.maxBytes) {
           budget.releaseSlot();
           decisions.set(index, { kind: "omitted", reason: "bytes" });
-        } else {
-          decisions.set(index, { kind: "resolved", attachment });
+          drain();
+          wakeSlotWaiters();
+          break;
         }
-        drain();
-      } catch (error) {
-        budget.releaseSlot();
-        // The first hard failure wins: stop pulling work and abort the siblings.
-        if (failure === undefined) {
-          failure = error;
-          controller.abort(error);
+
+        inFlight += 1;
+        try {
+          // An inline source is resolved synchronously and never observes the
+          // request-level controller, so an abort that lands between two sources
+          // must be checked before this decode as well as up front.
+          throwIfAborted(controller.signal, field);
+          const attachment = await resolveSource(source, config, field, limitBytes, controller.signal);
+          // Admitted as soon as the download settles, not when the ordered ledger
+          // reaches this index: while the head of the list is stalled, deferring the
+          // charge let every remaining source download in full (measured 16x the
+          // byte budget of network traffic and 4.4x in retained memory) before all
+          // but one were dropped. The accepted set can therefore depend on which
+          // download finishes first, which is the trade-off for bounding the
+          // aggregate to one budget.
+          if (!budget.admit(retainedBytes(attachment))) {
+            budget.releaseSlot();
+            decisions.set(index, { kind: "omitted", reason: "bytes" });
+          } else {
+            decisions.set(index, { kind: "resolved", attachment });
+          }
+          drain();
+        } catch (error) {
+          budget.releaseSlot();
+          // The first hard failure wins: stop pulling work and abort the siblings.
+          if (failure === undefined) {
+            failure = error;
+            controller.abort(error);
+          }
+          inFlight -= 1;
+          wakeSlotWaiters();
+          return;
         }
-        return;
+        inFlight -= 1;
+        wakeSlotWaiters();
+        break;
       }
     }
   };
@@ -1669,7 +1699,7 @@ const MEDIA_READ_CHUNK_BYTES = 64 * 1024;
  * shipped defaults a 20 MiB attachment used to hold ~40 MiB live at the peak;
  * both call sites now pass their declared length.
  */
-async function collectBounded(
+export async function collectBounded(
   source: AsyncIterable<Uint8Array | string>,
   maxBytes: number,
   tooLarge: () => ApiError,
@@ -1708,8 +1738,8 @@ async function collectBounded(
       // The source produced more than it declared. Hand the bytes written so far
       // over to the chunk list; its cap check below then covers the remainder.
       // `total` resets to 0 because the slice is the first entry of the list.
-      chunks.push(target.subarray(0, total));
-      total = 0;
+      const carried = total;
+      chunks.push(target.subarray(0, carried));
       filling = false;
     }
 

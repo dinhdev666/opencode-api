@@ -209,14 +209,14 @@ describe("mid-stream failure closes the open block (A-02)", () => {
   it("flushes a withheld stop-sequence suffix before closing on error", async () => {
     const events: CompletionEvent[] = [
       startEvent(),
-      { kind: "text_delta", text: "hello", ordinal: 0 },
+      { kind: "text_delta", text: "hello EN", ordinal: 0 },
       { kind: "error", error: ApiError.unavailable("Model is unavailable.") },
     ];
     const app = await serverWith({ script: () => events });
 
-    // "END" makes the filter withhold the "lo" suffix that could still grow into
-    // the delimiter. The failure must release it before the block closes instead
-    // of losing it, and the caller still sees every character exactly once.
+    // "EN" is a real prefix of "END", so the filter withholds that suffix. The
+    // failure must release it before the block closes instead of losing it, and
+    // the caller still sees every character exactly once.
     const response = await post(app, messageBody({ stop_sequences: ["END"] }, true));
 
     expect(response.statusCode).toBe(200);
@@ -235,7 +235,7 @@ describe("mid-stream failure closes the open block (A-02)", () => {
       .filter((payload) => payload.delta?.type === "text_delta")
       .map((payload) => payload.delta?.text ?? "")
       .join("");
-    expect(visible).toBe("hello");
+    expect(visible).toBe("hello EN");
   });
 
   it("closes the open block when the upstream stream throws mid-turn", async () => {

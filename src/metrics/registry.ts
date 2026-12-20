@@ -22,6 +22,10 @@ export interface Metrics {
   readonly cost: Counter<"model">;
   readonly completions: Counter<"surface" | "model" | "stream" | "finish_reason" | "error_code">;
   readonly activeStreams: Gauge<"surface">;
+  /** All admitted completion turns (buffered and streamed). */
+  readonly activeCompletions: Gauge<"surface" | "stream">;
+  /** Time from completion admission to the first visible content event. */
+  readonly timeToFirstToken: Histogram<"surface" | "model" | "stream">;
   readonly upstreamRestarts: Counter<"reason">;
   readonly sessionCache: Gauge<"state">;
   /** 1 while the global upstream event stream is connected, 0 otherwise. */
@@ -116,6 +120,21 @@ export function createMetrics(options: { enabled: boolean; prefix?: string } = {
     registers: [registry],
   });
 
+  const activeCompletions = new Gauge({
+    name: `${prefix}active_completions`,
+    help: "In-flight completion turns by surface and stream mode.",
+    labelNames: ["surface", "stream"] as const,
+    registers: [registry],
+  });
+
+  const timeToFirstToken = new Histogram({
+    name: `${prefix}time_to_first_token_seconds`,
+    help: "Seconds from completion admission to the first visible content event.",
+    labelNames: ["surface", "model", "stream"] as const,
+    buckets: [0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300],
+    registers: [registry],
+  });
+
   const upstreamRestarts = new Counter({
     name: `${prefix}upstream_restarts_total`,
     help: "Upstream server (re)starts by reason: initial, stale, invalidated or restart.",
@@ -181,6 +200,8 @@ export function createMetrics(options: { enabled: boolean; prefix?: string } = {
     cost,
     completions,
     activeStreams,
+    activeCompletions,
+    timeToFirstToken,
     upstreamRestarts,
     sessionCache,
     eventStream,

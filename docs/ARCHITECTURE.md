@@ -243,6 +243,12 @@ client → Fastify route (surface adapter)
 surface must consume it and must not talk to `OpencodeClient` directly for
 completion work.
 
+`runCompletion()` is now an operational wrapper around `runCompletionCore()`.
+The wrapper owns active-completion/TTFT metrics, optional turn registration and
+operator cancellation, opt-in pre-output fallback chains, the process usage
+ledger and the single per-turn audit log line; the core still owns model
+resolution, sticky sessions, prompting and event interpretation.
+
 ## 4. Module ownership and public API
 
 ### 4.1 `src/types/internal.ts` (frozen)
@@ -275,6 +281,10 @@ delimiter; `maxTokens`, `temperature` and `topP` stay recorded-but-not-forwarded
 on the Anthropic surface, while the OpenAI surfaces accept the generation knobs
 only for client compatibility and report them in `x_opencode.unapplied` so the
 caller can see they were not applied. Every reference doc says so per surface.
+`CompletionEvent` `start` gained optional `fallbackFrom` and `fallbackAttempts`
+when an opt-in pre-output fallback answered instead of the requested model;
+`CollectedCompletion` mirrors them (plus `outputOrder`, the visible-item arrival
+order used by buffered `/v1/responses`).
 
 ### 4.2 `src/errors.ts` (frozen)
 
@@ -310,6 +320,8 @@ class ModelRegistry   { catalog(force?); list(); agents(); providers(); find(nam
 class SessionStore    { acquire(input): AcquireResult; commit(key, sessionId, input);
                         release(key, sessionId?, keep?); invalidate(key, reason, sessionId?);
                         clear(); sweep(now?); list(); size(); startSweeper(intervalMs?); stop(); onEvict(handler) }
+class TurnRegistry    { register(input); update(turnId, patch); cancel(turnId); wasCancelledByOperator(turnId);
+                        remove(turnId); size(); list() }
 runCompletion(request, deps, options?): AsyncGenerator<CompletionEvent>
 collectCompletion(request, deps, options?): Promise<CollectedCompletion>
 hashTools(tools): string
@@ -318,6 +330,23 @@ hashMessages(messages): string
 sessionHashStats: { serialisedCharacters: number }
 BRIDGE_DENIED_ACTIONS: readonly string[]
 ```
+
+`CompletionDeps` accepts optional `usage?: UsageLedger` and `turns?: TurnRegistry`
+(production `completionDeps(ctx)` always supplies both); `CompletionOptions`
+gained optional `requestId` and `keyFingerprint` for correlation and accounting.
+The wrapper records `opencode_api_active_completions{surface,stream}` and
+`opencode_api_time_to_first_token_seconds{surface,model,stream}` (admission to
+first visible text/reasoning/tool content), and `tokens_total` now also counts
+`cache_read` and `cache_write` directions. Fallback candidates come from
+`Config.modelFallbacks` and are attempted only when an error is eligible
+(429/502/503 rate-limit/overload/unavailable, not cancellation/auth/timeout) and
+no event has been emitted yet; once output starts, failures are final. An
+operator cancel aborts the turn's own combined signal with a `request_cancelled`
+ApiError; the wrapper removes the turn and records `cancelled` in the ledger.
+Each admitted turn settles exactly once: ledger totals/breakdowns, and one
+`completion finished` info log carrying ids, outcome, bounded error code,
+duration, optional first-token time, token classes and cost — never prompt,
+response text, media, headers or credentials. Abandonment settles as cancelled.
 
 `OPENCODE_ALLOWED_MODELS` is a deployment-wide allow-list, not a per-key control:
 every accepted key sees the same set. `ModelRegistry.catalog()`, `cached` and the
@@ -463,6 +492,13 @@ process that created it, so on load the store ignores records written by another
 gateway instance instead of replaying prompts against a dead session id. Because
 the default instance id contains the pid, an unpinned `OPENCODE_INSTANCE_ID`
 means a restart starts with an empty persisted cache.
+Expired persisted records are queued through `onEvict` during load (never those
+from a foreign fingerprint), so a pinned instance with a long-lived upstream
+deletes their upstream sessions instead of orphaning them. Session records also
+carry optional `possibleLeftovers`/`lastMessageIds` metadata when a turn ended
+before the upstream turn terminal; reuse of such a record drops unorderable
+leftover frames until a frame attributable to the new turn arrives. Stale
+`created < turnFloor` frames are filtered before ownership state changes.
 
 `collectCompletion()` adopts a consolidated `text_end` / `reasoning_end` payload
 only when it is **longer** than the text accumulated from deltas. What makes that
@@ -503,6 +539,44 @@ in the same counter with the model label that is actually known (`"unknown"` whe
 resolution itself failed). `upstream_restarts_total{reason}` is
 classified once per published server (`initial`, `stale`, `invalidated`,
 `restart`).
+
+Upstream JSON responses are read through a bounded reader capped by
+`OPENCODE_MAX_UPSTREAM_RESPONSE_BYTES` (default 16 MiB); overflow cancels the
+reader and yields `503 upstream_invalid_json`. The child log file is written as
+redacted complete lines (with a bounded partial-line buffer and stateful
+drop-until-newline after truncation), so a credential marker/value split across
+pipe writes cannot leak a suffix. Catalogue entries are normalised at the client
+boundary (optional `variants`, `name`, capability arrays) so one malformed
+optional field cannot break listing/completion.
+
+### 4.7 `src/http/*` lifecycle and feature modules
+
+`DrainController` (`src/http/drain.ts`) holds process-local drain state exposed
+on `AppContext.drain`. While draining, `/ready` answers `503` with
+`error: "gateway is draining"`, and the server's `onRequest` hook rejects new
+model-executing POSTs with `503 gateway_draining` before body parsing; in-flight
+turns, probes, models, token counting and admin routes stay available.
+`POST /admin/drain` and `/admin/resume` are idempotent.
+
+`UsageLedger` (`src/usage/ledger.ts`) is the bounded in-memory ledger behind
+`GET /admin/usage`; it stores non-reversible caller fingerprints (from
+`requestKeyFingerprint()` in `src/auth.ts`) or `anonymous`, never raw keys.
+`IdempotencyStore` (`src/http/idempotency.ts`) implements the bounded in-memory
+`Idempotency-Key` cache (10 min, 1,000 entries, 2 MiB per response, 64 MiB total)
+for the four
+model POST routes, capturing both JSON and hijacked SSE raw responses, replaying
+with the current `x-request-id` plus `idempotency-replayed: true`, and releasing
+on disconnect/oversize.
+
+`AppContext` now includes `drain`, `usage` and `turns` alongside the existing
+modules. Admin routes include `GET /admin/usage`, `GET /admin/turns`,
+`DELETE /admin/turns/{turnId}`, `POST /admin/drain` and `POST /admin/resume`.
+CORS exposes `retry-after` and includes the additional official SDK headers
+`x-stainless-retry-count`, `x-stainless-timeout`, `x-stainless-helper-method`.
+The `/metrics` public exemption and anonymous bucket apply only to `GET`/`HEAD`
+and only to credential-less requests; a valid key uses the API bucket. Request
+id and CORS headers are attached before the public-body guard, and throttled
+malformed-target rejections log at `warn`.
 
 ### 4.4 `src/adapter/common/*` (frozen)
 

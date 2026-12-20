@@ -116,6 +116,24 @@ export function extractApiKey(request: FastifyRequest): string | undefined {
 /** Per-request memo of `extractApiKey`, keyed by the request object. */
 const presentedKeys = new WeakMap<FastifyRequest, { value: string | undefined }>();
 
+/** Per-request non-reversible caller identity for usage accounting. */
+const callerFingerprints = new WeakMap<FastifyRequest, string>();
+
+/** Stable, non-reversible fingerprint of a configured credential. */
+function fingerprintCredential(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex").slice(0, 16);
+}
+
+/**
+ * Accounting identity for an authenticated request.
+ *
+ * Anonymous mode uses one shared bucket; otherwise the fingerprint identifies a
+ * configured key without retaining or exposing the raw credential.
+ */
+export function requestKeyFingerprint(request: FastifyRequest): string {
+  return callerFingerprints.get(request) ?? "anonymous";
+}
+
 function readApiKey(request: FastifyRequest): string | undefined {
   const authorization = request.headers.authorization;
   if (typeof authorization === "string" && authorization.length > 0) {
@@ -293,7 +311,8 @@ export function requireApiKey(config: Config, limiters: RateLimiters) {
       );
     }
 
-    if (path === "/metrics") {
+    const metricsRead = path === "/metrics" && (request.method === "GET" || request.method === "HEAD");
+    if (metricsRead) {
       // A configured scrape token is checked first, so it works even when the
       // endpoint is public and never requires handing a scraper a general key.
       if (isMetricsToken(config, presented)) return;
@@ -309,5 +328,7 @@ export function requireApiKey(config: Config, limiters: RateLimiters) {
     }
 
     if (!isAuthorized(config, presented)) throw authRejection(limiters, request);
+    if (config.allowNoAuth) callerFingerprints.set(request, "anonymous");
+    else if (presented !== undefined) callerFingerprints.set(request, `key:${fingerprintCredential(presented)}`);
   };
 }

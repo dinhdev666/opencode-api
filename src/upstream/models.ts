@@ -228,7 +228,10 @@ export class ModelRegistry {
       models.find((model) => model.id === target) ??
       models.find((model) => model.modelID === bare) ??
       models.find((model) => model.modelID === bare.split("#")[0]) ??
-      models.find((model) => model.name.toLowerCase() === bare.toLowerCase())
+      models.find(
+        (model) =>
+          typeof model.name === "string" && model.name.toLowerCase() === bare.toLowerCase(),
+      )
     );
   }
 
@@ -282,8 +285,11 @@ export class ModelRegistry {
   /** Variant ids supported by a model, `default` always included. */
   variantsOf(info: OpencodeModelInfo | undefined): string[] {
     const ids = new Set<string>([DEFAULT_VARIANT]);
-    for (const variant of info?.variants ?? []) {
-      if (variant.id) ids.add(variant.id);
+    const variants = Array.isArray(info?.variants) ? info.variants : [];
+    for (const variant of variants) {
+      if (variant !== null && typeof variant === "object" && typeof variant.id === "string" && variant.id.length > 0) {
+        ids.add(variant.id);
+      }
     }
     return [...ids];
   }
@@ -295,16 +301,23 @@ export class ModelRegistry {
     // client can still carry an entry without `capabilities`; never throw from a
     // media check.
     if (!Array.isArray(info.capabilities?.input)) return false;
-    return info.capabilities.input.map((entry) => entry.toLowerCase()).includes(modality.toLowerCase());
+    return info.capabilities.input.some(
+      (entry) => typeof entry === "string" && entry.toLowerCase() === modality.toLowerCase(),
+    );
   }
 
   #applyAlias(name: string): string {
     const aliases = this.#config.modelAliases;
     if (!aliases) return name;
-    const direct = aliases[name];
-    if (direct) return direct;
+    if (Object.hasOwn(aliases, name)) {
+      const direct = aliases[name];
+      if (direct) return direct;
+    }
     const [provider, rest] = [name.split("/")[0], name.includes("/") ? name.slice(name.indexOf("/") + 1) : name];
-    if (provider && rest && aliases[rest]) return aliases[rest] as string;
+    if (provider && rest && Object.hasOwn(aliases, rest)) {
+      const nested = aliases[rest];
+      if (nested) return nested;
+    }
     return name;
   }
 

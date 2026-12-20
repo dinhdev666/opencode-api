@@ -118,8 +118,8 @@ function modelNotFound(id: string): ApiError {
 
 /** Render one catalogue record in the OpenAI model shape. */
 function modelEntry(info: OpencodeModelInfo, now: number): OpenAiModelEntry {
-  const variants = (info.variants ?? [])
-    .map((variant) => variant.id)
+  const variants = (Array.isArray(info.variants) ? info.variants : [])
+    .map((variant) => (variant !== null && typeof variant === "object" ? variant.id : undefined))
     .filter((id): id is string => typeof id === "string" && id.length > 0);
   // `supported: false` promises an empty ladder; a model whose only variant is
   // `none` cannot reason, so listing that variant as an effort (and naming it the
@@ -149,8 +149,12 @@ function modelEntry(info: OpencodeModelInfo, now: number): OpenAiModelEntry {
     max_output_tokens: numberOr(info.limit?.output, 0),
     capabilities: {
       tools: info.capabilities.tools === true,
-      input: [...info.capabilities.input],
-      output: [...info.capabilities.output],
+      input: Array.isArray(info.capabilities.input)
+        ? info.capabilities.input.filter((entry): entry is string => typeof entry === "string")
+        : [],
+      output: Array.isArray(info.capabilities.output)
+        ? info.capabilities.output.filter((entry): entry is string => typeof entry === "string")
+        : [],
       temperature: info.capabilities.temperature ?? true,
     },
     reasoning: {

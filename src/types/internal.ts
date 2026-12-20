@@ -181,6 +181,10 @@ export type CompletionEvent =
       reasoningEnabled: boolean;
       /** Explanation of the variant/reasoning decision, for diagnostics. */
       note?: string;
+      /** Model the caller requested when a fallback answered instead. */
+      fallbackFrom?: string;
+      /** Total model attempts made for this turn (primary included). */
+      fallbackAttempts?: number;
     }
   | { kind: "reasoning_delta"; text: string; ordinal: number }
   | {
@@ -216,4 +220,11 @@ export type CompletionEvent =
        */
       cost?: number;
     }
-  | { kind: "error"; error: import("../errors.js").ApiError };
+  | {
+      kind: "error";
+      error: import("../errors.js").ApiError;
+      /** Usage accumulated before a failed/cancelled turn ended. */
+      usage?: Usage;
+      /** Provider-reported spend accumulated before the failure, when positive. */
+      cost?: number;
+    };

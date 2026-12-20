@@ -69,7 +69,7 @@ export function normaliseEffort(value: string | undefined): Effort | undefined {
   if (!value) return undefined;
   const token = value.trim().toLowerCase().replace(/[\s_-]/g, "");
   if (token === "") return undefined;
-  return EFFORT_ALIASES[token];
+  return Object.hasOwn(EFFORT_ALIASES, token) ? EFFORT_ALIASES[token] : undefined;
 }
 
 /** Bucket an Anthropic thinking budget into an effort label. */
@@ -174,7 +174,11 @@ export function resolveVariant(input: ResolveVariantInput): VariantDecision {
   const reasoning = input.reasoning;
   const wantsReasoning = reasoning !== undefined && reasoning.enabled && reasoning.disabled !== true;
 
-  if (input.explicitVariant !== undefined && input.explicitVariant !== "") {
+  if (
+    input.explicitVariant !== undefined &&
+    input.explicitVariant !== "" &&
+    input.explicitVariant !== DEFAULT_VARIANT
+  ) {
     if (available.includes(input.explicitVariant)) {
       const effort = normaliseEffort(input.explicitVariant);
       return {
@@ -184,14 +188,18 @@ export function resolveVariant(input: ResolveVariantInput): VariantDecision {
         // needed the same guard. `none` *is* sent upstream, so the model cannot
         // think while every surface published `x_opencode.reasoning.enabled: true`
         // and the Responses stream waited for an item that never arrived.
-        reasoningEnabled: effort !== "none" && (wantsReasoning || input.mode === "always"),
+        reasoningEnabled:
+          effort !== undefined && effort !== "none" && (wantsReasoning || input.mode === "always"),
         effort,
         available,
         note: `variant '${input.explicitVariant}' requested through the model name`,
       };
     }
     return {
-      reasoningEnabled: wantsReasoning,
+      // No thinking-capable variant was selected, so the orchestrator cannot
+      // surface reasoning as enabled just because the caller asked for it or
+      // named a variant this model does not offer (including `#none`).
+      reasoningEnabled: false,
       available,
       note: `variant '${input.explicitVariant}' is not available for this model; using the provider default`,
     };

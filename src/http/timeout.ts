@@ -16,7 +16,6 @@
  *    a connection (and an upstream turn) forever, while an SSE response must
  *    never be cut off by it.
  */
-import { setTimeout as setTimer } from "node:timers";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { Config } from "../config.js";
 
@@ -46,7 +45,7 @@ export function requestTimeoutFor(config: Pick<Config, "upstreamRequestTimeoutMs
 }
 
 /** Live body-receipt deadlines, keyed by request so nothing else can be cancelled. */
-const bodyDeadlines = new WeakMap<FastifyRequest, ReturnType<typeof setTimer>>();
+const bodyDeadlines = new WeakMap<FastifyRequest, ReturnType<typeof setTimeout>>();
 
 /** Cancel the body-receipt deadline armed for `request`, if any. */
 export function clearBodyDeadline(request: FastifyRequest): void {
@@ -92,7 +91,7 @@ export function armBodyDeadline(
   // documented "a caller cannot dribble a body forever" bound.
   if (bodyDeadlines.has(request)) return;
 
-  const timer = setTimer(() => {
+  const timer = setTimeout(() => {
     bodyDeadlines.delete(request);
     // The body may have finished after this deadline was kept alive for a
     // rejected request's dribble: Node dumps the unread remainder and keeps the

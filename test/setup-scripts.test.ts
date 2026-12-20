@@ -121,15 +121,18 @@ describe("I-01 setup sees every spelling of a configured key", () => {
     expect(parseEnv(envFile(root))[variable]).toBe(CUSTOM_API_KEY);
   });
 
-  it.each(SPELLINGS)("rewrites `$name` in place (never a duplicate) with --force", ({ line, variable }) => {
+  it.each(SPELLINGS)("rewrites `$name` in place to a random key with --random --force", ({ line, variable }) => {
     const root = makeProject(`${line}\nOTHER=keep-me\n`);
 
-    const result = runSetup(root, ["--force"]);
+    const result = runSetup(root, ["--random", "--force"]);
 
     expect(result.status).toBe(0);
     const content = envFile(root);
     expect(keyLines(content)).toHaveLength(1);
-    expect(parseEnv(content)).toEqual({ [variable]: DEFAULT_API_KEY, OTHER: "keep-me" });
+    const parsed = parseEnv(content);
+    expect(parsed[variable]).toMatch(/^\S+$/);
+    expect(parsed[variable]).not.toBe(DEFAULT_API_KEY);
+    expect(parsed["OTHER"]).toBe("keep-me");
   });
 
   it("treats the alias as configured when both spellings are present", () => {
@@ -185,8 +188,10 @@ describe("I-01 setup sees every spelling of a configured key", () => {
     expect(runSetup(root).status).toBe(0);
     expect(envFile(root)).toBe(`export OPENCODE_API_KEYS=${CUSTOM_API_KEY}\n`);
 
-    expect(runSetup(root, ["--force"]).status).toBe(0);
-    expect(parseEnv(envFile(root))).toEqual({ OPENCODE_API_KEYS: DEFAULT_API_KEY });
+    expect(runSetup(root, ["--random", "--force"]).status).toBe(0);
+    const rotated = parseEnv(envFile(root));
+    expect(rotated["OPENCODE_API_KEYS"]).toMatch(/^\S+$/);
+    expect(rotated["OPENCODE_API_KEYS"]).not.toBe(DEFAULT_API_KEY);
   });
 });
 

@@ -101,11 +101,16 @@ export function normaliseStopSequences(
  */
 export class StopSequenceFilter {
   readonly #sequences: readonly string[];
-  readonly #hold: number;
-  /** Text received but not forwarded yet, minus the already-sent prefix. */
+  /** KMP failure tables for the declared delimiters. */
+  readonly #failure: readonly (readonly number[])[];
+  /**
+   * Length of the longest proper prefix of each delimiter that is a suffix of
+   * `#pending`. Updated incrementally as deltas arrive and recomputed only after
+   * a prefix is emitted.
+   */
+  readonly #states: number[];
+  /** Text received but not forwarded yet. */
   #pending = "";
-  /** Characters of `#pending` already emitted on the wire. */
-  #sent = 0;
   #matched: string | undefined;
 
   constructor(sequences: readonly string[]) {
@@ -113,7 +118,8 @@ export class StopSequenceFilter {
     // `truncateAtStopSequences`: an empty string matches at offset 0, so keeping
     // one would truncate every answer to nothing on the streamed path only.
     this.#sequences = sequences.filter((entry) => entry.length > 0);
-    this.#hold = Math.max(0, this.#sequences.reduce((longest, entry) => Math.max(longest, entry.length), 0) - 1);
+    this.#failure = this.#sequences.map(failureTable);
+    this.#states = this.#sequences.map(() => 0);
   }
 
   /** True once a delimiter was seen; later text is dropped. */
@@ -130,21 +136,29 @@ export class StopSequenceFilter {
   push(delta: string): string {
     if (this.#matched !== undefined || delta.length === 0) return "";
     this.#pending += delta;
+    this.#feedStates(delta);
 
-    const hit = this.#earliestMatch();
-    if (hit !== undefined) {
-      // The match can start inside text that was already emitted, and bytes on
-      // the wire cannot be taken back. The filter stops forwarding from here on:
-      // nothing more is returned, and `finish()` releases only what is still
-      // unsent. Dropping `#pending` keeps the held text bounded.
+    const hit = this.#earliestCompleteMatch();
+    const activeStart = this.#earliestActiveStart();
+    if (hit !== undefined && (activeStart === undefined || activeStart > hit.index)) {
+      // No longer delimiter can still begin before this complete match (or at
+      // the same index and finish later), so the match is final.
       const visible = this.#pending.slice(0, hit.index);
       this.#pending = "";
-      this.#sent = 0;
+      this.#states.fill(0);
       this.#matched = hit.sequence;
       return visible;
     }
 
-    return this.#release();
+    // A suffix may still grow into an earlier (or longer, same-start)
+    // delimiter. Only the prefix before the earliest such suffix is safe.
+    const cut = activeStart ?? (hit !== undefined ? hit.index : this.#pending.length);
+    if (cut <= 0) return "";
+    const visible = this.#pending.slice(0, cut);
+    this.#pending = this.#pending.slice(cut);
+    this.#states.fill(0);
+    this.#feedStates(this.#pending);
+    return visible;
   }
 
   /**
@@ -155,39 +169,56 @@ export class StopSequenceFilter {
    */
   finish(): string {
     if (this.#matched !== undefined) return "";
-    const tail = this.#pending.slice(this.#sent);
+    const hit = this.#earliestCompleteMatch();
+    if (hit === undefined) {
+      const tail = this.#pending;
+      this.#pending = "";
+      this.#states.fill(0);
+      return tail;
+    }
+    const tail = this.#pending.slice(0, hit.index);
     this.#pending = "";
-    this.#sent = 0;
+    this.#states.fill(0);
+    this.#matched = hit.sequence;
     return tail;
   }
 
   /**
-   * Emit the prefix of `#pending` that no later delta can turn into a match, and
-   * drop the part of `#pending` that is already on the wire.
-   *
-   * A delimiter can only start within the last `longest - 1` characters received
-   * (the `#hold` window), so everything before `#pending.length - #hold` is safe.
-   * `#sent` (the characters of `#pending` already emitted) is re-scanned rather
-   * than dropped: a match may start inside it, and forgetting that prefix would
-   * duplicate text the caller already has. Only the prefix older than `#hold` —
-   * which can never become part of a match — is discarded.
+   * Earliest start of a non-empty suffix that is a proper prefix of a declared
+   * delimiter. Such a suffix may still complete into a match on a later delta,
+   * so nothing at or after its start can be emitted yet.
    */
-  #release(): string {
-    const released = Math.max(0, this.#pending.length - this.#hold);
-    const emitted = released > this.#sent ? this.#pending.slice(this.#sent, released) : "";
-    if (released > 0) {
-      // `released` never exceeds the safe prefix, so the discarded characters
-      // cannot be part of a future match and the withheld window is untouched.
-      this.#pending = this.#pending.slice(released);
-      this.#sent = 0;
-    } else {
-      this.#sent = released;
+  #earliestActiveStart(): number | undefined {
+    let earliest: number | undefined;
+    const length = this.#pending.length;
+    for (const state of this.#states) {
+      if (state <= 0) continue;
+      const start = length - state;
+      if (earliest === undefined || start < earliest) earliest = start;
     }
-    return emitted;
+    return earliest;
+  }
+
+  /** Advance every delimiter's KMP state over appended text. */
+  #feedStates(text: string): void {
+    for (let index = 0; index < text.length; index += 1) {
+      const code = text.charCodeAt(index);
+      for (let pattern = 0; pattern < this.#sequences.length; pattern += 1) {
+        const sequence = this.#sequences[pattern] as string;
+        const failure = this.#failure[pattern] as readonly number[];
+        let state = this.#states[pattern] as number;
+        while (state > 0 && sequence.charCodeAt(state) !== code) {
+          state = failure[state - 1] as number;
+        }
+        if (sequence.charCodeAt(state) === code) state += 1;
+        if (state === sequence.length) state = failure[sequence.length - 1] as number;
+        this.#states[pattern] = state;
+      }
+    }
   }
 
   /** Earliest match; the longest sequence breaks a tie so the match is specific. */
-  #earliestMatch(): { index: number; sequence: string } | undefined {
+  #earliestCompleteMatch(): { index: number; sequence: string } | undefined {
     let best: { index: number; sequence: string } | undefined;
     for (const sequence of this.#sequences) {
       const index = this.#pending.indexOf(sequence);
@@ -202,6 +233,21 @@ export class StopSequenceFilter {
     }
     return best;
   }
+}
+
+/** KMP prefix-function table for one delimiter. */
+function failureTable(sequence: string): number[] {
+  const table = new Array<number>(sequence.length).fill(0);
+  let matched = 0;
+  for (let index = 1; index < sequence.length; index += 1) {
+    const code = sequence.charCodeAt(index);
+    while (matched > 0 && sequence.charCodeAt(matched) !== code) {
+      matched = table[matched - 1] as number;
+    }
+    if (sequence.charCodeAt(matched) === code) matched += 1;
+    table[index] = matched;
+  }
+  return table;
 }
 
 /**

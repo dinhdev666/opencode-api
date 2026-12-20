@@ -67,6 +67,7 @@ import {
   unixSeconds,
 } from "./shared.js";
 import { completionDeps, type AppContext } from "../../context.js";
+import { requestKeyFingerprint } from "../../auth.js";
 import { ApiError, toApiError } from "../../errors.js";
 import { createDisconnectSignal } from "../../http/disconnect.js";
 import { SseWriter, combineStreamSignal, sseWriterOptions } from "../../http/sse.js";
@@ -263,7 +264,12 @@ const responsesRequest = z
     // are validated after parsing (see `parseInput`): as a union member their
     // failures collapse into one `param: "input"`, which named neither the item
     // nor the field and made a malformed long `input` array untriageable.
-    input: z.union([z.string().trim().min(1), z.array(z.unknown()).min(1)]),
+    input: z.union([
+      z.string().refine((value) => value.trim().length > 0, {
+        message: "`input` must contain non-whitespace text.",
+      }),
+      z.array(z.unknown()).min(1),
+    ]),
     instructions: z.string().optional(),
     stream: z.boolean().optional(),
     max_output_tokens: z.number().optional(),
@@ -515,6 +521,8 @@ interface ResponseBody {
     interrupted: boolean;
     /** Per-turn spend the orchestrator accumulated (P-22). */
     cost?: number;
+    fallback_from?: string;
+    fallback_attempts?: number;
   };
 }
 
@@ -559,6 +567,8 @@ interface Prepared {
    * object per turn means one creation instant, whichever way it is read.
    */
   createdAt: number;
+  requestId: string;
+  keyFingerprint: string;
 }
 
 /**
@@ -696,8 +706,16 @@ export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppCont
 
       const collected = await ctx.completion.collect(prepared.request, completionDeps(ctx), {
         signal: abort.signal,
+        requestId: prepared.requestId,
+        keyFingerprint: prepared.keyFingerprint,
       });
-      const output = buildOutput(collected.reasoning, collected.text, collected.calls, collected.finishReason);
+      const output = buildOutput(
+        collected.reasoning,
+        collected.text,
+        collected.calls,
+        collected.finishReason,
+        collected.outputOrder,
+      );
       return reply.status(200).send(
         baseResponse(prepared, {
           id: newId("resp"),
@@ -713,6 +731,8 @@ export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppCont
           reusedSession: collected.reusedSession,
           nativeTools: collected.nativeTools,
           cost: completionCost(collected),
+          fallbackFrom: collected.fallbackFrom,
+          fallbackAttempts: collected.fallbackAttempts,
           error: collected.finishReason === "error" ? FAILED_TURN : null,
         }),
       );
@@ -739,12 +759,14 @@ async function prepare(
   createdAt: number,
 ): Promise<Prepared> {
   const messages: InternalMessage[] = [];
-  if (body.instructions !== undefined && body.instructions.length > 0) {
+  if (body.instructions !== undefined && body.instructions.trim().length > 0) {
     messages.push({ role: "system", text: body.instructions });
   }
 
+  let hasRenderableInput = false;
   if (typeof body.input === "string") {
     messages.push({ role: "user", text: body.input });
+    hasRenderableInput = true;
   } else {
     // One budget for the whole request: the caps bound every input item together.
     const budget = createMediaBudget({
@@ -759,11 +781,14 @@ async function prepare(
       // carries no text, no attachment and no tool call is dropped, so
       // `input: [{role:"user",content:[]}]` and `input: [{type:"item_reference"}]`
       // cannot run a billed turn on the literal `"Continue."` fallback.
-      if (hasRenderableContent(message)) messages.push(message);
+      if (hasRenderableContent(message)) {
+        messages.push(message);
+        hasRenderableInput = true;
+      }
     }
   }
 
-  if (messages.length === 0) {
+  if (!hasRenderableInput) {
     throw ApiError.badRequest(
       "At least one input item must carry text, media or a tool call.",
       { code: "invalid_request", param: "input" },
@@ -836,7 +861,14 @@ async function prepare(
     unapplied: unappliedParameters(body),
   };
 
-  return { request: internal, echo, reasoningRequested: reasoning?.enabled === true, createdAt };
+  return {
+    request: internal,
+    echo,
+    reasoningRequested: reasoning?.enabled === true,
+    createdAt,
+    requestId: request.id,
+    keyFingerprint: requestKeyFingerprint(request),
+  };
 }
 
 /** Map the `input` array onto internal messages, preserving order. */
@@ -1206,17 +1238,39 @@ function functionCallItem(call: ToolCall, status: FunctionCallItem["status"]): F
   };
 }
 
-/** Assemble the final `output` array: reasoning, message, then function calls. */
-function buildOutput(reasoning: string, text: string, calls: ToolCall[], finishReason: FinishReason): ResponseOutputItem[] {
+/** Assemble the final `output` array in arrival order, then function calls. */
+function buildOutput(
+  reasoning: string,
+  text: string,
+  calls: ToolCall[],
+  finishReason: FinishReason,
+  outputOrder: readonly ("text" | "reasoning")[] = ["reasoning", "text"],
+): ResponseOutputItem[] {
   const output: ResponseOutputItem[] = [];
-  if (reasoning.length > 0) output.push(reasoningItem(newId("rs"), reasoning, "completed"));
-  if (text.length > 0) {
+  const addReasoning = (): void => {
+    if (reasoning.length > 0) output.push(reasoningItem(newId("rs"), reasoning, "completed"));
+  };
+  const addMessage = (): void => {
+    if (text.length === 0) return;
     // An incomplete response carries an incomplete message item, exactly like the
     // streamed path, so the two forms agree. A cancelled turn is incomplete too.
     const status: MessageItem["status"] =
       incompleteReason(finishReason) === null && finishReason !== "cancelled" ? "completed" : "incomplete";
     output.push(messageItem(newId("msg"), text, status));
+  };
+  let reasoningAdded = false;
+  let messageAdded = false;
+  for (const kind of outputOrder) {
+    if (kind === "reasoning" && !reasoningAdded) {
+      reasoningAdded = true;
+      addReasoning();
+    } else if (kind === "text" && !messageAdded) {
+      messageAdded = true;
+      addMessage();
+    }
   }
+  if (!reasoningAdded) addReasoning();
+  if (!messageAdded) addMessage();
   for (const call of calls) output.push(functionCallItem(call, "completed"));
   return output;
 }
@@ -1237,6 +1291,8 @@ interface ResponseState {
   nativeTools: NativeToolActivity[];
   /** Per-turn spend the orchestrator accumulated, when it reported one (P-22). */
   cost?: number;
+  fallbackFrom?: string;
+  fallbackAttempts?: number;
   /** Populated only for a `failed` response. */
   error?: { code: string; message: string } | null;
 }
@@ -1314,6 +1370,8 @@ function baseResponse(prepared: Prepared, state: ResponseState): ResponseBody {
       // looks at `x_opencode` (the Anthropic surface flags the same condition)
       // can tell a truncated answer from a finished one.
       interrupted: state.finishReason === "cancelled",
+      ...(state.fallbackFrom === undefined ? {} : { fallback_from: state.fallbackFrom }),
+      ...(state.fallbackAttempts === undefined ? {} : { fallback_attempts: state.fallbackAttempts }),
       // Omitted when the orchestrator reported no spend, so a turn without one
       // keeps exactly its previous payload shape (P-22).
       ...(state.cost === undefined ? {} : { cost: state.cost }),
@@ -1370,6 +1428,8 @@ interface StreamState {
   finishReason: FinishReason;
   /** Per-turn spend the orchestrator reported on the terminal event (P-22). */
   cost: number | undefined;
+  fallbackFrom?: string;
+  fallbackAttempts?: number;
   /**
    * Next `sequence_number` to emit. It lives on the state (rather than in a
    * local of `pipeEvents`) so a failure raised after the loop — in
@@ -1433,12 +1493,18 @@ async function streamResponse(
     usage: null,
     finishReason: "stop",
     cost: undefined,
+    fallbackFrom: undefined,
+    fallbackAttempts: undefined,
     sequence: 0,
     ensureOpen,
   };
 
   try {
-    const events = ctx.completion.run(prepared.request, completionDeps(ctx), { signal: runSignal });
+    const events = ctx.completion.run(prepared.request, completionDeps(ctx), {
+      signal: runSignal,
+      requestId: prepared.requestId,
+      keyFingerprint: prepared.keyFingerprint,
+    });
     await pipeEvents(events, writer, prepared, state);
   } catch (error) {
     // A head that could not be written still has a status line to send, so the
@@ -1617,6 +1683,8 @@ function failedStreamResponse(
     reusedSession: state.reusedSession,
     nativeTools: state.nativeTools,
     cost: state.cost,
+    fallbackFrom: state.fallbackFrom,
+    fallbackAttempts: state.fallbackAttempts,
     error,
   });
 }
@@ -1654,6 +1722,8 @@ function applyStart(state: StreamState, event: StartEvent): void {
   state.variant = event.variant ?? null;
   state.reusedSession = event.reusedSession;
   state.reasoningEnabled = event.reasoningEnabled;
+  state.fallbackFrom = event.fallbackFrom;
+  state.fallbackAttempts = event.fallbackAttempts;
 }
 
 async function pipeEvents(
@@ -1675,6 +1745,8 @@ async function pipeEvents(
       variant: state.variant,
       reusedSession: state.reusedSession,
       nativeTools: state.nativeTools,
+      fallbackFrom: state.fallbackFrom,
+      fallbackAttempts: state.fallbackAttempts,
       error: null,
     });
 
@@ -2014,6 +2086,8 @@ function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamStat
     reusedSession: state.reusedSession,
     nativeTools: state.nativeTools,
     cost: state.cost,
+    fallbackFrom: state.fallbackFrom,
+    fallbackAttempts: state.fallbackAttempts,
     error: failed ? FAILED_TURN : null,
   });
 

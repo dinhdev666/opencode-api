@@ -13,7 +13,7 @@
 import { Agent, request as httpRequest } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import pino, { type DestinationStream } from "pino";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppContext } from "../src/context.js";
 import type { Config } from "../src/config.js";
 import { armBodyDeadline, clearBodyDeadline } from "../src/http/timeout.js";
@@ -24,6 +24,10 @@ import { createTestContext } from "./helpers/context.js";
 
 const AUTH = { authorization: "Bearer test-key" };
 const MODEL = "opencode/big-pickle";
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 /** A `Config.trustProxy` value narrowed to the allow-list Fastify accepts. */
 function proxyList(config: Config): readonly string[] {
@@ -584,6 +588,7 @@ describe("OPENCODE_BODY_TIMEOUT_MS bounds body receipt (SEC-14)", () => {
 
 describe("the body deadline never outlives body receipt (SEC-14)", () => {
   it("destroys the socket once the wall-clock deadline expires mid-body", async () => {
+    vi.useFakeTimers();
     const destroy = vi.fn();
     const request = {
       raw: { socket: { destroy }, complete: false },
@@ -593,11 +598,12 @@ describe("the body deadline never outlives body receipt (SEC-14)", () => {
     // Armed and never cleared: the callback fires and destroys the socket, which
     // a wall clock does even though the socket is not idle.
     armBodyDeadline(request, reply, { bodyTimeoutMs: 20 });
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await vi.advanceTimersByTimeAsync(60);
     expect(destroy).toHaveBeenCalledTimes(1);
   });
 
   it("spares a socket whose body finished while the deadline was still armed", async () => {
+    vi.useFakeTimers();
     // A rejected request can keep its connection: Node dumps the unread
     // remainder and reuses the socket, which may be streaming a long response
     // when the timer fires. The completeness of the body decides, at fire time.
@@ -608,11 +614,12 @@ describe("the body deadline never outlives body receipt (SEC-14)", () => {
     const reply = { raw: { once: () => undefined } } as unknown as Parameters<typeof armBodyDeadline>[1];
 
     armBodyDeadline(request, reply, { bodyTimeoutMs: 20 });
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await vi.advanceTimersByTimeAsync(60);
     expect(destroy).not.toHaveBeenCalled();
   });
 
   it("is inert once cleared, which is what the preHandler hook does", async () => {
+    vi.useFakeTimers();
     const destroy = vi.fn();
     const request = {
       raw: { socket: { destroy }, complete: false },
@@ -623,11 +630,12 @@ describe("the body deadline never outlives body receipt (SEC-14)", () => {
     // The parsed body is complete by `preHandler`; the deadline must not outlive
     // that point, or a long `stream: true` response would be destroyed.
     clearBodyDeadline(request);
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await vi.advanceTimersByTimeAsync(60);
     expect(destroy).not.toHaveBeenCalled();
   });
 
   it("does not extend the budget when a second path arms an already-armed request", async () => {
+    vi.useFakeTimers();
     // `armBodyDeadline()` runs from the first `onRequest` hook and again from
     // `frameworkErrors`. Re-arming cleared the timer and installed a fresh full
     // budget, so the second call silently extended the bound.
@@ -646,10 +654,10 @@ describe("the body deadline never outlives body receipt (SEC-14)", () => {
 
     armBodyDeadline(request, reply, { bodyTimeoutMs: 30 });
     // A second arm 20 ms later must not restart the 30 ms budget.
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await vi.advanceTimersByTimeAsync(20);
     armBodyDeadline(request, reply, { bodyTimeoutMs: 30 });
 
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await vi.advanceTimersByTimeAsync(25);
     expect(destroy).toHaveBeenCalledTimes(1);
     expect(closeListeners).toBe(1);
   });
@@ -725,6 +733,24 @@ describe("GET /admin/status", () => {
       // The upstream process is deliberately untouched: that is what makes this
       // safe to call while other turns are in flight.
       expect(upstreamStop).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("enforces the cooldown on a second /admin/events/reconnect", async () => {
+    const ctx = createTestContext();
+    const app = await buildServer(ctx);
+    const stop = vi.spyOn(ctx.events, "stop").mockResolvedValue(undefined);
+    const start = vi.spyOn(ctx.events, "start").mockImplementation(() => undefined);
+    try {
+      const first = await app.inject({ method: "POST", url: "/admin/events/reconnect", headers: AUTH });
+      expect(first.statusCode).toBe(200);
+      const second = await app.inject({ method: "POST", url: "/admin/events/reconnect", headers: AUTH });
+      expect(second.statusCode).toBe(429);
+      expect(second.headers["retry-after"]).toBeDefined();
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(start).toHaveBeenCalledTimes(1);
     } finally {
       await app.close();
     }

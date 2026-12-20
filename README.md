@@ -51,7 +51,9 @@ pnpm setup -- --random       # writes .env with a strong random key instead
 ```
 
 Both print the resulting key; edit `.env` directly to set a specific value. Run
-`pnpm setup -- --random --force` to rotate an existing custom key.
+`pnpm setup -- --random --force` to rotate an existing custom key. Unknown flags
+are rejected (exit 2), and `--force` alone refuses to overwrite a custom key with
+the published default.
 
 With no `.env` at all the gateway still starts and logs a warning that the default
 key is in use. The same warning is logged when `.env` lists the published key
@@ -374,10 +376,11 @@ opencode/deepseek-v4.1-flash-free {"supported":true,"efforts":["low","high","max
 opencode/big-pickle {"supported":false,"efforts":[],"default_effort":null}
 ```
 
-`reasoning.efforts` is the ladder as the provider declares it (the implicit
-`default` variant is not listed) and `default_effort` is the effort used when a
-caller asks for reasoning without naming one. `GET /v1/models?refresh=true`
-forces a catalog reload.
+`reasoning.efforts` lists the known thinking levels the provider's variants
+expose, in ladder order; the implicit `default` variant and the `none`
+(thinking-disabled) variant are deliberately omitted. `default_effort` is the
+effort used when a caller asks for reasoning without naming one.
+`GET /v1/models?refresh=true` forces a catalog reload.
 
 Observed provider ladders in OpenCode 2.3.2: `low,high,max`;
 `minimal,low,medium,high,xhigh,max`; `none,high`; and models with no variants.
@@ -500,10 +503,11 @@ Query `GET /v1/models` instead of guessing.
 | `OPENCODE_METRICS_TOKEN` | *(unset)* | Dedicated scrape token for `GET /metrics`; configuring it keeps that endpoint authenticated even with `OPENCODE_METRICS_PUBLIC=true`. |
 | `OPENCODE_METRICS_PUBLIC` | `false` | Exempt `GET /metrics` from authentication. Metrics expose model names and traffic, so only use it on a loopback bind or behind a proxy. |
 | `OPENCODE_BODY_TIMEOUT_MS` | `300000` | Wall-clock budget for receiving one request body; a streaming response is never cut short by it. |
+| `OPENCODE_MAX_UPSTREAM_RESPONSE_BYTES` | `16777216` | Hard cap on one JSON response read from the OpenCode upstream; past it the call fails with `503 upstream_invalid_json` instead of buffering without bound. |
 | `OPENCODE_MAX_BODY_BYTES` | `67108864` | Maximum request body size (1 KiB–1 GiB); a larger body answers `413`. |
 | `OPENCODE_DRAIN_MS` | `10000` | Graceful HTTP drain bound during shutdown; when it expires the remaining connections are force-closed so a hung stream cannot keep the upstream child alive. |
 | `OPENCODE_RATE_LIMIT_RPM` | `0` (disabled) | Per-minute request budget per API key; `0` turns rate limiting off. |
-| `OPENCODE_RATE_LIMIT_BURST` | `0` | Burst capacity allowed on top of the per-minute budget; `0` derives `max(1, ceil(rpm/6))`. The limiter is off only when `OPENCODE_RATE_LIMIT_RPM=0`. |
+| `OPENCODE_RATE_LIMIT_BURST` | `0` | Token-bucket capacity per key; `0` derives `max(1, ceil(rpm/6))`. The limiter is off only when `OPENCODE_RATE_LIMIT_RPM=0`. |
 | `OPENCODE_METRICS_RATE_LIMIT_RPM` | `0` | Scrapes per minute allowed for an **anonymous** `GET /metrics`; `0` (and anything below 60) keeps the always-on floor of 60 rpm / burst 10 per client address, independent of `OPENCODE_RATE_LIMIT_RPM`. |
 | `OPENCODE_TRUST_PROXY` | `false` | Trust `x-forwarded-*` for the client address: `true` trusts every hop, a positive integer is a hop count, and a CSV list is an IP/CIDR allow-list (the supported form). An unrecognised value warns and falls back to `false`. |
 | `OPENCODE_CORS_ORIGINS` | *(empty)* | Browser origins allowed to call the gateway; `*` allows every origin. |
@@ -540,6 +544,7 @@ Query `GET /v1/models` instead of guessing.
 | `OPENCODE_SESSION_PERSIST` | `false` | Persist the session cache to `<data dir>/sessions.json`. |
 | `OPENCODE_MODEL_CACHE_TTL_MS` | `300000` | Model catalog cache lifetime. |
 | `OPENCODE_MODEL_ALIASES` | *(unset)* | JSON object alias map applied before model resolution, e.g. `{"gpt-4o":"opencode/big-pickle"}`. |
+| `OPENCODE_MODEL_FALLBACKS` | *(unset)* | Opt-in JSON map from requested model to ordered fallback models (at most 8 each), used only for retryable 429/502/503 failures before any output or prompt acceptance. |
 | `OPENCODE_ALLOWED_MODELS` | *(empty = all)* | Model ids/aliases this deployment serves; a model outside the list answers `400 model_disabled` (`param: model`), and `GET /v1/models` lists only the allowed set. |
 | `OPENCODE_SSE_HEARTBEAT_MS` | `15000` | SSE keep-alive comment interval; `0` disables it (lower it for a proxy whose idle timeout is below 15 s). |
 | `OPENCODE_SSE_DRAIN_TIMEOUT_MS` | `5000` | Longest one backpressure `drain()` waits before the SSE writer stalls, closes itself and destroys the socket. |
@@ -567,7 +572,9 @@ Every variable, with types, defaults and security notes:
 * **`GET /metrics`** — Prometheus text format from `prom-client`, prefix
   `opencode_api_`: `http_requests_total`, `http_request_duration_seconds`,
   `upstream_requests_total`, `upstream_request_duration_seconds`,
-  `tokens_total`, `cost_total`, `completions_total`, `active_streams`, `upstream_restarts_total`,
+  `tokens_total` (directions `input`, `output`, `reasoning`, `cache_read`, `cache_write`),
+  `cost_total`, `completions_total`, `active_streams`, `active_completions`,
+  `time_to_first_token_seconds`, `upstream_restarts_total`,
   `session_cache_entries`, `event_stream_connected`, `event_stream_reconnects_total`,
   `event_frames_dropped_total`, `rate_limit_rejections_total`,
   `attachment_omissions_total`, `session_cache_lookups_total`, plus process
@@ -581,14 +588,30 @@ Every variable, with types, defaults and security notes:
   credential-less deployment cannot be walked for free and lowering the request
   limit for upstream quota never throttles metrics collection. A request that
   carries a key, or a private `/metrics`, is charged to the same rate-limit bucket
-  as the API routes while `OPENCODE_RATE_LIMIT_RPM` is non-zero. Only the liveness
-  probes and `OPTIONS` stay exempt.
+  as the API routes while `OPENCODE_RATE_LIMIT_RPM` is non-zero. Only `/`, the
+  liveness probes and `OPTIONS` stay exempt.
 * **`/admin/*`** — `/admin/status` (config, upstream binary and URL, catalog
   counts, session count), `/admin/config` (effective configuration with API keys
   and the upstream password redacted), `/admin/models/refresh`, `/admin/sessions`
   (list, delete-all, and `DELETE /admin/sessions/{key}` for a single
-  conversation), `/admin/upstream/restart`. Authenticated; restrict them
-  at the proxy if you expose the gateway.
+  conversation), `/admin/usage` (process-lifetime usage/cost ledger), `/admin/turns`
+  (active-turn inventory and `DELETE /admin/turns/{turnId}` targeted cancel),
+  `/admin/upstream/restart`, `/admin/events/reconnect`, `/admin/drain` and
+  `/admin/resume`. Authenticated; restrict them at the proxy if you expose the gateway.
+* **Idempotency.** The four model-executing POST routes accept an
+  `Idempotency-Key` header (1–128 characters from `A-Za-z0-9._:-`). Completed JSON
+  and SSE responses, including terminal errors, are cached in memory for 10
+  minutes per caller fingerprint + route + key (up to 1,000 entries, 2 MiB per
+  response and 64 MiB total; beyond that a new request executes without capture).
+  Same key + same body replays with `idempotency-replayed: true`;
+  same key + different body answers `409 idempotency_key_reused`; a concurrent
+  duplicate waits for the original. A disconnected or oversized original releases
+  the key. State is per replica, so use sticky routing when running several.
+* **Drain mode.** `POST /admin/drain` marks the instance unavailable on `/ready`
+  (`error: "gateway is draining"`) and rejects new model-executing POSTs with
+  `503 gateway_draining` before their bodies are parsed while in-flight turns
+  finish and `/health`, `/healthz`, `/v1/models`, token counting and admin routes
+  stay usable. `POST /admin/resume` restores normal readiness.
 * **Request correlation.** Send `x-request-id` (up to 128 characters from
   `A-Za-z0-9._:-`) and the gateway echoes it on the response and uses it as the
   request id in its logs; anything else is replaced by a generated id. Streaming
@@ -841,8 +864,10 @@ docker pull "$DOCKERHUB_USERNAME/opencode-api:latest"
 prerelease tag such as `v2.0.0-rc.1` publishes `2.0.0-rc.1` and leaves `latest`
 untouched; a tag that is not `vMAJOR.MINOR.PATCH` fails the run instead of
 publishing anything. Only a tag starts this workflow — no branch push can
-overwrite a published release — and nothing is published before the image is
-built and verified, so a failing build leaves the registry alone.
+overwrite a published release — and the image is pushed by digest first; version
+tags and `latest` are promoted only after that immutable digest passes every
+readiness, catalogue and default-key probe, so failed verification leaves the
+release tags untouched.
 
 A tag that has already published an **unusable** image is repaired by moving it
 to the fixed commit:

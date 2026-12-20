@@ -34,10 +34,14 @@ const baseUrl = (process.env.OPENCODE_API_URL ?? DEFAULT_URL).replace(/\/+$/, ""
 // Matches the gateway's built-in default key, so `pnpm smoke` works on a fresh
 // install. Override with OPENCODE_API_KEY when you configured your own secret.
 const DEFAULT_API_KEY = "sk-dummy-123";
-const apiKey =
-  (process.env.OPENCODE_API_KEY ?? process.env.OPENCODE_API_KEYS ?? "").trim() || DEFAULT_API_KEY;
+const configuredKeys = (process.env.OPENCODE_API_KEY ?? process.env.OPENCODE_API_KEYS ?? "")
+  .split(",")
+  .map((value) => value.trim().replace(/^(['"`])([\s\S]*)\1$/, "$2").trim())
+  .filter((value) => value.length > 0);
+const apiKeys = configuredKeys.length > 0 ? [...new Set(configuredKeys)] : [DEFAULT_API_KEY];
+let apiKey = apiKeys[0] ?? DEFAULT_API_KEY;
 
-if (apiKey === DEFAULT_API_KEY) {
+if (apiKeys.includes(DEFAULT_API_KEY)) {
   process.stderr.write(
     [
       `smoke: using the built-in default API key (${DEFAULT_API_KEY}).`,
@@ -47,11 +51,14 @@ if (apiKey === DEFAULT_API_KEY) {
   );
 }
 
-const headers = {
-  authorization: `Bearer ${apiKey}`,
-  "x-api-key": apiKey,
-  "content-type": "application/json",
-};
+/** @param {string} key */
+function headersForKey(key) {
+  return {
+    authorization: `Bearer ${key}`,
+    "x-api-key": key,
+    "content-type": "application/json",
+  };
+}
 
 /** @type {{name: string, ok: boolean, detail: string}[]} */
 const results = [];
@@ -201,15 +208,28 @@ async function request(method, path, init = {}) {
     return `request to ${method} ${url} failed: ${reason}${hint}`;
   };
   try {
-    const response = await fetch(url, {
-      method,
-      headers: {
-        ...(init.auth === false ? {} : headers),
-        ...(init.extraHeaders ?? {}),
-      },
-      ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
-      signal: controller.signal,
-    });
+    const candidates = init.auth === false ? [undefined] : [apiKey, ...apiKeys.filter((key) => key !== apiKey)];
+    let response;
+    for (const [index, candidate] of candidates.entries()) {
+      response = await fetch(url, {
+        method,
+        headers: {
+          ...(candidate === undefined ? {} : headersForKey(candidate)),
+          ...(init.extraHeaders ?? {}),
+        },
+        ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+        signal: controller.signal,
+      });
+      if (response.status === 401 && index < candidates.length - 1) {
+        await response.body?.cancel().catch(() => undefined);
+        continue;
+      }
+      if (candidate !== undefined) apiKey = candidate;
+      break;
+    }
+    if (response === undefined) {
+      throw new Error("no API key candidate was attempted");
+    }
     if (response.body === null) {
       clearTimeout(timer);
       return response;

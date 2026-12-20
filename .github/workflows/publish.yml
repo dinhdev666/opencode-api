@@ -156,7 +156,11 @@ jobs:
           flavor: |
             latest=auto
 
-      - name: Build and push
+      # Build and upload the manifest/layers by digest only. No release tag is
+      # created yet: `latest` and the version tag are promoted after the digest
+      # passes the verification below.
+      - name: Build and push by digest
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
@@ -164,8 +168,7 @@ jobs:
           # workstations (arm64). Drop arm64 and `setup-qemu-action` above to
           # publish amd64 only and cut the run to about a third.
           platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           # Layer cache in the Actions cache, so a re-run of the same commit
           # reuses what it already built.
@@ -184,7 +187,7 @@ jobs:
       # how a release reached Docker Hub unusable on a VPS or Railway.
       - name: Verify the published image
         env:
-          IMAGE_REF: ${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.version }}
+          IMAGE_REF: ${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
         run: |
           set -euo pipefail
 
@@ -301,3 +304,26 @@ jobs:
             exit 1
           fi
           echo "$IMAGE_REF serves on the built-in key and reports the exposure."
+
+      # Only now, after the immutable digest passed every probe, attach the
+      # release tags derived from the semver tag. A failed verification leaves
+      # the version tag and `latest` untouched.
+      - name: Promote the verified digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          refs=()
+          while IFS= read -r tag; do
+            if [ -n "$tag" ]; then
+              refs+=(--tag "$tag")
+            fi
+          done <<< "$TAGS"
+          if [ "${#refs[@]}" -eq 0 ]; then
+            echo "::error::metadata-action produced no release tags"
+            exit 1
+          fi
+          docker buildx imagetools create "${refs[@]}" "${IMAGE_NAME}@${DIGEST}"
+          echo "Promoted ${IMAGE_NAME}@${DIGEST} to:"
+          printf '%s\n' "$TAGS"

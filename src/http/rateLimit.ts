@@ -375,7 +375,11 @@ export function requireRateLimit(
     // `OPENCODE_RATE_LIMIT_RPM` an anonymous scrape was charged to the api bucket
     // (with its message and `scope="api"` label) and the documented 60 rpm / burst
     // 10 policy never applied.
-    const anonymousMetrics = path === "/metrics" && config.metricsPublic && config.metricsToken === undefined;
+    const presented = extractApiKey(request);
+    const keyedCaller = presented !== undefined && keySet.has(presented);
+    const metricsRead = path === "/metrics" && (request.method === "GET" || request.method === "HEAD");
+    const anonymousMetrics =
+      metricsRead && config.metricsPublic && config.metricsToken === undefined && !keyedCaller;
     if (!limiters.api.enabled && !anonymousMetrics) return;
 
     // The scope names the bucket that is consulted, not just the path: the

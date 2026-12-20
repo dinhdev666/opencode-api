@@ -9,6 +9,9 @@ import { loadConfig, resetConfigCache, type Config } from "../../src/config.js";
 import type { AppContext, CompletionRunner } from "../../src/context.js";
 import { createLogger } from "../../src/logger.js";
 import { createMetrics } from "../../src/metrics/registry.js";
+import { DrainController } from "../../src/http/drain.js";
+import { UsageLedger } from "../../src/usage/ledger.js";
+import { TurnRegistry } from "../../src/upstream/turns.js";
 import {
   EMPTY_USAGE,
   type CompletionEvent,
@@ -121,6 +124,9 @@ export function createTestContext(options: TestContextOptions = {}): AppContext 
   const models = new ModelRegistry(client, config, log);
   const events = new EventHub(upstream, config, log, metrics);
   const sessions = new SessionStore(config, log, metrics);
+  const drain = new DrainController();
+  const usage = new UsageLedger();
+  const turns = new TurnRegistry();
 
   const runner: CompletionRunner = {
     run: async function* (request: InternalRequest): AsyncGenerator<CompletionEvent> {
@@ -135,7 +141,7 @@ export function createTestContext(options: TestContextOptions = {}): AppContext 
     },
   };
 
-  return { config, log, metrics, upstream, client, events, models, sessions, completion: runner };
+  return { config, log, metrics, upstream, client, events, models, sessions, drain, usage, turns, completion: runner };
 }
 
 /** Default scripted turn: a short text answer with usage. */
@@ -175,7 +181,12 @@ export function aggregate(request: InternalRequest, events: CompletionEvent[]) {
     nativeTools: [] as NativeToolActivity[],
     note: undefined as string | undefined,
     cost: undefined as number | undefined,
+    outputOrder: [] as Array<"text" | "reasoning">,
+    fallbackFrom: undefined as string | undefined,
+    fallbackAttempts: undefined as number | undefined,
   };
+  let sawText = false;
+  let sawReasoning = false;
   for (const event of events) {
     switch (event.kind) {
       case "start":
@@ -187,21 +198,43 @@ export function aggregate(request: InternalRequest, events: CompletionEvent[]) {
         result.reasoningEnabled = event.reasoningEnabled;
         result.reusedSession = event.reusedSession;
         result.note = event.note;
+        result.fallbackFrom = event.fallbackFrom;
+        result.fallbackAttempts = event.fallbackAttempts;
         break;
       case "text_delta":
+        if (event.text.length > 0 && !sawText) {
+          sawText = true;
+          result.outputOrder.push("text");
+        }
         result.text += event.text;
         break;
       case "text_end":
         // Mirrors `collectCompletion`: a consolidated `text_end` is adopted only
         // when it is longer than what the deltas produced, so a text_end-only
         // turn is scriptable without changing any delta-based expectation.
-        if (event.text.length > result.text.length) result.text = event.text;
+        if (event.text.length > result.text.length) {
+          if (!sawText) {
+            sawText = true;
+            result.outputOrder.push("text");
+          }
+          result.text = event.text;
+        }
         break;
       case "reasoning_delta":
+        if (event.text.length > 0 && !sawReasoning) {
+          sawReasoning = true;
+          result.outputOrder.push("reasoning");
+        }
         result.reasoning += event.text;
         break;
       case "reasoning_end":
-        if (event.text.length > result.reasoning.length) result.reasoning = event.text;
+        if (event.text.length > result.reasoning.length) {
+          if (!sawReasoning) {
+            sawReasoning = true;
+            result.outputOrder.push("reasoning");
+          }
+          result.reasoning = event.text;
+        }
         break;
       case "tool_calls":
         result.calls.push(...event.calls);

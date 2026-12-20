@@ -20,6 +20,14 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
   /** Last forced event-stream reconnect, for the same cooldown. */
   let lastEventReconnectAt = 0;
 
+  const drainPayload = () => {
+    const state = ctx.drain.state();
+    return {
+      draining: state.draining,
+      since: state.since === null ? null : new Date(state.since).toISOString(),
+    };
+  };
+
   /** Reject a privileged operation that is still inside its cooldown window. */
   const assertCooldown = (lastAt: number, cooldownMs: number, subject: string): void => {
     const sinceLast = Date.now() - lastAt;
@@ -41,6 +49,8 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
       service: SERVICE_NAME,
       version: VERSION,
       uptimeSeconds: Math.round(process.uptime()),
+      draining: ctx.drain.draining,
+      drainingSince: ctx.drain.since === null ? null : new Date(ctx.drain.since).toISOString(),
       config: {
         workdir: ctx.config.workdir,
         defaultAgent: ctx.config.agent,
@@ -122,6 +132,7 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
         extraArgs: config.upstreamExtraArgs,
         startTimeoutMs: config.upstreamStartTimeoutMs,
         requestTimeoutMs: config.upstreamRequestTimeoutMs,
+        maxResponseBytes: config.maxUpstreamResponseBytes,
         firstTokenTimeoutMs: config.upstreamFirstTokenTimeoutMs,
         logMaxBytes: config.upstreamLogMaxBytes,
         restartCooldownMs: config.upstreamRestartCooldownMs,
@@ -142,6 +153,7 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
       models: {
         cacheTtlMs: config.modelCacheTtlMs,
         aliases: Object.keys(config.modelAliases ?? {}),
+        fallbacks: config.modelFallbacks ?? {},
       },
       media: {
         allowLocalFiles: config.allowLocalFiles,
@@ -231,5 +243,24 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
     await ctx.events.stop();
     ctx.events.start();
     return { reconnected: true, generation: ctx.events.generation, previousGeneration: before };
+  });
+
+  app.post("/admin/drain", async () => {
+    ctx.drain.start();
+    return drainPayload();
+  });
+
+  app.post("/admin/resume", async () => {
+    ctx.drain.resume();
+    return drainPayload();
+  });
+
+  app.get("/admin/usage", async () => ctx.usage.snapshot());
+
+  app.get("/admin/turns", async () => ({ turns: ctx.turns.list() }));
+
+  app.delete<{ Params: { turnId: string } }>("/admin/turns/:turnId", async (request) => {
+    const { turnId } = request.params;
+    return { turnId, cancelled: ctx.turns.cancel(turnId) };
   });
 }
