@@ -4,6 +4,9 @@
 import type { Config } from "./config.js";
 import type { Logger } from "./logger.js";
 import type { Metrics } from "./metrics/registry.js";
+import type { DrainController } from "./http/drain.js";
+import type { UsageLedger } from "./usage/ledger.js";
+import type { TurnRegistry } from "./upstream/turns.js";
 import type { collectCompletion, runCompletion } from "./upstream/completion.js";
 import type { OpencodeClient } from "./upstream/client.js";
 import type { EventHub } from "./upstream/events.js";
@@ -29,6 +32,9 @@ export interface AppContext {
   readonly events: EventHub;
   readonly models: ModelRegistry;
   readonly sessions: SessionStore;
+  readonly drain: DrainController;
+  readonly usage: UsageLedger;
+  readonly turns: TurnRegistry;
   readonly completion: CompletionRunner;
 }
 
@@ -42,6 +48,8 @@ export function completionDeps(ctx: AppContext) {
     config: ctx.config,
     log: ctx.log,
     metrics: ctx.metrics,
+    usage: ctx.usage,
+    turns: ctx.turns,
   };
 }
 

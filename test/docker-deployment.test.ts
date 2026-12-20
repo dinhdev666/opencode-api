@@ -83,6 +83,21 @@ describe("CI proves the image can serve a caller", () => {
 });
 
 describe("the release gate proves the published image can serve a caller", () => {
+  it("verifies the immutable digest before promoting release tags", () => {
+    const build = publish.indexOf("name: Build and push by digest");
+    const verify = publish.indexOf("name: Verify the published image");
+    const promote = publish.indexOf("name: Promote the verified digest");
+    expect(build).toBeGreaterThan(-1);
+    expect(verify).toBeGreaterThan(build);
+    expect(promote).toBeGreaterThan(verify);
+    expect(publish).toContain("push-by-digest=true");
+    expect(publish).toContain("IMAGE_REF: ${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}");
+    expect(publish).toContain("docker buildx imagetools create");
+    // The build step must not attach release tags before verification runs.
+    const buildStep = publish.slice(build, verify);
+    expect(buildStep).not.toContain("steps.meta.outputs.tags");
+  });
+
   it("boots the pulled image with nothing but an API key and requires readiness", () => {
     expect(publish).not.toContain("OPENCODE_AUTOSTART=false");
     expect(publish).toContain("/ready");

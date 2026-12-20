@@ -108,20 +108,11 @@ const STDERR_PARTIAL_LIMIT_CHARS = 8_192;
 const START_BACKOFF_BASE_MS = 1_000;
 const START_BACKOFF_MAX_MS = 30_000;
 /**
- * How much of the previous chunk is carried across the log-file redaction
- * boundary.
- *
- * `redactUpstreamSecret()` is a per-chunk regex, so a `server password` marker
- * the child's pipe split across two writes was invisible at push time and the
- * plaintext credential reached `<dataDir>/logs/opencode-<port>.log`, which has
- * no read-time pass. The tail is carried across the boundary and written with
- * the next chunk; `partialMarkerLength()` keeps the boundary from falling
- * inside a marker.
+ * Longest unterminated child output line held before the log file drops the
+ * rest of that line. Complete lines are redacted as a unit so a marker or its
+ * value split across pipe chunks is always seen together.
  */
-const LOG_REDACTION_CARRY_CHARS = 64;
-
-/** Markers the log redaction masks, lower-cased for the boundary check. */
-const LOG_MARKERS = ["server password", "authorization: basic"];
+const MAX_LOG_PARTIAL_LINE_CHARS = 256 * 1024;
 
 /**
  * Number of readiness scans performed, exposed for tests.
@@ -234,65 +225,6 @@ export class StderrTail {
 /** Keep at most the last `limit` characters, without copying a short string. */
 function clampTail(value: string, limit: number): string {
   return value.length > limit ? value.slice(-limit) : value;
-}
-
-/** Longest marker the boundary check has to recognise. */
-const LONGEST_LOG_MARKER = LOG_MARKERS.reduce((longest, marker) => Math.max(longest, marker.length), 0);
-
-/**
- * The part of `text` that can still change the boundary decision.
- *
- * `partialMarkerLength()` only inspects a suffix: a partial marker (at most
- * `LONGEST_LOG_MARKER` characters) or a complete marker followed by trailing
- * whitespace, which the `marker\s+$` alternative matches. This returns exactly
- * that suffix — the trailing whitespace run plus that many characters before it
- * — so the decision is identical to scanning the whole string while a chatty
- * long-lived child no longer has every chunk lower-cased and regex-scanned in
- * full. Keeping the whole whitespace run matters: a truncated run would shrink
- * `hold` below the match, and the boundary could then fall between a marker and
- * the value it introduces.
- */
-function markerWindow(text: string): string {
-  let start = text.length;
-  while (start > 0 && /\s/.test(text[start - 1] ?? "")) start -= 1;
-  return text.slice(Math.max(0, start - LONGEST_LOG_MARKER));
-}
-
-/**
- * `marker\s+$` alternatives, compiled once.
- *
- * The boundary check runs for every chunk of the child's output, so building a
- * fresh `RegExp` per marker per chunk was pure overhead.
- */
-const PARTIAL_MARKER_PATTERNS: readonly RegExp[] = LOG_MARKERS.map((marker) => new RegExp(`${marker}\\s+$`));
-
-/**
- * Length of the longest suffix of `text` that could still grow into a marker.
- *
- * The log-file copy is written with a carry across chunk boundaries, so the
- * write boundary must never fall inside `server password` or
- * `authorization: Basic` — otherwise the head of the marker reaches the disk
- * and the tail is redacted on its own, which leaves the credential readable.
- *
- * Only a suffix can matter, so callers pass a bounded window (`markerWindow`);
- * the "marker followed by whitespace" alternative is likewise anchored at the end.
- */
-function partialMarkerLength(text: string): number {
-  const lower = text.toLowerCase();
-  let longest = 0;
-  for (const marker of LOG_MARKERS) {
-    const limit = Math.min(marker.length, lower.length);
-    for (let size = limit; size > longest; size -= 1) {
-      if (lower.endsWith(marker.slice(0, size))) longest = size;
-    }
-  }
-  // A marker followed by whitespace is still incomplete: the value the regex
-  // consumes has not arrived yet.
-  for (const pattern of PARTIAL_MARKER_PATTERNS) {
-    const spaced = pattern.exec(lower);
-    if (spaced) longest = Math.max(longest, spaced[0].length);
-  }
-  return longest;
 }
 
 /**
@@ -431,10 +363,11 @@ export class UpstreamProcess {
   }
 
   status(): UpstreamStatus {
+    const url = displayUpstreamUrl(this.#endpoint?.url);
     return {
       ready: this.#endpoint !== undefined,
       source: this.#endpoint?.source,
-      url: this.#endpoint?.url,
+      ...(url === undefined ? {} : { url }),
       pid: this.#endpoint?.pid,
       binary: this.#binary,
       lastError: this.#lastError,
@@ -465,7 +398,7 @@ export class UpstreamProcess {
 
   /** Drop the cached endpoint so the next call re-resolves it. */
   async invalidate(reason: string): Promise<void> {
-    this.#log.warn({ reason, url: this.#endpoint?.url }, "invalidating upstream endpoint");
+    this.#log.warn({ reason, url: displayUpstreamUrl(this.#endpoint?.url) }, "invalidating upstream endpoint");
     // Recorded only when an endpoint was actually published: the orchestrator
     // also invalidates a *session* (reason `stale-session`), which is not an
     // upstream restart and must not be counted as one.
@@ -669,12 +602,13 @@ export class UpstreamProcess {
         this.#armStartBackoff();
         throw ApiError.unavailable(this.#lastError, { code: "upstream_unauthorized" });
       }
-      this.#lastError = `Configured OPENCODE_SERVER_URL is not reachable: ${endpoint.url}`;
+      const displayUrl = displayUpstreamUrl(endpoint.url) as string;
+      this.#lastError = `Configured OPENCODE_SERVER_URL is not reachable: ${displayUrl}`;
       // A dead configured upstream used to pay a fresh probe on every request
       // (and every hub reconnect). The same bounded window as the spawn path
       // makes the next attempt fail fast instead.
       const retryInMs = this.#armStartBackoff();
-      this.#log.warn({ url: endpoint.url, retryInMs }, "configured OpenCode server is not reachable; backing off");
+      this.#log.warn({ url: displayUrl, retryInMs }, "configured OpenCode server is not reachable; backing off");
       throw ApiError.unavailable(this.#lastError, { code: "upstream_unreachable" });
     }
 
@@ -691,13 +625,15 @@ export class UpstreamProcess {
       assertNotStopped();
       if (probe === "ok") {
         this.#endpoint = remembered;
-        this.#log.info({ url: remembered.url }, "re-verified the OpenCode server after a timed-out request");
+      this.#log.info({ url: displayUpstreamUrl(remembered.url) }, "re-verified the OpenCode server after a timed-out request");
         return remembered;
       }
       // Re-verification failed, or proved an authentication problem: neither
       // keeps a child that cannot serve requests.
       this.#lastError =
-        probe === "unauthorized" ? unauthorizedMessage(remembered.url) : `Re-probe failed for ${remembered.url}`;
+        probe === "unauthorized"
+          ? unauthorizedMessage(remembered.url)
+          : `Re-probe failed for ${displayUpstreamUrl(remembered.url)}`;
       // The replacement this branch is about to spawn exists because a request
       // timed out (the only caller of `reprobe()`) and the re-verification then
       // failed — the documented `stale` class. Without the flag `#nextStartReason()`
@@ -734,7 +670,7 @@ export class UpstreamProcess {
         this.#startedOnce = true;
         this.#metrics.upstreamRestarts.inc({ reason });
         this.#log.info(
-          { url: spawned.endpoint.url, pid: spawned.endpoint.pid, binary: this.#binary, reason },
+          { url: displayUpstreamUrl(spawned.endpoint.url), pid: spawned.endpoint.pid, binary: this.#binary, reason },
           "started private OpenCode server",
         );
         return spawned.endpoint;
@@ -797,7 +733,7 @@ export class UpstreamProcess {
       // after this endpoint dies must not be blocked by the spawn backoff.
       this.#startFailures = 0;
       this.#startBackoffUntil = 0;
-      this.#log.info({ url: discovered.url, pid: discovered.pid }, "using discovered OpenCode service");
+      this.#log.info({ url: displayUpstreamUrl(discovered.url), pid: discovered.pid }, "using discovered OpenCode service");
       return discovered;
     }
     failures.push("no running OpenCode background service was found");
@@ -1039,39 +975,56 @@ export class UpstreamProcess {
     /**
      * Append a chunk to the log file with the credential masked.
      *
-     * The mask is a per-chunk regex, so the tail of the previous chunk is
-     * carried across the boundary: a `server password` marker the child's pipe
-     * split across two writes used to be written to disk in plaintext, and the
-     * file — unlike `status()` — has no read-time pass.
+     * Complete lines (or the bounded final partial line at flush) are redacted
+     * as a unit, so a marker or credential value split across pipe writes stays
+     * together. If a single line exceeds the bound, its buffered prefix is
+     * redacted and written, then the rest of that line is discarded until the
+     * next newline so an unmarked credential suffix cannot leak.
      */
-    let redactionCarry = "";
+    let pendingLogLine = "";
+    let discardingLogLine = false;
+    const truncatedLineNotice = `[opencode output line exceeded ${MAX_LOG_PARTIAL_LINE_CHARS} characters; truncated]\n`;
     const writeLog = (chunk: string): void => {
-      if (!logActive) return;
-      const pending = redactionCarry + chunk;
-      const boundary = Math.max(0, pending.length - LOG_REDACTION_CARRY_CHARS);
-      // Never write a partial marker: the boundary moves back over it. Only the
-      // suffix before the boundary can still grow into one, so the scan does not
-      // touch the whole chunk.
-      const hold = partialMarkerLength(markerWindow(pending.slice(0, boundary)));
-      // `slice(0, negative)` counts back from the end, which would write *past*
-      // this boundary when the marker starts before it; clamp so the whole
-      // marker and its introducer stay in the carry instead.
-      const cut = Math.max(0, boundary - hold);
-      const writeable = pending.slice(0, cut);
-      redactionCarry = pending.slice(cut);
-      if (writeable.length > 0) writeLogText(writeable);
-      // Residual risk, by design: if the child separates `server password` from
-      // its value by more than `LOG_REDACTION_CARRY_CHARS` characters of
-      // whitespace, the marker reaches the file in one write and the value in a
-      // later one, where the per-write mask no longer sees the marker. The CLI
-      // prints a single space; `status()` redacts on read regardless.
+      if (!logActive || chunk.length === 0) return;
+      let remainder = chunk;
+      if (discardingLogLine) {
+        const newline = remainder.indexOf("\n");
+        if (newline === -1) return;
+        discardingLogLine = false;
+        writeLogText(truncatedLineNotice);
+        remainder = remainder.slice(newline + 1);
+      }
+      pendingLogLine += remainder;
+      for (;;) {
+        const newline = pendingLogLine.indexOf("\n");
+        if (newline === -1) break;
+        const line = pendingLogLine.slice(0, newline + 1);
+        pendingLogLine = pendingLogLine.slice(newline + 1);
+        if (discardingLogLine) {
+          discardingLogLine = false;
+          writeLogText(truncatedLineNotice);
+        } else {
+          writeLogText(line);
+        }
+      }
+      if (!discardingLogLine && pendingLogLine.length > MAX_LOG_PARTIAL_LINE_CHARS) {
+        writeLogText(pendingLogLine);
+        pendingLogLine = "";
+        discardingLogLine = true;
+      }
     };
-    /** Write the carried tail, so the file ends on a complete line. */
+    /** Flush the final partial line, redacted as a unit. */
     const flushLog = (): void => {
-      if (!logActive || redactionCarry.length === 0) return;
-      const tail = redactionCarry;
-      redactionCarry = "";
-      writeLogText(tail);
+      if (!logActive) return;
+      if (discardingLogLine) {
+        discardingLogLine = false;
+        writeLogText(truncatedLineNotice);
+      }
+      if (pendingLogLine.length > 0) {
+        const tail = pendingLogLine;
+        pendingLogLine = "";
+        writeLogText(tail);
+      }
     };
 
     /**
@@ -1327,8 +1280,9 @@ function shuttingDownError(): ApiError {
  * looking for a network problem instead of the credential mismatch that caused it.
  */
 function unauthorizedMessage(url: string): string {
+  const displayUrl = displayUpstreamUrl(url);
   return (
-    `The OpenCode server at ${url} rejected the gateway credentials (HTTP 401). ` +
+    `The OpenCode server at ${displayUrl} rejected the gateway credentials (HTTP 401). ` +
     "Set OPENCODE_SERVER_PASSWORD to the password printed by `opencode serve`."
   );
 }
@@ -1337,4 +1291,19 @@ export function authHeaders(password: string | undefined): Record<string, string
   if (!password) return {};
   const token = Buffer.from(`opencode:${password}`, "utf8").toString("base64");
   return { authorization: `Basic ${token}` };
+}
+
+/** Strip userinfo, query and fragment before a URL reaches logs or errors. */
+function displayUpstreamUrl(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  try {
+    const parsed = new URL(raw);
+    parsed.username = "";
+    parsed.password = "";
+    parsed.search = "";
+    parsed.hash = "";
+    return parsed.toString().replace(/\/+$/, "");
+  } catch {
+    return raw.split("?")[0]?.replace(/\/\/[^/@]*@/, "//");
+  }
 }

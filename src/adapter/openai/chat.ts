@@ -23,6 +23,7 @@ import { reasoningFromEffort } from "../common/reasoning.js";
 import { stripNullFields } from "../common/request.js";
 import { normaliseStopSequences, StopSequenceFilter, truncateAtStopSequences } from "../common/stop.js";
 import type { Config } from "../../config.js";
+import { requestKeyFingerprint } from "../../auth.js";
 import { completionDeps, type AppContext } from "../../context.js";
 import { ApiError, toApiError } from "../../errors.js";
 import { createDisconnectSignal } from "../../http/disconnect.js";
@@ -372,6 +373,8 @@ export function registerOpenAiChatRoutes(app: FastifyInstance, ctx: AppContext):
       if (body.stream !== true) {
         const collected = await ctx.completion.collect(internal, completionDeps(ctx), {
           signal: abort.signal,
+          requestId: request.id,
+          keyFingerprint: requestKeyFingerprint(request),
         });
         if (collected.finishReason === "error") throw failedTurnError();
         // `stop` is enforced here, exactly like the streamed path below: only the
@@ -386,6 +389,8 @@ export function registerOpenAiChatRoutes(app: FastifyInstance, ctx: AppContext):
       await streamChat(ctx, internal, reply, {
         includeUsage: body.stream_options?.include_usage === true,
         signal: abort.signal,
+        requestId: request.id,
+        keyFingerprint: requestKeyFingerprint(request),
         unapplied,
         stop: internal.stop ?? [],
       });
@@ -700,6 +705,8 @@ function messagePayload(collected: CollectedCompletion, field: ReasoningField): 
 interface StreamOptions {
   includeUsage: boolean;
   signal: AbortSignal;
+  requestId: string;
+  keyFingerprint: string;
   /**
    * Generation knobs the caller supplied that the gateway could not apply; the
    * terminal chunk reports them through `x_opencode.unapplied` (P-16).
@@ -741,6 +748,8 @@ async function streamChat(
   // and gates the documented "adopt only when longer" rule below.
   let textLength = 0;
   let reasoningLength = 0;
+  let fallbackFrom: string | undefined;
+  let fallbackAttempts: number | undefined;
 
   // Headers are sent lazily so that a failure before the first event is still
   // reported with a proper HTTP status instead of a 200 SSE body. The writer
@@ -762,9 +771,15 @@ async function streamChat(
 
   ctx.metrics.activeStreams.inc({ surface: "openai.chat" });
   try {
-    for await (const event of ctx.completion.run(request, completionDeps(ctx), { signal: runSignal })) {
+    for await (const event of ctx.completion.run(request, completionDeps(ctx), {
+      signal: runSignal,
+      requestId: options.requestId,
+      keyFingerprint: options.keyFingerprint,
+    })) {
       switch (event.kind) {
         case "start":
+          fallbackFrom = event.fallbackFrom;
+          fallbackAttempts = event.fallbackAttempts;
           ensure();
           break;
 
@@ -894,7 +909,14 @@ async function streamChat(
     if (failure !== undefined) throw failure;
 
     const active = ensure();
-    const extension = streamOpenCodeExtension(options.unapplied, cost, options.stop);
+    const extension = streamOpenCodeExtension(
+      options.unapplied,
+      cost,
+      options.stop,
+      finishReason,
+      fallbackFrom,
+      fallbackAttempts,
+    );
     active.send({
       ...chunk,
       choices: [{ index: 0, delta: {}, finish_reason: mapFinishReason(finishReason) }],

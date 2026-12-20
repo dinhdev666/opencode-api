@@ -2,8 +2,8 @@
 
 > **This document is a layered record.** Sections 1–5 and the addenda below
 > describe each audit and the remediation pass that followed, in their own
-> numbers. The **last addendum** ("behavior-preserving refactor pass of
-> 2026-12-19") is the authoritative current state: where any earlier count or
+> numbers. The **last addendum** ("tenth audit-and-fix pass of 2026-12-20") is
+> the authoritative current state: where any earlier count or
 > line reference disagrees with it, the last addendum is correct.
 
 * **Date of audit:** 2026-12-02 (Asia/Saigon, UTC+07:00)
@@ -1013,4 +1013,34 @@ sections above remain snapshots of their own revisions.
 | `pnpm typecheck` | **PASS** — exit 0 |
 | `pnpm build` | **PASS** — clean emit into `dist/` |
 | `pnpm test` | **PASS** — **54** files, **1206 passed**, 3 skipped (1209), identical to baseline |
+| `pnpm verify` | **PASS** — typecheck, build, unit tests, `smoke:dist`, `audit --prod` |
+
+### Addendum — tenth audit-and-fix pass of 2026-12-20
+
+The tenth pass began from `609f126` with the repository's full proposal set in
+`IMPROVEMENT_PROPOSALS.md`; that file was removed once every item was implemented
+and covered. The pass fixed stop-sequence parity across overlapping delimiters,
+bounded-media growth truncation, log credential-suffix leakage, reused-turn frame
+attribution, truncated tool-envelope leakage, Anthropic reasoning flag parity,
+explicit-variant reasoning claims, input whitespace/empty-turn guards, prototype
+key lookups, malformed catalogue fields, expired persisted-session eviction,
+concurrent media admission, streamed cancellation flags, refusal counting,
+astral-CJK estimates, `/metrics` method/auth bucket selection, early-rejection
+CORS/request-id/audit headers, release digest promotion, setup flag safety,
+multi-key smoke, and upstream URL credential handling.
+
+It also added drain/resume lifecycle control, active-completion/TTFT/cache-token
+metrics, the process usage ledger and `/admin/usage`, active-turn inventory and
+targeted cancellation, `Idempotency-Key` replay for JSON/SSE, opt-in pre-output
+fallback chains, and one structured audit log line per completion. Documentation,
+`.env.example` and `docs/CONFIGURATION.md` were updated for the new settings and
+surfaces.
+
+| Command | Result |
+| --- | --- |
+| `pnpm typecheck` | **PASS** — exit 0 |
+| `pnpm build` | **PASS** — clean emit into `dist/` |
+| `pnpm test` | **PASS** — **63** files, **1261 passed**, 3 skipped (1264) |
+| `pnpm smoke:dist` | **PASS** — `dist/index.js answered /health with version 1.0.0`, then clean SIGTERM shutdown |
+| `pnpm audit --prod` | **PASS** — `No known vulnerabilities found` |
 | `pnpm verify` | **PASS** — typecheck, build, unit tests, `smoke:dist`, `audit --prod` |

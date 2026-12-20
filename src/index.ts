@@ -14,6 +14,7 @@ import { createLogger } from "./logger.js";
 import { createMetrics } from "./metrics/registry.js";
 import type { AppContext } from "./context.js";
 import { defaultCompletionRunner } from "./context.js";
+import { DrainController } from "./http/drain.js";
 import { shutdown as performShutdown } from "./http/shutdown.js";
 import { setMediaLogger } from "./media/resolve.js";
 import { OpencodeClient } from "./upstream/client.js";
@@ -21,6 +22,8 @@ import { EventHub } from "./upstream/events.js";
 import { ModelRegistry } from "./upstream/models.js";
 import { UpstreamProcess } from "./upstream/process.js";
 import { SessionStore } from "./upstream/sessions.js";
+import { TurnRegistry } from "./upstream/turns.js";
+import { UsageLedger } from "./usage/ledger.js";
 import { SERVICE_NAME, VERSION } from "./version.js";
 import {
   defaultApiKeyNote,
@@ -129,6 +132,9 @@ async function main(): Promise<void> {
   const events = new EventHub(upstream, config, log, metrics);
   const models = new ModelRegistry(client, config, log);
   const sessions = new SessionStore(config, log, metrics);
+  const drain = new DrainController();
+  const usage = new UsageLedger();
+  const turns = new TurnRegistry();
   sessions.onEvict((sessionId) => {
     void client.deleteSession(sessionId).catch(() => {
       /* best effort: the session may already be gone */
@@ -145,6 +151,9 @@ async function main(): Promise<void> {
     events,
     models,
     sessions,
+    drain,
+    usage,
+    turns,
     completion: await defaultCompletionRunner(),
   };
   const app = await buildServer(ctx);

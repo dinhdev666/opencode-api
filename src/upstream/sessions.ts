@@ -73,6 +73,10 @@ export interface SessionRecord {
   lastUsedAt: number;
   busy: boolean;
   reusedCount: number;
+  /** Upstream may still emit frames from the turn that produced this record. */
+  possibleLeftovers?: boolean;
+  /** Assistant message ids observed during that turn. */
+  lastMessageIds?: string[];
 }
 
 export interface AcquireInput {
@@ -95,6 +99,13 @@ export interface AcquireInput {
    * to recover after the upstream session vanished).
    */
   fresh?: boolean;
+  /**
+   * Commit metadata: the turn ended before the upstream's turn-level terminal,
+   * so the next reuse must guard against late frames from this turn.
+   */
+  possibleLeftovers?: boolean;
+  /** Commit metadata: assistant message ids observed in the turn. */
+  lastMessageIds?: readonly string[];
 }
 
 /**
@@ -132,6 +143,10 @@ export interface AcquireResult {
   key: string;
   /** Why the cached session was or was not used. */
   reason: AcquireReason;
+  /** Present when the reused record may still have frames in flight upstream. */
+  possibleLeftovers?: boolean;
+  /** Assistant ids belonging to the previous turn of a reused record. */
+  previousMessageIds?: readonly string[];
 }
 
 export class SessionStore {
@@ -347,6 +362,10 @@ export class SessionStore {
         messages,
         key,
         reason: "prefix-match",
+        ...(record.possibleLeftovers === true ? { possibleLeftovers: true } : {}),
+        ...(record.lastMessageIds !== undefined && record.lastMessageIds.length > 0
+          ? { previousMessageIds: [...record.lastMessageIds] }
+          : {}),
       };
     }
 
@@ -383,6 +402,8 @@ export class SessionStore {
       createdAt: existing?.createdAt ?? Date.now(),
       lastUsedAt: Date.now(),
       busy: false,
+      possibleLeftovers: input.possibleLeftovers === true,
+      lastMessageIds: input.lastMessageIds === undefined ? [] : [...input.lastMessageIds],
       // Reuse is the only signal that the sticky cache is working; without this
       // `/admin/sessions` always reported `reusedCount: 0`.
       reusedCount: existing ? existing.reusedCount + 1 : 0,
@@ -626,8 +647,15 @@ export class SessionStore {
       const now = Date.now();
       let restored = 0;
       for (const value of Object.values(records as Record<string, unknown>)) {
-        const record = restoreRecord(value, now, this.#config.sessionTtlMs);
+        const record = restoreRecord(value);
         if (!record) continue;
+        if (now - record.lastUsedAt > this.#config.sessionTtlMs) {
+          // The upstream this record names may still be alive (a pinned instance
+          // with a configured server), so an expired record must go through the
+          // eviction hook rather than disappear with its upstream session.
+          this.#pendingEvictions.push(record.sessionId);
+          continue;
+        }
         const candidates = this.#records.get(record.key) ?? [];
         candidates.push(record);
         this.#records.set(record.key, candidates);
@@ -719,7 +747,7 @@ function isFiniteNumber(value: unknown): value is number {
  * immortal. `lastUsedAt` is recovered from `createdAt` instead of dropping an
  * otherwise usable session.
  */
-function restoreRecord(value: unknown, now: number, ttlMs: number): SessionRecord | undefined {
+function restoreRecord(value: unknown): SessionRecord | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const candidate = value as Record<string, unknown>;
 
@@ -742,7 +770,8 @@ function restoreRecord(value: unknown, now: number, ttlMs: number): SessionRecor
 
   const persistedLastUsedAt = candidate["lastUsedAt"];
   const lastUsedAt = isFiniteNumber(persistedLastUsedAt) ? persistedLastUsedAt : createdAt;
-  if (now - lastUsedAt > ttlMs) return undefined;
+  // TTL is applied by the caller so an expired record can still be queued for
+  // upstream deletion instead of vanishing here.
 
   const variant = candidate["variant"];
   const reusedCount = candidate["reusedCount"];
@@ -764,6 +793,10 @@ function restoreRecord(value: unknown, now: number, ttlMs: number): SessionRecor
     lastUsedAt,
     busy: false,
     reusedCount: isFiniteNumber(reusedCount) && reusedCount >= 0 ? reusedCount : 0,
+    possibleLeftovers: candidate["possibleLeftovers"] === true,
+    lastMessageIds: Array.isArray(candidate["lastMessageIds"])
+      ? candidate["lastMessageIds"].filter(isNonEmptyString)
+      : [],
   };
 }
 

@@ -24,10 +24,11 @@ operational; it is summarised at the end of this document and in the README.
 
 | Name | Kind | Meaning |
 | --- | --- | --- |
-| `x_opencode` | response field | Non-standard object carried by every buffered completion payload and by the `response` object of the `/v1/responses` SSE events (`response.created`, `response.in_progress`, `response.completed`, `response.incomplete`, `response.failed`): `session_id`, `agent`, `variant`, `reused_session`, `interrupted`, and `native_tool_calls` (an array on the OpenAI surfaces, a count on the Anthropic surface) plus `reasoning: {enabled, note}` on the two OpenAI completion surfaces (`/v1/chat/completions`, `/v1/completions`) and `reasoning: {requested, enabled, effort?, note?}` on `/v1/messages`. `unapplied` (array) names the generation knobs the request supplied that the gateway recorded but could not apply, in the fixed order `temperature, top_p, presence_penalty, frequency_penalty, seed, logit_bias, max_tokens, max_completion_tokens, max_output_tokens, service_tier`; the key is omitted when none were supplied. `cost` (number) is the spend the upstream provider reported for the turn, summed over its steps, and is omitted when no step reported a positive value. `interrupted` is `true` on a cancelled turn (the orchestrator gave up on it), `false` otherwise. The two OpenAI streamed sequences carry `x_opencode` on their **terminal chunk only** (the finish/usage chunk, or the closing `response.completed` / `response.incomplete` / `response.failed` object), and the Anthropic streamed sequence carries it on `message_start` (the ignored knobs) and on `message_delta` (the ignored knobs, the provider cost and `interrupted`), because the stop reason alone cannot express an interruption. |
+| `x_opencode` | response field | Non-standard object carried by every buffered completion payload and by the `response` object of the `/v1/responses` SSE events (`response.created`, `response.in_progress`, `response.completed`, `response.incomplete`, `response.failed`): `session_id`, `agent`, `variant`, `reused_session`, `interrupted`, and `native_tool_calls` (an array on the OpenAI surfaces, a count on the Anthropic surface) plus `reasoning: {enabled, note}` on the two OpenAI completion surfaces (`/v1/chat/completions`, `/v1/completions`) and `reasoning: {requested, enabled, effort?, note?}` on `/v1/messages`. `unapplied` (array) names the generation knobs the request supplied that the gateway recorded but could not apply, in the fixed order `temperature, top_p, presence_penalty, frequency_penalty, seed, logit_bias, max_tokens, max_completion_tokens, max_output_tokens, service_tier`; the key is omitted when none were supplied. `cost` (number) is the spend the upstream provider reported for the turn, summed over its steps, and is omitted when no step reported a positive value. `fallback_from` and `fallback_attempts` are added when an opt-in pre-output fallback model answered instead of the requested model. `interrupted` is `true` on a cancelled turn (the orchestrator gave up on it), `false` otherwise. The two OpenAI streamed sequences carry `x_opencode` on their **terminal chunk only** (the finish/usage chunk, or the closing `response.completed` / `response.incomplete` / `response.failed` object), and the Anthropic streamed sequence carries it on `message_start` (the ignored knobs) and on `message_delta` (the ignored knobs, the provider cost and `interrupted`), because the stop reason alone cannot express an interruption. |
 | `x-conversation-id` | request header | Explicit sticky-session key. Requests carrying the same value reuse the same upstream OpenCode session only while the model, agent, variant, tool set, permission profile and message prefix all still match. |
 | `x-opencode-agent` | request header | Run this request with a specific OpenCode agent instead of `OPENCODE_AGENT`. |
 | `x-request-id` | request/response header | Caller-supplied correlation id, echoed on every response (JSON and SSE). Accepted when it matches `[A-Za-z0-9._:-]{1,128}`; anything else is replaced by a generated id. The same value is used as the request id in the gateway logs. |
+| `Idempotency-Key` | request header | Optional on the four model-executing POST routes (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/messages`). Must match `[A-Za-z0-9._:-]{1,128}`. Scoped per caller credential fingerprint + route + key. Same key + same body replays the completed JSON or SSE response (including terminal errors) with `idempotency-replayed: true`, keeping original payload ids but the current `x-request-id`; same key + a different body returns `409 idempotency_key_reused`. Concurrent duplicates wait for the original; a disconnect/abandonment or response over 2 MiB releases the key. Entries live in memory for 10 minutes (max 1,000, 64 MiB total; past the cap new requests execute without capture) and are per replica. |
 | `reasoning_effort` | request field | Non-standard on `/v1/messages`: an OpenAI-style alias for `thinking`. Ignored when `thinking` is present. |
 | `opencode.tool_call` | SSE event name | Native OpenCode tool activity (OpenAI chat surface only), emitted when `OPENCODE_EXPOSE_NATIVE_TOOLS=true`. Note that a request which declares `tools` runs with OpenCode's built-in actions denied (`OPENCODE_TOOL_BRIDGE_DENY_NATIVE_TOOLS=true`, the default), so native activity is normally empty for bridged turns. |
 
@@ -260,17 +261,18 @@ data: {"error":{"message":"The upstream completion ended with an error.","type":
 
 | Status | `type` | Typical `code` |
 | --- | --- | --- |
-| `400` | `invalid_request_error` | `invalid_request` (including a `tool_choice` that requires a tool but declares none), `model_disabled` (the model is disabled upstream **or** excluded by `OPENCODE_ALLOWED_MODELS`), `unsupported_modality`, `unsupported_file_reference`, `invalid_attachment`, `attachment_too_large`, `attachment_download_failed`, `local_files_disabled`, `attachment_not_found`, `attachment_path_forbidden`, `remote_media_disabled`, `private_media_blocked` |
+| `400` | `invalid_request_error` | `invalid_request` (including a `tool_choice` that requires a tool but declares none), `model_disabled` (the model is disabled upstream **or** excluded by `OPENCODE_ALLOWED_MODELS`), `unsupported_modality`, `unsupported_file_reference`, `invalid_attachment`, `attachment_too_large`, `attachment_download_failed`, `local_files_disabled`, `attachment_not_found`, `attachment_path_forbidden`, `remote_media_disabled`, `private_media_blocked`, invalid `Idempotency-Key` (`param: "Idempotency-Key"`) |
 | `401` | `invalid_request_error` | `authentication_error` |
 | `403` | `invalid_request_error` | `permission_error` |
 | `404` | `invalid_request_error` | `model_not_found` |
+| `409` | `invalid_request_error` | `idempotency_key_reused` — same `Idempotency-Key` reused with a different request body |
 | `413` | `invalid_request_error` | `FST_ERR_CTP_BODY_TOO_LARGE` — the body exceeded `OPENCODE_MAX_BODY_BYTES` |
 | `415` | `invalid_request_error` | `FST_ERR_CTP_INVALID_MEDIA_TYPE` — the `Content-Type` is not JSON |
 | `429` | `rate_limit_error` | `provider.free-limit`, `rate_limit_error`, `rate_limit_exceeded` (the gateway's own limiter; with `retry-after` header, in seconds; mid-stream the hint travels as `retry_after_ms` in the error frame instead) |
 | `499` | `api_error` | `timeout_error` — client disconnected before the response started |
 | `501` | `invalid_request_error` | `not_implemented_error` |
 | `502` | `api_error` | `upstream_error`, `upstream_invalid_json` |
-| `503` | `api_error` | `overloaded_error`, `upstream_unavailable`, `upstream_unreachable`, `upstream_unauthorized` (the upstream answered `401`/`403`: check `OPENCODE_SERVER_PASSWORD`), `event_stream_unavailable`, `event_stream_lost` (a mid-turn event-stream reconnect; the answer would have been incomplete) |
+| `503` | `api_error` | `overloaded_error`, `upstream_unavailable`, `upstream_unreachable`, `upstream_unauthorized` (the upstream answered `401`/`403`: check `OPENCODE_SERVER_PASSWORD`), `event_stream_unavailable`, `event_stream_lost` (a mid-turn event-stream reconnect; the answer would have been incomplete), `gateway_draining` (explicit `/admin/drain` mode), `request_cancelled` (targeted `DELETE /admin/turns/{turnId}`) |
 | `504` | `api_error` | `timeout_error`, `upstream_timeout` |
 | `500` | `api_error` | `internal_error` — an unexpected gateway failure; the message never contains credentials |
 
@@ -985,9 +987,10 @@ non-OpenAI fields are gateway extensions placed next to the standard keys.
 ```
 
 * `reasoning.efforts` lists only the variants that parse as a known thinking
-  effort, in ladder order (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
-  `max`). A model with no ladder reports `supported: false`, `efforts: []`,
-  `default_effort: null`. The implicit `default` variant is not listed.
+  effort, in ladder order (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
+  The implicit `default` variant and the `none` (thinking-disabled) variant are
+  deliberately omitted. A model with no thinking-capable ladder reports
+  `supported: false`, `efforts: []`, `default_effort: null`.
 * `reasoning.default_effort` is the effort the gateway selects when a caller asks
   for reasoning without naming one (the nearest effort to `medium`, preferring
   the higher of two equidistant options).
@@ -1076,7 +1079,12 @@ same model instead:
     "DELETE /admin/sessions",
     "DELETE /admin/sessions/{key}",
     "POST /admin/upstream/restart",
-    "POST /admin/events/reconnect"
+    "POST /admin/events/reconnect",
+    "POST /admin/drain",
+    "POST /admin/resume",
+    "GET  /admin/usage",
+    "GET  /admin/turns",
+    "DELETE /admin/turns/{turnId}"
   ]
 }
 ```
@@ -1088,10 +1096,10 @@ These are not model surfaces; they report or control gateway state.
 | Method | Path | Auth | Response |
 | --- | --- | --- | --- |
 | `GET` | `/health` | public | `{status:"ok", service, version, uptimeSeconds, upstream:{ready, source}}` — liveness only, never calls upstream. |
-| `GET` | `/ready` | public | `200 {status:"ready", ..., upstream:{ready,source,url,models,models_age_ms,event_stream}}` only when an upstream endpoint is resolved **and** a model catalogue with at least one model is already cached **and** the started upstream event stream is connected (a stream that was never started, as in the unit-test harness, does not gate the probe); otherwise `503 {status:"unavailable", ..., upstream:{ready:false,...,event_stream,error}}`. `models_age_ms` is how long ago the cached catalogue was fetched (`null` when none is cached), which is what tells a live list from one still inside its `OPENCODE_MODEL_CACHE_TTL_MS` retention window. Reads cached state only, so an anonymous probe cannot trigger upstream work. Force a refresh with `POST /admin/models/refresh`. |
+| `GET` | `/ready` | public | `200 {status:"ready", ..., upstream:{ready,source,url,models,models_age_ms,event_stream}}` only when the gateway is not draining, an upstream endpoint is resolved **and** a model catalogue with at least one model is already cached **and** the started upstream event stream is connected (a stream that was never started, as in the unit-test harness, does not gate the probe); otherwise `503 {status:"unavailable", ..., upstream:{ready:false,...,event_stream,error}}` (draining reports `error: "gateway is draining"`). `models_age_ms` is how long ago the cached catalogue was fetched (`null` when none is cached), which is what tells a live list from one still inside its `OPENCODE_MODEL_CACHE_TTL_MS` retention window. Reads cached state only, so an anonymous probe cannot trigger upstream work. Force a refresh with `POST /admin/models/refresh`. |
 | `GET` | `/healthz` | public | Minimal liveness alias `{status:"ok", service, version}`. |
 | `GET` | `/metrics` | key or `OPENCODE_METRICS_TOKEN`, unless `OPENCODE_METRICS_PUBLIC=true` **and** no token is configured | Prometheus text exposition (`opencode_api_*`). `404 metrics_disabled` when `OPENCODE_METRICS_ENABLED=false`. |
-| `GET` | `/admin/status` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Service version, uptime, a config subset, upstream status (URL/pid/last error/`stderrTail` — the last 50 stderr lines of the supervised server, with any `server password` value redacted), catalogue counts and age (`models.cached`, `models.agents`, `models.fetchedAt`, `models.ageMs`), event-stream state (`eventStream.started`, `.connected`, `.reconnectDelayMs`, `.generation`) and session-cache counts (`entries` plus `serialisedCharacters`, the characters the one-pass conversation-prefix hashing has serialised since startup). |
+| `GET` | `/admin/status` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Service version, uptime, `draining`/`drainingSince`, a config subset, upstream status (URL/pid/last error/`stderrTail` — the last 50 stderr lines of the supervised server, with any `server password` value redacted), catalogue counts and age (`models.cached`, `models.agents`, `models.fetchedAt`, `models.ageMs`), event-stream state (`eventStream.started`, `.connected`, `.reconnectDelayMs`, `.generation`) and session-cache counts (`entries` plus `serialisedCharacters`, the characters the one-pass conversation-prefix hashing has serialised since startup). |
 | `GET` | `/admin/config` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | The effective configuration, with `auth.apiKeyCount`, `auth.adminKeyCount`, `auth.usingDefaultApiKey`, `auth.metricsTokenConfigured` and `upstream.passwordConfigured` instead of the secrets themselves. `host`/`port`, both body and drain budgets, `rateLimit.rpm`/`burst` (`burst` is the capacity actually enforced, i.e. `max(1, ceil(rpm / 6))` when `OPENCODE_RATE_LIMIT_BURST=0`), `trustProxy`, the upstream url/timeouts/log cap/restart cooldown, the agent settings, the media limits, the session settings and the reasoning defaults are included. |
 | `POST` | `/admin/models/refresh` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Forces a catalogue reload and returns `{refreshedAt, models, providers, agents}`. |
 | `GET` | `/admin/sessions` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Every cached sticky session: key, session id, model, agent, variant, delivered/reused counts, `busy`, timestamps. |
@@ -1099,6 +1107,11 @@ These are not model surfaces; they report or control gateway state.
 | `DELETE` | `/admin/sessions/{key}` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Drops one conversation's cached session, using the `key` `GET /admin/sessions` reports. Returns `{key, cleared}` where `cleared` is `1` or `0`; idempotent, so an unknown key is `200 {cleared: 0}` rather than `404`. Use this instead of the collection delete when one caller's session is stale, so every other caller's next turn still reuses its own. |
 | `POST` | `/admin/upstream/restart` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Invalidates the endpoint, stops the spawned server if there is one, and resolves a new one; returns `{url, source, pid}`. A second call inside `OPENCODE_UPSTREAM_RESTART_COOLDOWN_MS` (5 s by default) answers `429 rate_limit_exceeded` with `retry-after`. |
 | `POST` | `/admin/events/reconnect` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Forces a fresh upstream event-stream subscription (`stop()` then `start()`) without touching the upstream process, so a wedged hub is recoverable while other turns stay in flight; returns `{reconnected, generation, previousGeneration}`. Shares the `/admin/upstream/restart` cooldown and answers `429 rate_limit_exceeded` with `retry-after` inside it. |
+| `POST` | `/admin/drain` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Idempotently enters drain mode; returns `{draining, since}` (`since` ISO timestamp or `null`). `/ready` becomes `503 gateway is draining`, new model-executing POSTs answer `503 gateway_draining` before body parsing, while in-flight turns, `/health`, `/healthz`, `/v1/models`, token-counting and admin routes remain available. |
+| `POST` | `/admin/resume` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Leaves drain mode; returns `{draining:false, since:null}`. |
+| `GET` | `/admin/usage` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Process-lifetime usage ledger since `startedAt`: `totals` (`turns`, `succeeded`, `failed`, `cancelled`, token classes including cache read/write, reported `cost`, `costReportedTurns`) and `byModel` / `bySurface` / `byKey` breakdowns. `byKey` uses non-reversible credential fingerprints or `anonymous`; no prompts, media, response text or raw keys are stored. In-memory and per replica; resets on restart. |
+| `GET` | `/admin/turns` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Lists active completion turns: `turnId`, `requestId`, `surface`, `model`, `stream`, `sessionId`, `phase` (`preparing` or `running`), `startedAt`, `startedAtMs`. |
+| `DELETE` | `/admin/turns/{turnId}` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Aborts only that turn's signal and returns `{turnId, cancelled}` (`false` for an unknown id, idempotent). Buffered requests answer `503 request_cancelled` before headers; streamed requests receive a surface-native terminal error frame with code `request_cancelled`. Other turns are unaffected. |
 
 When `OPENCODE_RATE_LIMIT_RPM` is non-zero every authenticated request is charged
 against a per-key token bucket (with a separate bucket for `/admin/*`). A
@@ -1108,7 +1121,7 @@ bucket (at least 60 attempts per minute per client address) plus a much higher
 global ceiling over every address, and also answers `429` once either is spent.
 `/health`, `/ready`, `/healthz` and `/` are never rate limited (and reject a
 request body with `400`, so nothing is buffered for an unauthenticated caller);
-`/metrics` is charged to the same bucket as any other route, and an anonymous
+`/metrics` with a valid key or private access is charged to the same bucket as any other route, and an anonymous
 public `/metrics` (`OPENCODE_METRICS_PUBLIC=true`, no `OPENCODE_METRICS_TOKEN`) is
 charged to an always-on 60 rpm / burst 10 bucket even when
 `OPENCODE_RATE_LIMIT_RPM=0`, so an anonymous scrape loop is throttled too.
@@ -1127,10 +1140,12 @@ body; a request that never finishes is disconnected. It does not apply to a
 | `http_requests_total`, `http_request_duration_seconds` | counter, histogram | `method`, `route`, `status` |
 | `upstream_requests_total` | counter | `operation`, `outcome` |
 | `upstream_request_duration_seconds` | histogram | `operation` |
-| `tokens_total` | counter | `model`, `direction` |
+| `tokens_total` | counter | `model`, `direction` ∈ `input` \| `output` \| `reasoning` \| `cache_read` \| `cache_write` |
 | `cost_total` | counter | `model` |
 | `completions_total` | counter | `surface`, `model`, `stream`, `finish_reason`, `error_code` |
 | `active_streams` | gauge | `surface` |
+| `active_completions` | gauge | `surface`, `stream` — all in-flight completion turns, buffered and streamed |
+| `time_to_first_token_seconds` | histogram | `surface`, `model`, `stream` — admission to first visible text/reasoning/tool content |
 | `upstream_restarts_total` | counter | `reason` ∈ `initial` \| `stale` \| `invalidated` \| `restart` |
 | `session_cache_entries` | gauge | `state` ∈ `entries` \| `busy` |
 | `event_stream_connected` | gauge | — |
@@ -1157,6 +1172,8 @@ the same reason. JSON output follows the same pattern.
   `{"type":"json_schema","json_schema":{name,schema}}`.
 * `/v1/responses`: `text.format` with `{"type":"json_object"}` or
   `{"type":"json_schema",name,schema}`.
+* `/v1/messages`: `output_config.format` with `{"type":"json_object"}` or
+  `{"type":"json_schema",schema}`.
 * `{"type":"text"}` and an absent field leave the prompt unchanged.
 
 The gateway appends a `# Response format` section to the prompt asking for a

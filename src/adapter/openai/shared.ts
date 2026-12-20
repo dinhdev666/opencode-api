@@ -224,6 +224,21 @@ export function hasRenderableContent(message: InternalMessage): boolean {
   );
 }
 
+const AUDIO_MIME_ALIASES: Readonly<Record<string, string>> = Object.assign(Object.create(null) as Record<string, string>, {
+  wav: "audio/wav",
+  wave: "audio/wav",
+  mp3: "audio/mpeg",
+  mpeg: "audio/mpeg",
+  m4a: "audio/mp4",
+  mp4: "audio/mp4",
+  webm: "audio/webm",
+  ogg: "audio/ogg",
+  opus: "audio/ogg",
+  flac: "audio/flac",
+  aac: "audio/aac",
+  pcm: "audio/pcm",
+});
+
 /**
  * OpenAI audio formats are short names (`wav`, `mp3`) or full MIME types.
  *
@@ -234,21 +249,7 @@ export function audioMime(format: string | undefined): string {
   if (format === undefined || format.trim() === "") return "audio/wav";
   const token = format.trim().toLowerCase();
   if (token.includes("/")) return token;
-  const aliases: Record<string, string> = {
-    wav: "audio/wav",
-    wave: "audio/wav",
-    mp3: "audio/mpeg",
-    mpeg: "audio/mpeg",
-    m4a: "audio/mp4",
-    mp4: "audio/mp4",
-    webm: "audio/webm",
-    ogg: "audio/ogg",
-    opus: "audio/ogg",
-    flac: "audio/flac",
-    aac: "audio/aac",
-    pcm: "audio/pcm",
-  };
-  return aliases[token] ?? `audio/${token}`;
+  return AUDIO_MIME_ALIASES[token] ?? `audio/${token}`;
 }
 
 /**
@@ -276,6 +277,8 @@ export function openCodeExtension(
     interrupted: collected.finishReason === "cancelled",
     reasoning: { enabled: collected.reasoningEnabled, note: collected.note ?? null },
     native_tool_calls: collected.nativeTools,
+    ...(collected.fallbackFrom === undefined ? {} : { fallback_from: collected.fallbackFrom }),
+    ...(collected.fallbackAttempts === undefined ? {} : { fallback_attempts: collected.fallbackAttempts }),
     ...(cost === undefined ? {} : { cost }),
     ...(stop.length > 0 ? { stop: [...stop] } : {}),
     ...(unapplied.length > 0 ? { unapplied: [...unapplied] } : {}),
@@ -306,9 +309,25 @@ export function streamOpenCodeExtension(
   unapplied: readonly string[] = [],
   cost?: number,
   stop: readonly string[] = [],
+  finishReason?: FinishReason,
+  fallbackFrom?: string,
+  fallbackAttempts?: number,
 ): Record<string, unknown> | undefined {
-  if (unapplied.length === 0 && cost === undefined && stop.length === 0) return undefined;
+  const interrupted = finishReason === "cancelled";
+  if (
+    unapplied.length === 0 &&
+    cost === undefined &&
+    stop.length === 0 &&
+    !interrupted &&
+    fallbackFrom === undefined &&
+    fallbackAttempts === undefined
+  ) {
+    return undefined;
+  }
   return {
+    ...(interrupted ? { interrupted: true } : {}),
+    ...(fallbackFrom === undefined ? {} : { fallback_from: fallbackFrom }),
+    ...(fallbackAttempts === undefined ? {} : { fallback_attempts: fallbackAttempts }),
     ...(cost === undefined ? {} : { cost }),
     ...(stop.length > 0 ? { stop: [...stop] } : {}),
     ...(unapplied.length > 0 ? { unapplied: [...unapplied] } : {}),

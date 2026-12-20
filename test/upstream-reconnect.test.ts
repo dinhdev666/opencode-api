@@ -169,6 +169,67 @@ function consume(harnessed: Harness): { events: CompletionEvent[]; done: Promise
 }
 
 describe("runCompletion after an event-stream reconnect", () => {
+  it("I-06 honours a configured short eventGraceMs instead of the default five seconds", async () => {
+    const harnessed = harness(
+      () => [
+        event("session.step.started", { assistantMessageID: "msg_a1" }),
+        event("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "partial" }),
+      ],
+      { eventGraceMs: 30, upstreamRequestTimeoutMs: 30_000, upstreamFirstTokenTimeoutMs: 30_000 },
+    );
+    const { events, done } = consume(harnessed);
+    await waitFor(() => events.some((entry) => entry.kind === "text_delta"));
+    const startedAt = Date.now();
+    harnessed.fireReconnect();
+    await done;
+    const failure = events.at(-1);
+    expect(failure?.kind).toBe("error");
+    if (failure?.kind === "error") expect(failure.error.code).toBe("event_stream_lost");
+    // One poll interval (1 s) may elapse before the paused queue observes the
+    // gap, then the configured 30 ms grace expires; the default 5 s grace would
+    // take at least six seconds.
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+  });
+
+  it("I-06 honours a configured small queueMaxEvents budget", async () => {
+    const harnessed = harness(
+      () => [event("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "partial" })],
+      { queueMaxEvents: 3, upstreamRequestTimeoutMs: 30_000, upstreamFirstTokenTimeoutMs: 30_000 },
+    );
+    const events: CompletionEvent[] = [];
+    const iterator = runCompletion(request(), harnessed.deps);
+    const first = await iterator.next();
+    expect(first.done).toBe(false);
+    if (first.done === true) throw new Error("expected start");
+    events.push(first.value);
+    const parked = iterator.next();
+    for (let index = 0; index < 6; index += 1) {
+      harnessed.emit(event("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "x" }));
+    }
+    const next = await parked;
+    let failure: CompletionEvent | undefined;
+    if (next.done === false) {
+      if (next.value.kind === "error") failure = next.value;
+      else events.push(next.value);
+    }
+    if (failure === undefined) {
+      for (let index = 0; index < 6; index += 1) {
+        const step = await iterator.next();
+        if (step.done) break;
+        if (step.value.kind === "error") {
+          failure = step.value;
+          break;
+        }
+      }
+    }
+    expect(failure?.kind).toBe("error");
+    if (failure?.kind === "error") {
+      expect(failure.error.code).toBe("event_stream_lost");
+      expect(failure.error.message).toContain("queue overflowed");
+    }
+    await iterator.return(undefined);
+  });
+
   it("does not fail a healthy turn when the stream reconnects while the prompt is in flight", async () => {
     // `execute()` subscribes to `onReconnect` before it POSTs the prompt, so a
     // reconnect of the global `/api/event` stream used to arm `streamGap` even

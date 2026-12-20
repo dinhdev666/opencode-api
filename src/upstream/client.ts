@@ -133,7 +133,7 @@ export class OpencodeClient {
       // before `fetch()`, so the request is never issued.
       if (options.signal?.aborted === true) {
         outcome = "aborted";
-        throw new ApiError(499, "timeout_error", "Client closed the request.");
+        throw abortError(options.signal);
       }
 
       const response = await fetch(url, {
@@ -160,7 +160,13 @@ export class OpencodeClient {
         );
       }
 
-      const text = await response.text();
+      let text: string;
+      try {
+        text = await readBoundedResponseText(response, this.#config.maxUpstreamResponseBytes);
+      } catch (error) {
+        outcome = "invalid_json";
+        throw error;
+      }
 
       if (!response.ok) {
         outcome = `http_${response.status}`;
@@ -227,6 +233,8 @@ export class OpencodeClient {
       if (abortedByCaller) {
         // The caller went away: no upstream failure to act on, so the endpoint is
         // left untouched and the turn is reported as the 499 the surfaces expect.
+        const reason = options.signal?.reason;
+        if (reason instanceof ApiError && reason.code === "request_cancelled") throw reason;
         throw new ApiError(499, "timeout_error", "Client closed the request.", { cause: error });
       }
       this.#process.markStale(`Upstream request failed: ${reason}`);
@@ -257,7 +265,7 @@ export class OpencodeClient {
     // HTTP 500 outside the `ApiError` taxonomy. Entries the gateway cannot use
     // are dropped here; `ModelRegistry` never caches an empty catalogue, so an
     // all-malformed answer is retried rather than served.
-    return data.filter(isUsableModelInfo);
+    return data.filter(isUsableModelInfo).map(normaliseModelInfo);
   }
 
   async listProviders(): Promise<OpencodeProviderInfo[]> {
@@ -389,6 +397,47 @@ function safeParse<T>(text: string): T | undefined {
   }
 }
 
+/**
+ * Read one upstream JSON response under a hard byte bound.
+ *
+ * A misbehaving server or proxy can otherwise stream an arbitrarily large body
+ * into `response.text()` and exhaust the gateway heap before validation runs.
+ */
+async function readBoundedResponseText(response: Response, maxBytes: number): Promise<string> {
+  const declared = Number(response.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw ApiError.unavailable(`OpenCode returned a response larger than the ${maxBytes}-byte limit.`, {
+      code: "upstream_invalid_json",
+      upstreamStatus: response.status,
+    });
+  }
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      total += chunk.value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw ApiError.unavailable(`OpenCode returned a response larger than the ${maxBytes}-byte limit.`, {
+          code: "upstream_invalid_json",
+          upstreamStatus: response.status,
+        });
+      }
+      chunks.push(chunk.value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)), total).toString(
+    "utf8",
+  );
+}
+
 /** True when a catalogue answer entry has the fields every surface reads. */
 function isUsableModelInfo(value: unknown): value is OpencodeModelInfo {
   if (!isRecord(value)) return false;
@@ -398,6 +447,36 @@ function isUsableModelInfo(value: unknown): value is OpencodeModelInfo {
   const capabilities = value["capabilities"];
   if (!isRecord(capabilities)) return false;
   return Array.isArray(capabilities["input"]) && Array.isArray(capabilities["output"]);
+}
+
+/**
+ * Normalise the optional fields the gateway dereferences.
+ *
+ * Upstream is trusted for the core shape, but a malformed optional field (a
+ * `variants: [null]` entry, a missing `name`, a non-string capability entry)
+ * used to escape as a `TypeError` and turn the whole catalogue into HTTP 500.
+ */
+function normaliseModelInfo(info: OpencodeModelInfo): OpencodeModelInfo {
+  const record = info as unknown as Record<string, unknown>;
+  const capabilities = record["capabilities"] as Record<string, unknown>;
+  const input = (capabilities["input"] as unknown[]).filter((entry): entry is string => typeof entry === "string");
+  const output = (capabilities["output"] as unknown[]).filter((entry): entry is string => typeof entry === "string");
+  const rawVariants = Array.isArray(record["variants"]) ? (record["variants"] as unknown[]) : [];
+  const variants = rawVariants.filter(
+    (variant): variant is OpencodeModelInfo["variants"][number] =>
+      isRecord(variant) && typeof variant["id"] === "string" && variant["id"].length > 0,
+  );
+  return {
+    ...info,
+    name: typeof record["name"] === "string" && record["name"].length > 0 ? record["name"] : info.id,
+    variants,
+    capabilities: {
+      ...(capabilities as unknown as OpencodeModelInfo["capabilities"]),
+      tools: capabilities["tools"] === true,
+      input,
+      output,
+    },
+  };
 }
 
 /**
@@ -458,3 +537,9 @@ function duration(metrics: Metrics, operation: string, startedAt: bigint): void 
 
 /** Re-exported so callers can build errors from upstream payloads. */
 export type { OpencodeStructuredError };
+
+function abortError(signal: AbortSignal): ApiError {
+  const reason = signal.reason;
+  if (reason instanceof ApiError && reason.code === "request_cancelled") return reason;
+  return new ApiError(499, "timeout_error", "Client closed the request.");
+}

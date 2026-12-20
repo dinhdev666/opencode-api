@@ -11,7 +11,13 @@ import { SERVICE_NAME, VERSION } from "../version.js";
  * The catalogue check keeps its original wording so a caller polling `/ready`
  * during a cold start sees the same error it always did.
  */
-function readinessError(upstreamReady: boolean, hasCatalog: boolean, eventStreamReady: boolean): string {
+function readinessError(
+  draining: boolean,
+  upstreamReady: boolean,
+  hasCatalog: boolean,
+  eventStreamReady: boolean,
+): string {
+  if (draining) return "gateway is draining";
   if (!hasCatalog) return "model catalogue is not cached";
   if (!upstreamReady) return "upstream endpoint is not ready";
   if (!eventStreamReady) return "upstream event stream is not connected";
@@ -62,7 +68,7 @@ export function registerHealthRoutes(app: FastifyInstance, ctx: AppContext): voi
     // answers `404 model_not_found` — the exact state a readiness probe exists to
     // keep out of rotation.
     const hasUsableCatalog = catalog !== undefined && catalog.models.length > 0;
-    const ready = status.ready && hasUsableCatalog && eventStreamReady;
+    const ready = !ctx.drain.draining && status.ready && hasUsableCatalog && eventStreamReady;
     // How old the cached catalogue is. `OPENCODE_MODEL_CACHE_TTL_MS` governs when a
     // retained answer is replaced, so an operator needs to see the age to tell a
     // live list from a stale one that is only still being served inside its window.
@@ -70,7 +76,7 @@ export function registerHealthRoutes(app: FastifyInstance, ctx: AppContext): voi
 
     if (!ready) {
       request.log.debug(
-        { upstreamReady: status.ready, hasCatalog: hasUsableCatalog, eventStreamReady },
+        { draining: ctx.drain.draining, upstreamReady: status.ready, hasCatalog: hasUsableCatalog, eventStreamReady },
         "readiness probe: cached state is not ready",
       );
       return reply.status(503).send({
@@ -84,7 +90,7 @@ export function registerHealthRoutes(app: FastifyInstance, ctx: AppContext): voi
           models: catalog?.models.length ?? 0,
           models_age_ms: modelsAgeMs,
           event_stream: ctx.events.connected,
-          error: readinessError(status.ready, hasUsableCatalog, eventStreamReady),
+          error: readinessError(ctx.drain.draining, status.ready, hasUsableCatalog, eventStreamReady),
         },
       });
     }

@@ -18,6 +18,8 @@ export interface Config {
   readonly bodyLimitBytes: number;
   /** Wall-clock bound, in milliseconds, on receiving one request body. */
   readonly bodyTimeoutMs: number;
+  /** Hard cap on one JSON response read from the OpenCode upstream. */
+  readonly maxUpstreamResponseBytes: number;
   /**
    * Bound, in milliseconds, on the graceful HTTP drain during shutdown.
    *
@@ -163,6 +165,11 @@ export interface Config {
   readonly modelCacheTtlMs: number;
   /** Optional alias map, e.g. `{"gpt-4o":"opencode/big-pickle"}`. */
   readonly modelAliases?: Readonly<Record<string, string>>;
+  /**
+   * Optional ordered fallback model references per requested model reference.
+   * Used only for retryable failures before any output or prompt acceptance.
+   */
+  readonly modelFallbacks?: Readonly<Record<string, readonly string[]>>;
   /**
    * Model ids and/or aliases this deployment is allowed to serve.
    *
@@ -484,10 +491,9 @@ function parseUpstreamUrl(): string | undefined {
   try {
     parsed = new URL(raw);
   } catch {
-    // An unparseable value is left to the resolution path, which reports it as
-    // "not reachable" without echoing it; only credential-carrying values are
-    // fatal here.
-    return raw;
+    // Never forward a malformed value: it may carry credentials in userinfo,
+    // and downstream errors/logs would otherwise echo it verbatim.
+    throw new Error("OPENCODE_SERVER_URL is not a valid URL. Set a credential-free http(s) URL.");
   }
   if (parsed.username !== "" || parsed.password !== "") {
     throw new Error(
@@ -600,6 +606,36 @@ function parseAliases(): Record<string, string> | undefined {
   return Object.fromEntries(entries);
 }
 
+/** Maximum fallback attempts after the primary model for one request. */
+export const MAX_MODEL_FALLBACKS = 8;
+
+/** Parse `OPENCODE_MODEL_FALLBACKS`: a JSON object of `model -> [fallback, ...]`. */
+function parseFallbacks(): Record<string, readonly string[]> | undefined {
+  const raw = env("OPENCODE_MODEL_FALLBACKS");
+  if (raw === undefined) return undefined;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error('OPENCODE_MODEL_FALLBACKS must be valid JSON: an object of { "model": ["fallback", ...] }.');
+  }
+  if (!isRecord(parsed)) {
+    throw new Error('OPENCODE_MODEL_FALLBACKS must be a JSON object of { "model": ["fallback", ...] }.');
+  }
+  const entries: Array<readonly [string, readonly string[]]> = [];
+  for (const [key, value] of Object.entries(parsed)) {
+    if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string" || entry.trim() === "")) {
+      throw new Error(`OPENCODE_MODEL_FALLBACKS["${key}"] must be an array of non-empty model references.`);
+    }
+    if (value.length > MAX_MODEL_FALLBACKS) {
+      throw new Error(`OPENCODE_MODEL_FALLBACKS["${key}"] may list at most ${MAX_MODEL_FALLBACKS} fallbacks.`);
+    }
+    entries.push([key, value.map((entry) => (entry as string).trim())]);
+  }
+  return Object.fromEntries(entries);
+}
+
 /**
  * The closed sets the reasoning environment variables accept.
  *
@@ -686,6 +722,12 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     // cannot: that timer only starts once the body has been parsed. 5 minutes
     // is generous for a 64 MiB upload and short enough to bound a slow drip.
     bodyTimeoutMs: envInt("OPENCODE_BODY_TIMEOUT_MS", 300_000, 1000, MAX_TIMER_MS),
+    maxUpstreamResponseBytes: envInt(
+      "OPENCODE_MAX_UPSTREAM_RESPONSE_BYTES",
+      16 * 1024 * 1024,
+      1024,
+      256 * 1024 * 1024,
+    ),
     drainMs: envInt("OPENCODE_DRAIN_MS", DEFAULT_DRAIN_MS, 0, 600_000),
     // `0` is a documented value (heartbeats disabled) that the plain range clamp
     // cannot express, so it is resolved first; every other value lands in
@@ -753,6 +795,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
 
     modelCacheTtlMs: envInt("OPENCODE_MODEL_CACHE_TTL_MS", 300_000, 1000, MAX_TIMER_MS),
     modelAliases: parseAliases(),
+    modelFallbacks: parseFallbacks(),
     allowedModels: Object.freeze(envList("OPENCODE_ALLOWED_MODELS")),
 
     allowLocalFiles: envBool("OPENCODE_ALLOW_LOCAL_FILES", false),

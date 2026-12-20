@@ -87,6 +87,9 @@ const CJK_RANGES: ReadonlyArray<readonly [number, number]> = [
   [0xac00, 0xd7af],
   [0xf900, 0xfaff],
   [0xff00, 0xffef],
+  [0x20000, 0x2ee5f],
+  [0x2f800, 0x2fa1f],
+  [0x30000, 0x323af],
 ];
 
 function isCjkReference(codePoint: number): boolean {

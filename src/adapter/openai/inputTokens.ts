@@ -19,6 +19,7 @@ import { z } from "zod";
 
 import type { AppContext } from "../../context.js";
 import { ApiError } from "../../errors.js";
+import { stripNullFields } from "../common/request.js";
 import { estimateConversationTokens, estimateTokens } from "../common/usage.js";
 
 /**
@@ -33,7 +34,12 @@ import { estimateConversationTokens, estimateTokens } from "../common/usage.js";
  */
 const inputTokensRequest = z.object({
   model: z.string().min(1),
-  input: z.union([z.string().trim().min(1), z.array(z.unknown()).min(1)]),
+  input: z.union([
+    z.string().refine((value) => value.trim().length > 0, {
+      message: "`input` must contain non-whitespace text.",
+    }),
+    z.array(z.unknown()).min(1),
+  ]),
   instructions: z.string().optional(),
   tools: z
     .array(
@@ -48,6 +54,9 @@ const inputTokensRequest = z.object({
     .optional(),
 });
 
+/** Optional top-level fields OpenAI SDKs commonly serialise as `null`. */
+const NULL_MEANS_UNSET_FIELDS: ReadonlySet<string> = new Set(["instructions", "tools"]);
+
 /** Overhead charged per input item, mirroring the message overhead. */
 const ITEM_OVERHEAD_TOKENS = 4;
 
@@ -57,6 +66,7 @@ function partText(part: unknown): string {
   if (typeof part !== "object" || part === null) return "";
   const record = part as Record<string, unknown>;
   if (typeof record["text"] === "string") return record["text"];
+  if (typeof record["refusal"] === "string") return record["refusal"];
   // A `function_call` or `refusal` part, or a nested object that carries text.
   if (typeof record["content"] === "string") return record["content"];
   return "";
@@ -135,7 +145,7 @@ function estimateResponsesInputTokens(body: {
 
 export function registerOpenAiInputTokenRoutes(app: FastifyInstance, ctx: AppContext): void {
   app.post("/v1/responses/input_tokens", async (request, reply) => {
-    const parsed = inputTokensRequest.safeParse(request.body);
+    const parsed = inputTokensRequest.safeParse(stripNullFields(request.body, NULL_MEANS_UNSET_FIELDS));
     if (!parsed.success) {
       const issue = parsed.error.issues[0];
       const param = typeof issue?.path[0] === "string" ? String(issue.path[0]) : undefined;

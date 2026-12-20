@@ -24,6 +24,7 @@ import {
   type RateLimitScope,
 } from "./http/rateLimit.js";
 import { applyRequestTimeout, armBodyDeadline, clearBodyDeadline } from "./http/timeout.js";
+import { IdempotencyStore } from "./http/idempotency.js";
 import { registerAdminRoutes } from "./routes/admin.js";
 import { registerHealthRoutes } from "./routes/health.js";
 import { registerMetricsRoutes } from "./routes/metrics.js";
@@ -36,6 +37,14 @@ import { SERVICE_NAME, VERSION } from "./version.js";
  * answered with the OpenAI error shape, like every other unmatched route.
  */
 const ANTHROPIC_SURFACE_PATHS: ReadonlySet<string> = new Set(["/v1/messages", "/v1/messages/count_tokens"]);
+
+/** Model-executing POST routes rejected while the instance is draining. */
+const MODEL_EXECUTING_PATHS: ReadonlySet<string> = new Set([
+  "/v1/chat/completions",
+  "/v1/responses",
+  "/v1/completions",
+  "/v1/messages",
+]);
 
 /**
  * True when a request target the router never matched belongs to the Anthropic
@@ -136,6 +145,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
    * finish is never counted twice.
    */
   const accountedReplies = new WeakSet<FastifyReply>();
+  const idempotency = new IdempotencyStore();
 
   /** Record the counter and the duration histogram for one request exactly once. */
   const recordRequestMetrics = (
@@ -235,7 +245,16 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
         route: "unmatched",
         status: String(apiError.status),
       });
-      request.log.debug({ code: apiError.code }, "request rejected before routing");
+      if (apiError.status === 401 || wasAuthRateLimited(request)) {
+        request.log.warn(
+          { requestId: request.id, method: request.method, route: "unmatched" },
+          apiError.status === 401
+            ? "request rejected: authentication failed"
+            : "request rejected: authentication throttled",
+        );
+      } else {
+        request.log.debug({ code: apiError.code }, "request rejected before routing");
+      }
       // The generic reply type of a `frameworkErrors` callback has no route
       // schema to infer a payload from, so the shape is asserted here just like
       // the `FastifyInstance` cast below.
@@ -282,33 +301,6 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     });
   });
 
-  // ------------------------------------------------------------- timeout ---
-  // Body receipt is bounded before Fastify reads a single byte. This has to be an
-  // `onRequest` hook ahead of every hook that can reject a request: Fastify runs
-  // `preParsing` only when no earlier hook ended the request (`runPreParsing()`
-  // returns as soon as `reply.sent` is true), and both authentication and the
-  // rate limiter reject from `onRequest` below. Arming later left an anonymous
-  // caller's incomplete body — the slow-dribble case `OPENCODE_BODY_TIMEOUT_MS`
-  // documents — with no deadline at all, holding a socket and its buffers for
-  // free.
-  app.addHook("onRequest", async (request, reply) => {
-    armBodyDeadline(request, reply, ctx.config);
-    // The public probes are exempt from authentication *and* from the rate
-    // limiter, and none of them reads a body. Without this, an unauthenticated
-    // caller could still make the gateway buffer and JSON-parse up to
-    // `bodyLimitBytes` (64 MiB by default) per request — `POST /health` with a
-    // 60 MiB body was received, parsed and answered `404`, while the same flood on
-    // a private path was throttled at the authenticator.
-    if (!isPublicPath(classifyPath(request))) return;
-    const declaredLength = request.headers["content-length"];
-    const declaresBody =
-      request.headers["transfer-encoding"] !== undefined ||
-      (typeof declaredLength === "string" && Number(declaredLength) > 0);
-    if (declaresBody) {
-      throw ApiError.badRequest("This endpoint does not accept a request body.", { code: "invalid_request" });
-    }
-  });
-
   // Every response — JSON, error and SSE alike — carries the request id.
   app.addHook("onRequest", async (request, reply) => {
     reply.header("x-request-id", request.id);
@@ -349,6 +341,9 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     "x-stainless-package-version",
     "x-stainless-runtime",
     "x-stainless-runtime-version",
+    "x-stainless-retry-count",
+    "x-stainless-timeout",
+    "x-stainless-helper-method",
   ].join(", ");
 
   /**
@@ -368,7 +363,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     reply.header("access-control-max-age", "86400");
     // `x-request-id` is set on every response; without this a browser cannot
     // read it, although the reference documents it as the correlation id.
-    reply.header("access-control-expose-headers", "x-request-id");
+    reply.header("access-control-expose-headers", "x-request-id, retry-after");
     // Append, never overwrite: another hook may already have set `vary`.
     reply.header("vary", appendVary(reply.getHeader("vary"), "origin"));
   };
@@ -377,12 +372,41 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     const origin = request.headers.origin;
     if (typeof origin !== "string" || origin.length === 0) return;
     applyCorsHeaders(request, reply);
-    if (request.method === "OPTIONS") {
-      // A disallowed origin still gets 204 without the CORS headers, so the
-      // browser blocks the response and never sends the real request. No
-      // gateway state or upstream work is involved.
-      return reply.status(204).send();
+  });
+
+  // ------------------------------------------------------------- timeout ---
+  // Body receipt is bounded before Fastify reads a single byte. This has to be an
+  // `onRequest` hook ahead of every hook that can reject a request: Fastify runs
+  // `preParsing` only when no earlier hook ended the request (`runPreParsing()`
+  // returns as soon as `reply.sent` is true), and both authentication and the
+  // rate limiter reject from `onRequest` below. Request-id and CORS hooks run
+  // first so their headers survive this guard's rejection.
+  app.addHook("onRequest", async (request, reply) => {
+    armBodyDeadline(request, reply, ctx.config);
+    // The public probes are exempt from authentication *and* from the rate
+    // limiter, and none of them reads a body. Without this, an unauthenticated
+    // caller could still make the gateway buffer and JSON-parse up to
+    // `bodyLimitBytes` (64 MiB by default) per request — `POST /health` with a
+    // 60 MiB body was received, parsed and answered `404`, while the same flood on
+    // a private path was throttled at the authenticator.
+    if (!isPublicPath(classifyPath(request))) return;
+    const declaredLength = request.headers["content-length"];
+    const declaresBody =
+      request.headers["transfer-encoding"] !== undefined ||
+      (typeof declaredLength === "string" && Number(declaredLength) > 0);
+    if (declaresBody) {
+      throw ApiError.badRequest("This endpoint does not accept a request body.", { code: "invalid_request" });
     }
+  });
+
+  // Preflight is answered after the body deadline is armed, so a slow or
+  // declared-body OPTIONS connection is still bounded. A disallowed origin gets
+  // 204 without CORS headers; the browser blocks it and sends no real request.
+  app.addHook("onRequest", async (request, reply) => {
+    if (request.method !== "OPTIONS") return;
+    const origin = request.headers.origin;
+    if (typeof origin !== "string" || origin.length === 0) return;
+    return reply.status(204).send();
   });
 
   // ---------------------------------------------------------------- auth ---
@@ -407,6 +431,17 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   // separate bucket.
   app.addHook("onRequest", requireRateLimit(ctx.config, limiters, recordRateLimitRejection));
 
+  // Drain mode rejects new model work onRequest, before Fastify parses a body
+  // or the adapter touches the upstream. Authenticated/rate-limited callers see
+  // the surface-native 503; probes, models, token counting and admin stay up.
+  app.addHook("onRequest", async (request) => {
+    if (!ctx.drain.draining || request.method !== "POST") return;
+    if (!MODEL_EXECUTING_PATHS.has(classifyPath(request))) return;
+    throw new ApiError(503, "overloaded_error", "The gateway is draining and is not accepting new completions.", {
+      code: "gateway_draining",
+    });
+  });
+
   // Buffered routes get a bounded socket timeout; streaming routes stay
   // unbounded so a long SSE answer is never cut off. This must stay a
   // `preHandler` because the bound depends on the parsed request body. Clearing
@@ -414,6 +449,10 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   app.addHook("preHandler", async (request, reply) => {
     clearBodyDeadline(request);
     applyRequestTimeout(request, reply, ctx.config);
+  });
+
+  app.addHook("preHandler", async (request, reply) => {
+    if (await idempotency.handle(request, reply)) return reply;
   });
 
   // ------------------------------------------------------------- metrics ---
@@ -527,6 +566,11 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
       "DELETE /admin/sessions/{key}",
       "POST /admin/upstream/restart",
       "POST /admin/events/reconnect",
+      "POST /admin/drain",
+      "POST /admin/resume",
+      "GET  /admin/usage",
+      "GET  /admin/turns",
+      "DELETE /admin/turns/{turnId}",
     ],
   }));
 

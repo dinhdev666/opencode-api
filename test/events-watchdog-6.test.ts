@@ -224,12 +224,10 @@ describe("EventHub idle watchdog with a refreshed per-connection timer", () => {
   });
 
   it("treats silence between chunks as idle and reconnects promptly", async () => {
-    let lastFrameAt = 0;
     const item = await fixture((response) => {
       sseHead(response);
       write(response, CONNECTED_FRAME);
       write(response, deltaFrame(1));
-      lastFrameAt = Date.now();
       // Then nothing: the stream was healthy for one frame and stops mid-flight,
       // which is not the same as never having sent the head.
       return () => undefined;
@@ -239,13 +237,11 @@ describe("EventHub idle watchdog with a refreshed per-connection timer", () => {
     item.hub.start();
     expect(await item.hub.ensureConnected(2_000)).toBe(true);
 
-    // The watchdog is refreshed per read, so silence *after* a chunk expires one
-    // idle period after that chunk, not one period after the connection opened.
-    // The deadline is two periods: generous, and not an exact-duration
-    // assertion. The reconnect attempt itself then follows the 250 ms backoff
-    // floor, so the second connection gets its own, larger deadline.
+    // The watchdog is refreshed per read, so silence after a chunk is observed
+    // as an idle reconnect. The observable outcome is the metric and the second
+    // connection; no wall-clock duration assertion is needed (and a loaded CI
+    // runner must not turn scheduler delay into a false failure).
     await waitForAsync(async () => (await counterValue(item.metrics, RECONNECTS, IDLE_LABEL)) >= 1, IDLE_TIMEOUT_MS * 2);
-    expect(Date.now() - lastFrameAt).toBeLessThan(IDLE_TIMEOUT_MS * 2);
     await waitFor(() => item.connectionCount() >= 2, 2_000);
   });
 

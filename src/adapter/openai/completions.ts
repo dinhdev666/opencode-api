@@ -18,6 +18,7 @@ import { headerValue } from "../common/http.js";
 import { stripNullFields } from "../common/request.js";
 import { normaliseStopSequences, StopSequenceFilter, truncateAtStopSequences } from "../common/stop.js";
 import { completionDeps, type AppContext } from "../../context.js";
+import { requestKeyFingerprint } from "../../auth.js";
 import { ApiError, toApiError } from "../../errors.js";
 import { createDisconnectSignal } from "../../http/disconnect.js";
 import { SseWriter, combineStreamSignal, sseWriterOptions } from "../../http/sse.js";
@@ -63,6 +64,7 @@ const NULLABLE_TOP_LEVEL_FIELDS: ReadonlySet<string> = new Set([
   "frequency_penalty",
   "seed",
   "logit_bias",
+  "echo",
   "logprobs",
   "top_logprobs",
   "best_of",
@@ -174,6 +176,8 @@ export function registerOpenAiCompletionRoutes(app: FastifyInstance, ctx: AppCon
       if (body.stream !== true) {
         const collected = await ctx.completion.collect(internal, completionDeps(ctx), {
           signal: abort.signal,
+          requestId: request.id,
+          keyFingerprint: requestKeyFingerprint(request),
         });
         if (collected.finishReason === "error") throw failedTurnError();
         // `stop` is enforced on the visible text only, exactly like the streamed
@@ -186,6 +190,8 @@ export function registerOpenAiCompletionRoutes(app: FastifyInstance, ctx: AppCon
       await streamCompletion(ctx, internal, reply, {
         includeUsage: body.stream_options?.include_usage === true,
         signal: abort.signal,
+        requestId: request.id,
+        keyFingerprint: requestKeyFingerprint(request),
         unapplied,
         stop: internal.stop ?? [],
       });
@@ -272,6 +278,8 @@ function completionBody(
 interface StreamOptions {
   includeUsage: boolean;
   signal: AbortSignal;
+  requestId: string;
+  keyFingerprint: string;
   /**
    * Generation knobs the caller supplied that the gateway could not apply; the
    * terminal chunk reports them through `x_opencode.unapplied` (P-16).
@@ -303,6 +311,8 @@ async function streamCompletion(
   // consolidated `text_end` only when it is longer" rule below, exactly like
   // `collectCompletion()` and the other streamed surfaces.
   let textLength = 0;
+  let fallbackFrom: string | undefined;
+  let fallbackAttempts: number | undefined;
 
   // Headers are sent lazily so that a failure before the first event is still
   // reported with a proper HTTP status instead of a 200 SSE body. The writer
@@ -328,9 +338,15 @@ async function streamCompletion(
 
   ctx.metrics.activeStreams.inc({ surface: SURFACE });
   try {
-    for await (const event of ctx.completion.run(request, completionDeps(ctx), { signal: runSignal })) {
+    for await (const event of ctx.completion.run(request, completionDeps(ctx), {
+      signal: runSignal,
+      requestId: options.requestId,
+      keyFingerprint: options.keyFingerprint,
+    })) {
       switch (event.kind) {
         case "start":
+          fallbackFrom = event.fallbackFrom;
+          fallbackAttempts = event.fallbackAttempts;
           ensure();
           break;
 
@@ -400,7 +416,14 @@ async function streamCompletion(
     if (failure !== undefined) throw failure;
 
     const active = ensure();
-    const extension = streamOpenCodeExtension(options.unapplied, cost, options.stop);
+    const extension = streamOpenCodeExtension(
+      options.unapplied,
+      cost,
+      options.stop,
+      finishReason,
+      fallbackFrom,
+      fallbackAttempts,
+    );
     // P-16/P-22: the terminal chunk names the ignored generation knobs and the
     // per-turn cost, exactly like the buffered body; a turn that has neither
     // keeps its previous frame shape.

@@ -94,7 +94,15 @@ function fallbackParseEnv(source) {
   return parsed;
 }
 
-const args = new Set(process.argv.slice(2));
+const knownArgs = new Set(["--random", "--force"]);
+const rawArgs = process.argv.slice(2);
+const unknownArgs = rawArgs.filter((arg) => !knownArgs.has(arg));
+if (unknownArgs.length > 0) {
+  console.error(`Unknown option(s): ${unknownArgs.join(", ")}`);
+  console.error("Usage: pnpm setup -- [--random] [--force]");
+  process.exit(2);
+}
+const args = new Set(rawArgs);
 const useRandom = args.has("--random");
 const force = args.has("--force");
 
@@ -116,6 +124,14 @@ if (existing !== undefined && !isDefault && !force) {
   console.log(`.env already exists at ${envPath} with a custom ${configuredNames.join(" / ")} value.`);
   console.log("Leaving it untouched. Use `pnpm setup -- --random --force` to replace it.");
   process.exit(0);
+}
+if (existing !== undefined && !isDefault && force && !useRandom) {
+  console.error(
+    `.env already exists at ${envPath} with a custom ${configuredNames.join(" / ")} value; ` +
+      "refusing to downgrade it to the published default key.",
+  );
+  console.error("Use `pnpm setup -- --random --force` to rotate it to a strong random key.");
+  process.exit(2);
 }
 
 const key = useRandom ? randomBytes(32).toString("base64url") : DEFAULT_API_KEY;

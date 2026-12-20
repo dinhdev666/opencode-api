@@ -93,7 +93,10 @@ function isCjkCodePoint(codePoint: number): boolean {
     (codePoint >= 0x4e00 && codePoint <= 0x9fff) || // CJK unified ideographs
     (codePoint >= 0xac00 && codePoint <= 0xd7af) || // Hangul syllables
     (codePoint >= 0xf900 && codePoint <= 0xfaff) || // CJK compatibility ideographs
-    (codePoint >= 0xff00 && codePoint <= 0xffef) // halfwidth and fullwidth forms
+    (codePoint >= 0xff00 && codePoint <= 0xffef) || // halfwidth and fullwidth forms
+    (codePoint >= 0x20000 && codePoint <= 0x2ee5f) || // CJK extensions B–F and I
+    (codePoint >= 0x2f800 && codePoint <= 0x2fa1f) || // CJK compatibility supplement
+    (codePoint >= 0x30000 && codePoint <= 0x323af) // CJK extensions G–H
   );
 }
 
@@ -127,8 +130,14 @@ export function estimateTokens(text: string): number {
     }
     if (code >= 0xd800 && code <= 0xdbff) {
       const next = text.charCodeAt(index + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) index += 1;
-      latinCharacters += 1;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        const codePoint = text.codePointAt(index) as number;
+        index += 1;
+        if (isCjkCodePoint(codePoint)) tokens += 1;
+        else latinCharacters += 1;
+      } else {
+        latinCharacters += 1;
+      }
       continue;
     }
     if (isCjkCodePoint(code)) {

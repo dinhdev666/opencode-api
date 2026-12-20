@@ -16,6 +16,7 @@ import { ApiError, fromUpstreamError, toApiError } from "../errors.js";
 import { buildDataUri } from "../media/resolve.js";
 import type { Logger } from "../logger.js";
 import type { Metrics } from "../metrics/registry.js";
+import type { UsageLedger } from "../usage/ledger.js";
 import type {
   Attachment,
   CompletionEvent,
@@ -39,6 +40,7 @@ import type { OpencodeClient } from "./client.js";
 import type { EventHub } from "./events.js";
 import type { ModelRegistry, ResolvedModel } from "./models.js";
 import { hashTools, type SessionStore } from "./sessions.js";
+import type { TurnRegistry } from "./turns.js";
 
 export interface CompletionDeps {
   client: OpencodeClient;
@@ -48,10 +50,18 @@ export interface CompletionDeps {
   config: Config;
   log: Logger;
   metrics: Metrics;
+  /** Optional operational ledger; production wiring always supplies one. */
+  usage?: UsageLedger;
+  /** Optional active-turn registry for inventory and targeted cancellation. */
+  turns?: TurnRegistry;
 }
 
 export interface CompletionOptions {
   signal?: AbortSignal;
+  /** Correlates the one per-turn audit log line with the HTTP request. */
+  requestId?: string;
+  /** Non-reversible caller identity for the usage ledger. */
+  keyFingerprint?: string;
 }
 
 interface Prepared {
@@ -76,6 +86,10 @@ interface Prepared {
    * on the SSE-delivery path.
    */
   toolsHash: string;
+  /** Previous turn ended before the upstream turn terminal; guard next reuse. */
+  possibleLeftovers: boolean;
+  /** Assistant message ids seen in that previous turn. */
+  previousMessageIds: readonly string[];
 }
 
 /** Aggregated result of a non-streaming completion. */
@@ -96,6 +110,11 @@ export interface CollectedCompletion {
   note?: string;
   /** Provider-reported cost of the turn, when the upstream reported one. */
   cost?: number;
+  /** Visible-item arrival order for adapters whose output is order-sensitive. */
+  outputOrder?: Array<"text" | "reasoning">;
+  /** Requested model that failed over to the model that actually answered. */
+  fallbackFrom?: string;
+  fallbackAttempts?: number;
 }
 
 /**
@@ -108,7 +127,7 @@ export interface CollectedCompletion {
  * the model label that is actually known: `"unknown"` when resolution itself
  * failed, the resolved `provider/model` otherwise.
  */
-export async function* runCompletion(
+async function* runCompletionCore(
   request: InternalRequest,
   deps: CompletionDeps,
   options: CompletionOptions = {},
@@ -170,6 +189,229 @@ export async function* runCompletion(
 }
 
 /**
+ * Run one completion through the operational wrapper:
+ * active-turn tracking, targeted cancellation, optional pre-output model
+ * fallback, first-token metrics, the process usage ledger and one audit line.
+ */
+export async function* runCompletion(
+  request: InternalRequest,
+  deps: CompletionDeps,
+  options: CompletionOptions = {},
+): AsyncGenerator<CompletionEvent> {
+  const startedAt = process.hrtime.bigint();
+  const stream = String(request.stream);
+  const labels = { surface: request.surface, stream };
+  deps.metrics.activeCompletions.inc(labels);
+
+  const turn = deps.turns?.register({
+    ...(options.requestId === undefined ? {} : { requestId: options.requestId }),
+    surface: request.surface,
+    model: request.model,
+    stream: request.stream,
+  });
+  const turnId = turn?.turnId;
+  const signal =
+    turn === undefined
+      ? options.signal
+      : options.signal === undefined
+        ? turn.signal
+        : AbortSignal.any([options.signal, turn.signal]);
+  const coreOptions: CompletionOptions = {
+    ...options,
+    ...(signal === undefined ? {} : { signal }),
+  };
+
+  let model = request.model;
+  let sessionId = "";
+  let reusedSession = false;
+  let latestUsage: Usage = { ...EMPTY_USAGE };
+  let latestCost: number | undefined;
+  let finishReason: FinishReason | undefined;
+  let firstTokenSeconds: number | undefined;
+  let attempts = 0;
+  let settled = false;
+
+  const elapsedMs = (): number => Number(process.hrtime.bigint() - startedAt) / 1_000_000;
+
+  const settle = (outcome: "success" | "failed" | "cancelled", reason: FinishReason, error?: ApiError): void => {
+    if (settled) return;
+    settled = true;
+    const milliseconds = elapsedMs();
+    deps.usage?.record({
+      outcome,
+      keyFingerprint: options.keyFingerprint ?? "anonymous",
+      surface: request.surface,
+      model,
+      usage: latestUsage,
+      ...(latestCost === undefined ? {} : { cost: latestCost }),
+    });
+    deps.log.info(
+      {
+        requestId: options.requestId ?? null,
+        surface: request.surface,
+        model,
+        stream: request.stream,
+        outcome,
+        finishReason: reason,
+        errorCode: error === undefined ? "" : metricErrorCode(error.code, deps.log),
+        sessionId: sessionId === "" ? null : sessionId,
+        reusedSession,
+        attempts,
+        ...(attempts > 1 ? { fallbackFrom: request.model } : {}),
+        durationMs: Math.round(milliseconds),
+        ...(firstTokenSeconds === undefined ? {} : { firstTokenMs: Math.round(firstTokenSeconds * 1000) }),
+        inputTokens: latestUsage.inputTokens,
+        outputTokens: latestUsage.outputTokens,
+        reasoningTokens: latestUsage.reasoningTokens,
+        cacheReadTokens: latestUsage.cacheReadTokens,
+        cacheWriteTokens: latestUsage.cacheWriteTokens,
+        ...(latestCost === undefined ? {} : { cost: latestCost }),
+      },
+      "completion finished",
+    );
+  };
+
+  const outcomeForFinish = (reason: FinishReason): "success" | "failed" | "cancelled" =>
+    reason === "error" ? "failed" : reason === "cancelled" ? "cancelled" : "success";
+  const outcomeForError = (error: ApiError): "failed" | "cancelled" =>
+    (turnId !== undefined && deps.turns?.wasCancelledByOperator(turnId) === true) ||
+    error.code === "request_cancelled" ||
+    error.status === 499
+      ? "cancelled"
+      : "failed";
+  const operatorCancellation = (): ApiError =>
+    new ApiError(503, "upstream_error", "The request was cancelled by an operator.", {
+      code: "request_cancelled",
+    });
+
+  const configured = deps.config.modelFallbacks;
+  const fallbacks =
+    configured !== undefined && Object.hasOwn(configured, request.model) ? (configured[request.model] ?? []) : [];
+  const candidates: string[] = [request.model];
+  for (const fallback of fallbacks) {
+    if (!candidates.includes(fallback)) candidates.push(fallback);
+  }
+
+  let observedFirstToken = false;
+  try {
+    for (let index = 0; index < candidates.length; index += 1) {
+      const candidate = candidates[index] as string;
+      const attemptRequest: InternalRequest =
+        candidate === request.model ? request : { ...request, model: candidate };
+      attempts = index + 1;
+      let attemptEmitted = false;
+      let retry = false;
+
+      try {
+        for await (const event of runCompletionCore(attemptRequest, deps, coreOptions)) {
+          if (!attemptEmitted && event.kind === "error") {
+            if (
+              isFallbackEligible(event.error) &&
+              index < candidates.length - 1 &&
+              deps.turns?.wasCancelledByOperator(turnId ?? "") !== true
+            ) {
+              retry = true;
+              break;
+            }
+          }
+
+          let outgoing: CompletionEvent = event;
+          if (!attemptEmitted) {
+            attemptEmitted = true;
+            if (event.kind === "start" && attempts > 1) {
+              outgoing = { ...event, fallbackFrom: request.model, fallbackAttempts: attempts };
+            }
+          }
+
+          if (outgoing.kind === "start") {
+            model = outgoing.model;
+            sessionId = outgoing.sessionId;
+            reusedSession = outgoing.reusedSession;
+            if (turnId !== undefined) deps.turns?.update(turnId, { model, sessionId, phase: "running" });
+          } else if (outgoing.kind === "usage") {
+            latestUsage = outgoing.usage;
+          } else if (outgoing.kind === "end") {
+            latestUsage = outgoing.usage;
+            if (outgoing.cost !== undefined) latestCost = outgoing.cost;
+            finishReason = outgoing.finishReason;
+          } else if (outgoing.kind === "error") {
+            finishReason = "error";
+            latestUsage = outgoing.usage ?? latestUsage;
+            if (outgoing.cost !== undefined) latestCost = outgoing.cost;
+          }
+
+          if (!observedFirstToken && isVisibleContentEvent(outgoing)) {
+            observedFirstToken = true;
+            firstTokenSeconds = Number(process.hrtime.bigint() - startedAt) / 1e9;
+            deps.metrics.timeToFirstToken.observe(
+              { surface: request.surface, model, stream },
+              firstTokenSeconds,
+            );
+          }
+
+          if (outgoing.kind === "error" && turnId !== undefined && deps.turns?.wasCancelledByOperator(turnId) === true) {
+            const cancelled = operatorCancellation();
+            finishReason = "error";
+            settle("cancelled", "cancelled", cancelled);
+            yield { kind: "error", error: cancelled };
+            return;
+          }
+          if (outgoing.kind === "end") {
+            settle(outcomeForFinish(outgoing.finishReason), outgoing.finishReason);
+          } else if (outgoing.kind === "error") {
+            settle(outcomeForError(outgoing.error), "error", outgoing.error);
+          }
+          yield outgoing;
+        }
+      } catch (error) {
+        const apiError = toApiError(error, "OpenCode completion failed.");
+        if (!attemptEmitted && isFallbackEligible(apiError) && index < candidates.length - 1) {
+          retry = true;
+        } else {
+          settle(outcomeForError(apiError), "error", apiError);
+          throw error;
+        }
+      }
+
+      if (retry) continue;
+      break;
+    }
+  } finally {
+    settle("cancelled", finishReason ?? "cancelled");
+    deps.metrics.activeCompletions.dec(labels);
+    if (turnId !== undefined) deps.turns?.remove(turnId);
+  }
+}
+
+function isVisibleContentEvent(event: CompletionEvent): boolean {
+  switch (event.kind) {
+    case "text_delta":
+    case "reasoning_delta":
+      return event.text.length > 0;
+    case "text_end":
+    case "reasoning_end":
+      return event.text.length > 0;
+    case "tool_calls":
+      return event.calls.length > 0;
+    default:
+      return false;
+  }
+}
+
+function isFallbackEligible(error: ApiError): boolean {
+  if (error.code === "request_cancelled" || error.code === "upstream_unauthorized") return false;
+  if (error.status === 429 || error.status === 502 || error.status === 503) return true;
+  return (
+    error.code === "provider.free-limit" ||
+    error.code === "provider.rate-limit" ||
+    error.code === "provider.unavailable" ||
+    error.code === "overloaded_error" ||
+    error.code === "upstream_unavailable" ||
+    error.code === "upstream_unreachable"
+  );
+}
+
+/**
  * Count a pre-flight failure — anything thrown before `execute()` can report
  * its own outcome, including model resolution, modality validation and session
  * creation.
@@ -217,6 +459,7 @@ const COMPLETION_ERROR_CODES: readonly string[] = [
   "model_not_found",
   "model_disabled",
   "rate_limit_exceeded",
+  "request_cancelled",
   "metrics_disabled",
   "event_stream_unavailable",
   "event_stream_lost",
@@ -282,7 +525,10 @@ export async function collectCompletion(
     reasoningEnabled: false,
     reusedSession: false,
     nativeTools: [],
+    outputOrder: [],
   };
+  let sawTextOutput = false;
+  let sawReasoningOutput = false;
 
   for await (const event of runCompletion(request, deps, options)) {
     switch (event.kind) {
@@ -295,8 +541,14 @@ export async function collectCompletion(
         result.reasoningEnabled = event.reasoningEnabled;
         result.reusedSession = event.reusedSession;
         result.note = event.note;
+        if (event.fallbackFrom !== undefined) result.fallbackFrom = event.fallbackFrom;
+        if (event.fallbackAttempts !== undefined) result.fallbackAttempts = event.fallbackAttempts;
         break;
       case "text_delta":
+        if (event.text.length > 0 && !sawTextOutput) {
+          sawTextOutput = true;
+          result.outputOrder?.push("text");
+        }
         result.text += event.text;
         break;
       case "text_end":
@@ -305,13 +557,29 @@ export async function collectCompletion(
         // deltas accumulated — the same rule the Responses stream applies — so a
         // step-level snapshot never truncates the buffered answer and the
         // `finalise()` echo of the deltas is a no-op.
-        if (event.text.length > result.text.length) result.text = event.text;
+        if (event.text.length > result.text.length) {
+          if (!sawTextOutput) {
+            sawTextOutput = true;
+            result.outputOrder?.push("text");
+          }
+          result.text = event.text;
+        }
         break;
       case "reasoning_delta":
+        if (event.text.length > 0 && !sawReasoningOutput) {
+          sawReasoningOutput = true;
+          result.outputOrder?.push("reasoning");
+        }
         result.reasoning += event.text;
         break;
       case "reasoning_end":
-        if (event.text.length > result.reasoning.length) result.reasoning = event.text;
+        if (event.text.length > result.reasoning.length) {
+          if (!sawReasoningOutput) {
+            sawReasoningOutput = true;
+            result.outputOrder?.push("reasoning");
+          }
+          result.reasoning = event.text;
+        }
         break;
       case "tool_calls":
         result.calls.push(...event.calls);
@@ -381,6 +649,8 @@ async function prepare(
   });
 
   const key = acquire.key;
+  const possibleLeftovers = acquire.possibleLeftovers === true;
+  const previousMessageIds = acquire.previousMessageIds ?? [];
   // The store computed this on every turn and nothing read it, so a sticky cache
   // that silently stopped matching could not be diagnosed from the gateway.
   deps.metrics.sessionCacheLookups.inc({ result: acquire.reason });
@@ -428,6 +698,8 @@ async function prepare(
       key,
       permissionProfile,
       toolsHash,
+      possibleLeftovers,
+      previousMessageIds,
     };
   } catch (error) {
     // `acquire()` already reserved the record when it reused a session. Anything
@@ -522,6 +794,16 @@ async function* execute(
   let promptIssued = false;
   /** True once a frame of this turn has been accepted off the queue. */
   let sawFrame = false;
+  /**
+   * Frames from an early-finalised previous turn may still be in flight. Until
+   * one frame is attributable to this turn, drop unorderable leftovers instead
+   * of prepending them to the new answer.
+   */
+  let leftoverGuard = prepared.reused && prepared.possibleLeftovers;
+  const previousMessageIds = new Set(prepared.previousMessageIds);
+  const turnMessageIds = new Set<string>();
+  /** True when finalise() runs before the upstream's turn-level terminal. */
+  let earlyFinalise = false;
   // A reconnect means the frames inside the gap were dropped, so this turn can no
   // longer be trusted to reach a terminal event. Record the gap and bound the
   // wait in the loop below; the same flag decides whether the turn fails.
@@ -593,6 +875,12 @@ async function* execute(
     if (usage.reasoningTokens > 0) {
       metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "reasoning" }, usage.reasoningTokens);
     }
+    if (usage.cacheReadTokens > 0) {
+      metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "cache_read" }, usage.cacheReadTokens);
+    }
+    if (usage.cacheWriteTokens > 0) {
+      metrics.tokens.inc({ model: prepared.resolved.canonical, direction: "cache_write" }, usage.cacheWriteTokens);
+    }
     // Spend the provider reported for the steps that ran. A failed turn still
     // cost the provider, so this is recorded on the same paths as the tokens.
     if (totalCost > 0) metrics.cost.inc({ model: prepared.resolved.canonical }, totalCost);
@@ -613,7 +901,7 @@ async function* execute(
     // prompt below carries the same signal, so a disconnect during the request
     // is not waited out for the full upstream timeout either.
     if (options.signal?.aborted === true) {
-      throw new ApiError(499, "timeout_error", "Client disconnected.");
+      throw abortError(options.signal);
     }
 
     // The turn boundary: every event the upstream creates after this instant
@@ -699,6 +987,12 @@ async function* execute(
       if (!tokensRecorded) recordTokenUsage();
       recordError(error);
     };
+    const terminalErrorEvent = (error: ApiError): Extract<CompletionEvent, { kind: "error" }> => ({
+      kind: "error",
+      error,
+      usage: { ...usage },
+      ...(totalCost > 0 ? { cost: totalCost } : {}),
+    });
     let messageId = "";
     let finishReason: FinishReason = "stop";
     let rawFinish: string | undefined;
@@ -778,7 +1072,7 @@ async function* execute(
             code: "event_stream_lost",
           });
           recordTokenUsageThenError(error);
-          yield { kind: "error", error };
+          yield terminalErrorEvent(error);
           return;
         }
       }
@@ -786,14 +1080,14 @@ async function* execute(
         await safeInterrupt(client, sessionId, log);
         const error = ApiError.timeout("OpenCode did not finish the request in time.");
         recordTokenUsageThenError(error);
-        yield { kind: "error", error };
+        yield terminalErrorEvent(error);
         return;
       }
       if (!sawText && Date.now() > firstTokenDeadline && queue.pending === 0) {
         await safeInterrupt(client, sessionId, log);
         const error = ApiError.timeout("OpenCode produced no output before the first-token timeout.");
         recordTokenUsageThenError(error);
-        yield { kind: "error", error };
+        yield terminalErrorEvent(error);
         return;
       }
 
@@ -809,17 +1103,48 @@ async function* execute(
           code: "event_stream_lost",
         });
         recordTokenUsageThenError(error);
-        yield { kind: "error", error };
+        yield terminalErrorEvent(error);
         return;
       }
       if (next === "aborted") {
         await safeInterrupt(client, sessionId, log);
-        const error = new ApiError(499, "timeout_error", "Client disconnected.");
+        const error = abortError(options.signal);
         recordTokenUsageThenError(error);
-        yield { kind: "error", error };
+        yield terminalErrorEvent(error);
         return;
       }
       if (next === "timeout") continue;
+
+      // A frame the upstream created before this turn's prompt belongs to an
+      // earlier turn of the same session. This is checked before any ownership
+      // state below: a stale non-terminal frame must never mark the new turn as
+      // owned (which used to disarm the terminal hold for the leftover that
+      // followed it).
+      const stale =
+        typeof next.created === "number" && next.created >= EPOCH_MS_FLOOR && next.created < turnFloor;
+      if (stale) {
+        metrics.eventFramesDropped.inc({ reason: "stale" });
+        log.debug({ sessionId, type: next.type }, "dropping an event frame from an earlier turn");
+        continue;
+      }
+
+      const nextMessageId =
+        typeof (next.data as Record<string, unknown>)["assistantMessageID"] === "string"
+          ? ((next.data as Record<string, unknown>)["assistantMessageID"] as string)
+          : "";
+      if (leftoverGuard) {
+        const attributable =
+          nextMessageId !== ""
+            ? !previousMessageIds.has(nextMessageId)
+            : typeof next.created === "number" && next.created >= EPOCH_MS_FLOOR;
+        if (!attributable) {
+          metrics.eventFramesDropped.inc({ reason: "stale" });
+          log.debug({ sessionId, type: next.type }, "dropping a leftover frame from an early-finalised turn");
+          continue;
+        }
+        leftoverGuard = false;
+        if (!isTerminalOnlyFrame(next.type) || nextMessageId !== "") sawTurnOwnedFrame = true;
+      }
 
       // A frame that can only *end* a turn is not enough to prove the frame
       // belongs to this turn. The stale check below is necessarily fail-open for
@@ -858,32 +1183,12 @@ async function* execute(
       const data = event.data as Record<string, unknown>;
       const eventMessageId = typeof data["assistantMessageID"] === "string" ? data["assistantMessageID"] : undefined;
 
-      // A frame the upstream created before this turn's prompt belongs to an
-      // earlier turn of the same session. This is reachable: the subscription
-      // opens before `prompt()`, and a turn this gateway interrupted keeps its
-      // record committed for reuse while its terminal frames are still in flight.
-      // Accepting one would finalise this turn with no output — an empty answer
-      // reported as a normal `stop`, exactly the silent truncation the grace
-      // window below exists to prevent.
-      //
-      // Ordering uses the envelope stamp only, never the assistant message id: a
-      // single agent turn spans one assistant message per step, so an id change
-      // is normal and cannot scope a turn. `created` is likewise only used when
-      // it is recognisably epoch milliseconds (see `EPOCH_MS_FLOOR`), which
-      // assumes the upstream shares this process's clock — true for the spawned
-      // child this gateway supervises, and for any host running NTP.
-      const stale =
-        typeof event.created === "number" && event.created >= EPOCH_MS_FLOOR && event.created < turnFloor;
-      if (stale) {
-        metrics.eventFramesDropped.inc({ reason: "stale" });
-        log.debug({ sessionId, type: event.type }, "dropping an event frame from an earlier turn");
-        continue;
-      }
       // A frame of *this* turn is now in hand, so a reconnect can have cost
       // something: only from here is the gap worth failing the turn over. Stale
       // frames are excluded above because they are not part of this turn.
       sawFrame = true;
       if (eventMessageId && messageId === "") messageId = eventMessageId;
+      if (eventMessageId) turnMessageIds.add(eventMessageId);
 
       switch (event.type) {
         case "session.step.started": {
@@ -923,6 +1228,7 @@ async function* execute(
             // the same defect class already fixed for `session.execution.interrupted`.
             finishReason = "length";
             await safeInterrupt(client, sessionId, log);
+            earlyFinalise = true;
             yield* finalise();
             return;
           }
@@ -959,34 +1265,35 @@ async function* execute(
         case "session.text.ended": {
           const raw = typeof data["text"] === "string" ? data["text"] : "";
           const ordinal = numberOrZero(data["ordinal"]);
-          // Flush the bridge filter BEFORE reconciling. `ToolCallFilter.push()`
-          // holds back a `TOOL_CALL_OPEN.length - 1` character lookahead on every
-          // delta, so the tail of this step is still in `#pending` although it is
-          // part of the consolidated snapshot below. Emitting it here and folding
-          // it into the comparison base keeps the snapshot from being reported as
-          // an unseen suffix *and* flushed a second time by `finalise()`:
-          // `filter.finish()` clears `#pending`, so the final flush is a no-op.
-          let seen = stepText;
-          if (filter) {
-            const held = filter.finish();
-            if (held.text) {
-              appendCollectedText(held.text);
-              stepText += held.text;
-              yield { kind: "text_delta", text: held.text, ordinal };
-            }
-            if (held.calls.length > 0) {
-              bridgedToolCalls += held.calls.length;
-              stepCalls += held.calls.length;
-              yield { kind: "tool_calls", calls: held.calls };
-            }
-            seen = stepText;
-          }
           // The consolidated step text is the *raw* upstream text, so on a
           // bridged turn it still contains the `[[OPENCODE_TOOL_CALL]]` envelope
           // that the deltas above were filtered for. Filter it through the same
           // turn-scoped bridge so both paths compare like with like.
           const parsed = bridge.active ? bridge.parse(raw) : undefined;
           const snapshot = parsed === undefined ? raw : parsed.text;
+          if (filter) {
+            if (raw.length === 0) {
+              // Defensive fallback for a provider that sends an empty snapshot:
+              // release whatever the streaming filter was still holding.
+              const held = filter.finish();
+              if (held.text) {
+                appendCollectedText(held.text);
+                stepText += held.text;
+                yield { kind: "text_delta", text: held.text, ordinal };
+              }
+              if (held.calls.length > 0) {
+                bridgedToolCalls += held.calls.length;
+                stepCalls += held.calls.length;
+                yield { kind: "tool_calls", calls: held.calls };
+              }
+            } else {
+              // The complete snapshot is authoritative. Flushing the streaming
+              // filter first turned an incomplete envelope into visible text
+              // (`[[OPENCODE_TOOL_CALL]]…`) even when the snapshot completed it.
+              // Drop the held lookahead state and reconcile against the snapshot.
+              filter = bridge.createFilter();
+            }
+          }
           // A call this step has not already delivered through the delta channel.
           // A step that delivered its whole envelope through `session.text.ended`
           // contributes it here; a step whose calls the delta channel already
@@ -997,7 +1304,7 @@ async function* execute(
             stepCalls += fresh.length;
             yield { kind: "tool_calls", calls: fresh };
           }
-          const unseen = unseenStepText(snapshot, seen);
+          const unseen = unseenStepText(snapshot, stepText);
           if (unseen.length > 0) {
             // Emitted through the delta channel, exactly like a provider delta, so
             // the stop filter, the bridge filter and every streamed surface treat
@@ -1125,6 +1432,7 @@ async function* execute(
           // steps can still carry the answer. The step budget, request deadline
           // and first-token deadline still bound the loop.
           if (singleStep && !nativeToolFinished && bridgedToolCalls > 0) {
+            earlyFinalise = true;
             yield* finalise();
             return;
           }
@@ -1135,14 +1443,14 @@ async function* execute(
           usage = addUsage(usage, toUsage(data["tokens"] as never));
           const error = structuredError(data["error"]);
           recordTokenUsageThenError(error);
-          yield { kind: "error", error };
+          yield terminalErrorEvent(error);
           return;
         }
 
         case "session.execution.failed": {
           const error = structuredError(data["error"]);
           recordTokenUsageThenError(error);
-          yield { kind: "error", error };
+          yield terminalErrorEvent(error);
           return;
         }
 
@@ -1165,7 +1473,7 @@ async function* execute(
           if (outcome === "failed") {
             const error = structuredError(data["error"]);
             recordTokenUsageThenError(error);
-            yield { kind: "error", error };
+            yield terminalErrorEvent(error);
             return;
           }
           // `session.idle` reports `interrupted` for a turn the server cancelled
@@ -1231,6 +1539,8 @@ async function* execute(
             messages: prepared.request.messages,
             toolsHash: prepared.toolsHash,
             permissionProfile: prepared.permissionProfile,
+            possibleLeftovers: earlyFinalise,
+            lastMessageIds: [...turnMessageIds],
           });
         } else {
           // `acquire()` refuses every candidate while the cache is disabled, so
@@ -1600,6 +1910,13 @@ async function safeInterrupt(client: OpencodeClient, sessionId: string, log: Log
   } catch (error) {
     log.debug({ err: error instanceof Error ? error.message : String(error) }, "could not interrupt upstream session");
   }
+}
+
+/** Preserve an operator-cancellation reason; otherwise report a caller abort. */
+function abortError(signal: AbortSignal | undefined): ApiError {
+  const reason = signal?.reason;
+  if (reason instanceof ApiError && reason.code === "request_cancelled") return reason;
+  return new ApiError(499, "timeout_error", "Client disconnected.");
 }
 
 /**
