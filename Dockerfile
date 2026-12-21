@@ -34,7 +34,7 @@
 # verified against (README "The upstream connection works" / docs/ARCHITECTURE.md
 # §2 list 2.3.2 and 2.4.3). Pin a different 2.x release with
 # `--build-arg OPENCODE_CLI_VERSION=2.x.y`.
-FROM node:22-bookworm-slim AS opencode-cli
+FROM node:25-bookworm-slim AS opencode-cli
 ARG OPENCODE_CLI_VERSION=2.4.3
 RUN set -eux; \
     npm install --global --no-fund --no-audit "@opencode/cli@${OPENCODE_CLI_VERSION}"; \
@@ -58,7 +58,7 @@ RUN set -eux; \
     opencode --version
 
 # ------------------------------------------------------------------ build ---
-FROM node:22-bookworm-slim AS build
+FROM node:25-bookworm-slim AS build
 WORKDIR /app
 
 # pnpm is installed through npm, pinned to the `packageManager` field, rather
@@ -98,7 +98,7 @@ RUN pnpm build
 RUN pnpm prune --prod
 
 # ------------------------------------------------------------------ runtime ---
-FROM node:22-bookworm-slim AS runtime
+FROM node:25-bookworm-slim AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production \
