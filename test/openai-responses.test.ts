@@ -116,7 +116,7 @@ interface ResponsePayload {
   tools: Array<Record<string, unknown>>;
   temperature: number | null;
   top_p: number | null;
-  text: { type: string; name?: string; schema?: Record<string, unknown> };
+  text: { format: { type: string; name?: string; schema?: Record<string, unknown> }; verbosity?: string };
   max_output_tokens: number | null;
   reasoning: { effort: string | null; summary: string | null };
   incomplete_details: { reason: string } | null;
@@ -270,7 +270,7 @@ describe("POST /v1/responses (non-streaming)", () => {
     });
 
     const defaulted = await app.inject({ method: "POST", url: "/v1/responses", headers: AUTH, payload: payload() });
-    expect((defaulted.json() as ResponsePayload).text).toEqual({ type: "text" });
+    expect((defaulted.json() as ResponsePayload).text).toEqual({ format: { type: "text" } });
 
     const jsonObject = await app.inject({
       method: "POST",
@@ -278,7 +278,7 @@ describe("POST /v1/responses (non-streaming)", () => {
       headers: AUTH,
       payload: payload({ format: { type: "json_object" } }),
     });
-    expect((jsonObject.json() as ResponsePayload).text).toEqual({ type: "json_object" });
+    expect((jsonObject.json() as ResponsePayload).text).toEqual({ format: { type: "json_object" } });
 
     const jsonSchema = await app.inject({
       method: "POST",
@@ -287,9 +287,11 @@ describe("POST /v1/responses (non-streaming)", () => {
       payload: payload({ format: { type: "json_schema", name: "answer", schema: { type: "object" } } }),
     });
     expect((jsonSchema.json() as ResponsePayload).text).toEqual({
-      type: "json_schema",
-      name: "answer",
-      schema: { type: "object" },
+      format: {
+        type: "json_schema",
+        name: "answer",
+        schema: { type: "object" },
+      },
     });
 
     const plainText = await app.inject({
@@ -298,7 +300,7 @@ describe("POST /v1/responses (non-streaming)", () => {
       headers: AUTH,
       payload: payload({ format: { type: "text" } }),
     });
-    expect((plainText.json() as ResponsePayload).text).toEqual({ type: "text" });
+    expect((plainText.json() as ResponsePayload).text).toEqual({ format: { type: "text" } });
 
     // The streamed response object carries the same echo.
     const streamed = await app.inject({
@@ -308,7 +310,7 @@ describe("POST /v1/responses (non-streaming)", () => {
       payload: payload({ format: { type: "json_object" } }, true),
     });
     const streamedBody = frames(streamed.payload).at(-1)?.json["response"] as ResponsePayload;
-    expect(streamedBody.text).toEqual({ type: "json_object" });
+    expect(streamedBody.text).toEqual({ format: { type: "json_object" } });
   });
 
   it("records service_tier and names it in x_opencode.unapplied", async () => {
@@ -583,11 +585,20 @@ describe("POST /v1/responses (non-streaming)", () => {
   it("reports x_opencode.cost on the buffered response (P-22)", async () => {
     // The orchestrator accumulates `session.step.ended.cost`; the scripted
     // collector in `test/helpers/context.ts` does not aggregate it, so the field
-    // is attached here to exercise the adapter in isolation.
-    const base = createTestContext();
-    const collect: CompletionRunner["collect"] = async (request, deps, options) =>
-      Object.assign(await base.completion.collect(request, deps, options), { cost: 0.25 });
-    const app = await makeApp({}, undefined, undefined, collect);
+    // is attached here to exercise the adapter in isolation. The buffered route
+    // runs the event stream through its own collector since B-12.
+    const app = await makeApp({
+      script: (request: InternalRequest): CompletionEvent[] => [
+        ...defaultScript(request).slice(0, -1),
+        {
+          kind: "end",
+          finishReason: "stop",
+          usage: { ...EMPTY_USAGE, inputTokens: 12, outputTokens: 4, totalTokens: 16 },
+          messageId: "msg_test",
+          cost: 0.25,
+        },
+      ],
+    });
 
     const response = await app.inject({
       method: "POST",

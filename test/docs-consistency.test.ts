@@ -317,3 +317,58 @@ describe("the published-default-key exposure is documented as advisory", () => {
     expect(dockerfile).toContain("starts anyway");
   });
 });
+
+// ------------------------------------------------------------------- I-19 ---
+
+/** `METHOD /path` rows of the README's `## Endpoints` table. */
+function readmeEndpointRows(markdown: string): string[] {
+  const start = markdown.indexOf("## Endpoints");
+  if (start < 0) throw new Error("README.md has no '## Endpoints' section");
+  const end = markdown.indexOf("\n## ", start + 1);
+  const section = end < 0 ? markdown.slice(start) : markdown.slice(start, end);
+  const rows: string[] = [];
+  for (const match of section.matchAll(/^\|\s*`(GET|POST|PUT|DELETE|PATCH)`\s*\|\s*`([^`]+)`\s*\|/gm)) {
+    const method = match[1];
+    const routePath = match[2];
+    if (method !== undefined && routePath !== undefined) rows.push(`${method} ${routePath}`);
+  }
+  return rows.sort();
+}
+
+describe("the README endpoint table lists every route src/ registers", () => {
+  it("parses the shipped table", () => {
+    expect(readmeEndpointRows(README_TEXT).length).toBeGreaterThanOrEqual(28);
+  });
+
+  it("includes the admin drain, usage and turns routes", () => {
+    const rows = readmeEndpointRows(README_TEXT);
+    for (const route of [
+      "POST /admin/drain",
+      "POST /admin/resume",
+      "GET /admin/usage",
+      "GET /admin/turns",
+      "DELETE /admin/turns/{turnId}",
+    ]) {
+      expect(rows, `README.md omits ${route}`).toContain(route);
+    }
+  });
+
+  it("matches registeredRoutes() exactly", () => {
+    expect(readmeEndpointRows(README_TEXT)).toEqual(registeredRoutes());
+  });
+});
+
+describe("the architecture module index is ordered and the queue bound is configurable", () => {
+  it("numbers the §4 module sections in ascending order", () => {
+    const architecture = read("docs/ARCHITECTURE.md");
+    const headings = [...architecture.matchAll(/^### (4\.\d+) /gm)].map((match) => match[1]);
+    expect(headings).toEqual(["4.1", "4.2", "4.3", "4.4", "4.5", "4.6", "4.7"]);
+  });
+
+  it("describes the per-turn queue bound as config.queueMaxEvents, not a fixed constant", () => {
+    const architecture = read("docs/ARCHITECTURE.md");
+    expect(architecture).not.toContain("at most `MAX_QUEUED_EVENTS` (10 000) frames");
+    expect(architecture).toContain("config.queueMaxEvents");
+    expect(architecture).toContain("OPENCODE_QUEUE_MAX_EVENTS");
+  });
+});

@@ -30,6 +30,11 @@ export interface RequestOptions {
   signal?: AbortSignal;
   /** Metric label describing the logical operation. */
   operation: string;
+  /**
+   * Void operations (`interrupt`, `deleteSession`) never read the payload, so an
+   * empty `204`/`205`/`200` answer is success rather than malformed JSON.
+   */
+  allowEmptyBody?: boolean;
 }
 
 /**
@@ -38,6 +43,9 @@ export interface RequestOptions {
  * every `ModelRegistry.resolve()` for minutes.
  */
 const CATALOGUE_TIMEOUT_MS = 10_000;
+
+/** Longest `Retry-After` hint honoured from a proxy header. */
+const MAX_RETRY_AFTER_MS = 24 * 60 * 60 * 1_000;
 
 export interface OpencodeClientOptions {
   /** Override the catalogue budget; tests use a small value instead of waiting 10 s. */
@@ -153,7 +161,7 @@ export class OpencodeClient {
         // body is consumed or cancelled, so every rejected call leaked one
         // unread body and descriptor.
         await response.body?.cancel().catch(() => undefined);
-        this.#process.markStale("OpenCode rejected the gateway credentials.");
+        this.#process.markStale("OpenCode rejected the gateway credentials.", endpoint.generation);
         throw ApiError.unavailable(
           "OpenCode rejected the gateway credentials. Restart the gateway or re-run `opencode serve`.",
           { code: "upstream_unauthorized" },
@@ -170,16 +178,29 @@ export class OpencodeClient {
 
       if (!response.ok) {
         outcome = `http_${response.status}`;
-        const parsed = safeParse<UpstreamErrorEnvelope>(text);
+        const parsed = validatedErrorEnvelope(safeParse<unknown>(text));
+        const headerRetryAfterMs = parseRetryAfterHeader(response.headers.get("retry-after"));
         throw fromUpstreamError({
-          type: parsed?._tag ?? parsed?.type ?? `http_${response.status}`,
-          message: parsed?.message ?? text.slice(0, 500) ?? response.statusText,
+          type: parsed.type ?? `http_${response.status}`,
+          message: parsed.message ?? (text.slice(0, 500) || response.statusText),
           status: response.status,
           // Bounded to the same 500 characters as the message: the whole body
           // used to be retained on the error for the rest of the request.
           response: { body: text.slice(0, 500) },
-          retryAfterMs: parsed?.retryAfterMs,
+          // The provider's structured hint wins over the proxy header.
+          ...(parsed.retryAfterMs !== undefined
+            ? { retryAfterMs: parsed.retryAfterMs }
+            : headerRetryAfterMs !== undefined
+              ? { retryAfterMs: headerRetryAfterMs }
+              : {}),
         });
+      }
+
+      if (options.allowEmptyBody === true) {
+        // A void operation has nothing to validate: `204 No Content`, `205 Reset
+        // Content` and an empty `200` are all a successful acknowledgement.
+        if (response.status === 204 || response.status === 205 || text.length === 0) return undefined as T;
+        return safeParse<unknown>(text) as T;
       }
 
       const parsed: unknown = safeParse<unknown>(text);
@@ -224,7 +245,7 @@ export class OpencodeClient {
         // A timeout only means the endpoint must be re-verified: killing the
         // shared child would fail every in-flight turn of every caller, so the
         // child survives unless its re-probe stops answering.
-        this.#process.reprobe(`Upstream request timed out: ${reason}`);
+        this.#process.reprobe(`Upstream request timed out: ${reason}`, endpoint.generation);
         throw ApiError.timeout(`OpenCode did not answer within ${timeoutMs} ms.`, {
           code: "upstream_timeout",
           cause: error,
@@ -237,7 +258,7 @@ export class OpencodeClient {
         if (reason instanceof ApiError && reason.code === "request_cancelled") throw reason;
         throw new ApiError(499, "timeout_error", "Client closed the request.", { cause: error });
       }
-      this.#process.markStale(`Upstream request failed: ${reason}`);
+      this.#process.markStale(`Upstream request failed: ${reason}`, endpoint.generation);
       throw ApiError.unavailable(`Could not reach the OpenCode server: ${reason}`, {
         code: "upstream_unreachable",
         cause: error,
@@ -305,10 +326,17 @@ export class OpencodeClient {
     return requireData<OpencodeSessionInfo>(response);
   }
 
-  async getMessages(sessionId: string): Promise<OpencodeMessage[]> {
+  async getMessages(
+    sessionId: string,
+    options: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<OpencodeMessage[]> {
     const response = await this.request<OpencodeListEnvelope<OpencodeMessage>>(
       `/api/session/${encodeURIComponent(sessionId)}/message`,
-      { operation: "session.messages" },
+      {
+        operation: "session.messages",
+        ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      },
     );
     return requireDataList<OpencodeMessage>(response);
   }
@@ -339,6 +367,7 @@ export class OpencodeClient {
       body: {},
       operation: "session.interrupt",
       timeoutMs: 15_000,
+      allowEmptyBody: true,
     });
   }
 
@@ -352,6 +381,7 @@ export class OpencodeClient {
       method: "DELETE",
       operation: "session.delete",
       timeoutMs: 15_000,
+      allowEmptyBody: true,
     });
   }
 
@@ -395,6 +425,65 @@ function safeParse<T>(text: string): T | undefined {
   } catch {
     return undefined;
   }
+}
+
+interface ValidatedErrorEnvelope {
+  type?: string;
+  message?: string;
+  retryAfterMs?: number;
+}
+
+/**
+ * Validate the fields of an upstream error body before they reach
+ * `fromUpstreamError()`.
+ *
+ * Upstream is trusted for its status code, not for the shape of its JSON. A
+ * truthy non-string `message` reached `fromUpstreamError()`, where `.trim()`
+ * threw a `TypeError`; the client caught it as a network failure and SIGKILLed
+ * the shared upstream child. Only strings and a finite positive `retryAfterMs`
+ * are forwarded here.
+ */
+function validatedErrorEnvelope(parsed: unknown): ValidatedErrorEnvelope {
+  if (!isRecord(parsed)) return {};
+  const envelope = parsed as UpstreamErrorEnvelope & Record<string, unknown>;
+  const type =
+    typeof envelope._tag === "string" && envelope._tag.length > 0
+      ? envelope._tag
+      : typeof envelope.type === "string" && envelope.type.length > 0
+        ? envelope.type
+        : undefined;
+  const message = typeof envelope.message === "string" ? envelope.message : undefined;
+  const retryAfterMs =
+    typeof envelope.retryAfterMs === "number" &&
+    Number.isFinite(envelope.retryAfterMs) &&
+    envelope.retryAfterMs > 0
+      ? envelope.retryAfterMs
+      : undefined;
+  return {
+    ...(type === undefined ? {} : { type }),
+    ...(message === undefined ? {} : { message }),
+    ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+  };
+}
+
+/**
+ * Read a standard `Retry-After` header: delta-seconds or an HTTP-date, bounded
+ * to a day and ignored when malformed or already expired.
+ */
+function parseRetryAfterHeader(value: string | null, now = Date.now()): number | undefined {
+  if (value === null) return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return undefined;
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (!Number.isFinite(seconds) || seconds <= 0) return undefined;
+    return Math.min(seconds * 1_000, MAX_RETRY_AFTER_MS);
+  }
+  const date = Date.parse(trimmed);
+  if (!Number.isFinite(date)) return undefined;
+  const delta = date - now;
+  if (delta <= 0) return undefined;
+  return Math.min(delta, MAX_RETRY_AFTER_MS);
 }
 
 /**

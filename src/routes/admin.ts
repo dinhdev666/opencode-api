@@ -19,6 +19,15 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
   let lastRestartAt = 0;
   /** Last forced event-stream reconnect, for the same cooldown. */
   let lastEventReconnectAt = 0;
+  /**
+   * Operations currently running.
+   *
+   * The cooldown is recorded only after an operation succeeds (a failure must
+   * not lock the operator out for the whole window). Concurrency is rejected
+   * separately so two overlapping restarts cannot both kill the shared upstream.
+   */
+  let restartInFlight = false;
+  let reconnectInFlight = false;
 
   const drainPayload = () => {
     const state = ctx.drain.state();
@@ -40,6 +49,15 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
         { code: "rate_limit_exceeded", retryAfterMs },
       );
     }
+  };
+
+  /** Reject a second invocation of an operation that is still running. */
+  const assertNotInFlight = (inFlight: boolean, subject: string): void => {
+    if (!inFlight) return;
+    throw new ApiError(429, "rate_limit_error", `${subject} is already in progress; retry when it completes.`, {
+      code: "operation_in_progress",
+      retryAfterMs: 1_000,
+    });
   };
 
   app.get("/admin/status", async () => {
@@ -108,6 +126,7 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
       auth: {
         apiKeyCount: config.apiKeys.length,
         adminKeyCount: config.adminApiKeys.length,
+        keyPolicyCount: Object.keys(config.keyPolicies ?? {}).length,
         usingDefaultApiKey: config.usingDefaultApiKey,
         allowNoAuth: config.allowNoAuth,
         metricsPublic: config.metricsPublic,
@@ -187,6 +206,18 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
     };
   });
 
+  // Read-only view of the per-model circuit breaker and the cached catalogue.
+  // The breaker never removes the requested model from its candidate list; this
+  // route makes the cooldown state visible without forcing a refresh.
+  app.get("/admin/models", async () => ({
+    health: ctx.models.healthSnapshot(),
+    cached: ctx.models.cached ?? null,
+  }));
+
+  // Read-only event-stream diagnostics. Unlike POST /admin/events/reconnect this
+  // never interrupts in-flight turns.
+  app.get("/admin/events", async () => ctx.events.snapshot());
+
   app.get("/admin/sessions", async () => ({
     count: ctx.sessions.size(),
     sessions: ctx.sessions.list().map((record) => ({
@@ -224,11 +255,19 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
   app.post("/admin/upstream/restart", async () => {
     const cooldownMs = ctx.config.upstreamRestartCooldownMs;
     assertCooldown(lastRestartAt, cooldownMs, "The upstream was restarted");
-    lastRestartAt = Date.now();
-    await ctx.upstream.invalidate("manual restart requested");
-    await ctx.upstream.stop();
-    const endpoint = await ctx.upstream.resolve();
-    return { url: endpoint.url, source: endpoint.source, pid: endpoint.pid ?? null };
+    assertNotInFlight(restartInFlight, "An upstream restart");
+    restartInFlight = true;
+    try {
+      await ctx.upstream.invalidate("manual restart requested");
+      await ctx.upstream.stop();
+      const endpoint = await ctx.upstream.resolve();
+      // Only a completed restart starts the cooldown: a failed `resolve()` or
+      // `stop()` leaves the operator free to retry immediately.
+      lastRestartAt = Date.now();
+      return { url: endpoint.url, source: endpoint.source, pid: endpoint.pid ?? null };
+    } finally {
+      restartInFlight = false;
+    }
   });
 
   // Force a fresh subscription without touching the upstream process. A wedged hub
@@ -238,11 +277,17 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
   app.post("/admin/events/reconnect", async () => {
     const cooldownMs = ctx.config.upstreamRestartCooldownMs;
     assertCooldown(lastEventReconnectAt, cooldownMs, "The event stream was reconnected");
-    lastEventReconnectAt = Date.now();
-    const before = ctx.events.generation;
-    await ctx.events.stop();
-    ctx.events.start();
-    return { reconnected: true, generation: ctx.events.generation, previousGeneration: before };
+    assertNotInFlight(reconnectInFlight, "An event-stream reconnect");
+    reconnectInFlight = true;
+    try {
+      const before = ctx.events.generation;
+      await ctx.events.stop();
+      ctx.events.start();
+      lastEventReconnectAt = Date.now();
+      return { reconnected: true, generation: ctx.events.generation, previousGeneration: before };
+    } finally {
+      reconnectInFlight = false;
+    }
   });
 
   app.post("/admin/drain", async () => {
@@ -255,9 +300,48 @@ export function registerAdminRoutes(app: FastifyInstance, ctx: AppContext): void
     return drainPayload();
   });
 
-  app.get("/admin/usage", async () => ctx.usage.snapshot());
+  app.get<{ Querystring: { windowMs?: string | string[] } }>("/admin/usage", async (request) => {
+    const raw = request.query.windowMs;
+    if (raw === undefined) return ctx.usage.snapshot();
+    if (typeof raw !== "string" || !/^\d+$/.test(raw)) {
+      throw ApiError.badRequest('`windowMs` must be a positive whole number of milliseconds.', {
+        code: "invalid_request",
+        param: "windowMs",
+      });
+    }
+    const windowMs = Number(raw);
+    if (!Number.isSafeInteger(windowMs) || windowMs <= 0) {
+      throw ApiError.badRequest('`windowMs` must be a positive whole number of milliseconds.', {
+        code: "invalid_request",
+        param: "windowMs",
+      });
+    }
+    return ctx.usage.snapshot({ sinceMs: ctx.usage.now() - windowMs, windowMs });
+  });
 
-  app.get("/admin/turns", async () => ({ turns: ctx.turns.list() }));
+  app.delete("/admin/usage", async () => {
+    // Clearing the ledger is also what refills a per-key token/cost budget:
+    // admission reads the same totals this route resets.
+    return { reset: true, cleared: ctx.usage.reset() };
+  });
+
+  app.get<{ Querystring: { requestId?: string | string[] } }>("/admin/turns", async (request) => {
+    const raw = request.query.requestId;
+    if (raw !== undefined && typeof raw !== "string") {
+      throw ApiError.badRequest("`requestId` must be a single string.", {
+        code: "invalid_request",
+        param: "requestId",
+      });
+    }
+    return { turns: ctx.turns.list(raw === undefined ? {} : { requestId: raw }) };
+  });
+
+  app.delete("/admin/turns", async () => ({ cancelled: ctx.turns.cancelAll() }));
+
+  app.delete<{ Params: { requestId: string } }>("/admin/turns/by-request/:requestId", async (request) => {
+    const { requestId } = request.params;
+    return { requestId, cancelled: ctx.turns.cancelByRequestId(requestId) };
+  });
 
   app.delete<{ Params: { turnId: string } }>("/admin/turns/:turnId", async (request) => {
     const { turnId } = request.params;

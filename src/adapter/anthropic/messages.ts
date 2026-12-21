@@ -91,6 +91,25 @@ const textSourceSchema = z.object({
   data: z.string(),
 });
 
+/**
+ * Current Anthropic document source that carries inline content blocks.
+ *
+ * The wire contract allows a string or an array of `text`/`image` blocks. The
+ * gateway can fold text into the prompt but has no place to attach an image
+ * nested inside a document source, so only the text forms are accepted rather
+ * than silently dropping the image.
+ */
+const contentSourceTextSchema = z.object({
+  type: z.literal("text"),
+  text: z.string(),
+  cache_control: cacheControlSchema,
+});
+
+const contentSourceSchema = z.object({
+  type: z.literal("content"),
+  content: z.union([z.string(), z.array(contentSourceTextSchema)]),
+});
+
 const imageBlockSchema = z.object({
   type: z.literal("image"),
   source: z.union([base64SourceSchema, urlSourceSchema]),
@@ -99,7 +118,7 @@ const imageBlockSchema = z.object({
 
 const documentBlockSchema = z.object({
   type: z.literal("document"),
-  source: z.union([base64SourceSchema, urlSourceSchema, textSourceSchema]),
+  source: z.union([base64SourceSchema, urlSourceSchema, textSourceSchema, contentSourceSchema]),
   title: z.string().optional(),
   context: z.string().optional(),
   cache_control: cacheControlSchema,
@@ -197,7 +216,9 @@ const toolChoiceSchema = z.discriminatedUnion("type", [
 ]);
 
 const thinkingSchema = z.object({
-  type: z.enum(["enabled", "disabled"]),
+  // `adaptive` is the current Anthropic spelling for "let the model decide how
+  // much to think". The gateway maps it onto the medium effort bucket.
+  type: z.enum(["enabled", "disabled", "adaptive"]),
   // The real API requires an integer budget; a negative or fractional value used
   // to reach the orchestrator unchanged.
   budget_tokens: z.number().int().min(1).optional(),
@@ -518,6 +539,22 @@ function assertThinkingBudget(
   }
 }
 
+/**
+ * True when the caller asked for adaptive thinking without pinning an effort
+ * on the `thinking` object itself.
+ *
+ * In the current Anthropic API adaptive thinking is steered by
+ * `output_config.effort`, so that value refines the medium default
+ * `reasoningFromThinking()` produces. An explicit `thinking.effort` or
+ * `budget_tokens` still wins, exactly like the documented `thinking` precedence
+ * over `output_config` for the older spellings.
+ */
+function adaptiveUsesOutputEffort(thinking: AnthropicRequestInput["thinking"]): boolean {
+  if (thinking === undefined || thinking.type.toLowerCase() !== "adaptive") return false;
+  if (thinking.budget_tokens !== undefined) return false;
+  return thinking.effort === undefined || thinking.effort.trim() === "";
+}
+
 /** Image and document blocks carried by a `tool_result` content array. */
 function toolResultMediaBlocks(content: ToolResultContent | undefined): ToolResultMediaBlock[] {
   if (content === undefined || typeof content === "string") return [];
@@ -582,15 +619,48 @@ function urlPlaceholderHint(url: string): string {
 /** The placeholder text a media block contributes when its bytes are not sent. */
 function mediaPlaceholder(block: MediaBlock): string {
   const source = block.source;
-  const hint = source.type === "url" ? urlPlaceholderHint(source.url) : (source.media_type ?? "");
+  const hint =
+    source.type === "url"
+      ? urlPlaceholderHint(source.url)
+      : source.type === "base64"
+        ? source.media_type
+        : source.type === "text"
+          ? (source.media_type ?? "")
+          : "";
   return mediaMarker(block.type, hint);
+}
+
+/**
+ * Folded text of an inline-text document block, or `undefined` for a document
+ * whose bytes must be resolved as media.
+ *
+ * Covers both Anthropic inline document sources: `type: "text"` (`data`) and
+ * the newer `type: "content"` (`content` as a string or an array of text
+ * blocks). `title` and `context` are prepended to the folded body exactly as
+ * they already were for the `text` source, so the two spellings produce the
+ * same prompt and the same `count_tokens` estimate.
+ */
+function inlineDocumentText(block: Extract<ContentBlock, { type: "document" }>): string | undefined {
+  const source = block.source;
+  const body =
+    source.type === "text"
+      ? source.data
+      : source.type === "content"
+        ? typeof source.content === "string"
+          ? source.content
+          : source.content.map((part) => part.text).join("\n")
+        : undefined;
+  if (body === undefined) return undefined;
+  return [block.title, block.context, body]
+    .filter((part): part is string => typeof part === "string" && part.length > 0)
+    .join("\n");
 }
 
 /**
  * The resolvable source of a media block.
  *
  * Returns nothing for a block that carries no bytes (`document` with a `text`
- * source), which is rendered as text instead of being fetched.
+ * or `content` source), which is rendered as text instead of being fetched.
  */
 function mediaSourceOf(block: MediaBlock): MediaSource | undefined {
   const source = block.source;
@@ -613,6 +683,84 @@ function isMediaBlock(
   return block.type === "image" || block.type === "document" || block.type === "audio" || block.type === "video";
 }
 
+/** Where one media block of a message lands in the resolved arrays. */
+type MediaSlot =
+  | { readonly kind: "media"; readonly block: MediaBlock; readonly mediaIndex: number }
+  | {
+      readonly kind: "nested";
+      readonly block: ToolResultMediaBlock;
+      readonly resultIndex: number;
+      readonly nestedIndex: number;
+    };
+
+/**
+ * Media blocks of one message in the order the request budget admits them.
+ *
+ * Top-level `image`/`document`/`audio`/`video` blocks come first, then the
+ * `image`/`document` blocks nested in each `tool_result`, each group in
+ * declaration order. `resolveBlockMedia()` schedules sources in this order and
+ * `estimateMediaTokens()` charges them in the same order, so the count path
+ * omits exactly the blocks `/v1/messages` omits once the attachment-count
+ * budget is spent. An inline-text document is not listed: it carries text
+ * rather than bytes and never claims a budget slot.
+ */
+function scheduleMessageMedia(content: readonly ContentBlock[]): MediaSlot[] {
+  const slots: MediaSlot[] = [];
+  let mediaIndex = 0;
+  for (const block of content) {
+    if (!isMediaBlock(block)) continue;
+    slots.push({ kind: "media", block, mediaIndex });
+    mediaIndex += 1;
+  }
+  let resultIndex = 0;
+  for (const block of content) {
+    if (block.type !== "tool_result") continue;
+    if (typeof block.content !== "string" && block.content !== undefined) {
+      let nestedIndex = 0;
+      for (const nested of block.content) {
+        if (nested.type !== "image" && nested.type !== "document") continue;
+        slots.push({ kind: "nested", block: nested, resultIndex, nestedIndex });
+        nestedIndex += 1;
+      }
+    }
+    resultIndex += 1;
+  }
+  return slots;
+}
+
+/**
+ * Reject block/role combinations the Anthropic contract forbids.
+ *
+ * Runs as a pure pass over every message before any media block is resolved.
+ * A `tool_result` carrying media on the wrong role used to be downloaded (and
+ * charged to the attachment budget) before the block loop rejected it, and
+ * media on an earlier valid message was fetched before a later message's role
+ * was inspected. Both are 400s that must not cause outbound work (I-01).
+ */
+function assertMessageRoles(message: AnthropicRequestInput["messages"][number]): void {
+  if (typeof message.content === "string") return;
+  if (message.role !== "user" && message.content.some(isMediaBlock)) {
+    throw ApiError.badRequest(
+      `Media content blocks are only supported on \`user\` messages (received a \`${message.role}\` message).`,
+      { code: "invalid_request", param: "messages" },
+    );
+  }
+  for (const block of message.content) {
+    if (block.type === "tool_use" && message.role !== "assistant") {
+      throw ApiError.badRequest("`tool_use` blocks are only allowed in assistant messages.", {
+        code: "invalid_request",
+        param: "messages",
+      });
+    }
+    if (block.type === "tool_result" && message.role !== "user") {
+      throw ApiError.badRequest("`tool_result` blocks are only allowed in user messages.", {
+        code: "invalid_request",
+        param: "messages",
+      });
+    }
+  }
+}
+
 /**
  * Resolve the media blocks of one message through the shared download pool.
  *
@@ -624,10 +772,18 @@ function isMediaBlock(
  * slot immediately and keeps its declaration position; a source the budget
  * refuses comes back in `omitted` and keeps the placeholder its slot was seeded
  * with, so an omitted block is announced rather than dropped.
+ *
+ * With `resolveMedia: false` (the `count_tokens` path) nothing is fetched or
+ * decoded, but each source still claims its attachment-count slot from the
+ * request budget and a source past the cap is reported as omitted exactly like
+ * `/v1/messages` does: it keeps its placeholder and the omission metric is
+ * recorded (B-27). The encoded payload of a source that did get a slot is
+ * validated without decoding, so a payload `/v1/messages` refuses is refused
+ * here too (P-19).
  */
 async function resolveBlockMedia(
   content: readonly ContentBlock[],
-  options: ToInternalOptions,
+  options: ToInternalOptions & { budget: MediaBudget },
 ): Promise<{ media: Array<Attachment | string>; toolResultMedia: Array<Array<Attachment | string>> }> {
   const mediaBlocks = content.filter(isMediaBlock);
   const toolResultBlocks = content.filter((block): block is ToolResultBlock => block.type === "tool_result");
@@ -645,65 +801,63 @@ async function resolveBlockMedia(
   // to decide an encoded payload's fate without decoding it (P-19).
   const limitBytes = Math.min(
     options.ctx.config.maxAttachmentBytes,
-    options.budget?.maxBytes ?? options.ctx.config.maxAttachmentBytes,
+    options.budget.maxBytes,
   );
 
-  // One callback per scheduled fetch, in declaration order: it fills the slot the
-  // block owns once the pool has resolved that source.
-  const pending: Array<(value: Attachment | string) => void> = [];
   /**
-   * Index in `sources` (and therefore in the omission report) of each pending
-   * entry.
-   *
-   * `schedule()` pushes to `pending` and `sources` in the same statement, so the
-   * two positions always agree today. The reassembly loop below nonetheless has
-   * to compare against this recorded index rather than the `pending` position:
-   * `resolveAttachments()` reports omissions by *batch* index (`omitted.index` is
-   * relative to the `sources` it was handed), so relying on the two arrays having
-   * the same length makes the correctness of the omission handling depend on an
-   * unstated invariant inside `schedule()`. Recording the index keeps that
-   * explicit and survives a future early return between the two pushes.
+   * One callback per scheduled fetch, in declaration order: it fills the slot the
+   * block owns once the pool has resolved that source. `batchIndex` is the
+   * position of the source in `sources`, which is the index
+   * `resolveAttachments()` reports its omissions by.
    */
-  const pendingIndexes: number[] = [];
+  const pending: Array<{ batchIndex: number; assign: (value: Attachment | string) => void }> = [];
   const sources: MediaSource[] = [];
   const schedule = (block: MediaBlock, assign: (value: Attachment | string) => void): void => {
-    if (block.type === "document" && block.source.type === "text") {
-      // Anthropic's inline-text document source carries plain text, not bytes.
-      assign(
-        [block.title, block.context, block.source.data]
-          .filter((part): part is string => typeof part === "string" && part.length > 0)
-          .join("\n"),
-      );
+    const inline = block.type === "document" ? inlineDocumentText(block) : undefined;
+    if (inline !== undefined) {
+      // Anthropic's inline document sources carry plain text, not bytes.
+      assign(inline);
       return;
     }
     const source = mediaSourceOf(block);
     if (source === undefined) return;
     if (options.resolveMedia === false) {
-      // `count_tokens` never fetches or decodes media, but it must refuse the
-      // encoded payloads `/v1/messages` refuses (P-19): the shape and the
-      // encoded-length bound are checked here without a decode.
-      assertEncodedSourceValid(source, "messages", limitBytes);
+      // The count path mirrors the count-cap side of `resolveAttachments()`:
+      // claim a slot synchronously, in the same declaration order, and report a
+      // block past the cap as omitted without inspecting it (a source past the
+      // cap is never resolved, so an invalid payload there cannot fail the real
+      // turn either). Only a source that got a slot is validated, without a
+      // decode, against the encoded-payload rules `/v1/messages` enforces
+      // (P-19).
+      if (!options.budget.claimSlot()) {
+        recordAttachmentOmission(options.ctx, { reason: "count" });
+        return;
+      }
+      try {
+        assertEncodedSourceValid(source, "messages", limitBytes);
+      } catch (error) {
+        options.budget.releaseSlot();
+        throw error;
+      }
       return;
     }
-    pendingIndexes.push(sources.length);
-    pending.push(assign);
+    pending.push({ batchIndex: sources.length, assign });
     sources.push(source);
   };
 
   // Top-level blocks first, then the ones nested in a `tool_result`, both in
   // declaration order: that is the order the slots were claimed in before the
-  // pool, and it decides which block an exhausted count budget omits.
-  for (const [index, block] of mediaBlocks.entries()) {
-    schedule(block, (value) => {
-      media[index] = value;
-    });
-  }
-  for (const [blockIndex, blocks] of nestedToolResultMedia.entries()) {
-    const slots = toolResultMedia[blockIndex];
-    if (slots === undefined) continue;
-    for (const [nestedIndex, block] of blocks.entries()) {
-      schedule(block, (value) => {
-        slots[nestedIndex] = value;
+  // pool, and it decides which block an exhausted count budget omits. The
+  // order is defined once by `scheduleMessageMedia()`.
+  for (const slot of scheduleMessageMedia(content)) {
+    if (slot.kind === "media") {
+      schedule(slot.block, (value) => {
+        media[slot.mediaIndex] = value;
+      });
+    } else {
+      schedule(slot.block, (value) => {
+        const nested = toolResultMedia[slot.resultIndex];
+        if (nested !== undefined) nested[slot.nestedIndex] = value;
       });
     }
   }
@@ -720,15 +874,12 @@ async function resolveBlockMedia(
 
   const omitted = new Set(resolved.omitted.map((entry) => entry.index));
   let attachmentIndex = 0;
-  for (const [position, assign] of pending.entries()) {
-    // The batch index this closure was scheduled at, so an omission reported by
-    // `resolveAttachments()` skips exactly the block it belongs to.
-    const index = pendingIndexes[position] ?? position;
+  for (const entry of pending) {
     // An omitted source keeps the placeholder seeded above.
-    if (omitted.has(index)) continue;
+    if (omitted.has(entry.batchIndex)) continue;
     const attachment = resolved.attachments[attachmentIndex];
     attachmentIndex += 1;
-    if (attachment !== undefined) assign(attachment);
+    if (attachment !== undefined) entry.assign(attachment);
   }
 
   return { media, toolResultMedia };
@@ -785,6 +936,42 @@ export async function toInternalRequest(
   options: ToInternalOptions,
 ): Promise<InternalRequest> {
   assertThinkingBudget(body.thinking, options.ctx.config.maxThinkingBudgetTokens);
+  // Pure validation runs before any media is resolved: a request whose blocks
+  // sit on the wrong role, or whose thinking/stop fields are invalid, must be
+  // answered 400 without fetching media or spending the attachment budget
+  // (I-01). Every message is inspected before the first download starts.
+  for (const message of body.messages) assertMessageRoles(message);
+
+  // Precedence is unchanged for the older spellings: the documented `thinking`
+  // object wins, then the current `output_config.effort` spelling, then the
+  // non-standard top-level `reasoning_effort` convenience alias. Adaptive
+  // thinking carries no effort of its own, so `output_config.effort` refines
+  // its medium default when present. `output_config.effort` is only evaluated
+  // when it is actually consulted, so an invalid value next to an explicit
+  // `thinking` object stays ignored exactly as before.
+  const thinkingReasoning = reasoningFromThinking(body.thinking);
+  let reasoning = thinkingReasoning;
+  if (thinkingReasoning === undefined) {
+    reasoning =
+      reasoningFromEffort(body.output_config?.effort, "output_config.effort") ??
+      reasoningFromEffort(body.reasoning_effort);
+  } else if (adaptiveUsesOutputEffort(body.thinking)) {
+    reasoning = reasoningFromEffort(body.output_config?.effort, "output_config.effort") ?? thinkingReasoning;
+  }
+  // `normaliseStopSequences()` drops an empty entry — one would match at
+  // position 0 and truncate every turn — and bounds the entry count, the length
+  // of one entry and the combined character count, because the streamed filter
+  // scans every declared sequence on every delta. The caps and their error are
+  // shared with the OpenAI surfaces.
+  const stopSequences = normaliseStopSequences(body.stop_sequences, "stop_sequences");
+  const tools: ToolDefinition[] = (body.tools ?? []).map((tool) => {
+    const definition: ToolDefinition = { name: tool.name, parameters: tool.input_schema };
+    if (tool.description !== undefined) definition.description = tool.description;
+    return definition;
+  });
+  const responseFormat = mapOutputFormat(body.output_config);
+  const toolChoice = mapToolChoice(body.tool_choice);
+
   const messages: InternalMessage[] = [];
   const systemText = systemToText(body.system);
   if (systemText.trim().length > 0) messages.push({ role: "system", text: systemText });
@@ -799,7 +986,7 @@ export async function toInternalRequest(
       maxCount: options.ctx.config.maxAttachments,
       maxBytes: options.ctx.config.maxAttachmentBytes,
     });
-  const scoped: ToInternalOptions = { ...options, budget };
+  const scoped: ToInternalOptions & { budget: MediaBudget } = { ...options, budget };
   let hasConversationContent = false;
 
   for (const message of body.messages) {
@@ -820,20 +1007,6 @@ export async function toInternalRequest(
     // Media carried by a tool_result rides on the user turn: that is the only
     // turn `collectAttachments` forwards upstream.
     const toolResultAttachments: Attachment[] = [];
-
-    // Media rides on the user turn only, so a media block on an assistant
-    // message would be downloaded, charged to the request budget and then
-    // dropped when the assistant turn is rebuilt. Reject it before resolution,
-    // like the chat and Responses surfaces do.
-    if (message.role !== "user") {
-      const mediaCount = message.content.filter(isMediaBlock).length;
-      if (mediaCount > 0) {
-        throw ApiError.badRequest(
-          `Media content blocks are only supported on \`user\` messages (received a \`${message.role}\` message).`,
-          { code: "invalid_request", param: "messages" },
-        );
-      }
-    }
 
     // Media resolution is the only asynchronous part of a message. Every block
     // that needs bytes goes through one pooled `resolveAttachments()` call, so
@@ -870,23 +1043,13 @@ export async function toInternalRequest(
           break;
         }
         case "tool_use": {
-          if (message.role !== "assistant") {
-            throw ApiError.badRequest("`tool_use` blocks are only allowed in assistant messages.", {
-              code: "invalid_request",
-              param: "messages",
-            });
-          }
+          // The block-role combination was validated before media resolution.
           toolCalls.push({ id: block.id, name: block.name, arguments: argumentsFromInput(block.input) });
           toolNames.set(block.id, block.name);
           break;
         }
         case "tool_result": {
-          if (message.role !== "user") {
-            throw ApiError.badRequest("`tool_result` blocks are only allowed in user messages.", {
-              code: "invalid_request",
-              param: "messages",
-            });
-          }
+          // The block-role combination was validated before media resolution.
           const nested = resolvedToolResultMedia[toolResultCursor] ?? [];
           toolResultCursor += 1;
           for (const value of nested) {
@@ -940,20 +1103,6 @@ export async function toInternalRequest(
     });
   }
 
-  const tools: ToolDefinition[] = (body.tools ?? []).map((tool) => {
-    const definition: ToolDefinition = { name: tool.name, parameters: tool.input_schema };
-    if (tool.description !== undefined) definition.description = tool.description;
-    return definition;
-  });
-
-  // Precedence is unchanged: the documented `thinking` object wins, then the
-  // current `output_config.effort` spelling, then the non-standard top-level
-  // `reasoning_effort` convenience alias.
-  const reasoning =
-    reasoningFromThinking(body.thinking) ??
-    reasoningFromEffort(body.output_config?.effort, "output_config.effort") ??
-    reasoningFromEffort(body.reasoning_effort);
-
   const request: InternalRequest = {
     surface: ANTHROPIC_MESSAGES_SURFACE,
     model: options.model,
@@ -966,7 +1115,6 @@ export async function toInternalRequest(
   if (options.conversationKey !== undefined) request.conversationKey = options.conversationKey;
   if (options.agent !== undefined) request.agent = options.agent;
   if (reasoning !== undefined) request.reasoning = reasoning;
-  const responseFormat = mapOutputFormat(body.output_config);
   if (responseFormat !== undefined) request.responseFormat = responseFormat;
   if (body.temperature !== undefined) request.temperature = body.temperature;
   if (body.top_p !== undefined) request.topP = body.top_p;
@@ -975,14 +1123,7 @@ export async function toInternalRequest(
   // adapter records it; without this assignment the documented entry could never
   // appear on this surface.
   if (body.service_tier !== undefined) request.serviceTier = body.service_tier;
-  // `normaliseStopSequences()` drops an empty entry — one would match at
-  // position 0 and truncate every turn — and bounds the entry count, the length
-  // of one entry and the combined size, because the streamed filter scans every
-  // declared sequence on every delta. The caps and their error are shared with
-  // the OpenAI surfaces.
-  const stopSequences = normaliseStopSequences(body.stop_sequences, "stop_sequences");
   if (stopSequences.length > 0) request.stop = stopSequences;
-  const toolChoice = mapToolChoice(body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
   // Anthropic's `disable_parallel_tool_use` maps onto the bridge's existing
   // parallel-call control. `none` has no such field (and no tool call at all).
@@ -1010,8 +1151,23 @@ function base64DecodedBytes(payload: string): number {
   return Math.floor((withoutPadding.length * 3) / 4);
 }
 
+/** Per-modality media token estimate of one Anthropic request. */
+export interface AnthropicMediaTokenEstimate {
+  /** Admitted media blocks that carry bytes or a URL (inline text documents excluded). */
+  items: number;
+  tokens: number;
+  breakdown: {
+    image: number;
+    document: number;
+    audio: number;
+    video: number;
+    total: number;
+  };
+}
+
 /**
- * Prompt-token cost of the media blocks a request declares.
+ * Prompt-token cost of the media blocks a request declares, with a
+ * per-modality breakdown.
  *
  * The gateway cannot read image dimensions without downloading the media, which
  * `count_tokens` deliberately does not do. Instead every inline `base64` source
@@ -1021,33 +1177,68 @@ function base64DecodedBytes(payload: string): number {
  * because its size is unknown, *unless* it is a base64 `data:` URI: those bytes
  * are in the request, `/v1/messages` attaches them, and the two spellings of the
  * same image used to differ by an order of magnitude (213 vs 10 tokens).
+ *
+ * Inline-text documents (`source.type: "text"` or `"content"`) carry no bytes
+ * here: they are folded into the prompt text and charged by the text estimate
+ * instead, exactly like a text block. The `content` source's text form is thus
+ * counted identically to the `text` source's `data` form.
+ *
+ * `budget` is the attachment-count budget of the estimate, walked in the same
+ * declaration order as `resolveBlockMedia()`: each source claims a slot, and a
+ * block past the cap is the one `/v1/messages` omits (it keeps only a
+ * placeholder), so it is not charged as media here either (B-27). The count
+ * endpoint passes a budget built from the same `maxAttachments` limit the real
+ * turn uses. The byte side of the budget is not simulated: deciding it would
+ * need the decoded bytes this endpoint deliberately never materialises.
  */
-export function estimateMediaTokens(body: AnthropicRequestInput): number {
-  let bytes = 0;
-  const addSource = (source: MediaBlock["source"]): void => {
-    if (source.type === "base64") {
-      bytes += base64DecodedBytes(source.data);
+export function estimateMediaTokenBreakdown(
+  body: AnthropicRequestInput,
+  budget: MediaBudget = createMediaBudget({ maxCount: Number.MAX_SAFE_INTEGER, maxBytes: Number.MAX_SAFE_INTEGER }),
+): AnthropicMediaTokenEstimate {
+  const bytes: Record<"image" | "document" | "audio" | "video", number> = {
+    image: 0,
+    document: 0,
+    audio: 0,
+    video: 0,
+  };
+  let items = 0;
+  const addSource = (kind: keyof typeof bytes, source: MediaSource): void => {
+    if (source.base64 !== undefined) {
+      bytes[kind] += base64DecodedBytes(source.base64);
       return;
     }
-    if (source.type !== "url") return;
-    const dataUri = DATA_URI_PAYLOAD.exec(source.url);
-    if (dataUri?.[1] !== undefined) bytes += base64DecodedBytes(dataUri[1]);
+    if (source.dataUri === undefined) return;
+    const dataUri = DATA_URI_PAYLOAD.exec(source.dataUri);
+    if (dataUri?.[1] !== undefined) bytes[kind] += base64DecodedBytes(dataUri[1]);
   };
 
   for (const message of body.messages) {
     if (typeof message.content === "string") continue;
-    for (const block of message.content) {
-      if (block.type === "image" || block.type === "document" || block.type === "audio" || block.type === "video") {
-        addSource(block.source);
-      }
-      if (block.type !== "tool_result" || typeof block.content === "string" || block.content === undefined) continue;
-      for (const nested of block.content) {
-        if (nested.type === "image" || nested.type === "document") addSource(nested.source);
-      }
+    for (const slot of scheduleMessageMedia(message.content)) {
+      const source = mediaSourceOf(slot.block);
+      if (source === undefined) continue;
+      // Past the attachment-count cap: `/v1/messages` keeps only the
+      // placeholder for this block, so only conversation text is charged.
+      if (!budget.claimSlot()) continue;
+      items += 1;
+      addSource(slot.block.type, source);
     }
   }
 
-  return bytes === 0 ? 0 : Math.ceil(bytes / MEDIA_BYTES_PER_TOKEN);
+  const toTokens = (value: number): number => (value === 0 ? 0 : Math.ceil(value / MEDIA_BYTES_PER_TOKEN));
+  const breakdown = {
+    image: toTokens(bytes.image),
+    document: toTokens(bytes.document),
+    audio: toTokens(bytes.audio),
+    video: toTokens(bytes.video),
+  };
+  const tokens = breakdown.image + breakdown.document + breakdown.audio + breakdown.video;
+  return { items, tokens, breakdown: { ...breakdown, total: tokens } };
+}
+
+/** Total media-token estimate; kept as the numeric helper existing callers use. */
+export function estimateMediaTokens(body: AnthropicRequestInput, budget?: MediaBudget): number {
+  return estimateMediaTokenBreakdown(body, budget).tokens;
 }
 
 // ------------------------------------------------------ response shaping ---
@@ -1175,11 +1366,6 @@ function parseToolInput(raw: string): Record<string, unknown> {
   return {};
 }
 
-function reasoningRequested(request: InternalRequest, fromUpstream: boolean): boolean {
-  if (request.reasoning?.enabled === true && request.reasoning.disabled !== true) return true;
-  return fromUpstream;
-}
-
 /** Stable surrogate error for a turn the upstream reported as failed. */
 function turnFailureError(): ApiError {
   return new ApiError(502, "upstream_error", "The OpenCode turn failed before it could complete.", {
@@ -1209,7 +1395,12 @@ function renderAnthropicMessage(
   const content: AnthropicContentBlock[] = [];
   const unapplied = unappliedGenerationKnobs(request);
 
-  if (collected.reasoning.length > 0 && reasoningRequested(request, collected.reasoningEnabled)) {
+  // The same gate as the streamed path, which emits `thinking` frames only when
+  // the `start` event said `reasoningEnabled: true`. The buffered path used to
+  // also render a thinking block whenever the request had asked for reasoning,
+  // so a scripted runner producing `start(reasoningEnabled: false)` plus
+  // reasoning events got a buffered block and no streamed one (B-26).
+  if (collected.reasoning.length > 0 && collected.reasoningEnabled) {
     content.push({
       type: "thinking",
       thinking: collected.reasoning,

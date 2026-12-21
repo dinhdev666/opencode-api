@@ -178,6 +178,31 @@ jobs:
           # record that provenance in the manifest.
           provenance: true
 
+      # Release evidence is produced before any tag is promoted. The SBOM is
+      # kept as a workflow artifact and fed to Grype; fixable high/critical
+      # findings in the shipped image fail the release gate.
+      - name: Generate the image SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+          format: spdx-json
+          output-file: opencode-api.spdx.json
+          artifact-name: opencode-api-sbom
+          registry-username: ${{ secrets.DOCKERHUB_USERNAME }}
+          registry-password: ${{ secrets.DOCKERHUB_TOKEN }}
+          upload-artifact: true
+          upload-release-assets: false
+
+      - name: Scan the image SBOM
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          sbom: opencode-api.spdx.json
+          fail-build: true
+          severity-cutoff: high
+          only-fixed: true
+          output-format: sarif
+          output-file: opencode-api-scan.sarif
+
       # The push above only proves that the registry accepted the layers. Pull
       # the published amd64 image back and boot it **exactly as a user would**,
       # so a manifest, entry-point, bundled-CLI or permission mistake in the
@@ -304,6 +329,66 @@ jobs:
             exit 1
           fi
           echo "$IMAGE_REF serves on the built-in key and reports the exposure."
+
+      # The amd64 probe never selects the arm64 manifest. Boot the emulated
+      # arm64 digest far enough to prove its bundled CLI, gateway and model
+      # catalogue all work on that architecture, not just `opencode --version`.
+      - name: Verify the published arm64 image
+        env:
+          IMAGE_REF: ${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+
+          container_id="$(docker run --detach --rm --platform linux/arm64 \
+            --name opencode-api-publish-arm64 \
+            -p 127.0.0.1:0:20123 \
+            --env OPENCODE_API_KEYS=publish-arm64-smoke-key \
+            "$IMAGE_REF")"
+
+          cleanup() {
+            docker stop "$container_id" >/dev/null 2>&1 || true
+            docker rm --force "$container_id" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          probing="$(docker port "$container_id" 20123/tcp)"
+          port="${probing##*:}"
+          echo "Probing http://127.0.0.1:${port}/ready on the arm64 image"
+
+          ready="false"
+          # Emulated cold start is slower than native; allow up to 180 s.
+          for _ in $(seq 1 90); do
+            if [ "$(docker inspect --format '{{.State.Running}}' "$container_id")" != "true" ]; then
+              echo "::error::the arm64 image exited before answering /ready"
+              docker logs "$container_id" || true
+              exit 1
+            fi
+            if curl --fail --silent --show-error --max-time 4 \
+              "http://127.0.0.1:${port}/ready" >/dev/null; then
+              ready="true"
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$ready" != "true" ]; then
+            echo "::error::/ready did not answer within 180 s on the arm64 image"
+            curl --silent "http://127.0.0.1:${port}/ready" || true
+            echo
+            docker logs "$container_id" || true
+            exit 1
+          fi
+
+          curl --fail --silent --show-error --max-time 10 \
+            -H "Authorization: Bearer publish-arm64-smoke-key" \
+            "http://127.0.0.1:${port}/v1/models" > /tmp/models-arm64.json
+          if ! grep -q '"id"' /tmp/models-arm64.json; then
+            echo "::error::GET /v1/models returned no model on the arm64 image"
+            cat /tmp/models-arm64.json || true
+            docker logs "$container_id" || true
+            exit 1
+          fi
+          echo "The arm64 image answers /ready and lists models."
 
       # Only now, after the immutable digest passed every probe, attach the
       # release tags derived from the semver tag. A failed verification leaves

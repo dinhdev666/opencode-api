@@ -15,6 +15,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Config } from "../src/config.js";
+import { ApiError } from "../src/errors.js";
 import { createLogger } from "../src/logger.js";
 import { createMetrics } from "../src/metrics/registry.js";
 import type { CompletionEvent, InternalRequest } from "../src/types/internal.js";
@@ -314,6 +315,167 @@ describe("U-04 the first-token watchdog only bounds a silent upstream", () => {
     });
 
     await expect(collectCompletion(completionRequest(), harness.deps)).rejects.toMatchObject({ status: 504 });
+  });
+});
+
+// -------------------------------------------------------------------- B-06 ---
+
+describe("B-06 malformed event error payloads are validated", () => {
+  it("keeps a non-string type, message and retryAfterMs out of the ApiError", async () => {
+    const harness = completionHarness(() => [
+      { event: frame("session.step.started", { assistantMessageID: "msg_a1" }) },
+      {
+        event: frame("session.execution.failed", {
+          error: {
+            type: { provider: "broken" },
+            message: { nested: true },
+            status: "502",
+            retryAfterMs: "soon",
+          },
+        }),
+      },
+    ]);
+
+    const error = (await collectCompletion(completionRequest(), harness.deps).catch(
+      (reason: unknown) => reason,
+    )) as ApiError;
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.status).toBe(502);
+    expect(error.kind).toBe("upstream_error");
+    expect(typeof error.code).toBe("string");
+    expect(error.code).toBe("upstream_error");
+    expect(typeof error.message).toBe("string");
+    expect(error.retryAfterMs).toBeUndefined();
+  });
+});
+
+// -------------------------------------------------------------------- B-07 ---
+
+describe("B-07 snapshot-only output disarms the first-token watchdog", () => {
+  it("keeps a turn whose text arrived only through session.text.ended alive", async () => {
+    const harness = completionHarness(
+      () => [
+        { event: frame("session.step.started", { assistantMessageID: "msg_a1" }) },
+        {
+          event: frame("session.text.ended", { assistantMessageID: "msg_a1", ordinal: 0, text: "snapshot only" }),
+          delayMs: 300,
+        },
+        // After the 1 s queue poll that would trip the unrefreshed 1100 ms
+        // deadline, but before the refreshed deadline expires.
+        { event: frame("session.execution.succeeded", { assistantMessageID: "msg_a1" }), delayMs: 1360 },
+      ],
+      { upstreamFirstTokenTimeoutMs: 1_100, upstreamRequestTimeoutMs: 5_000 },
+    );
+
+    const collected = await collectCompletion(completionRequest(), harness.deps);
+
+    // The snapshot was emitted through the delta channel, but the watchdog was
+    // not refreshed, so the turn was killed with "produced no output".
+    expect(collected.finishReason).toBe("stop");
+    expect(collected.text).toBe("snapshot only");
+  });
+
+  it("keeps a turn whose reasoning arrived only through session.reasoning.ended alive", async () => {
+    const harness = completionHarness(
+      () => [
+        { event: frame("session.step.started", { assistantMessageID: "msg_a1" }) },
+        {
+          event: frame("session.reasoning.ended", { assistantMessageID: "msg_a1", ordinal: 0, text: "a thought" }),
+          delayMs: 300,
+        },
+        { event: frame("session.execution.succeeded", { assistantMessageID: "msg_a1" }), delayMs: 1360 },
+      ],
+      { reasoningDefault: "always", upstreamFirstTokenTimeoutMs: 1_100, upstreamRequestTimeoutMs: 5_000 },
+    );
+
+    const collected = await collectCompletion(completionRequest(), harness.deps);
+
+    expect(collected.finishReason).toBe("stop");
+    expect(collected.reasoning).toBe("a thought");
+  });
+});
+
+// -------------------------------------------------------------------- B-28 ---
+
+describe("B-28 a reported zero cost survives the end event", () => {
+  it("publishes cost: 0 when a step reported zero", async () => {
+    const harness = completionHarness(() => [
+      { event: frame("session.step.started", { assistantMessageID: "msg_a1" }) },
+      { event: frame("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "free" }) },
+      {
+        event: frame("session.step.ended", {
+          assistantMessageID: "msg_a1",
+          finish: "stop",
+          cost: 0,
+          tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
+        }),
+      },
+      { event: frame("session.execution.succeeded", { assistantMessageID: "msg_a1" }) },
+    ]);
+
+    const collected = await collectCompletion(completionRequest(), harness.deps);
+
+    // `cost: 0` was indistinguishable from "no step reported a cost", so a free
+    // turn lost the provider fact the surfaces publish as `x_opencode.cost`.
+    expect(collected.cost).toBe(0);
+  });
+
+  it("still omits cost when no step reported one", async () => {
+    const harness = completionHarness(() => textTurn("done"));
+    const collected = await collectCompletion(completionRequest(), harness.deps);
+    expect(collected.cost).toBeUndefined();
+  });
+
+  it("publishes cost: 0 on the terminal error event", async () => {
+    const harness = completionHarness(() => [
+      { event: frame("session.step.started", { assistantMessageID: "msg_a1" }) },
+      {
+        event: frame("session.step.ended", {
+          assistantMessageID: "msg_a1",
+          finish: "stop",
+          cost: 0,
+          tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
+        }),
+      },
+      {
+        event: frame("session.execution.failed", {
+          error: { type: "provider.error", message: "boom", status: 502 },
+        }),
+      },
+    ]);
+
+    const events: CompletionEvent[] = [];
+    for await (const event of runCompletion(completionRequest(), harness.deps)) {
+      events.push(event);
+      if (event.kind === "error") break;
+    }
+    const terminal = events.find((event) => event.kind === "error");
+    expect(terminal).toBeDefined();
+    if (terminal?.kind !== "error") throw new Error("expected a terminal error event");
+    expect(terminal.cost).toBe(0);
+  });
+});
+
+// -------------------------------------------------------------------- I-20 ---
+
+describe("I-20 session.execution.stopped semantics", () => {
+  it("keeps the current successful-stop mapping", async () => {
+    // Unconfirmed upstream semantics: the installed OpenCode 2.5.1 binary has no
+    // `session.execution.stopped` string at all, and its terminal execution
+    // schema is started/succeeded/failed/interrupted. The frame is therefore
+    // treated as a successful terminal until a supported CLI is observed
+    // emitting it with cancellation semantics.
+    const harness = completionHarness(() => [
+      { event: frame("session.step.started", { assistantMessageID: "msg_a1" }) },
+      { event: frame("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "partial" }) },
+      { event: frame("session.execution.stopped", { assistantMessageID: "msg_a1" }) },
+    ]);
+
+    const collected = await collectCompletion(completionRequest(), harness.deps);
+
+    expect(collected.finishReason).toBe("stop");
+    expect(collected.text).toBe("partial");
   });
 });
 

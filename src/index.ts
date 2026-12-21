@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { config as loadDotenv } from "dotenv";
-import { authRequired, DEFAULT_API_KEY, ensureDataDirs, loadConfig } from "./config.js";
+import { authRequired, DEFAULT_API_KEY, ensureDataDirs, loadConfig, shortCredentialWarnings } from "./config.js";
 import { buildServer } from "./server.js";
 import { createLogger } from "./logger.js";
 import { createMetrics } from "./metrics/registry.js";
@@ -93,11 +93,12 @@ async function main(): Promise<void> {
     process.stderr.write(`\n${defaultApiKeyNote(projectRoot)}\n\n`);
   }
 
-  for (const key of config.apiKeys) {
-    if (key === DEFAULT_API_KEY) continue;
-    if (key.length < 16) {
-      log.warn({ length: key.length }, "an API key is shorter than 16 characters; use a longer random secret");
-    }
+  for (const warning of shortCredentialWarnings(config)) {
+    // Tier and length only: the credential value never reaches the log.
+    log.warn(
+      { tier: warning.tier, length: warning.length },
+      `a configured ${warning.tier} credential is shorter than 16 characters; use a longer random secret`,
+    );
   }
 
   const privateMediaWarning = privateMediaUrlWarning(config);
@@ -133,7 +134,7 @@ async function main(): Promise<void> {
   const models = new ModelRegistry(client, config, log);
   const sessions = new SessionStore(config, log, metrics);
   const drain = new DrainController();
-  const usage = new UsageLedger();
+  const usage = new UsageLedger({ persistPath: config.usageLedgerPath });
   const turns = new TurnRegistry();
   sessions.onEvict((sessionId) => {
     void client.deleteSession(sessionId).catch(() => {

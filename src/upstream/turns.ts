@@ -20,6 +20,8 @@ export interface ActiveTurnInfo {
   phase: TurnPhase;
   startedAt: string;
   startedAtMs: number;
+  /** True once an operator cancelled this turn through the registry. */
+  cancelledByOperator: boolean;
 }
 
 interface TurnRecord extends ActiveTurnInfo {
@@ -38,6 +40,11 @@ export interface TurnPatch {
   model?: string;
   sessionId?: string;
   phase?: TurnPhase;
+}
+
+export interface TurnListFilter {
+  /** Exact request id to match; omitted returns every active turn. */
+  requestId?: string;
 }
 
 export class TurnRegistry {
@@ -75,6 +82,32 @@ export class TurnRegistry {
   cancel(turnId: string): boolean {
     const record = this.#turns.get(turnId);
     if (record === undefined) return false;
+    this.#cancelRecord(record);
+    return true;
+  }
+
+  /** Abort every active turn carrying `requestId`. Returns the number matched. */
+  cancelByRequestId(requestId: string): number {
+    let matched = 0;
+    for (const record of this.#turns.values()) {
+      if (record.requestId !== requestId) continue;
+      this.#cancelRecord(record);
+      matched += 1;
+    }
+    return matched;
+  }
+
+  /** Abort every active turn (operator maintenance). Returns the number matched. */
+  cancelAll(): number {
+    let matched = 0;
+    for (const record of this.#turns.values()) {
+      this.#cancelRecord(record);
+      matched += 1;
+    }
+    return matched;
+  }
+
+  #cancelRecord(record: TurnRecord): void {
     record.cancelledByOperator = true;
     if (!record.controller.signal.aborted) {
       record.controller.abort(
@@ -83,7 +116,6 @@ export class TurnRegistry {
         }),
       );
     }
-    return true;
   }
 
   wasCancelledByOperator(turnId: string): boolean {
@@ -98,8 +130,9 @@ export class TurnRegistry {
     return this.#turns.size;
   }
 
-  list(): ActiveTurnInfo[] {
+  list(filter: TurnListFilter = {}): ActiveTurnInfo[] {
     return [...this.#turns.values()]
+      .filter((record) => filter.requestId === undefined || record.requestId === filter.requestId)
       .map((record) => ({
         turnId: record.turnId,
         requestId: record.requestId,
@@ -110,7 +143,13 @@ export class TurnRegistry {
         phase: record.phase,
         startedAt: record.startedAt,
         startedAtMs: record.startedAtMs,
+        cancelledByOperator: record.cancelledByOperator,
       }))
       .sort((left, right) => left.startedAtMs - right.startedAtMs);
+  }
+
+  /** First active turn registered with `requestId`, if any. */
+  findByRequestId(requestId: string): ActiveTurnInfo | undefined {
+    return this.list({ requestId })[0];
   }
 }

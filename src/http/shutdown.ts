@@ -31,6 +31,15 @@ export interface ShutdownDeps {
    * which stays non-terminal for the admin restart route.
    */
   readonly upstream: { stop(): Promise<void>; shutdown?(): Promise<void> };
+  /**
+   * Drain controller, when the caller has one.
+   *
+   * Entering drain mode before the HTTP server closes is what makes `/ready`
+   * report `draining:true` during the bounded drain window and lets the
+   * `gateway_draining` guard reject new model work on existing keep-alive
+   * connections. Optional so the helper stays usable from a bare test stub.
+   */
+  readonly drain?: { start(now?: number): unknown };
 }
 
 /** The app surface `shutdown` needs; structurally satisfied by `FastifyInstance`. */
@@ -59,6 +68,7 @@ export async function shutdown(deps: ShutdownDeps, app: ShutdownApp, drainMs = D
   const startedAt = Date.now();
   deps.log.info({ drainMs }, "shutting down");
 
+  startDrain(deps);
   await drain(app, drainMs, deps.log);
   await stop("events", () => deps.events.stop(), deps.log);
   await stop("sessions", async () => {
@@ -67,6 +77,18 @@ export async function shutdown(deps: ShutdownDeps, app: ShutdownApp, drainMs = D
   await stop("upstream", () => deps.upstream.shutdown?.() ?? deps.upstream.stop(), deps.log);
 
   deps.log.info({ elapsedMs: Date.now() - startedAt }, "shutdown complete");
+}
+
+/** Enter drain mode before the listener closes; never fail the shutdown on it. */
+function startDrain(deps: ShutdownDeps): void {
+  try {
+    deps.drain?.start();
+  } catch (error) {
+    deps.log.warn(
+      { err: error instanceof Error ? error.message : String(error) },
+      "starting drain mode failed",
+    );
+  }
 }
 
 /** Race `app.close()` against the drain deadline. */

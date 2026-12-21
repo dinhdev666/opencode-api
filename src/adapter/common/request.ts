@@ -21,7 +21,16 @@ export function stripNullFields(body: unknown, unsetFields: ReadonlySet<string>)
       changed = true;
       continue;
     }
-    normalised[key] = value;
+    // `normalised[key] = value` invokes the inherited `__proto__` setter when
+    // JSON input carries an own `"__proto__"` key, replacing the copy's
+    // prototype instead of copying the field. Define every key as an own data
+    // property so the copy keeps exactly the keys the input had.
+    Object.defineProperty(normalised, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return changed ? normalised : body;
 }

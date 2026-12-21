@@ -118,6 +118,56 @@ describe("GET /v1/models", () => {
     await app.close();
   });
 
+  it("does not advertise reasoning for a default-only variant list", async () => {
+    // `normaliseEffort("default")` maps to `medium`, so a catalogue entry whose
+    // only variant is the literal `default` used to report
+    // `reasoning.supported: true` with `efforts: ["medium"]` even though
+    // `resolveVariant()` refuses reasoning for that model. `default` is not an
+    // effort and must be skipped before normalisation.
+    const make = (id: string, variants: string[]) => ({
+      id,
+      modelID: id,
+      providerID: "opencode",
+      canonical: "opencode",
+      type: "chat",
+      name: id,
+      capabilities: { tools: true, input: ["text"], output: ["text"], temperature: true },
+      variants: variants.map((variant) => ({ id: variant })),
+      time: { released: 0 },
+      cost: [],
+      status: "active",
+      enabled: true,
+      limit: { context: 1_000, output: 100 },
+    });
+    const ctx = createTestContext({
+      models: [make("default-only", ["default"]), make("default-and-none", ["default", "none"]), make("default-and-high", ["default", "high"])],
+    });
+    const app = await buildServer(ctx);
+
+    const list = await app.inject({ method: "GET", url: "/v1/models", headers: AUTH });
+    expect(list.statusCode).toBe(200);
+    const entries = (list.json() as { data: ModelEntry[] }).data;
+
+    for (const id of ["default-only", "default-and-none"]) {
+      const entry = entries.find((candidate) => candidate.id === `opencode/${id}`);
+      expect(entry?.reasoning, id).toEqual({ supported: false, efforts: [], default_effort: null });
+    }
+
+    const withHigh = entries.find((candidate) => candidate.id === "opencode/default-and-high");
+    expect(withHigh?.reasoning).toEqual({ supported: true, efforts: ["high"], default_effort: "high" });
+
+    // The single-entry endpoint renders the same extension as the list.
+    const single = await app.inject({ method: "GET", url: "/v1/models/default-only", headers: AUTH });
+    expect(single.statusCode).toBe(200);
+    expect((single.json() as ModelEntry).reasoning).toEqual({
+      supported: false,
+      efforts: [],
+      default_effort: null,
+    });
+
+    await app.close();
+  });
+
   it("forces a catalogue refresh with ?refresh=1", async () => {
     const ctx = createTestContext();
     const forces: Array<boolean | undefined> = [];

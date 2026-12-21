@@ -1834,7 +1834,7 @@ describe("streamed content blocks (P-22, P-23)", () => {
 });
 
 describe("stop-sequence scan cost (P-24)", () => {
-  it("streams a many-delta near-match in bounded time, with linear scanned work", async () => {
+  it("streams a many-delta near-match unchanged", async () => {
     // The filter holds back only `longest sequence - 1` characters and re-scans
     // that bounded window on every delta. It used to walk every suffix length of
     // the pending text and slice at each step, so a tail that shared a prefix
@@ -1842,8 +1842,9 @@ describe("stop-sequence scan cost (P-24)", () => {
     // 256-character cap that is ~65k character operations for *every* delta,
     // because the near-match below ends in "b" and no suffix of it is a prefix
     // of the sequence, so the walk had to try every length before giving up.
-    // 20 000 such deltas cost ~1.4 s against the previous implementation, while
-    // the bounded rule scans a constant window and stays in the tens of ms.
+    // The unit gate pins the wire output deterministically; the hard wall-clock
+    // budget for 20 000 deltas lives in `pnpm bench:perf` so a loaded runner
+    // cannot fail this correctness test without a regression.
     const sequence = "a".repeat(MAX_STOP_SEQUENCE_LENGTH);
     const delta = `${"a".repeat(MAX_STOP_SEQUENCE_LENGTH - 1)}b`;
     const deltas = 20_000;
@@ -1855,7 +1856,6 @@ describe("stop-sequence scan cost (P-24)", () => {
     ];
     const { app } = await serverWith({ script: () => events });
 
-    const started = performance.now();
     const response = await post(app, "/v1/messages", {
       model: MODEL,
       max_tokens: 64,
@@ -1863,8 +1863,6 @@ describe("stop-sequence scan cost (P-24)", () => {
       stop_sequences: [sequence],
       messages: [{ role: "user", content: "say a lot of a" }],
     });
-    const elapsed = performance.now() - started;
-
     expect(response.statusCode).toBe(200);
     const frames = parseSse(response.body).map((frame) => JSON.parse(frame.data) as StreamFrame);
     const visible = frames
@@ -1873,9 +1871,6 @@ describe("stop-sequence scan cost (P-24)", () => {
       .join("");
     // No match, so the held tail is released unchanged.
     expect(visible).toBe(delta.repeat(deltas));
-    // ~1.4 s with the per-delta suffix walk; a per-delta quadratic scan cannot
-    // pass this bound while every allowed sequence is at most 256 characters.
-    expect(elapsed).toBeLessThan(1_000);
   });
 });
 

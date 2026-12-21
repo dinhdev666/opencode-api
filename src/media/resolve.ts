@@ -702,21 +702,7 @@ function resolveDataUri(source: MediaSource, config: Config, field: string, limi
     assertEncodedWithinLimit(encoded, field, limitBytes);
     buffer = decodeBase64(encoded, field);
   } else {
-    // A payload of L characters decodes to at most 3L bytes (one `%XX` escape is
-    // three characters and at most one 3-byte UTF-8 sequence), so anything over
-    // this bound can never fit: refuse it before `decodeURIComponent()`
-    // materialises the decoded string, mirroring the base64 branch's
-    // encoded-length check. `assertWithinBudget()` below stays the authoritative
-    // check on the decoded bytes.
-    if (payload.length > limitBytes * 3 + 8) throw attachmentTooLarge(field, limitBytes);
-    try {
-      buffer = Buffer.from(decodeURIComponent(payload), "utf8");
-    } catch {
-      throw ApiError.badRequest("Malformed percent-encoding in a non-base64 data URI.", {
-        code: "invalid_attachment",
-        param: field,
-      });
-    }
+    buffer = decodeTextDataUriPayload(payload, field, limitBytes);
   }
 
   assertWithinBudget(buffer.byteLength, config, field, source.name, limitBytes);
@@ -1473,6 +1459,38 @@ function attachmentTooLarge(field: string, limitBytes: number): ApiError {
 }
 
 /**
+ * Validate and decode the payload of a non-base64 `data:` URI.
+ *
+ * Shared by the resolving path (`resolveDataUri`) and the validation-only
+ * `count_tokens` path (`assertEncodedSourceValid`), so a URI that passes the
+ * pre-check is exactly one the real turn accepts: percent escapes must decode,
+ * the payload must not be empty, and its actual UTF-8 byte length must fit the
+ * attachment cap. The encoded-length guard stays first as a fast bound on the
+ * string `decodeURIComponent()` would materialise: a payload of L characters
+ * decodes to at most 3L bytes (one `%XX` escape is three characters and at most
+ * one 3-byte UTF-8 sequence), so anything above `limitBytes * 3 + 8` can never
+ * fit.
+ */
+function decodeTextDataUriPayload(payload: string, field: string, limitBytes: number): Buffer {
+  if (payload.length === 0) {
+    throw ApiError.badRequest("Attachment is empty.", { code: "invalid_attachment", param: field });
+  }
+  if (payload.length > limitBytes * 3 + 8) throw attachmentTooLarge(field, limitBytes);
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(payload);
+  } catch {
+    throw ApiError.badRequest("Malformed percent-encoding in a non-base64 data URI.", {
+      code: "invalid_attachment",
+      param: field,
+    });
+  }
+  const buffer = Buffer.from(decoded, "utf8");
+  if (buffer.byteLength > limitBytes) throw attachmentTooLarge(field, limitBytes);
+  return buffer;
+}
+
+/**
  * Refuse a base64 payload that cannot decode to the byte limit, on its encoded
  * length alone.
  *
@@ -1589,16 +1607,11 @@ export function assertEncodedSourceValid(source: MediaSource, field: string, lim
       assertBase64Shape(encoded, field);
       return;
     }
-    // An empty payload decodes to zero bytes, which `resolveDataUri()` refuses at
-    // `toAttachment()`; the count path never decodes, so it must refuse the same
-    // spelling here. Every `%XX` escape decodes to at least one byte, so an empty
-    // payload is exactly the zero-byte case (P0-3).
-    if (payload.length === 0) {
-      throw ApiError.badRequest("Attachment is empty.", { code: "invalid_attachment", param: field });
-    }
-    // A non-base64 payload of L characters decodes to at most 3L bytes, the same
-    // bound `resolveDataUri()` applies before `decodeURIComponent()`.
-    if (payload.length > limitBytes * 3 + 8) throw attachmentTooLarge(field, limitBytes);
+    // Same routine the real turn runs: it rejects an empty payload, malformed
+    // percent escapes and a decoded UTF-8 byte length above the cap (P0-3,
+    // B-13). The decoded buffer is discarded because the count path never
+    // retains media; the non-base64 payload is already bounded by the guard.
+    decodeTextDataUriPayload(payload, field, limitBytes);
   }
 }
 

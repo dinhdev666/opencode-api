@@ -205,7 +205,17 @@ export class ToolCallFilter {
     return this.#drain(false);
   }
 
-  /** Flush the filter; returns any remaining text and the collected calls. */
+  /**
+   * Flush the filter; returns any remaining text and the calls collected since
+   * the previous drain.
+   *
+   * The calls are drained, exactly like `drainCalls()`: the previous
+   * implementation returned `[...this.#calls]` without clearing them, so a
+   * second `finish()` — reachable when `session.text.ended` carries an empty
+   * snapshot and the turn then finalises — replayed every call the first call
+   * already returned. Callers that stream emit each call once, so the shared
+   * helper contract must not hand the same call out twice.
+   */
   finish(): ParsedAssistantText {
     const text = this.#drain(true);
     this.#pending = "";
@@ -213,7 +223,7 @@ export class ToolCallFilter {
     this.#bodyTail = "";
     this.#inCall = false;
     this.#afterCall = false;
-    return { text, calls: [...this.#calls] };
+    return { text, calls: this.drainCalls() };
   }
 
   /**

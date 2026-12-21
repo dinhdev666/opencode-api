@@ -10,7 +10,13 @@ import type { FastifyInstance } from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { createToolBridge } from "../src/adapter/common/tools.js";
-import { parseAnthropicCountTokensBody, toInternalRequest } from "../src/adapter/anthropic/messages.js";
+import { estimateConversationTokens, estimateTokens } from "../src/adapter/common/usage.js";
+import {
+  estimateMediaTokens,
+  parseAnthropicCountTokensBody,
+  toInternalRequest,
+} from "../src/adapter/anthropic/messages.js";
+import { createMediaBudget } from "../src/media/resolve.js";
 import { buildServer } from "../src/server.js";
 import type { ToolDefinition } from "../src/types/internal.js";
 import { createTestContext } from "./helpers/context.js";
@@ -127,6 +133,38 @@ describe("POST /v1/messages/count_tokens estimate", () => {
     expect(createToolBridge([{ name: "noop", description: "Do nothing", parameters: { type: "object" } }], "none").instructions).toBe("");
   });
 
+  it("charges the no-parallel-tool-use instruction exactly like the real bridge (B-24)", async () => {
+    const app = await server();
+    const messages = [{ role: "user", content: "hi" }];
+    const tools = [{ name: "noop", description: "Do nothing", input_schema: { type: "object", properties: {} } }];
+    const definition: ToolDefinition = {
+      name: "noop",
+      description: "Do nothing",
+      parameters: { type: "object", properties: {} },
+    };
+
+    const parallel = await estimateInputTokens(app, {
+      model: MODEL,
+      messages,
+      tools,
+      tool_choice: { type: "auto" },
+    });
+    const serial = await estimateInputTokens(app, {
+      model: MODEL,
+      messages,
+      tools,
+      tool_choice: { type: "auto", disable_parallel_tool_use: true },
+    });
+
+    const parallelInstructions = createToolBridge([definition], "auto", { parallelToolCalls: true }).instructions;
+    const serialInstructions = createToolBridge([definition], "auto", { parallelToolCalls: false }).instructions;
+    expect(serialInstructions.length).toBeGreaterThan(parallelInstructions.length);
+    // `buildPrompt` prepends the serial instruction for this request, so the
+    // estimate must charge exactly that line rather than the unchanged bridge.
+    expect(serial - parallel).toBe(estimateTokens(serialInstructions) - estimateTokens(parallelInstructions));
+    expect(serial - parallel).toBeGreaterThan(0);
+  });
+
   it("keeps a media placeholder inside tool_result content without resolving it", async () => {
     const body = parseAnthropicCountTokensBody({
       model: MODEL,
@@ -197,6 +235,71 @@ describe("POST /v1/messages/count_tokens estimate", () => {
     expect(user?.attachments?.[0]?.mime).toBe("image/png");
     // The refused block keeps its visible placeholder rather than vanishing.
     expect(user?.text).toBe("[image: 127.0.0.1:1/never.png]");
+  });
+
+  it("claims the attachment-count budget without decoding bytes (B-27)", async () => {
+    const ctx = createTestContext({ config: { maxAttachments: 1 } });
+    const app = await buildServer(ctx);
+    apps.push(app);
+    // 300_000 decoded bytes = 400 tokens at the documented 750 bytes/token.
+    const largeImage = Buffer.alloc(300_000, 7).toString("base64");
+    const placeholder = "[image: image/png]";
+    const firstImage = { type: "image", source: { type: "base64", media_type: "image/png", data: largeImage } };
+    const secondImage = { type: "image", source: { type: "base64", media_type: "image/png", data: largeImage } };
+    const text = { type: "text", text: "Compare" };
+
+    const single = await estimateInputTokens(app, {
+      model: MODEL,
+      messages: [{ role: "user", content: [text, firstImage] }],
+    });
+    const double = await estimateInputTokens(app, {
+      model: MODEL,
+      messages: [{ role: "user", content: [text, firstImage, secondImage] }],
+    });
+
+    // Only the admitted image costs media tokens; the omitted second block keeps
+    // its placeholder and is charged as conversation text, exactly like the real
+    // `/v1/messages` prompt that carries one attachment plus one placeholder.
+    const placeholderDelta =
+      estimateConversationTokens([`Compare\n\n${placeholder}\n\n${placeholder}`]) -
+      estimateConversationTokens([`Compare\n\n${placeholder}`]);
+    expect(double - single).toBe(placeholderDelta);
+
+    const series = await ctx.metrics.registry.metrics();
+    expect(series).toContain('opencode_api_attachment_omissions_total{reason="count"} 1');
+  });
+
+  it("admits top-level media before tool_result media in the estimate (B-27)", () => {
+    // The real turn schedules top-level blocks first, then the media nested in a
+    // `tool_result`; with one slot and declaration order reversed the estimate
+    // would charge the nested 300_000-byte image (400 tokens) and omit the
+    // 150_000-byte top-level one (200 tokens).
+    const topLevel = Buffer.alloc(150_000, 1).toString("base64");
+    const nested = Buffer.alloc(300_000, 2).toString("base64");
+    const body = parseAnthropicCountTokensBody({
+      model: MODEL,
+      messages: [
+        { role: "user", content: "Look it up" },
+        { role: "assistant", content: [{ type: "tool_use", id: "toolu_1", name: "lookup", input: {} }] },
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_1",
+              content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: nested } }],
+            },
+            { type: "image", source: { type: "base64", media_type: "image/png", data: topLevel } },
+          ],
+        },
+      ],
+    });
+
+    const single = createMediaBudget({ maxCount: 1, maxBytes: 8_388_608 });
+    expect(estimateMediaTokens(body, single)).toBe(200);
+
+    const both = createMediaBudget({ maxCount: 2, maxBytes: 8_388_608 });
+    expect(estimateMediaTokens(body, both)).toBe(600);
   });
 
   it("charges inline media by decoded size and reports mixed+media (A8)", async () => {

@@ -38,6 +38,7 @@ import {
   failedTurnError,
   invalidRequestFromZod,
   mapFinishReason,
+  type OpenAiErrorMetadata,
   openAiErrorFrame,
   openAiUsage,
   openCodeExtension,
@@ -161,13 +162,25 @@ export function registerOpenAiCompletionRoutes(app: FastifyInstance, ctx: AppCon
       );
     }
 
+    // I-01: the prompt text and the stop list are pure inputs, so they are
+    // normalised and validated before the model lookup. An empty prompt or an
+    // oversized delimiter list used to fail only after the model was resolved
+    // (and, for `stop`, inside `buildRequest()`).
+    const promptText = promptTextOf(body.prompt);
+    // A-01: the shared helper enforces the documented caps (`MAX_STOP_SEQUENCES`,
+    // `MAX_STOP_SEQUENCE_LENGTH`, `MAX_STOP_SEQUENCE_CHARS`) with a `400
+    // invalid_request` naming `stop`, so an unbounded delimiter list can no longer
+    // make the streamed filter quadratic per delta. Empty entries keep their
+    // historical meaning and are dropped rather than rejected.
+    const stop = normaliseStopSequences(body.stop, "stop");
+
     // Resolve before running so an unknown/disabled model fails with an HTTP
     // status even when the completion runner would only report it mid-stream.
     const resolved = await ctx.models.resolve(body.model);
 
     const abort = createDisconnectSignal(request, reply);
     try {
-      const internal = buildRequest(body, resolved);
+      const internal = buildRequest(body, resolved, promptText, stop);
       const conversationKey = headerValue(request, "x-conversation-id");
       if (conversationKey !== undefined) internal.conversationKey = conversationKey;
       const agent = headerValue(request, "x-opencode-agent");
@@ -204,10 +217,13 @@ export function registerOpenAiCompletionRoutes(app: FastifyInstance, ctx: AppCon
 
 // ------------------------------------------------------- request translation ---
 
-function buildRequest(body: CompletionRequest, resolved: ResolvedModel): InternalRequest {
-  // The route already rejected an array with more than one element, so this
-  // only unwraps a one-element array — it never merges prompts.
-  const prompt = body.prompt;
+/**
+ * Unwrap the caller's prompt into the single user turn this surface runs.
+ *
+ * The route already rejected an array with more than one element, so this only
+ * unwraps a one-element array — it never merges prompts.
+ */
+function promptTextOf(prompt: CompletionRequest["prompt"]): string {
   const text = Array.isArray(prompt) ? (prompt[0] ?? "") : prompt;
   // An empty prompt used to reach the orchestrator, which substituted the literal
   // `"Continue."` and billed a turn the caller never asked for. Chat and
@@ -218,6 +234,15 @@ function buildRequest(body: CompletionRequest, resolved: ResolvedModel): Interna
       param: "prompt",
     });
   }
+  return text;
+}
+
+function buildRequest(
+  body: CompletionRequest,
+  resolved: ResolvedModel,
+  text: string,
+  stop: string[],
+): InternalRequest {
   const messages: InternalMessage[] = [{ role: "user", text }];
 
   const internal: InternalRequest = {
@@ -237,12 +262,6 @@ function buildRequest(body: CompletionRequest, resolved: ResolvedModel): Interna
   if (typeof body.max_tokens === "number") internal.maxTokens = body.max_tokens;
   if (typeof body.service_tier === "string") internal.serviceTier = body.service_tier;
 
-  // A-01: the shared helper enforces the documented caps (`MAX_STOP_SEQUENCES`,
-  // `MAX_STOP_SEQUENCE_LENGTH`, `MAX_STOP_SEQUENCE_BYTES`) with a `400
-  // invalid_request` naming `stop`, so an unbounded delimiter list can no longer
-  // make the streamed filter quadratic per delta. Empty entries keep their
-  // historical meaning and are dropped rather than rejected.
-  const stop = normaliseStopSequences(body.stop, "stop");
   if (stop.length > 0) internal.stop = stop;
 
   return internal;
@@ -305,6 +324,8 @@ async function streamCompletion(
   let finishReason: FinishReason = "stop";
   let failure: ApiError | undefined;
   let usage: Usage = { ...EMPTY_USAGE };
+  /** True once the turn reported a usage snapshot (F-12 accounting). */
+  let sawUsage = false;
   // Per-turn spend, reported by the orchestrator on the terminal event (P-22).
   let cost: number | undefined;
   // Length of the visible text produced so far. It gates the "adopt a
@@ -335,6 +356,36 @@ async function streamCompletion(
     // `usage: null`, so a client can read the field unconditionally.
     ...(options.includeUsage ? { usage: null } : {}),
   });
+
+  /**
+   * Release the text the stop-delimiter lookahead still holds.
+   *
+   * The filter withholds a trailing window that no later delta can complete into
+   * a delimiter yet, so on a failure the held tail is the only copy of the
+   * completion's last characters. Flushing it through an ordinary content chunk
+   * before the terminal error frame keeps the partial answer the caller was
+   * already promised through the deltas (B-11).
+   */
+  const flushStopTail = (): void => {
+    const tail = stopFilter.finish();
+    if (tail.length > 0) ensure().send(chunk(tail, null));
+  };
+
+  /**
+   * Accounting for the terminal error frame (F-12).
+   *
+   * The failure event's own snapshot wins; otherwise the last usage snapshot
+   * observed on the stream (a `usage` event or an `end` event) is reported, and
+   * the accumulated cost is reused when the failure carries none itself.
+   */
+  const errorMetadata = (event?: { usage?: Usage; cost?: number }): OpenAiErrorMetadata => {
+    const metadataUsage = event?.usage ?? (sawUsage ? usage : undefined);
+    const metadataCost = completionCost(event ?? {}) ?? cost;
+    return {
+      ...(metadataUsage === undefined ? {} : { usage: metadataUsage }),
+      ...(metadataCost === undefined ? {} : { cost: metadataCost }),
+    };
+  };
 
   ctx.metrics.activeStreams.inc({ surface: SURFACE });
   try {
@@ -377,19 +428,28 @@ async function streamCompletion(
 
         case "usage":
           usage = event.usage;
+          sawUsage = true;
           break;
 
         case "end":
           finishReason = event.finishReason;
           if (event.finishReason === "error") failure = failedTurnError();
           usage = event.usage;
+          sawUsage = true;
           cost = completionCost(event);
           break;
 
-        case "error":
+        case "error": {
           if (!startEmitted) throw event.error;
-          writer.send(openAiErrorFrame(event.error));
+          // B-11: flush the stop-filter tail as a normal content chunk before
+          // the terminal error frame, so a mid-stream failure does not drop the
+          // last characters the lookahead was holding back.
+          flushStopTail();
+          // F-12: report the tokens and spend consumed before the failure in
+          // `x_opencode`, beside the untouched OpenAI `error` object.
+          writer.send(openAiErrorFrame(event.error, errorMetadata(event)));
           return;
+        }
 
         default:
           // Reasoning deltas, tool calls and native tool activity have no
@@ -406,8 +466,7 @@ async function streamCompletion(
     // the failure exit below: the filter withholds the delta it just consumed, so
     // on a turn that ends with `error` the held tail is the only copy of the
     // answer's last characters.
-    const tail = stopFilter.finish();
-    if (tail.length > 0) ensure().send(chunk(tail, null));
+    flushStopTail();
 
     // A turn the upstream ended with `error` is a failure, not a completion:
     // route it through the same paths as `kind: "error"` so the caller gets a
@@ -438,7 +497,9 @@ async function streamCompletion(
   } catch (error) {
     const apiError = toApiError(error, "The completion stream failed.");
     if (!startEmitted) throw apiError;
-    writer.send(openAiErrorFrame(apiError));
+    // F-12: an errored turn's `end` event carries usage and cost; report them
+    // on the terminal error frame through the same extension.
+    writer.send(openAiErrorFrame(apiError, errorMetadata()));
   } finally {
     // Only a writer whose head was written may end the response: `close()` on an
     // unopened stream sends an implicit 200 and hides a pre-stream failure.

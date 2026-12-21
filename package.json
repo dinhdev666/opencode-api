@@ -49,15 +49,17 @@
     "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.build.json",
     "start": "node dist/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "lint:commits": "commitlint --last --verbose",
+    "lint:commits": "node scripts/lint-commit-range.mjs --head HEAD",
     "lint:commits:range": "node scripts/lint-commit-range.mjs",
+    "bench:perf": "tsx scripts/bench-perf.mjs",
     "test": "vitest run --exclude 'test/integration/**'",
     "test:watch": "vitest --exclude 'test/integration/**'",
     "test:integration": "vitest run test/integration",
     "test:all": "node scripts/test-all.mjs",
     "smoke": "node scripts/smoke.mjs",
     "smoke:dist": "node scripts/smoke-dist.mjs",
-    "verify": "pnpm typecheck && pnpm build && pnpm test && pnpm smoke:dist && pnpm audit --prod"
+    "verify": "pnpm typecheck && pnpm build && pnpm test && pnpm smoke:dist && pnpm audit --prod",
+    "verify:ci": "pnpm typecheck && pnpm build && pnpm test && pnpm smoke:dist"
   },
   "dependencies": {
     "dotenv": "^17.2.3",

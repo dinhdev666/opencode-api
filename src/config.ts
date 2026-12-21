@@ -4,6 +4,7 @@
  * Every option has a safe default so the gateway can be started with nothing
  * but an API key configured.
  */
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { isIP } from "node:net";
 import os from "node:os";
@@ -11,6 +12,52 @@ import path from "node:path";
 import { DEFAULT_DRAIN_MS } from "./http/shutdown.js";
 import { DEFAULT_DRAIN_TIMEOUT_MS } from "./http/sse.js";
 import { isRecord } from "./util.js";
+
+/**
+ * One optional per-key policy tier.
+ *
+ * Every field is optional; an absent field leaves the corresponding global
+ * setting in force. Policy identifiers are caller fingerprints, never raw keys:
+ * `credentialFingerprint()` is the single hash used by authentication, the
+ * usage ledger and this map.
+ */
+export interface KeyPolicy {
+  /**
+   * Sustained requests per minute for this caller. A positive value replaces
+   * the global `OPENCODE_RATE_LIMIT_RPM` for the key; `0` or an absent value
+   * inherits it. A policy can therefore tighten or raise one caller's budget
+   * without weakening the deployment default or disabling it.
+   */
+  readonly rpm?: number;
+  /** Bucket capacity for this caller; `0` or absent derives from the rpm. */
+  readonly burst?: number;
+  /**
+   * Model references this caller may use. Omitted means no model restriction;
+   * an empty array allows none. Entries match a canonical `provider/model` id,
+   * a bare model id, an alias, or any of those with a `#variant` suffix. A
+   * request outside the list answers `400 key_model_denied` (`param: "model"`),
+   * the same status and envelope as the deployment-wide `model_disabled` check.
+   */
+  readonly models?: readonly string[];
+  /**
+   * Maximum model-executing POSTs in flight for this fingerprint. A request is
+   * admitted only while the current count is below this bound.
+   */
+  readonly maxConcurrent?: number;
+  /**
+   * Cumulative token budget, counted as input + output + reasoning tokens from
+   * the usage ledger. Cache read/write tokens are accounted separately and do
+   * not consume it. Once the recorded total reaches the budget, new model POSTs
+   * answer `429 key_budget_exceeded`; `DELETE /admin/usage` resets the ledger.
+   */
+  readonly tokenBudget?: number;
+  /**
+   * Cumulative provider-reported cost budget in the ledger's cost unit. Once
+   * the recorded total reaches the budget, new model POSTs answer
+   * `429 key_budget_exceeded`; `DELETE /admin/usage` resets the ledger.
+   */
+  readonly costBudget?: number;
+}
 
 export interface Config {
   readonly host: string;
@@ -83,6 +130,16 @@ export interface Config {
   readonly rateLimitRpm: number;
   /** Burst capacity per API key; `0` derives `max(1, ceil(rpm / 6))`. */
   readonly rateLimitBurst: number;
+  /**
+   * Optional per-key policy tiers, normalised to non-reversible caller
+   * fingerprints (`key:<16 hex>`) as the map keys.
+   *
+   * Literal configured API keys in `OPENCODE_KEY_POLICIES` never survive
+   * parsing: they are hashed into the same fingerprint namespace `/admin/usage`
+   * reports, so configuration, logs and admin responses cannot echo a raw key
+   * through a policy entry. Unset keeps every caller on the global settings.
+   */
+  readonly keyPolicies?: Readonly<Record<string, KeyPolicy>>;
   /**
    * Sustained scrapes per minute allowed for an anonymous `GET /metrics`.
    *
@@ -157,6 +214,16 @@ export interface Config {
   readonly agentMaxSteps?: number;
 
   readonly dataDir: string;
+  /**
+   * Optional JSONL file for the bounded recent usage history. Unset keeps the
+   * ledger process-local; the file never holds a raw credential or prompt.
+   */
+  readonly usageLedgerPath?: string;
+  /**
+   * Optional JSONL file for completed idempotency responses. Unset keeps the
+   * replay cache process-local; scopes use caller fingerprints, never raw keys.
+   */
+  readonly idempotencyPath?: string;
   readonly sessionCacheEnabled: boolean;
   readonly sessionTtlMs: number;
   readonly sessionMaxEntries: number;
@@ -221,6 +288,54 @@ export interface Config {
  * exposing the port to anything but localhost.
  */
 export const DEFAULT_API_KEY = "sk-dummy-123";
+
+/**
+ * Stable, non-reversible caller fingerprint.
+ *
+ * The first 16 hex characters of a SHA-256 digest identify a configured
+ * credential in the usage ledger, idempotency scopes and key-policy map without
+ * retaining the credential itself. Shortening the digest keeps the identifier
+ * readable in `/admin/usage` while leaving enough entropy (64 bits) for a
+ * deployment-sized key set.
+ */
+export function credentialFingerprint(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex").slice(0, 16);
+}
+
+/** Credential tiers the gateway accepts. */
+export type CredentialTier = "api" | "admin" | "metrics";
+
+/** A short configured credential, reported by tier and length only. */
+export interface ShortCredentialWarning {
+  readonly tier: CredentialTier;
+  readonly length: number;
+}
+
+/** Length below which a configured secret is flagged at startup. */
+export const MIN_RECOMMENDED_CREDENTIAL_LENGTH = 16;
+
+/**
+ * Short non-default credentials across every tier that accepts one.
+ *
+ * Admin keys (`OPENCODE_ADMIN_API_KEYS`) and the metrics token
+ * (`OPENCODE_METRICS_TOKEN`) are credentials exactly like the general API keys,
+ * so the startup length warning applies to all three. Only the tier and length
+ * leave this function, never the value. The published default key is skipped:
+ * it has its own, louder warning path.
+ */
+export function shortCredentialWarnings(
+  config: Pick<Config, "apiKeys" | "adminApiKeys" | "metricsToken">,
+): ShortCredentialWarning[] {
+  const warnings: ShortCredentialWarning[] = [];
+  const check = (key: string, tier: CredentialTier): void => {
+    if (key === DEFAULT_API_KEY) return;
+    if (key.length < MIN_RECOMMENDED_CREDENTIAL_LENGTH) warnings.push({ tier, length: key.length });
+  };
+  for (const key of config.apiKeys) check(key, "api");
+  for (const key of config.adminApiKeys) check(key, "admin");
+  if (config.metricsToken !== undefined) check(config.metricsToken, "metrics");
+  return warnings;
+}
 
 function env(name: string): string | undefined {
   const raw = process.env[name];
@@ -495,19 +610,42 @@ function parseUpstreamUrl(): string | undefined {
     // and downstream errors/logs would otherwise echo it verbatim.
     throw new Error("OPENCODE_SERVER_URL is not a valid URL. Set a credential-free http(s) URL.");
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("OPENCODE_SERVER_URL must use the http:// or https:// scheme.");
+  }
   if (parsed.username !== "" || parsed.password !== "") {
     throw new Error(
       "OPENCODE_SERVER_URL must not embed credentials: Node refuses a request whose URL carries userinfo, " +
         "so the upstream could never be reached. Set OPENCODE_SERVER_PASSWORD instead.",
     );
   }
-  return raw;
+  // The upstream client builds every target as `base + path`, so a query or
+  // fragment would be glued into the middle of the request URL — and `/ready`
+  // echoes the configured URL publicly, where a query token would leak. The
+  // empty `?`/`#` forms parse to an empty `search`/`hash`, so the raw spelling is
+  // checked too. No message echoes the value.
+  if (parsed.search !== "" || parsed.hash !== "" || raw.includes("?") || raw.includes("#")) {
+    throw new Error("OPENCODE_SERVER_URL must not include a query string or fragment.");
+  }
+  if (parsed.pathname !== "/") {
+    throw new Error(
+      "OPENCODE_SERVER_URL must point at the server root: a non-root path is not joined by the upstream client.",
+    );
+  }
+  // A single trailing slash is the root path; drop it so `base + path` never
+  // produces a doubled separator.
+  return raw.replace(/\/+$/, "");
 }
 
 /** Resolve a possibly-relative path against the current working directory. */
 function resolvePath(value: string): string {
   const expanded = value.startsWith("~") ? path.join(os.homedir(), value.slice(1)) : value;
   return path.resolve(expanded);
+}
+
+/** Resolve an optional filesystem path, leaving an unset value undefined. */
+function resolveOptionalPath(value: string | undefined): string | undefined {
+  return value === undefined ? undefined : resolvePath(value);
 }
 
 /**
@@ -636,6 +774,144 @@ function parseFallbacks(): Record<string, readonly string[]> | undefined {
   return Object.fromEntries(entries);
 }
 
+/** Fields a `KeyPolicy` object may contain. */
+const KEY_POLICY_FIELDS: ReadonlySet<string> = new Set([
+  "rpm",
+  "burst",
+  "models",
+  "maxConcurrent",
+  "tokenBudget",
+  "costBudget",
+]);
+
+/**
+ * Normalise one `OPENCODE_KEY_POLICIES` target.
+ *
+ * A literal configured key is hashed immediately; a `key:<16 hex>` value (or a
+ * bare 16-hex fingerprint, which is the form `/admin/usage` shows without its
+ * prefix) is accepted as the caller identity. No other spelling can silently
+ * attach a policy to an unrelated credential.
+ */
+function normalisePolicyTarget(target: string, apiKeys: readonly string[], index: number): string {
+  if (apiKeys.includes(target)) return `key:${credentialFingerprint(target)}`;
+  const match = /^(?:key:)?([0-9a-fA-F]{16})$/.exec(target);
+  if (match?.[1] !== undefined) return `key:${match[1].toLowerCase()}`;
+  throw new Error(
+    `OPENCODE_KEY_POLICIES entry ${index} must name a configured API key or a "key:<16 hex>" fingerprint.`,
+  );
+}
+
+/**
+ * Parse `OPENCODE_KEY_POLICIES`.
+ *
+ * Valid JSON of the wrong shape is a startup error, like the alias and
+ * fallback maps: silently ignoring it would leave an operator believing a
+ * per-key limit is in force while every caller keeps the global one. Error
+ * messages name the entry index and field, never the credential value.
+ */
+function parseKeyPolicies(apiKeys: readonly string[]): Readonly<Record<string, KeyPolicy>> | undefined {
+  const raw = env("OPENCODE_KEY_POLICIES");
+  if (raw === undefined) return undefined;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(
+      'OPENCODE_KEY_POLICIES must be valid JSON: an object of { "key:<16 hex>": { rpm?, burst?, models?, maxConcurrent?, tokenBudget?, costBudget? } }.',
+    );
+  }
+  if (!isRecord(parsed)) {
+    throw new Error(
+      'OPENCODE_KEY_POLICIES must be a JSON object of { "key:<16 hex>": { rpm?, burst?, models?, maxConcurrent?, tokenBudget?, costBudget? } }.',
+    );
+  }
+
+  const entries: Array<readonly [string, KeyPolicy]> = [];
+  const seen = new Set<string>();
+  const integer = (
+    entry: Record<string, unknown>,
+    index: number,
+    field: string,
+    min: number,
+    max: number,
+  ): number | undefined => {
+    const value = entry[field];
+    if (value === undefined) return undefined;
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
+      throw new Error(`OPENCODE_KEY_POLICIES entry ${index}.${field} must be an integer from ${min} to ${max}.`);
+    }
+    return value;
+  };
+
+  for (const [target, value] of Object.entries(parsed)) {
+    const index = entries.length;
+    const fingerprint = normalisePolicyTarget(target, apiKeys, index);
+    if (seen.has(fingerprint)) {
+      throw new Error(`OPENCODE_KEY_POLICIES has more than one policy for the same caller (entry ${index}).`);
+    }
+    seen.add(fingerprint);
+    if (!isRecord(value)) {
+      throw new Error(`OPENCODE_KEY_POLICIES entry ${index} must be an object of policy fields.`);
+    }
+    for (const field of Object.keys(value)) {
+      if (!KEY_POLICY_FIELDS.has(field)) {
+        throw new Error(
+          `OPENCODE_KEY_POLICIES entry ${index} has an unknown field; allowed fields are ${[...KEY_POLICY_FIELDS].join(", ")}.`,
+        );
+      }
+    }
+
+    const rpm = integer(value, index, "rpm", 0, MAX_RATE_LIMIT_RPM);
+    const burst = integer(value, index, "burst", 0, MAX_RATE_LIMIT_RPM);
+    const maxConcurrent = integer(value, index, "maxConcurrent", 1, 100_000);
+    const tokenBudget = integer(value, index, "tokenBudget", 0, Number.MAX_SAFE_INTEGER);
+    let costBudget: number | undefined;
+    if (value["costBudget"] !== undefined) {
+      const candidate = value["costBudget"];
+      if (
+        typeof candidate !== "number" ||
+        !Number.isFinite(candidate) ||
+        candidate < 0 ||
+        candidate > Number.MAX_SAFE_INTEGER
+      ) {
+        throw new Error(
+          `OPENCODE_KEY_POLICIES entry ${index}.costBudget must be a finite non-negative number.`,
+        );
+      }
+      costBudget = candidate;
+    }
+
+    let models: readonly string[] | undefined;
+    if (value["models"] !== undefined) {
+      const candidate = value["models"];
+      if (!Array.isArray(candidate) || candidate.some((model) => typeof model !== "string" || model.trim() === "")) {
+        throw new Error(`OPENCODE_KEY_POLICIES entry ${index}.models must be an array of non-empty model references.`);
+      }
+      if (candidate.length > 1_000) {
+        throw new Error(`OPENCODE_KEY_POLICIES entry ${index}.models may list at most 1000 entries.`);
+      }
+      models = Object.freeze(candidate.map((model) => (model as string).trim()));
+    }
+
+    entries.push([
+      fingerprint,
+      Object.freeze({
+        ...(rpm === undefined ? {} : { rpm }),
+        ...(burst === undefined ? {} : { burst }),
+        ...(models === undefined ? {} : { models }),
+        ...(maxConcurrent === undefined ? {} : { maxConcurrent }),
+        ...(tokenBudget === undefined ? {} : { tokenBudget }),
+        ...(costBudget === undefined ? {} : { costBudget }),
+      }),
+    ]);
+  }
+
+  // `Object.fromEntries` defines own properties, so a `__proto__` target can
+  // never mutate the returned map's prototype even if it reached this point.
+  return Object.freeze(Object.fromEntries(entries));
+}
+
 /**
  * The closed sets the reasoning environment variables accept.
  *
@@ -755,6 +1031,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     // meaningful fallback and needs no override.
     rateLimitBurst: envInt("OPENCODE_RATE_LIMIT_BURST", 0, 0, MAX_RATE_LIMIT_RPM),
     metricsRateLimitRpm: envInt("OPENCODE_METRICS_RATE_LIMIT_RPM", 0, 0, MAX_RATE_LIMIT_RPM),
+    keyPolicies: parseKeyPolicies(apiKeys),
     corsOrigins: Object.freeze(envList("OPENCODE_CORS_ORIGINS")),
 
     upstreamUrl: parseUpstreamUrl(),
@@ -788,6 +1065,8 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     })(),
 
     dataDir,
+    usageLedgerPath: resolveOptionalPath(envOptStr("OPENCODE_USAGE_LEDGER_PATH")),
+    idempotencyPath: resolveOptionalPath(envOptStr("OPENCODE_IDEMPOTENCY_PATH")),
     sessionCacheEnabled: envBool("OPENCODE_SESSION_CACHE", true),
     sessionTtlMs: envInt("OPENCODE_SESSION_TTL_MS", 30 * 60_000, 1000, MAX_TIMER_MS),
     sessionMaxEntries: envInt("OPENCODE_SESSION_MAX", 500, 1, Number.MAX_SAFE_INTEGER),

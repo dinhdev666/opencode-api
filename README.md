@@ -199,12 +199,22 @@ When nothing is found the request fails with:
 | `GET` | `/metrics` | Prometheus exposition (requires a key unless `OPENCODE_METRICS_PUBLIC=true` is set **and** no `OPENCODE_METRICS_TOKEN` is configured). |
 | `GET` | `/admin/status` | Config, upstream, catalog and session-cache snapshot. |
 | `GET` | `/admin/config` | The effective configuration, with secrets redacted. |
+| `GET` | `/admin/models` | Read-only model health/circuit-breaker snapshot and cached catalogue. |
+| `GET` | `/admin/events` | Read-only upstream event-stream diagnostics. |
 | `POST` | `/admin/models/refresh` | Force a model catalog reload. |
 | `GET` | `/admin/sessions` | List sticky sessions. |
 | `DELETE` | `/admin/sessions` | Drop every sticky session. |
 | `DELETE` | `/admin/sessions/{key}` | Drop one sticky session by the `key` the list reports (`{key, cleared}`, idempotent). |
 | `POST` | `/admin/upstream/restart` | Restart or re-resolve the upstream server. |
 | `POST` | `/admin/events/reconnect` | Force a fresh upstream event-stream subscription without touching the server. |
+| `POST` | `/admin/drain` | Reject new model-executing requests while in-flight turns finish (idempotent). |
+| `POST` | `/admin/resume` | Leave drain mode and accept model-executing requests again (idempotent). |
+| `GET` | `/admin/usage` | Bounded usage ledger with non-reversible caller fingerprints. |
+| `DELETE` | `/admin/usage` | Reset the usage ledger (also refills per-key budgets). |
+| `GET` | `/admin/turns` | List the in-flight turns tracked by the gateway. |
+| `DELETE` | `/admin/turns` | Cancel every in-flight turn for maintenance. |
+| `DELETE` | `/admin/turns/by-request/{requestId}` | Cancel turns by caller `x-request-id`. |
+| `DELETE` | `/admin/turns/{turnId}` | Interrupt one in-flight turn by its tracked id. |
 | `GET` | `/` | Unauthenticated endpoint index. |
 
 Request and response shapes, SSE frames and error bodies: [docs/API.md](docs/API.md).
@@ -509,6 +519,7 @@ Query `GET /v1/models` instead of guessing.
 | `OPENCODE_RATE_LIMIT_RPM` | `0` (disabled) | Per-minute request budget per API key; `0` turns rate limiting off. |
 | `OPENCODE_RATE_LIMIT_BURST` | `0` | Token-bucket capacity per key; `0` derives `max(1, ceil(rpm/6))`. The limiter is off only when `OPENCODE_RATE_LIMIT_RPM=0`. |
 | `OPENCODE_METRICS_RATE_LIMIT_RPM` | `0` | Scrapes per minute allowed for an **anonymous** `GET /metrics`; `0` (and anything below 60) keeps the always-on floor of 60 rpm / burst 10 per client address, independent of `OPENCODE_RATE_LIMIT_RPM`. |
+| `OPENCODE_KEY_POLICIES` | *(unset)* | Optional JSON map from a configured API key or `key:<16-hex>` fingerprint to per-key `rpm`, `burst`, `models`, `maxConcurrent`, `tokenBudget` and `costBudget` limits. |
 | `OPENCODE_TRUST_PROXY` | `false` | Trust `x-forwarded-*` for the client address: `true` trusts every hop, a positive integer is a hop count, and a CSV list is an IP/CIDR allow-list (the supported form). An unrecognised value warns and falls back to `false`. |
 | `OPENCODE_CORS_ORIGINS` | *(empty)* | Browser origins allowed to call the gateway; `*` allows every origin. |
 | `OPENCODE_SERVER_URL` / `OPENCODE_SERVER_PASSWORD` | *(unset)* | Explicit upstream server. |
@@ -523,6 +534,8 @@ Query `GET /v1/models` instead of guessing.
 | `OPENCODE_QUEUE_MAX_EVENTS` | `10000` | Frames one completion may hold for a consumer that stopped reading; past it the turn fails through the same `event_stream_lost` path. |
 | `OPENCODE_MAX_THINKING_BUDGET_TOKENS` | `0` (no cap) | Largest `thinking.budget_tokens` `/v1/messages` accepts; above it the request answers `400 invalid_request` naming `thinking.budget_tokens`. |
 | `OPENCODE_DATA_DIR` | `./.opencode-api` | Gateway state directory: upstream logs and the optional session file. |
+| `OPENCODE_USAGE_LEDGER_PATH` | *(unset)* | Optional JSONL file for bounded recent usage history; unset keeps the ledger memory-only. |
+| `OPENCODE_IDEMPOTENCY_PATH` | *(unset)* | Optional JSONL file for completed idempotent responses; unset keeps replay state memory-only. |
 | `OPENCODE_UPSTREAM_LOG_MAX_BYTES` | `33554432` | Cap on `<data dir>/logs/opencode-<port>.log`; the file is truncated and reopened past it, `0` keeps it unbounded. |
 | `OPENCODE_UPSTREAM_RESTART_COOLDOWN_MS` | `5000` | Minimum spacing between two `POST /admin/upstream/restart` calls; inside the window the route answers `429` with `retry-after`. `0` disables the cooldown. |
 | `OPENCODE_WORKDIR` | `<data dir>/workspace` | Directory the agent may work in. |
@@ -592,12 +605,20 @@ Every variable, with types, defaults and security notes:
   liveness probes and `OPTIONS` stay exempt.
 * **`/admin/*`** — `/admin/status` (config, upstream binary and URL, catalog
   counts, session count), `/admin/config` (effective configuration with API keys
-  and the upstream password redacted), `/admin/models/refresh`, `/admin/sessions`
-  (list, delete-all, and `DELETE /admin/sessions/{key}` for a single
-  conversation), `/admin/usage` (process-lifetime usage/cost ledger), `/admin/turns`
-  (active-turn inventory and `DELETE /admin/turns/{turnId}` targeted cancel),
-  `/admin/upstream/restart`, `/admin/events/reconnect`, `/admin/drain` and
+  and the upstream password redacted), `/admin/models` and `/admin/models/refresh`
+  (model health/circuit-breaker snapshot and forced reload), `/admin/events`
+  (read-only event-stream diagnostics) and `/admin/events/reconnect`,
+  `/admin/sessions` (list, delete-all, and `DELETE /admin/sessions/{key}` for a
+  single conversation), `/admin/usage` (process-lifetime or windowed usage/cost
+  ledger plus reset), `/admin/turns` (active-turn inventory, request-id filter,
+  targeted/by-request/bulk cancel), `/admin/upstream/restart`, `/admin/drain` and
   `/admin/resume`. Authenticated; restrict them at the proxy if you expose the gateway.
+* **Key policies.** `OPENCODE_KEY_POLICIES` optionally maps a configured API key
+  (or its non-reversible `key:<16-hex>` fingerprint) to per-key RPM/burst, model
+  allow-list, concurrent model-request cap and token/cost budget. Model denials
+  are `400 key_model_denied`; concurrency/budget rejections are `429` with
+  `retry-after`. Budgets read the same lifetime ledger `DELETE /admin/usage`
+  resets, and are checked at admission, so an in-flight turn can overshoot.
 * **Idempotency.** The four model-executing POST routes accept an
   `Idempotency-Key` header (1–128 characters from `A-Za-z0-9._:-`). Completed JSON
   and SSE responses, including terminal errors, are cached in memory for 10
@@ -606,7 +627,8 @@ Every variable, with types, defaults and security notes:
   Same key + same body replays with `idempotency-replayed: true`;
   same key + different body answers `409 idempotency_key_reused`; a concurrent
   duplicate waits for the original. A disconnected or oversized original releases
-  the key. State is per replica, so use sticky routing when running several.
+  the key. Set `OPENCODE_IDEMPOTENCY_PATH` to persist completed entries across
+  restarts; state remains per replica, so use sticky routing when running several.
 * **Drain mode.** `POST /admin/drain` marks the instance unavailable on `/ready`
   (`error: "gateway is draining"`) and rejects new model-executing POSTs with
   `503 gateway_draining` before their bodies are parsed while in-flight turns
@@ -696,6 +718,11 @@ CLI 2.x the gateway supervises, so a deployment needs nothing but a caller
 credential:
 
 ```bash
+# Fresh Linux hosts: Docker creates a missing bind-mount directory as root, but
+# the image runs as uid/gid 1000. Prepare both directories first or the gateway
+# cannot create <dataDir>/logs and never becomes ready.
+mkdir -p .opencode-api workspace && sudo chown -R 1000:1000 .opencode-api workspace
+
 docker run --rm -p 20123:20123 \
   -e OPENCODE_API_KEYS="$(openssl rand -hex 32)" \
   -v "$PWD/.opencode-api:/data" \
@@ -784,6 +811,7 @@ Two traps come from passing a **host** `.env` to `docker run --env-file .env`:
 
 ```bash
 pnpm setup -- --random   # writes .env with a strong OPENCODE_API_KEYS value
+mkdir -p .opencode-api workspace && sudo chown -R 1000:1000 .opencode-api workspace
 docker compose up --build
 ```
 
@@ -833,6 +861,10 @@ The image is built from `node:22-bookworm-slim`, declares `/data` and`/workspace
 Node runtime, and runs as the non-root `node` user (uid/gid 1000) — so the
 mounted directories must be writable by UID 1000.
 
+The probe normalises `PORT` exactly as the gateway does (trim, strict integer,
+fallback `20123`, clamp to `1`–`65535`), so `PORT=70000` or a typo cannot leave a
+healthy container permanently `unhealthy`.
+
 Because that `HEALTHCHECK` probes `/ready`, a container reports `unhealthy` until
 the gateway has a resolved upstream and a cached model catalogue. That is the
 intended signal: `/health` answers `200` for a gateway whose every completion
@@ -867,7 +899,10 @@ publishing anything. Only a tag starts this workflow — no branch push can
 overwrite a published release — and the image is pushed by digest first; version
 tags and `latest` are promoted only after that immutable digest passes every
 readiness, catalogue and default-key probe, so failed verification leaves the
-release tags untouched.
+release tags untouched. The gate also boots the `linux/arm64` digest under QEMU
+and requires its `/ready` and `/v1/models`, generates an SPDX SBOM for the
+digest, and runs a Grype vulnerability scan (failing on fixable `high` or
+`critical` findings) before any release tag is promoted.
 
 A tag that has already published an **unusable** image is repaired by moving it
 to the fixed commit:
@@ -904,15 +939,24 @@ Actions), because the workflow pushes to an account it authenticates as:
 | `pnpm test:watch` | The same unit suite in watch mode. |
 | `pnpm test:integration` | Integration tests against a live gateway/upstream. |
 | `pnpm test:all` | Unit **and** integration tests. Refuses to start (exit 1) unless `OPENCODE_API_URL` and `OPENCODE_API_KEY` are set, because the integration suite skips itself without them. `OPENCODE_INTEGRATION_MODEL` selects the model the live suite exercises. |
-| `pnpm lint:commits` | Lint the latest commit message against `commitlint.config.mjs`. |
+| `pnpm lint:commits` | Lint the latest commit's raw message against `commitlint.config.mjs` with commitlint's default ignores disabled, so a `Merge branch …` subject that CI rejects also fails locally. |
 | `pnpm lint:commits:range` | Lint every commit message in a range (`pnpm lint:commits:range main HEAD`), **including merge commits** — `commitlint`'s built-in default ignores skip a `Merge branch …` subject, so the CI gate uses this instead. |
 | `pnpm verify` | The whole merge gate in one command: `typecheck`, `build`, `test`, `smoke:dist`, `audit --prod`. |
+| `pnpm verify:ci` | The same gate without the production audit; CI runs the audit once on Node 22.x instead of repeating it on every matrix entry. |
+| `pnpm bench:perf` | Run the hard wall-clock performance budgets that are deliberately outside the unit gate. |
 | `pnpm smoke` | Run `scripts/smoke.mjs` against a running gateway. |
 | `pnpm smoke:dist` | Start the already-built `dist/index.js` on a scratch port, probe `/health` and shut it down again (run `pnpm build` first). This is the only check that exercises the emitted output as it ships, and the step the CI `Verify` job runs. |
 
 `pnpm test:all` means what it says: instead of silently running the unit suite
 only, it prints the missing variables and exits 1. Use `pnpm test` for the unit
 suite alone and `pnpm test:integration` for the live suite alone.
+
+The live suite also runs from `.github/workflows/live-integration.yml` on a
+weekly schedule or manual dispatch. Set the repository secrets
+`OPENCODE_API_URL` and `OPENCODE_API_KEY` to a gateway that has real upstream
+credentials; without them the workflow reports a notice and skips. A provider
+free-tier `429` skips the affected model call (the integration test already does
+this) instead of failing the run for an environment limit.
 
 `pnpm smoke` reads `OPENCODE_API_URL` (default `http://127.0.0.1:20123`) and
 `OPENCODE_API_KEY` (defaults to `sk-dummy-123`) and checks health, models, non-streaming chat,

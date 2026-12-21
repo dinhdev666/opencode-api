@@ -7,7 +7,13 @@
  * `status`, `enabled`) that make the catalogue directly usable by clients.
  */
 import type { FastifyInstance, FastifyReply } from "fastify";
-import { EFFORT_ORDER, nearestByEffort, normaliseEffort, type Effort } from "../common/reasoning.js";
+import {
+  DEFAULT_VARIANT,
+  EFFORT_ORDER,
+  nearestByEffort,
+  normaliseEffort,
+  type Effort,
+} from "../common/reasoning.js";
 import type { AppContext } from "../../context.js";
 import { ApiError } from "../../errors.js";
 import type { OpencodeModelInfo } from "../../types/opencode.js";
@@ -131,8 +137,14 @@ function modelEntry(info: OpencodeModelInfo, now: number): OpenAiModelEntry {
   // every variant up to seven times per rendered model. `default` is not an effort
   // and `none` means "thinking disabled", so both are skipped — exactly what
   // `supportsReasoning()` does internally.
+  //
+  // `default` must be skipped *before* normalisation: `normaliseEffort("default")`
+  // maps to `medium`, so a model whose only variant is `default` used to be
+  // advertised as reasoning-capable with `efforts: ["medium"]` while
+  // `resolveVariant()` refused reasoning for it.
   const normalised = new Set<Effort>();
   for (const variant of variants) {
+    if (variant === DEFAULT_VARIANT) continue;
     const effort = normaliseEffort(variant);
     if (effort !== undefined && effort !== "none") normalised.add(effort);
   }

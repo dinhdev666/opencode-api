@@ -17,66 +17,15 @@
 import type { FastifyInstance } from "fastify";
 
 import type { AppContext } from "../../context.js";
-import type { InternalRequest } from "../../types/internal.js";
-import { createToolBridge } from "../common/tools.js";
-import { estimateConversationTokens, estimateTokens } from "../common/usage.js";
-import { renderPromptPreamble } from "../../upstream/completion.js";
+import { createMediaBudget } from "../../media/resolve.js";
+import { estimatePromptTokens } from "../../upstream/completion.js";
 import {
-  estimateMediaTokens,
+  estimateMediaTokenBreakdown,
   parseAnthropicCountTokensBody,
   toInternalRequest,
   unappliedGenerationKnobs,
   type AnthropicCountTokensBody,
 } from "./messages.js";
-
-/** Overhead charged per tool declaration, mirroring the message overhead. */
-const TOOL_OVERHEAD_TOKENS = 4;
-
-/**
- * Estimate the prompt size of a normalised Anthropic request.
- *
- * The conversation contributes one part per message (with the per-part overhead
- * built into `estimateConversationTokens`), then the sections `buildPrompt`
- * prepends — the tool-bridge instructions, the rendered response format and the
- * replayed transcript — are charged through `renderPromptSections()`, so the
- * estimate describes the prompt the gateway will really send.
- */
-function estimateRequestTokens(request: InternalRequest): number {
-  const parts: string[] = [];
-  for (const message of request.messages) {
-    const fragments: string[] = [];
-    if (message.text.length > 0) fragments.push(message.text);
-    for (const call of message.toolCalls ?? []) {
-      fragments.push(`${call.name} ${call.arguments}`);
-    }
-    parts.push(fragments.join("\n"));
-  }
-
-  const conversationTokens = estimateConversationTokens(parts);
-  // The bridge decides what `buildPrompt` actually prepends: with
-  // `tool_choice: "none"` it is inactive, so neither the instructions nor the
-  // `## Available tools` schema block reach the prompt. Charging the schemas
-  // regardless made a tool-less turn look 11 tokens more expensive than the
-  // identical request without `tools`.
-  //
-  // `bridge.instructions` already renders every tool (name, description and JSON
-  // Schema), so charging the per-tool text as well counted each schema twice —
-  // a tool with a 60-property schema reported roughly double its real prompt
-  // cost. The per-tool overhead survives, because the bridge adds a heading and
-  // a blank line around every entry.
-  const bridge = createToolBridge(request.tools, request.toolChoice);
-  const overheadTokens = bridge.active ? request.tools.length * TOOL_OVERHEAD_TOKENS : 0;
-  // Only the sections the message list cannot express: the conversation above is
-  // already charged from `parts`, so adding the replayed transcript would scan
-  // every message a second time and count the history twice.
-  const preambleTokens = renderPromptPreamble(request.messages, bridge, request.responseFormat).reduce(
-    (total, section) => total + estimateTokens(section),
-    0,
-  );
-
-  // Counts are documented as "at least one token", never zero.
-  return Math.max(1, conversationTokens + overheadTokens + preambleTokens);
-}
 
 export function registerAnthropicCountTokenRoutes(app: FastifyInstance, ctx: AppContext): void {
   app.post("/v1/messages/count_tokens", async (request, reply) => {
@@ -93,19 +42,42 @@ export function registerAnthropicCountTokenRoutes(app: FastifyInstance, ctx: App
 
     // Inline media still costs prompt tokens even though it is never downloaded
     // here: charge the documented per-byte constant so a large image no longer
-    // looks like a five-token placeholder.
-    const mediaTokens = estimateMediaTokens(body);
+    // looks like a five-token placeholder. The estimate claims the same
+    // attachment-count budget the real turn gets, so a block past `maxAttachments`
+    // is omitted from the charge exactly as `/v1/messages` omits its bytes and
+    // keeps only the placeholder (B-27).
+    const media = estimateMediaTokenBreakdown(
+      body,
+      createMediaBudget({
+        maxCount: ctx.config.maxAttachments,
+        maxBytes: ctx.config.maxAttachmentBytes,
+      }),
+    );
 
     // The same `x_opencode.unapplied` list `/v1/messages` reports: this endpoint
     // accepts the identical request schema, so `temperature`, `top_p`,
     // `max_tokens` and `service_tier` are just as inert here and the caller must
     // be able to see that instead of assuming they were applied.
     const unapplied = unappliedGenerationKnobs(internal);
+    const promptTokens = estimatePromptTokens(internal);
+    const inputTokens = Math.max(1, promptTokens + media.tokens);
+    // Report the per-modality breakdown only when the request declared media, so
+    // a text-only count keeps the exact `{estimated, method}` shape.
+    const breakdown =
+      media.items > 0
+        ? {
+            prompt: promptTokens,
+            ...media.breakdown,
+            media: media.tokens,
+            total: inputTokens,
+          }
+        : undefined;
     return reply.status(200).send({
-      input_tokens: Math.max(1, estimateRequestTokens(internal) + mediaTokens),
+      input_tokens: inputTokens,
       x_opencode: {
         estimated: true,
-        method: mediaTokens > 0 ? "mixed+media" : "mixed",
+        method: media.tokens > 0 ? "mixed+media" : "mixed",
+        ...(breakdown !== undefined ? { breakdown } : {}),
         ...(unapplied.length > 0 ? { unapplied } : {}),
       },
     });

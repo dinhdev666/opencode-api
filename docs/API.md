@@ -28,7 +28,7 @@ operational; it is summarised at the end of this document and in the README.
 | `x-conversation-id` | request header | Explicit sticky-session key. Requests carrying the same value reuse the same upstream OpenCode session only while the model, agent, variant, tool set, permission profile and message prefix all still match. |
 | `x-opencode-agent` | request header | Run this request with a specific OpenCode agent instead of `OPENCODE_AGENT`. |
 | `x-request-id` | request/response header | Caller-supplied correlation id, echoed on every response (JSON and SSE). Accepted when it matches `[A-Za-z0-9._:-]{1,128}`; anything else is replaced by a generated id. The same value is used as the request id in the gateway logs. |
-| `Idempotency-Key` | request header | Optional on the four model-executing POST routes (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/messages`). Must match `[A-Za-z0-9._:-]{1,128}`. Scoped per caller credential fingerprint + route + key. Same key + same body replays the completed JSON or SSE response (including terminal errors) with `idempotency-replayed: true`, keeping original payload ids but the current `x-request-id`; same key + a different body returns `409 idempotency_key_reused`. Concurrent duplicates wait for the original; a disconnect/abandonment or response over 2 MiB releases the key. Entries live in memory for 10 minutes (max 1,000, 64 MiB total; past the cap new requests execute without capture) and are per replica. |
+| `Idempotency-Key` | request header | Optional on the four model-executing POST routes (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/messages`). Must match `[A-Za-z0-9._:-]{1,128}`. Scoped per caller credential fingerprint + route + key. Same key + same body replays the completed JSON or SSE response (including terminal errors) with `idempotency-replayed: true`, keeping original payload ids but the current `x-request-id`; same key + a different body returns `409 idempotency_key_reused`. Concurrent duplicates wait for the original; a disconnect/abandonment or response over 2 MiB releases the key. Entries live in memory for 10 minutes (max 1,000, 64 MiB total; past the cap new requests execute without capture). With `OPENCODE_IDEMPOTENCY_PATH` set, completed entries are also persisted atomically as bounded JSONL (fingerprint-scoped, mode 0600) and restored on restart; pending/oversized entries never persist, and the file holds cached response bodies, so protect it like data. Per replica; concurrent replicas sharing one path are last-writer-wins. |
 | `reasoning_effort` | request field | Non-standard on `/v1/messages`: an OpenAI-style alias for `thinking`. Ignored when `thinking` is present. |
 | `opencode.tool_call` | SSE event name | Native OpenCode tool activity (OpenAI chat surface only), emitted when `OPENCODE_EXPOSE_NATIVE_TOOLS=true`. Note that a request which declares `tools` runs with OpenCode's built-in actions denied (`OPENCODE_TOOL_BRIDGE_DENY_NATIVE_TOOLS=true`, the default), so native activity is normally empty for bridged turns. |
 
@@ -246,6 +246,13 @@ data: {"error":{"message":"OpenCode did not finish the request in time.","type":
 data: {"error":{"message":"The upstream completion ended with an error.","type":"api_error","code":"upstream_error","param":null}}
 ```
 
+When accounting exists for a failed turn, the terminal error frame carries the
+non-standard extension `x_opencode: { usage, cost }` beside the unchanged
+`error` object: `usage` is the OpenAI usage shape and `cost` is present only for
+positive provider-reported spend. The extension is omitted when no usage or cost
+was observed. Buffered chat/completions failures still use the documented plain
+`502 upstream_error` body.
+
 ### Errors
 
 ```json
@@ -261,14 +268,14 @@ data: {"error":{"message":"The upstream completion ended with an error.","type":
 
 | Status | `type` | Typical `code` |
 | --- | --- | --- |
-| `400` | `invalid_request_error` | `invalid_request` (including a `tool_choice` that requires a tool but declares none), `model_disabled` (the model is disabled upstream **or** excluded by `OPENCODE_ALLOWED_MODELS`), `unsupported_modality`, `unsupported_file_reference`, `invalid_attachment`, `attachment_too_large`, `attachment_download_failed`, `local_files_disabled`, `attachment_not_found`, `attachment_path_forbidden`, `remote_media_disabled`, `private_media_blocked`, invalid `Idempotency-Key` (`param: "Idempotency-Key"`) |
+| `400` | `invalid_request_error` | `invalid_request` (including a `tool_choice` that requires a tool but declares none), `model_disabled` (the model is disabled upstream **or** excluded by `OPENCODE_ALLOWED_MODELS`), `key_model_denied` (the caller's key policy excludes the requested model; `param: "model"`), `unsupported_modality`, `unsupported_file_reference`, `invalid_attachment`, `attachment_too_large`, `attachment_download_failed`, `local_files_disabled`, `attachment_not_found`, `attachment_path_forbidden`, `remote_media_disabled`, `private_media_blocked`, invalid `Idempotency-Key` (`param: "Idempotency-Key"`) |
 | `401` | `invalid_request_error` | `authentication_error` |
 | `403` | `invalid_request_error` | `permission_error` |
 | `404` | `invalid_request_error` | `model_not_found` |
 | `409` | `invalid_request_error` | `idempotency_key_reused` — same `Idempotency-Key` reused with a different request body |
 | `413` | `invalid_request_error` | `FST_ERR_CTP_BODY_TOO_LARGE` — the body exceeded `OPENCODE_MAX_BODY_BYTES` |
 | `415` | `invalid_request_error` | `FST_ERR_CTP_INVALID_MEDIA_TYPE` — the `Content-Type` is not JSON |
-| `429` | `rate_limit_error` | `provider.free-limit`, `rate_limit_error`, `rate_limit_exceeded` (the gateway's own limiter; with `retry-after` header, in seconds; mid-stream the hint travels as `retry_after_ms` in the error frame instead) |
+| `429` | `rate_limit_error` | `provider.free-limit`, `rate_limit_error`, `rate_limit_exceeded` (the gateway's own limiter; with `retry-after` header, in seconds; mid-stream the hint travels as `retry_after_ms` in the error frame instead), `key_concurrency_exceeded` (per-key concurrent model request cap), `key_budget_exceeded` (per-key token or cost budget exhausted; reset with `DELETE /admin/usage`), `operation_in_progress` (overlapping admin restart/reconnect) |
 | `499` | `api_error` | `timeout_error` — client disconnected before the response started |
 | `501` | `invalid_request_error` | `not_implemented_error` |
 | `502` | `api_error` | `upstream_error`, `upstream_invalid_json` |
@@ -316,12 +323,12 @@ reasoning mapping and tool bridging with the chat endpoint.
 | `tools` | array | *(none)* | Flat function tools `{type:"function",name,description,parameters,strict?}`. `strict: true` is rejected with `400 unsupported_parameter` (`param: "tools.strict"`); `strict: false` is accepted. |
 | `tool_choice` | `auto` \| `none` \| `required` \| `{type:"function",name}` | `auto` | Bridged into the prompt; echoed back as `auto`, `none`, `required` or `function:<name>`. Anything else (for example `"bogus"` or the `allowed_tools` form) is `400 unsupported_parameter` with `param: "tool_choice"` instead of being silently ignored, and the echo always reflects the validated value. `400 invalid_request` (`param: "tool_choice"`) when it requires a tool but `tools` is absent or empty, or when it names a function the request never declared. |
 | `reasoning.effort` | string | *(unset)* | Same ladder as `reasoning_effort`; an unrecognised non-empty value is `400 invalid_request` with `param: "reasoning.effort"`. `reasoning.summary` is echoed only. |
-| `max_output_tokens`, `temperature`, `top_p`, `metadata`, `truncation` | — | — | Accepted and echoed back; `truncation` defaults to `"disabled"` and is **not applied** (the gateway never trims history), and the other four are echoed but not forwarded to the provider. `metadata` is not logged. `max_output_tokens`, `temperature` and `top_p` are named in `x_opencode.unapplied` when supplied. |
+| `max_output_tokens`, `temperature`, `top_p`, `metadata`, `truncation` | — | — | Accepted and echoed back. `truncation` is `"disabled"` (default, no history trimming) or `"auto"`: auto is a best-effort policy that drops the oldest complete input turns until the estimated prompt fits the model context minus an output reserve, always keeps the newest turn, and reports `x_opencode.dropped_input_items` (including `0`). `metadata` is not logged. `max_output_tokens`, `temperature` and `top_p` are named in `x_opencode.unapplied` when supplied. |
 | `service_tier` | string | *(unset)* | Accepted and recorded but **not echoed**; named in `x_opencode.unapplied` when supplied. |
 | `parallel_tool_calls` | boolean | `true` | Echoed; `false` makes the tool bridge ask for at most one bridged tool call per turn. |
 | `previous_response_id` | string | *(unset)* | **Rejected** with `400 unsupported_parameter`: the gateway keeps no response store, so resend the full `input`. The successful response echoes it as `null`. |
 | `store` | boolean | `false` | `store: false` is accepted and echoed (nothing is persisted); `store: true` is rejected with `400 unsupported_parameter`. |
-| `text.format` | object | *(unset)* | `{"type":"text"}`, `{"type":"json_object"}` or `{"type":"json_schema",name,schema}`. Rendered into the prompt like the chat `response_format`; see "JSON output mode". The effective format is **echoed** on the response object as `text.format`, defaulting to `{"type":"text"}`. `strict: true` promises server-enforced conformance the gateway cannot give and is rejected with `400 unsupported_parameter` (`param: "text.format.strict"`). |
+| `text` | object | *(unset)* | `format` is `{"type":"text"}`, `{"type":"json_object"}` or `{"type":"json_schema",name,schema}`. It is rendered into the prompt like the chat `response_format`; see "JSON output mode". The effective object is echoed as `text: {format, verbosity?}`, defaulting to `{format:{type:"text"}}`. `verbosity` is `low`, `medium` or `high`; it is a best-effort prompt instruction and is echoed. `strict: true` promises server-enforced conformance the gateway cannot give and is rejected with `400 unsupported_parameter` (`param: "text.format.strict"`). |
 | `include`, `top_logprobs`, `modalities`, `audio`, `prediction`, `web_search_options`, `functions`, `function_call`, `seed`, `presence_penalty`, `frequency_penalty`, `logit_bias` | — | — | The generation knobs (`seed`, penalties, `logit_bias`) are accepted and recorded, and named in `x_opencode.unapplied` when supplied. Everything else in this row is rejected with `400 unsupported_parameter` naming the field: `include` must be empty, `logprobs`/`top_logprobs` cannot be produced, an audio modality cannot be answered, and the legacy `functions`/`function_call` shape is not emulated. `function_call: "none"`, `store: false`, `logprobs: false` and `include: []` are accepted as no-ops. |
 | `input[].content[].detail` | string | `auto` | Only `"auto"` is accepted; the gateway cannot downscale media, so any other value is `400 unsupported_parameter` with `param: "input"`. |
 | media parts on a non-`user` input message | — | — | Rejected with `400 invalid_request` (`param: "input"`). Media is accepted on a `user` message and inside a `function_call_output` (re-homed onto the enclosing user turn); any other role would have its media downloaded and then dropped, because only user turns carry attachments upstream. |
@@ -409,9 +416,13 @@ leaving a `[image: <mime>]` / `[document: <mime>]` marker in the tool text
   failure.
 * The `reasoning` output item is emitted only when reasoning was surfaced; both
   `summary` and `content` carry the same text.
-* `text.format` echoes the effective output format (`{"type":"text"}` when the
-  request supplied none), so a client reading the typed response object can
+* `text` echoes the effective output contract as
+  `{"format": {"type": "text"}}` when the request supplied none, plus
+  `verbosity` when requested, so a client reading the typed response object can
   always see which contract was requested.
+* When `truncation: "auto"` is requested, `x_opencode.dropped_input_items`
+  reports how many input messages the best-effort trim removed (including `0`);
+  the key is absent for `"disabled"`.
 * Bridged tool calls are appended as output items in order:
 
   ```json
@@ -528,9 +539,11 @@ curl http://127.0.0.1:20123/v1/responses \
 
 Estimates the input size of a Responses request without running it — the OpenAI
 counterpart of `POST /v1/messages/count_tokens`. The model is still resolved, so
-an unknown model returns `404 model_not_found`; the request body accepts the
-text-bearing subset of `/v1/responses` (`model`, `input`, `instructions`,
-`tools`).
+an unknown model returns `404 model_not_found`. It shares the run endpoint's
+schema, item validation, tool options and unsupported-field checks, so
+non-renderable items, malformed media references, `tools.strict`,
+`previous_response_id`, `store: true`, invalid reasoning effort and unsupported
+text options answer the same `400` as `/v1/responses` without fetching media.
 
 ### Response
 
@@ -543,17 +556,30 @@ text-bearing subset of `/v1/responses` (`model`, `input`, `instructions`,
 ```
 
 The number is an **approximation** for the same reason `count_tokens` is:
-OpenCode exposes no tokenizer endpoint. Every text part of every input item,
-the `instructions`, the `arguments` of a replayed `function_call`, the `output`
-of a `function_call_output`, the `summary` of a reasoning item and each tool
-declaration are counted with one token per CJK character and
-`characters / 4` for the rest, plus a small per-item overhead, and never less
-than `1`. `x_opencode.estimated` marks it as an estimate.
+OpenCode exposes no tokenizer endpoint. The estimate is built from the same
+normalised prompt the run route sends — `instructions`, any verbosity
+directive, renderable input turns, tool-bridge instructions and response format
+— using one token per CJK character and `characters / 4` for the rest, never
+less than `1`. Replayed `reasoning` items and `item_reference` entries are
+dropped by the renderer and contribute nothing. `x_opencode.estimated` marks it
+as an estimate.
+
+Media parts are charged with a documented conservative heuristic without
+fetching or decoding them: inline images pay `ceil(bytes / 750) + 85` (capped
+at 8192), remote images 1024; inline textual documents pay `ceil(bytes / 4)` and
+binary documents `ceil(bytes / 750)` (capped at 131072), remote files 4096;
+audio pays `ceil(bytes / 750)` capped at 32768; video pays `ceil(bytes / 750)`
+capped at 65536 (remote 16384). The attachment-count budget is mirrored; the
+byte budget is not simulated. When media parts are declared, `x_opencode`
+also carries `method: "mixed+media"` and
+`breakdown: {prompt, image, document, audio, video, media, total}` where
+`media` is the sum of the four modality buckets and `total === input_tokens`.
 
 ### Errors
 
-The OpenAI error shape: `400 invalid_request` (a body that fails the schema,
-with `param` naming the field) and `404 model_not_found`.
+The OpenAI error shape: `400 invalid_request` (a body that fails the shared
+Responses schema/validation, with `param` naming the field), `400
+unsupported_parameter`, and `404 model_not_found`.
 
 ### curl
 
@@ -659,7 +685,7 @@ Anthropic Messages API.
 | `messages` | array | — | Required, at least one. Roles `user` and `assistant` only. A message whose content is an empty string or whose blocks carry no text, media or tool result is dropped, and a request whose messages all drop that way is `400 invalid_request` with `param: "messages"` rather than an empty prompt. |
 | `messages[].content` | string \| array | — | Blocks: `text`, `image`, `document`, `audio`, `video`, `tool_use`, `tool_result`, `thinking`, `redacted_thinking`. |
 | `image` block | `{source}` | — | `{type:"base64",media_type,data}` or `{type:"url",url}`. |
-| `document` block | `{source, title?, context?}` | — | base64, url, or `{type:"text",data}` for inline plain text (which is folded into the prompt text instead of being fetched). |
+| `document` block | `{source, title?, context?}` | — | base64, url, `{type:"text",data}` for inline plain text, or `{type:"content",content}` for inline structured text blocks (`content` is a string or `[{type:"text",text}]`; joined with newlines). Inline text/content is folded into the prompt instead of being fetched; nested image blocks in a content source are rejected with `400`. |
 | `audio` block (extension) | `{source:{type:"base64",media_type,data}}` | — | Non-standard; base64 sources only. |
 | `video` block (extension) | `{source}` | — | Non-standard; base64 or url sources. |
 | `tool_use` block | `{id,name,input}` | — | Assistant messages only; `input` is serialised to the argument string. |
@@ -669,7 +695,7 @@ Anthropic Messages API.
 | `stop_sequences` | array of string | *(none)* | Honoured on this surface, on both paths: the visible text is truncated at the first match, `stop_reason` becomes `stop_sequence` and `stop_sequence` names the matched entry. Empty strings are dropped. Bounded, because the streamed filter scans every declared sequence on every delta: at most **16 entries**, each at most **256 characters**, **1024 characters** in total; past that the request is `400 invalid_request` with `param: "stop_sequences"`. Only assistant text is matched — never `thinking` output or tool arguments. Generation upstream is **not** interrupted, so `usage.output_tokens` still counts the whole turn and the sticky session is not disturbed. |
 | `system` | string \| array | *(unset)* | Array form accepts `{type:"text",text}` blocks. Joined with blank lines. |
 | `stream` | boolean | `false` | Emit the Anthropic SSE sequence. |
-| `thinking` | object | *(unset)* | `{type:"enabled",budget_tokens}` or `{type:"disabled"}`. `budget_tokens` must be an **integer ≥ 1**, and `type:"enabled"` without it is `400 invalid_request` with `param: "thinking.budget_tokens"`, matching the Anthropic contract. (The non-standard `effort` key is accepted and mapped exactly like the top-level `reasoning_effort`, including the `400 invalid_request` with `param: "thinking.effort"` for a value outside the ladder; a request using only `effort` does not need a budget.) |
+| `thinking` | object | *(unset)* | `{type:"enabled",budget_tokens}`, `{type:"adaptive"}` or `{type:"disabled"}`. `budget_tokens` must be an **integer ≥ 1**, and `type:"enabled"` without it is `400 invalid_request` with `param: "thinking.budget_tokens"`, matching the Anthropic contract. `adaptive` enables reasoning at `medium` unless an explicit `effort`/`budget_tokens` or `output_config.effort` refines it. (The non-standard `effort` key is accepted and mapped exactly like the top-level `reasoning_effort`, including the `400 invalid_request` with `param: "thinking.effort"` for a value outside the ladder; a request using only `effort` does not need a budget.) |
 | `reasoning_effort` | string | *(unset)* | Extension: OpenAI-style alias for `thinking`. Ignored when `thinking` is present. An unrecognised non-empty value is `400 invalid_request` (`param: "reasoning_effort"`). |
 | `output_config` | object | *(unset)* | `{effort?, format?}`. `effort` selects the thinking level exactly like `reasoning_effort` but only when `thinking` is absent (an unrecognised value is `400 invalid_request` with `param: "output_config.effort"`), and `format` (`{type:"text"}` \| `{type:"json_object"}` \| `{type:"json_schema",schema?}`) becomes the internal response format, rendered into the prompt like `response_format`. `null` is treated as unset. |
 | `tools` | array | *(none)* | `{name,description,input_schema}`. Bridged through the prompt. |
@@ -888,26 +914,29 @@ is still resolved, so an unknown model returns `404`.
 }
 ```
 
-`method` is `"mixed"`, or `"mixed+media"` when inline media was charged.
+`method` is `"mixed"`, or `"mixed+media"` when inline media was charged. When
+media blocks are present, `x_opencode.breakdown` carries
+`{prompt, image, document, audio, video, media, total}`: per-modality media
+charges, their sum in `media`, and `total === input_tokens`.
 
-The number is an **approximation**: OpenCode exposes no tokenizer endpoint, so
-the gateway estimates one token per CJK character and `characters / 4` for the
-rest over every message, the system prompt, and — only when the tool bridge is
-active, so a `tool_choice` that disables tool use charges neither — the
-tool-bridge instructions that will be prepended to the real prompt, plus a small
-per-tool overhead and a small per-message overhead, and never reports less than
-`1`. Each declared tool is charged **once**: its JSON Schema is rendered inside
-the bridge instructions, so counting the schema separately would double it.
-Media blocks are not downloaded for this endpoint: an inline `base64` block
-is charged `ceil(decodedBytes / 750)` bytes-per-token, while a `url` block
-contributes only a short placeholder because its size is unknown.
-The encoded shape of every media source is validated even though no bytes are
-decoded, so an empty payload, a non-base64 alphabet, a length that cannot decode
-or a payload past `OPENCODE_MAX_ATTACHMENT_BYTES` answers the same `400`
-(`invalid_attachment` / `attachment_too_large`) `/v1/messages` would.
-`x_opencode.method` is `"mixed+media"` when inline media was present and
-`"mixed"` otherwise. The `x_opencode` object marks the value as an estimate so
-callers can decide whether it is accurate enough.
+The number is an **approximation**: OpenCode exposes no tokenizer endpoint.
+The gateway estimates the text of the same prompt `buildPrompt()` sends —
+through the shared `estimatePromptTokens()` helper, including tool-bridge
+instructions (with `disable_parallel_tool_use` reflected), the response format
+and replayed transcript — using one token per CJK character and
+`characters / 4` for the rest, never less than `1`. Each declared tool is
+charged once inside the bridge instructions. Media blocks are not downloaded
+for this endpoint: an admitted inline `base64`/text block is charged
+`ceil(decodedBytes / 750)` per modality (with the attachment-count budget
+mirrored, so blocks past `OPENCODE_MAX_ATTACHMENTS` add no media tokens), while
+a `url` block contributes only a short placeholder because its size is unknown.
+The encoded shape of admitted media sources is validated even though no bytes
+are decoded, so an empty payload, malformed percent escape, non-base64
+alphabet, a length that cannot decode or a payload past
+`OPENCODE_MAX_ATTACHMENT_BYTES` answers the same `400` (`invalid_attachment` /
+`attachment_too_large`) `/v1/messages` would. `x_opencode.method` is
+`"mixed+media"` when media tokens were charged and `"mixed"` otherwise; the
+`x_opencode` object marks the value as an estimate.
 
 ### Errors
 
@@ -1074,7 +1103,11 @@ same model instead:
     "GET  /metrics",
     "GET  /admin/status",
     "GET  /admin/config",
+    "GET  /admin/models",
+    "GET  /admin/events",
     "POST /admin/models/refresh",
+    "DELETE /admin/turns",
+    "DELETE /admin/turns/by-request/{requestId}",
     "GET  /admin/sessions",
     "DELETE /admin/sessions",
     "DELETE /admin/sessions/{key}",
@@ -1083,6 +1116,7 @@ same model instead:
     "POST /admin/drain",
     "POST /admin/resume",
     "GET  /admin/usage",
+    "DELETE /admin/usage",
     "GET  /admin/turns",
     "DELETE /admin/turns/{turnId}"
   ]
@@ -1100,8 +1134,10 @@ These are not model surfaces; they report or control gateway state.
 | `GET` | `/healthz` | public | Minimal liveness alias `{status:"ok", service, version}`. |
 | `GET` | `/metrics` | key or `OPENCODE_METRICS_TOKEN`, unless `OPENCODE_METRICS_PUBLIC=true` **and** no token is configured | Prometheus text exposition (`opencode_api_*`). `404 metrics_disabled` when `OPENCODE_METRICS_ENABLED=false`. |
 | `GET` | `/admin/status` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Service version, uptime, `draining`/`drainingSince`, a config subset, upstream status (URL/pid/last error/`stderrTail` — the last 50 stderr lines of the supervised server, with any `server password` value redacted), catalogue counts and age (`models.cached`, `models.agents`, `models.fetchedAt`, `models.ageMs`), event-stream state (`eventStream.started`, `.connected`, `.reconnectDelayMs`, `.generation`) and session-cache counts (`entries` plus `serialisedCharacters`, the characters the one-pass conversation-prefix hashing has serialised since startup). |
-| `GET` | `/admin/config` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | The effective configuration, with `auth.apiKeyCount`, `auth.adminKeyCount`, `auth.usingDefaultApiKey`, `auth.metricsTokenConfigured` and `upstream.passwordConfigured` instead of the secrets themselves. `host`/`port`, both body and drain budgets, `rateLimit.rpm`/`burst` (`burst` is the capacity actually enforced, i.e. `max(1, ceil(rpm / 6))` when `OPENCODE_RATE_LIMIT_BURST=0`), `trustProxy`, the upstream url/timeouts/log cap/restart cooldown, the agent settings, the media limits, the session settings and the reasoning defaults are included. |
+| `GET` | `/admin/config` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | The effective configuration, with `auth.apiKeyCount`, `auth.adminKeyCount`, `auth.keyPolicyCount`, `auth.usingDefaultApiKey`, `auth.metricsTokenConfigured` and `upstream.passwordConfigured` instead of the secrets themselves. `host`/`port`, both body and drain budgets, `rateLimit.rpm`/`burst` (`burst` is the capacity actually enforced, i.e. `max(1, ceil(rpm / 6))` when `OPENCODE_RATE_LIMIT_BURST=0`), `trustProxy`, the upstream url/timeouts/log cap/restart cooldown, the agent settings, the media limits, the session settings and the reasoning defaults are included. `OPENCODE_KEY_POLICIES` targets are reported only as a count, never as keys or fingerprints. |
+| `GET` | `/admin/models` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Read-only model diagnostics: `health` is the bounded per-model circuit-breaker snapshot (`checkedAt`, `defaultCooldownMs`, and entries with `model`, `state`, `healthy`, failure/success timestamps, `cooldownUntil`, `retryAfterMs`), and `cached` is the filtered catalogue or `null`. |
 | `POST` | `/admin/models/refresh` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Forces a catalogue reload and returns `{refreshedAt, models, providers, agents}`. |
+| `GET` | `/admin/events` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Read-only upstream event-stream diagnostics: `started`, `connected`, `generation`, `reconnectDelayMs`, last connected/frame/reconnect timestamps, `reconnectCount`, `frameCount`, and `droppedFrames` counts by reason. Never forces a reconnect. |
 | `GET` | `/admin/sessions` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Every cached sticky session: key, session id, model, agent, variant, delivered/reused counts, `busy`, timestamps. |
 | `DELETE` | `/admin/sessions` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Drops every cached session; returns `{cleared}`. |
 | `DELETE` | `/admin/sessions/{key}` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Drops one conversation's cached session, using the `key` `GET /admin/sessions` reports. Returns `{key, cleared}` where `cleared` is `1` or `0`; idempotent, so an unknown key is `200 {cleared: 0}` rather than `404`. Use this instead of the collection delete when one caller's session is stale, so every other caller's next turn still reuses its own. |
@@ -1109,8 +1145,11 @@ These are not model surfaces; they report or control gateway state.
 | `POST` | `/admin/events/reconnect` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Forces a fresh upstream event-stream subscription (`stop()` then `start()`) without touching the upstream process, so a wedged hub is recoverable while other turns stay in flight; returns `{reconnected, generation, previousGeneration}`. Shares the `/admin/upstream/restart` cooldown and answers `429 rate_limit_exceeded` with `retry-after` inside it. |
 | `POST` | `/admin/drain` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Idempotently enters drain mode; returns `{draining, since}` (`since` ISO timestamp or `null`). `/ready` becomes `503 gateway is draining`, new model-executing POSTs answer `503 gateway_draining` before body parsing, while in-flight turns, `/health`, `/healthz`, `/v1/models`, token-counting and admin routes remain available. |
 | `POST` | `/admin/resume` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Leaves drain mode; returns `{draining:false, since:null}`. |
-| `GET` | `/admin/usage` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Process-lifetime usage ledger since `startedAt`: `totals` (`turns`, `succeeded`, `failed`, `cancelled`, token classes including cache read/write, reported `cost`, `costReportedTurns`) and `byModel` / `bySurface` / `byKey` breakdowns. `byKey` uses non-reversible credential fingerprints or `anonymous`; no prompts, media, response text or raw keys are stored. In-memory and per replica; resets on restart. |
-| `GET` | `/admin/turns` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Lists active completion turns: `turnId`, `requestId`, `surface`, `model`, `stream`, `sessionId`, `phase` (`preparing` or `running`), `startedAt`, `startedAtMs`. |
+| `GET` | `/admin/usage` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Usage ledger since `startedAt`: `totals` (`turns`, `succeeded`, `failed`, `cancelled`, token classes including cache read/write, reported `cost`, `costReportedTurns`), `byModel` / `bySurface` / `byKey` breakdowns, and bounded `recent` entries. `byKey` uses non-reversible credential fingerprints or `anonymous`; no prompts, media, response text or raw keys are stored. `?windowMs=<positive integer>` recomputes totals/breakdowns from retained entries since that window and adds `window: {sinceMs, untilMs, windowMs, entries, retainedEntries, truncated}`; invalid values are `400 invalid_request` (`param: "windowMs"`). With `OPENCODE_USAGE_LEDGER_PATH`, history is restored from and appended to an atomic bounded JSONL file. Per replica; `DELETE /admin/usage` resets it. |
+| `DELETE` | `/admin/usage` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Clears the in-memory and persisted usage ledger, returning `{reset:true, cleared:<lifetime turns>}`. This also refills any per-key token/cost budget, because policy admission reads the same totals. |
+| `GET` | `/admin/turns` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Lists active completion turns: `turnId`, `requestId`, `surface`, `model`, `stream`, `sessionId`, `phase` (`preparing` or `running`), `startedAt`, `startedAtMs`, `cancelledByOperator`. `?requestId=<value>` filters to matching turns; repeated values answer `400 invalid_request` (`param: "requestId"`). |
+| `DELETE` | `/admin/turns` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Aborts every active turn for operator maintenance and returns `{cancelled:<count>}`. |
+| `DELETE` | `/admin/turns/by-request/{requestId}` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Aborts every active turn carrying the caller-supplied request id and returns `{requestId, cancelled:<count>}`; unknown ids are an idempotent `0`. |
 | `DELETE` | `/admin/turns/{turnId}` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Aborts only that turn's signal and returns `{turnId, cancelled}` (`false` for an unknown id, idempotent). Buffered requests answer `503 request_cancelled` before headers; streamed requests receive a surface-native terminal error frame with code `request_cancelled`. Other turns are unaffected. |
 
 When `OPENCODE_RATE_LIMIT_RPM` is non-zero every authenticated request is charged

@@ -42,8 +42,8 @@ describe("POST /v1/responses/input_tokens", () => {
         instructions: "Answer in one sentence.",
         input: [
           { role: "user", content: [{ type: "input_text", text: "What is the weather in Hanoi today?" }] },
-          { type: "function_call", name: "get_weather", arguments: '{"city":"Hanoi"}' },
-          { type: "function_call_output", output: "31 degrees and humid" },
+          { type: "function_call", call_id: "call_1", name: "get_weather", arguments: '{"city":"Hanoi"}' },
+          { type: "function_call_output", call_id: "call_1", output: "31 degrees and humid" },
         ],
       })
     ).json() as CountBody;

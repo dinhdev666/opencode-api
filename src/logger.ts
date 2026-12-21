@@ -22,6 +22,12 @@ const REDACT_PATHS: readonly string[] = [
   "req.headers['x-api-key']",
   "headers.authorization",
   "headers['x-api-key']",
+  // An `ApiError` retains the raw upstream body and request detail map for
+  // programmatic use. They are never meant for a log line: the error serializer
+  // below strips them from `err`, and these paths cover a caller that logs either
+  // field under any other key.
+  "upstreamBody",
+  "details",
   "password",
   "apiKey",
   "authorization",
@@ -40,6 +46,12 @@ const REDACT_PATHS: readonly string[] = [
   "*.*.*.password",
   "*.*.*.apiKey",
   "*.*.*.upstreamPassword",
+  "*.upstreamBody",
+  "*.details",
+  "*.*.upstreamBody",
+  "*.*.details",
+  "*.*.*.upstreamBody",
+  "*.*.*.details",
 ];
 
 /** Build the pino options shared by every destination. */
@@ -48,13 +60,53 @@ export function loggerOptions(config: Config): LoggerOptions {
     level: config.logLevel,
     base: { service: "opencode-api", instance: config.instanceId },
     timestamp: pino.stdTimeFunctions.isoTime,
-    serializers: { req: requestSerializer },
+    serializers: { req: requestSerializer, err: errorSerializer },
     redact: {
       paths: [...REDACT_PATHS],
       censor: "[redacted]",
       remove: false,
     },
   };
+}
+
+/**
+ * Allow-list the error fields that are safe to log.
+ *
+ * `ApiError` keeps `upstreamBody` (up to 500 characters of the provider's raw
+ * response) and `details` as enumerable properties for programmatic callers.
+ * Pino's default `err` serializer copies every enumerable property, so logging
+ * one leaked an upstream `Authorization` header or a prompt fragment verbatim.
+ * Only the diagnostic vocabulary is kept: type, message, code, status, kind and
+ * stack. Anything else — including `cause`, `details` and `upstreamBody` — never
+ * reaches the destination.
+ */
+function errorSerializer(value: unknown): Record<string, unknown> {
+  if (value instanceof Error) {
+    const error = value as Error & {
+      code?: unknown;
+      status?: unknown;
+      statusCode?: unknown;
+      kind?: unknown;
+    };
+    const status = typeof error.status === "number" ? error.status : error.statusCode;
+    return {
+      type: error.name,
+      message: error.message,
+      ...(typeof error.code === "string" || typeof error.code === "number" ? { code: error.code } : {}),
+      ...(typeof status === "number" ? { status } : {}),
+      ...(typeof error.kind === "string" ? { kind: error.kind } : {}),
+      ...(typeof error.stack === "string" ? { stack: error.stack } : {}),
+    };
+  }
+  if (typeof value === "object" && value !== null) {
+    const record = value as Record<string, unknown>;
+    const allowed: Record<string, unknown> = {};
+    for (const key of ["type", "message", "code", "status", "kind", "stack"] as const) {
+      if (record[key] !== undefined) allowed[key] = record[key];
+    }
+    return allowed;
+  }
+  return { message: String(value) };
 }
 
 /**

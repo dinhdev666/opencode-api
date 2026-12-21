@@ -190,7 +190,7 @@ describe("entry point ordering (COR-10)", () => {
     const source = fs.readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
     const report = source.indexOf("defaultKeyExposureWarning({");
     // End of the reporting branch: the next statement in `main()`.
-    const next = source.indexOf("for (const key of config.apiKeys)");
+    const next = source.indexOf("for (const warning of shortCredentialWarnings(config))");
 
     expect(report).toBeGreaterThan(-1);
     expect(next).toBeGreaterThan(report);

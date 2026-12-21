@@ -1,12 +1,20 @@
 /**
  * Model registry: resolves caller-supplied model names against the models the
- * OpenCode server actually exposes, and caches their capabilities.
+ * OpenCode server actually exposes, caches their capabilities and remembers a
+ * bounded per-model health cooldown for fallback selection.
  */
 import type { Config } from "../config.js";
 import { ApiError } from "../errors.js";
 import type { Logger } from "../logger.js";
 import type { OpencodeAgentInfo, OpencodeModelInfo, OpencodeProviderInfo } from "../types/opencode.js";
 import type { OpencodeClient } from "./client.js";
+import {
+  ModelHealthRegistry,
+  type ModelFailureLike,
+  type ModelHealthEntry,
+  type ModelHealthOptions,
+  type ModelHealthSnapshot,
+} from "./health.js";
 
 export interface ResolvedModel {
   /** Canonical `provider/model` identifier. */
@@ -25,15 +33,25 @@ export interface ModelCatalog {
   fetchedAt: number;
 }
 
+export interface ModelRegistryOptions {
+  /** Deterministic clock for the per-model health circuit breaker. */
+  now?: () => number;
+  /** Override the circuit breaker's cooldown and entry bound. */
+  health?: Omit<ModelHealthOptions, "now">;
+}
+
 const DEFAULT_VARIANT = "default";
 
 export class ModelRegistry {
   readonly #client: OpencodeClient;
   readonly #config: Config;
   readonly #log: Logger;
+  readonly #health: ModelHealthRegistry;
 
   #catalog?: ModelCatalog;
   #inFlight?: Promise<ModelCatalog>;
+  /** A forced refresh waiting for the load that was already running. */
+  #queuedForce?: Promise<ModelCatalog>;
   /**
    * When the upstream first answered with no models while a catalogue was being
    * retained.
@@ -47,10 +65,39 @@ export class ModelRegistry {
    */
   #emptySince?: number;
 
-  constructor(client: OpencodeClient, config: Config, log: Logger) {
+  constructor(client: OpencodeClient, config: Config, log: Logger, options: ModelRegistryOptions = {}) {
     this.#client = client;
     this.#config = config;
     this.#log = log;
+    this.#health = new ModelHealthRegistry({
+      ...options.health,
+      ...(options.now === undefined ? {} : { now: options.now }),
+    });
+  }
+
+  /** True unless the model is inside a recorded rate-limit/overload cooldown. */
+  isModelHealthy(model: string): boolean {
+    return this.#health.isHealthy(model);
+  }
+
+  /** Remember a retryable provider/model failure; non-retryable errors are ignored. */
+  recordModelFailure(model: string, error: ModelFailureLike): boolean {
+    return this.#health.recordFailure(model, error);
+  }
+
+  /** Clear a model's cooldown after it answers successfully. */
+  recordModelSuccess(model: string): void {
+    this.#health.recordSuccess(model);
+  }
+
+  /** Current health of one tracked model, if it has any recorded outcome. */
+  modelHealth(model: string): ModelHealthEntry | undefined {
+    return this.#health.entry(model);
+  }
+
+  /** Read-only health state for `GET /admin/models`. */
+  healthSnapshot(): ModelHealthSnapshot {
+    return this.#health.snapshot();
   }
 
   get cached(): ModelCatalog | undefined {
@@ -73,25 +120,46 @@ export class ModelRegistry {
     if (!force && this.#catalog && Date.now() - this.#catalog.fetchedAt < this.#config.modelCacheTtlMs) {
       return this.#catalog;
     }
-    if (this.#inFlight) return this.#inFlight;
+    if (this.#inFlight) {
+      if (!force) return this.#inFlight;
+      // A forced refresh must not join the older load: the caller explicitly
+      // asked for data fetched after this instant. Queue one fresh load behind
+      // the in-flight one; concurrent forced callers share that queued load.
+      if (this.#queuedForce) return this.#queuedForce;
+      let queued: Promise<ModelCatalog>;
+      queued = this.#inFlight.catch(() => undefined).then(() => {
+        if (this.#queuedForce === queued) this.#queuedForce = undefined;
+        return this.#loadCatalog(true);
+      });
+      this.#queuedForce = queued;
+      return queued;
+    }
 
-    this.#inFlight = (async () => {
-      const [models, providers, agents] = await Promise.all([
-        this.#client.listModels(),
-        this.#client.listProviders().catch(() => [] as OpencodeProviderInfo[]),
-        this.#client.listAgents().catch(() => [] as OpencodeAgentInfo[]),
-      ]);
-      // A freshly started OpenCode server reports readiness before its providers
-      // and built-in agents are registered, so the first `/api/model` or
-      // `/api/agent` call can answer an empty list. Retry briefly instead of
-      // caching that answer for the whole TTL.
-      const settled = await this.#retryEmpty(models, agents);
-      const catalog: ModelCatalog = {
-        models: settled.models,
-        providers,
-        agents: settled.agents,
-        fetchedAt: Date.now(),
-      };
+    let started: Promise<ModelCatalog>;
+    started = this.#runLoad().finally(() => {
+      if (this.#inFlight === started) this.#inFlight = undefined;
+    });
+    this.#inFlight = started;
+    return started;
+  }
+
+  async #runLoad(): Promise<ModelCatalog> {
+    const [models, providers, agents] = await Promise.all([
+      this.#client.listModels(),
+      this.#client.listProviders().catch(() => [] as OpencodeProviderInfo[]),
+      this.#client.listAgents().catch(() => [] as OpencodeAgentInfo[]),
+    ]);
+    // A freshly started OpenCode server reports readiness before its providers
+    // and built-in agents are registered, so the first `/api/model`,
+    // `/api/provider` or `/api/agent` call can answer an empty list. Retry all
+    // three briefly instead of caching that answer for the whole TTL.
+    const settled = await this.#retryEmpty(models, agents, providers);
+    const catalog: ModelCatalog = {
+      models: settled.models,
+      providers: settled.providers,
+      agents: settled.agents,
+      fetchedAt: Date.now(),
+    };
       // An empty model list is never a usable catalogue: do not cache it, so the
       // next request picks the models up as soon as the provider registers them
       // (previously every request failed with `model_not_found` for the full
@@ -145,30 +213,27 @@ export class ModelRegistry {
           "OpenCode reported no models; the catalogue will be retried on the next request",
         );
       }
-      return catalog;
-    })().finally(() => {
-      this.#inFlight = undefined;
-    });
-
-    return this.#inFlight;
+    return catalog;
   }
 
   /**
    * Re-read the parts of the catalogue that can arrive empty right after the
    * server starts.
    *
-   * Both lists are retried independently, with short delays, so a cold start
-   * costs at most about a second before the caller sees the real answer.
+   * All three lists are retried independently, with short delays, so a cold
+   * start costs at most about a second before the caller sees the real answer.
    */
   async #retryEmpty(
     models: OpencodeModelInfo[],
     agents: OpencodeAgentInfo[],
-  ): Promise<{ models: OpencodeModelInfo[]; agents: OpencodeAgentInfo[] }> {
+    providers: OpencodeProviderInfo[],
+  ): Promise<{ models: OpencodeModelInfo[]; agents: OpencodeAgentInfo[]; providers: OpencodeProviderInfo[] }> {
     let currentModels = models;
     let currentAgents = agents;
+    let currentProviders = providers;
 
     for (const delayMs of [250, 750]) {
-      if (currentModels.length > 0 && currentAgents.length > 0) break;
+      if (currentModels.length > 0 && currentAgents.length > 0 && currentProviders.length > 0) break;
       // The timer is unref'd: a cold-start retry must never hold the event loop
       // open once shutdown has begun.
       await new Promise((resolve) => {
@@ -189,9 +254,16 @@ export class ModelRegistry {
           /* keep retrying */
         }
       }
+      if (currentProviders.length === 0) {
+        try {
+          currentProviders = await this.#client.listProviders();
+        } catch {
+          /* keep retrying */
+        }
+      }
     }
 
-    return { models: currentModels, agents: currentAgents };
+    return { models: currentModels, agents: currentAgents, providers: currentProviders };
   }
 
   async list(): Promise<OpencodeModelInfo[]> {
