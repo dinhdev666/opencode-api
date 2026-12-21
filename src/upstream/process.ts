@@ -68,6 +68,14 @@ export interface UpstreamEndpoint {
   source: EndpointSource;
   pid?: number;
   version?: string;
+  /**
+   * Monotonic publication id.
+   *
+   * A request captures the generation of the endpoint it used, so a late
+   * failure can be ignored once a replacement has been published. Optional so
+   * scripted endpoints in tests keep working; an absent id means "unscoped".
+   */
+  generation?: number;
 }
 
 export interface UpstreamStatus {
@@ -113,6 +121,8 @@ const START_BACKOFF_MAX_MS = 30_000;
  * value split across pipe chunks is always seen together.
  */
 const MAX_LOG_PARTIAL_LINE_CHARS = 256 * 1024;
+/** Most log bytes queued while a rotated stream is still closing. */
+const MAX_PENDING_LOG_BYTES = 1024 * 1024;
 
 /**
  * Number of readiness scans performed, exposed for tests.
@@ -325,10 +335,10 @@ export class UpstreamProcess {
    * spawning a replacement.
    */
   #reprobe = false;
-  /** URL the live `#child` last published, for the `reprobe()` re-verification. */
-  #childUrl?: string;
-  /** Credential that goes with `#childUrl`. Never exposed through `status()`. */
-  #childPassword?: string;
+  /** Last published endpoint for any source, used by the `reprobe()` re-verification. */
+  #remembered?: UpstreamEndpoint;
+  /** Monotonic counter behind `UpstreamEndpoint.generation`. */
+  #endpointGeneration = 0;
 
   constructor(
     config: Config,
@@ -404,6 +414,7 @@ export class UpstreamProcess {
     // upstream restart and must not be counted as one.
     if (this.#endpoint) this.#invalidatedPending = true;
     this.#endpoint = undefined;
+    this.#forgetRemembered();
   }
 
   async stop(): Promise<void> {
@@ -423,7 +434,7 @@ export class UpstreamProcess {
     const child = this.#child;
     this.#child = undefined;
     this.#endpoint = undefined;
-    this.#forgetChildEndpoint();
+    this.#forgetRemembered();
 
     // A start that is still inside its readiness window lives in `#liveChildren`
     // only, so `#child` alone is not enough: without this, a stop() during a cold
@@ -468,7 +479,14 @@ export class UpstreamProcess {
    * `resolve()` re-verifies the remembered child endpoint first (with `#probe`'s
    * own 5 s bound) and only spawns a replacement when it no longer answers.
    */
-  reprobe(reason: string): void {
+  reprobe(reason: string, generation?: number): void {
+    if (generation !== undefined && this.#endpoint?.generation !== generation) {
+      this.#log.debug(
+        { reason, generation, current: this.#endpoint?.generation },
+        "ignoring a re-probe request from a replaced endpoint",
+      );
+      return;
+    }
     this.#lastError = reason;
     // Only an actually published endpoint is worth re-verifying. The flag is only
     // ever raised here, never lowered: a second timeout that arrives before the
@@ -591,11 +609,11 @@ export class UpstreamProcess {
       const probe = await this.#probeEndpoint(endpoint);
       if (probe === "ok") {
         assertNotStopped();
-        this.#endpoint = endpoint;
+        const published = this.#publish(endpoint);
         // The configured endpoint answers: the failure chain is broken.
         this.#startFailures = 0;
         this.#startBackoffUntil = 0;
-        return endpoint;
+        return published;
       }
       if (probe === "unauthorized") {
         this.#lastError = unauthorizedMessage(endpoint.url);
@@ -624,9 +642,12 @@ export class UpstreamProcess {
       const probe = await this.#probeEndpoint(remembered);
       assertNotStopped();
       if (probe === "ok") {
-        this.#endpoint = remembered;
-      this.#log.info({ url: displayUpstreamUrl(remembered.url) }, "re-verified the OpenCode server after a timed-out request");
-        return remembered;
+        const published = this.#publish(remembered);
+        this.#log.info(
+          { url: displayUpstreamUrl(remembered.url) },
+          "re-verified the OpenCode server after a timed-out request",
+        );
+        return published;
       }
       // Re-verification failed, or proved an authentication problem: neither
       // keeps a child that cannot serve requests.
@@ -642,7 +663,7 @@ export class UpstreamProcess {
       this.#stalePending = true;
       const child = this.#child;
       this.#child = undefined;
-      this.#forgetChildEndpoint();
+      this.#forgetRemembered();
       if (child && child.exitCode === null) {
         this.#log.warn({ pid: child.pid }, "terminating the OpenCode server that failed its re-probe");
         try {
@@ -659,10 +680,8 @@ export class UpstreamProcess {
       try {
         spawned = await this.#spawn();
         assertNotStopped();
-        this.#endpoint = spawned.endpoint;
+        const published = this.#publish(spawned.endpoint);
         this.#reprobe = false;
-        this.#childUrl = spawned.endpoint.url;
-        this.#childPassword = spawned.endpoint.password;
         this.#lastStartedAt = Date.now();
         this.#startFailures = 0;
         this.#startBackoffUntil = 0;
@@ -673,7 +692,7 @@ export class UpstreamProcess {
           { url: displayUpstreamUrl(spawned.endpoint.url), pid: spawned.endpoint.pid, binary: this.#binary, reason },
           "started private OpenCode server",
         );
-        return spawned.endpoint;
+        return published;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (spawned !== undefined) {
@@ -727,14 +746,14 @@ export class UpstreamProcess {
 
     if (discovered) {
       assertNotStopped();
-      this.#endpoint = discovered;
+      const published = this.#publish(discovered);
       this.#reprobe = false;
       // Discovery succeeded, so the failure chain is broken: a later resolve
       // after this endpoint dies must not be blocked by the spawn backoff.
       this.#startFailures = 0;
       this.#startBackoffUntil = 0;
       this.#log.info({ url: displayUpstreamUrl(discovered.url), pid: discovered.pid }, "using discovered OpenCode service");
-      return discovered;
+      return published;
     }
     failures.push("no running OpenCode background service was found");
 
@@ -752,15 +771,12 @@ export class UpstreamProcess {
    * was dropped.
    */
   #rememberedEndpoint(): UpstreamEndpoint | undefined {
+    const remembered = this.#remembered;
+    if (remembered === undefined) return undefined;
+    if (remembered.source !== "spawned") return remembered;
     const child = this.#child;
-    if (!child || child.exitCode !== null || this.#childUrl === undefined) return undefined;
-    const pid = child.pid;
-    return {
-      url: this.#childUrl,
-      password: this.#childPassword,
-      source: "spawned",
-      ...(pid === undefined ? {} : { pid }),
-    };
+    if (!child || child.exitCode !== null) return undefined;
+    return remembered;
   }
 
   async #discover(): Promise<UpstreamEndpoint | undefined> {
@@ -779,10 +795,24 @@ export class UpstreamProcess {
     return undefined;
   }
 
-  /** Forget the URL of a child that is no longer supervised. */
-  #forgetChildEndpoint(): void {
-    this.#childUrl = undefined;
-    this.#childPassword = undefined;
+  /** Forget the last published endpoint, e.g. after a stop or a stale kill. */
+  #forgetRemembered(): void {
+    this.#remembered = undefined;
+  }
+
+  /**
+   * Publish an endpoint under a fresh generation and remember it for `reprobe()`.
+   *
+   * Every source — configured, spawned and discovered — is remembered, so a
+   * timeout on a discovered background service re-verifies that service instead
+   * of falling through to a duplicate spawn or a second discovery.
+   */
+  #publish(endpoint: UpstreamEndpoint): UpstreamEndpoint {
+    this.#endpointGeneration += 1;
+    const published: UpstreamEndpoint = { ...endpoint, generation: this.#endpointGeneration };
+    this.#endpoint = published;
+    this.#remembered = { ...published };
+    return published;
   }
 
   /** Check that an endpoint answers an authenticated request. */
@@ -897,6 +927,27 @@ export class UpstreamProcess {
     // diagnostics survive a broken log file.
     let logActive = true;
     const logPath = path.join(logDir, `opencode-${port}.log`);
+    let logStream: fs.WriteStream | undefined;
+    /** Bytes already in the current file; reset by every rotation. */
+    let logBytes = 0;
+    /** A rotation is waiting for the previous stream to close. */
+    let rotating = false;
+    /** The child exited while a rotation was in flight: close the replacement too. */
+    let closeLogRequested = false;
+    /** Payloads produced while the previous stream is closing. */
+    const rotationQueue: string[] = [];
+    let rotationQueueBytes = 0;
+    /** The stream that asked for backpressure, if any. */
+    let pausedByLog: fs.WriteStream | undefined;
+
+    const resumeBackpressure = (stream?: fs.WriteStream): void => {
+      if (pausedByLog === undefined) return;
+      if (stream !== undefined && pausedByLog !== stream) return;
+      pausedByLog = undefined;
+      child.stdout.resume();
+      child.stderr.resume();
+    };
+
     /**
      * Open the child's log file, keeping the last write failure sticky.
      *
@@ -909,6 +960,9 @@ export class UpstreamProcess {
         if (!logActive) return;
         logActive = false;
         this.#log.warn({ err: error.message, port }, "could not write the OpenCode server log file");
+        resumeBackpressure(stream);
+        rotationQueue.length = 0;
+        rotationQueueBytes = 0;
         stream.destroy();
       });
       return stream;
@@ -924,16 +978,11 @@ export class UpstreamProcess {
       logActive = false;
       this.#log.warn({ port, path: logPath }, "could not write the OpenCode server log file");
     }
-    let logStream: fs.WriteStream | undefined = logActive ? openLogStream("a") : undefined;
-    /**
-     * Bytes already in the current file; reset by every rotation.
-     *
-     * Seeded from the file that survived an earlier gateway run, so the cap
-     * bounds the file itself rather than "what this process appended": the port
-     * names are reused, and without the seed every restart could add another cap
-     * worth of output to a file that is already full.
-     */
-    let logBytes = 0;
+    logStream = logActive ? openLogStream("a") : undefined;
+    // Seeded from the file that survived an earlier gateway run, so the cap
+    // bounds the file itself rather than "what this process appended": the port
+    // names are reused, and without the seed every restart could add another cap
+    // worth of output to a file that is already full.
     try {
       logBytes = fs.statSync(logPath).size;
     } catch {
@@ -941,35 +990,125 @@ export class UpstreamProcess {
     }
 
     /**
+     * Append one payload and apply backpressure to the child when the stream
+     * buffers.
+     *
+     * `write()` returning false is the only signal a slow disk gives. Ignoring it
+     * let a chatty long-lived server grow the in-process buffer without bound
+     * even though the file itself is capped.
+     */
+    const appendLogPayload = (payload: string): void => {
+      const stream = logStream;
+      if (!logActive || stream === undefined || stream.destroyed) return;
+      const wrote = stream.write(payload);
+      logBytes += Buffer.byteLength(payload);
+      if (!wrote && pausedByLog === undefined) {
+        pausedByLog = stream;
+        child.stdout.pause();
+        child.stderr.pause();
+        stream.once("drain", () => resumeBackpressure(stream));
+      }
+    };
+
+    /** Close the active log stream, deferring until an in-flight rotation ends. */
+    const endLog = (): void => {
+      if (rotating) {
+        closeLogRequested = true;
+        return;
+      }
+      logStream?.end();
+      logStream = undefined;
+    };
+
+    /**
+     * Bounded queue for output produced while the old stream closes.
+     *
+     * Keeping the *newest* output matters: the tail is what an operator reads
+     * after a crash. The queue is capped so a stalled disk cannot move the
+     * unbounded buffer from the stream into this array.
+     */
+    const enqueueRotated = (payload: string): void => {
+      const size = Buffer.byteLength(payload);
+      while (rotationQueueBytes + size > MAX_PENDING_LOG_BYTES && rotationQueue.length > 0) {
+        const dropped = rotationQueue.shift();
+        if (dropped === undefined) break;
+        rotationQueueBytes -= Buffer.byteLength(dropped);
+      }
+      if (rotationQueueBytes + size > MAX_PENDING_LOG_BYTES) return;
+      rotationQueue.push(payload);
+      rotationQueueBytes += size;
+    };
+
+    /** Open the replacement only once the previous descriptor is closed. */
+    const finishRotation = (): void => {
+      rotating = false;
+      resumeBackpressure();
+      if (!logActive) {
+        rotationQueue.length = 0;
+        rotationQueueBytes = 0;
+        return;
+      }
+      const replacement = openLogStream("w");
+      logStream = replacement;
+      logBytes = 0;
+      const queued = rotationQueue.splice(0);
+      rotationQueueBytes = 0;
+      // Replay through the same cap check: the burst that arrived while the old
+      // stream closed can itself outgrow the cap and need another rotation.
+      for (const payload of queued) appendRedactedLog(payload);
+      if (closeLogRequested && !rotating) {
+        closeLogRequested = false;
+        const current = logStream;
+        logStream = undefined;
+        current?.end();
+      }
+    };
+
+    /**
      * Truncate the log file once it outgrows `OPENCODE_UPSTREAM_LOG_MAX_BYTES`.
      *
      * The child appends for its whole lifetime and the same ten port names are
-     * reused across gateway restarts, so an unbounded file grows forever. The
-     * replaced stream is *ended* rather than destroyed: `destroy()` drops whatever
-     * `write()` had buffered, so the newest output — the tail an operator reads
-     * after a crash — was the part most likely to be lost on every rotation.
-     * `end()` flushes first. Nothing is appended to a discarded file: the old
-     * descriptor is opened with `O_APPEND`, but by the time `end()` completes the
-     * stream is closed and `logStream` already points at the replacement.
+     * reused across gateway restarts, so an unbounded file grows forever. The old
+     * stream is *ended* and awaited (`close`) before the replacement is opened with
+     * `"w"`: opening the replacement first let already-buffered writes of the old
+     * descriptor land after the truncation. `end()` flushes instead of dropping
+     * the newest output, which `destroy()` would have lost.
      */
     const rotateLog = (): void => {
       const previous = logStream;
-      logStream = openLogStream("w");
+      if (previous === undefined) return;
+      rotating = true;
+      logStream = undefined;
       logBytes = 0;
-      previous?.end();
+      if (previous.closed) queueMicrotask(finishRotation);
+      else previous.once("close", finishRotation);
+      previous.end();
     };
 
-    /** Append already-redacted text, rotating first when it would cross the cap. */
-    const writeLogText = (text: string): void => {
-      if (!logActive || logStream === undefined || text.length === 0) return;
-      const payload = redactUpstreamSecret(text);
+    /** Append an already-redacted payload, rotating first when it would cross the cap. */
+    const appendRedactedLog = (payload: string): void => {
+      if (!logActive) return;
+      if (rotating) {
+        enqueueRotated(payload);
+        return;
+      }
+      if (logStream === undefined) return;
       const size = Buffer.byteLength(payload);
       const cap = this.#config.upstreamLogMaxBytes;
       // A single chunk larger than the cap is still written whole; the next one
       // rotates, so the file stays bounded by the cap plus one chunk.
-      if (cap > 0 && logBytes > 0 && logBytes + size > cap) rotateLog();
-      logStream.write(payload);
-      logBytes += size;
+      if (cap > 0 && logBytes > 0 && logBytes + size > cap) {
+        rotateLog();
+        enqueueRotated(payload);
+        return;
+      }
+      appendLogPayload(payload);
+    };
+
+    /** Redact a raw chunk and append it under the cap. */
+    const writeLogText = (text: string): void => {
+      if (!logActive || text.length === 0) return;
+      appendRedactedLog(redactUpstreamSecret(text));
     };
 
     /**
@@ -1116,13 +1255,13 @@ export class UpstreamProcess {
       child.once("error", (error) => {
         this.#liveChildren.delete(child);
         flushLog();
-        logStream?.end();
+        endLog();
         finish(error);
         this.#releaseExitHookIfIdle();
       });
       child.once("exit", (code, signal) => {
         flushLog();
-        logStream?.end();
+        endLog();
         const wasHandedOff = outcomes.shift() ?? false;
         if (!settled) {
           finish(
@@ -1205,7 +1344,7 @@ export class UpstreamProcess {
     this.#lastError = `OpenCode server exited (code=${code ?? "null"}, signal=${signal ?? "null"})`;
     this.#endpoint = undefined;
     this.#child = undefined;
-    this.#forgetChildEndpoint();
+    this.#forgetRemembered();
   }
 
   /**
@@ -1217,9 +1356,17 @@ export class UpstreamProcess {
    * also killed here, so the next `resolve()` starts a replacement instead of
    * leaving a hung child listening on the internal port.
    */
-  markStale(reason: string): void {
+  markStale(reason: string, generation?: number): void {
+    if (generation !== undefined && this.#endpoint?.generation !== generation) {
+      this.#log.debug(
+        { reason, generation, current: this.#endpoint?.generation },
+        "ignoring a stale signal from a replaced endpoint",
+      );
+      return;
+    }
     const stale = this.#endpoint;
     this.#endpoint = undefined;
+    this.#forgetRemembered();
     this.#lastError = reason;
     if (stale) this.#stalePending = true;
 
@@ -1230,7 +1377,6 @@ export class UpstreamProcess {
     // Clear the handle before killing: the exit of a server we no longer track
     // must not overwrite `lastError` (see `#onChildExit`).
     this.#child = undefined;
-    this.#forgetChildEndpoint();
     this.#log.warn({ pid: child.pid, reason }, "terminating the stale OpenCode server");
     try {
       child.kill("SIGKILL");

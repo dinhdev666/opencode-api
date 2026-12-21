@@ -5,7 +5,8 @@
  * are dispatched to listeners keyed by session id. The stream is documented as
  * volatile by OpenCode ("a slow consumer overflows and fails the stream, and
  * events during disconnection are missed"), so the hub reconnects automatically
- * and notifies subscribers so they can reconcile by polling.
+ * and notifies subscribers; completions use that signal to reconcile a gap from
+ * `GET /api/session/{id}/message` after the grace window.
  */
 import type { Config } from "../config.js";
 import type { Logger } from "../logger.js";
@@ -47,6 +48,29 @@ const MAX_FRAME_BUFFER_BYTES = 1024 * 1024;
 
 type ReconnectReason = "idle" | "ended" | "rejected";
 
+export type EventFrameDropReason = "malformed" | "no_session" | "no_subscriber";
+
+export interface EventFrameDropCounts {
+  malformed: number;
+  no_session: number;
+  no_subscriber: number;
+}
+
+/** Read-only diagnostics an operator can inspect without reconnecting the hub. */
+export interface EventStreamSnapshot {
+  started: boolean;
+  connected: boolean;
+  generation: number;
+  reconnectDelayMs: number;
+  /** Epoch milliseconds, or `null` when the hub has never observed one. */
+  lastConnectedAt: number | null;
+  lastFrameAt: number | null;
+  lastReconnectAt: number | null;
+  reconnectCount: number;
+  frameCount: number;
+  droppedFrames: EventFrameDropCounts;
+}
+
 export interface EventHubOptions {
   /** Override the idle-read watchdog; tests use a small value instead of waiting 45 s. */
   idleTimeoutMs?: number;
@@ -74,6 +98,14 @@ export class EventHub {
   #reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
   /** When `server.connected` was parsed on the current connection. */
   #connectedAt?: number;
+  /** Most recent `server.connected` frame, retained across disconnects. */
+  #lastConnectedAt?: number;
+  /** Most recent parsed data frame of any type. */
+  #lastFrameAt?: number;
+  #lastReconnectAt?: number;
+  #reconnectCount = 0;
+  #frameCount = 0;
+  readonly #droppedFrames: EventFrameDropCounts = { malformed: 0, no_session: 0, no_subscriber: 0 };
   /** Why the current attempt is about to be abandoned; classified in `#loop`. */
   #dropReason?: ReconnectReason;
 
@@ -127,6 +159,47 @@ export class EventHub {
    */
   get generation(): number {
     return this.#generation;
+  }
+
+  /** Epoch milliseconds of the most recent `server.connected` frame. */
+  get lastConnectedAt(): number | undefined {
+    return this.#lastConnectedAt;
+  }
+
+  /** Epoch milliseconds of the most recent parsed data frame. */
+  get lastFrameAt(): number | undefined {
+    return this.#lastFrameAt;
+  }
+
+  /** Epoch milliseconds of the most recent reconnect bookkeeping. */
+  get lastReconnectAt(): number | undefined {
+    return this.#lastReconnectAt;
+  }
+
+  /** Number of connection attempts that ended and scheduled a reconnect. */
+  get reconnectCount(): number {
+    return this.#reconnectCount;
+  }
+
+  /** Number of valid parsed data frames handled since startup. */
+  get frameCount(): number {
+    return this.#frameCount;
+  }
+
+  /** Read-only snapshot used by `GET /admin/events`. */
+  snapshot(): EventStreamSnapshot {
+    return {
+      started: this.#running,
+      connected: this.#connected,
+      generation: this.#generation,
+      reconnectDelayMs: this.#reconnectDelayMs,
+      lastConnectedAt: this.#lastConnectedAt ?? null,
+      lastFrameAt: this.#lastFrameAt ?? null,
+      lastReconnectAt: this.#lastReconnectAt ?? null,
+      reconnectCount: this.#reconnectCount,
+      frameCount: this.#frameCount,
+      droppedFrames: { ...this.#droppedFrames },
+    };
   }
 
   /** Start the background subscription. Idempotent. */
@@ -234,6 +307,8 @@ export class EventHub {
     const wasConnected = this.#connected;
     const connectedAt = this.#connectedAt;
     const reason = this.#dropReason ?? "ended";
+    this.#reconnectCount += 1;
+    this.#lastReconnectAt = Date.now();
     this.#connected = false;
     this.#connectedAt = undefined;
     // Every ended attempt is a reconnect trigger, including one that never
@@ -330,6 +405,8 @@ export class EventHub {
       // connection prefix the first frame of the new one.
       const decoder = new TextDecoder();
       let buffer = "";
+      /** Strip one BOM at the start of the connection, if the decoder left it. */
+      let atStreamStart = true;
 
       // One watchdog timer for the whole attempt, refreshed before every read
       // instead of a `Promise.race` per chunk. The race allocated two promises and
@@ -359,6 +436,10 @@ export class EventHub {
             break;
           }
           buffer += decoder.decode(chunk.value, { stream: true });
+          if (atStreamStart && buffer.length > 0) {
+            atStreamStart = false;
+            if (buffer.startsWith("\uFEFF")) buffer = buffer.slice(1);
+          }
 
           let boundary = findBoundary(buffer);
           while (boundary !== -1) {
@@ -372,7 +453,7 @@ export class EventHub {
             // No blank line in over a megabyte: the partial frame is unusable, and
             // keeping it would grow without bound while every chunk rescans it.
             // Drop it and start the next frame from a clean buffer.
-            this.#metrics.eventFramesDropped.inc({ reason: "malformed" });
+            this.#dropFrame("malformed");
             this.#log.debug({ bytes: buffer.length }, "dropping oversized event frame");
             buffer = "";
             // Discard the bytes of a split UTF-8 code point that belong to the
@@ -414,7 +495,7 @@ export class EventHub {
     const dataLines: string[] = [];
     let eventName: string | undefined;
 
-    for (const rawLine of frame.split(/\r?\n/)) {
+    for (const rawLine of frame.split(/\r\n|\r|\n/)) {
       if (rawLine.startsWith(":")) continue; // heartbeat / comment
       const separator = rawLine.indexOf(":");
       if (separator === -1) continue;
@@ -430,7 +511,7 @@ export class EventHub {
     try {
       value = JSON.parse(dataLines.join("\n"));
     } catch {
-      this.#metrics.eventFramesDropped.inc({ reason: "malformed" });
+      this.#dropFrame("malformed");
       this.#log.debug({ frame: frame.slice(0, 200) }, "ignoring malformed event frame");
       return;
     }
@@ -442,7 +523,7 @@ export class EventHub {
     // `event_stream_lost`), dropped every frame queued behind it and was not
     // counted as malformed. Only a JSON object can be a frame.
     if (typeof value !== "object" || value === null || Array.isArray(value)) {
-      this.#metrics.eventFramesDropped.inc({ reason: "malformed" });
+      this.#dropFrame("malformed");
       this.#log.debug({ frame: frame.slice(0, 200) }, "ignoring malformed event frame");
       return;
     }
@@ -451,9 +532,12 @@ export class EventHub {
     if (!parsed.type && eventName) parsed.type = eventName;
     if (!parsed.type) return;
 
+    this.#frameCount += 1;
+    this.#lastFrameAt = Date.now();
     if (parsed.type === "server.connected") {
       this.#connected = true;
-      this.#connectedAt = Date.now();
+      this.#connectedAt = this.#lastFrameAt;
+      this.#lastConnectedAt = this.#lastFrameAt;
       this.#metrics.eventStream.set(1);
       this.#notifyWaiters();
       return;
@@ -461,12 +545,12 @@ export class EventHub {
 
     const sessionId = sessionIdOf(parsed);
     if (!sessionId) {
-      this.#metrics.eventFramesDropped.inc({ reason: "no_session" });
+      this.#dropFrame("no_session");
       return;
     }
     const listeners = this.#listeners.get(sessionId);
     if (!listeners || listeners.size === 0) {
-      this.#metrics.eventFramesDropped.inc({ reason: "no_subscriber" });
+      this.#dropFrame("no_subscriber");
       return;
     }
     for (const listener of listeners) {
@@ -477,6 +561,11 @@ export class EventHub {
       }
     }
   }
+
+  #dropFrame(reason: EventFrameDropReason): void {
+    this.#droppedFrames[reason] += 1;
+    this.#metrics.eventFramesDropped.inc({ reason });
+  }
 }
 
 function sessionIdOf(event: OpencodeEvent): string | undefined {
@@ -486,12 +575,31 @@ function sessionIdOf(event: OpencodeEvent): string | undefined {
 }
 
 function findBoundary(buffer: string): { index: number; length: number } | -1 {
-  const lf = buffer.indexOf("\n\n");
-  const crlf = buffer.indexOf("\r\n\r\n");
-  if (lf === -1 && crlf === -1) return -1;
-  if (lf === -1) return { index: crlf, length: 4 };
-  if (crlf === -1) return { index: lf, length: 2 };
-  return lf < crlf ? { index: lf, length: 2 } : { index: crlf, length: 4 };
+  // A blank line terminates a frame. SSE allows CRLF, LF and lone CR as line
+  // terminators, so the boundary is any two adjacent terminators. A trailing
+  // "\r" may still be completed to "\r\n" by the next chunk, so an incomplete
+  // pair at the very end of the buffer waits for more input.
+  for (let index = 0; index < buffer.length - 1; index += 1) {
+    const char = buffer[index];
+    if (char === "\r" && buffer[index + 1] === "\n") {
+      const after = index + 2;
+      if (after >= buffer.length) return -1;
+      const next = buffer[after];
+      if (next === "\n") return { index, length: 3 };
+      if (next === "\r") {
+        if (after + 1 < buffer.length && buffer[after + 1] === "\n") return { index, length: 4 };
+        return { index, length: 3 };
+      }
+      // This LF belonged to the CRLF, not to a separate blank line.
+      index += 1;
+      continue;
+    }
+    if (char === "\n" || char === "\r") {
+      const next = buffer[index + 1];
+      if (next === "\n" || next === "\r") return { index, length: 2 };
+    }
+  }
+  return -1;
 }
 
 function delay(ms: number): Promise<void> {
@@ -510,4 +618,3 @@ function delay(ms: number): Promise<void> {
  * `read()` can reject with.
  */
 class IdleReadTimeoutError extends Error {}
-

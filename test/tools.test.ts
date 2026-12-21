@@ -259,16 +259,13 @@ describe("parseToolCallBody", () => {
     expect(JSON.parse(calls[0]?.arguments ?? "null")).toEqual({ text: whitespace });
   });
 
-  it("parses a 64 KiB whitespace body in linear time", () => {
+  it("treats a 64 KiB whitespace body as no calls", () => {
     // `.replace(/\s*```\s*$/, "")` re-tried the leading `\s*` at every offset, so
-    // this body cost about a second of blocked event loop per parse. A generous
-    // wall-clock bound is enough to tell linear from quadratic at this size (the
-    // old code took ~1 s, the linear walk takes well under a millisecond).
+    // this body cost about a second of blocked event loop per parse. The linear
+    // walk is pinned by the benchmark budget in `pnpm bench:perf`; the unit gate
+    // asserts only the documented result.
     const body = " ".repeat(64 * 1024);
     expect(parseToolCallBody(body)).toEqual([]);
-    const startedAt = performance.now();
-    expect(parseToolCallBody(body)).toEqual([]);
-    expect(performance.now() - startedAt).toBeLessThan(250);
   });
 
   it("rejects a call whose name the request never declared", () => {
@@ -308,14 +305,10 @@ describe("parseToolCallBody", () => {
     expect(calls[0]?.arguments).toBe('{"x":1}');
   });
 
-  it("scans a trailing-comma whitespace run once", () => {
+  it("repairs a trailing comma after a 64 KiB whitespace run", () => {
     const whitespace = " ".repeat(64 * 1024);
     const body = `{"name":"a","arguments":{"x":1},${whitespace}}`;
     expect(parseToolCallBody(body)).toHaveLength(1);
-
-    const startedAt = performance.now();
-    expect(parseToolCallBody(body)).toHaveLength(1);
-    expect(performance.now() - startedAt).toBeLessThan(250);
   });
 });
 
@@ -415,6 +408,41 @@ describe("ToolCallFilter", () => {
     filter.push(envelope({ name: "a", arguments: {} }));
     expect(filter.drainCalls().map((call) => call.name)).toEqual(["a"]);
     expect(filter.drainCalls()).toEqual([]);
+  });
+
+  it("drains collected calls on finish so a second finish does not replay them (B-25)", () => {
+    const filter = new ToolCallFilter();
+    filter.push(envelope({ name: "a", arguments: {} }));
+
+    const first = filter.finish();
+    expect(first.calls.map((call) => call.name)).toEqual(["a"]);
+
+    const second = filter.finish();
+    expect(second.calls).toEqual([]);
+    expect(second.text).toBe("");
+  });
+
+  it("does not replay calls collected before a later envelope (B-25)", () => {
+    const filter = new ToolCallFilter();
+    filter.push(envelope({ name: "a", arguments: {} }));
+    const first = filter.finish();
+    expect(first.calls.map((call) => call.name)).toEqual(["a"]);
+
+    filter.push(envelope({ name: "b", arguments: {} }));
+    const second = filter.finish();
+    expect(second.calls.map((call) => call.name)).toEqual(["b"]);
+  });
+
+  it("empties the running total once finish returned the calls (B-25)", () => {
+    const filter = new ToolCallFilter();
+    filter.push(envelope({ name: "a", arguments: {} }));
+    expect(filter.calls).toHaveLength(1);
+
+    const tail = filter.finish();
+    expect(tail.calls.map((call) => call.name)).toEqual(["a"]);
+    expect(filter.calls).toEqual([]);
+    expect(filter.drainCalls()).toEqual([]);
+    expect(filter.finish().calls).toEqual([]);
   });
 
   it("surfaces an unterminated envelope as text instead of losing it", () => {

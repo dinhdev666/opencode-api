@@ -27,8 +27,17 @@ export const MAX_STOP_SEQUENCES = 16;
 /** Maximum length, in characters, of one delimiter. */
 export const MAX_STOP_SEQUENCE_LENGTH = 256;
 
-/** Maximum combined length, in characters, of all delimiters of one request. */
-export const MAX_STOP_SEQUENCE_BYTES = 1024;
+/**
+ * Maximum combined length, in characters (UTF-16 code units, the unit
+ * `String.prototype.length` measures), of all delimiters of one request.
+ *
+ * Named for the unit it enforces: the check sums `sequence.length`, not
+ * `Buffer.byteLength(sequence)`, so a multi-byte delimiter counts once per
+ * character. The previous name, `MAX_STOP_SEQUENCE_BYTES`, implied a UTF-8 byte
+ * cap that was never applied. The documented limit (`docs/API.md`) is
+ * characters.
+ */
+export const MAX_STOP_SEQUENCE_CHARS = 1024;
 
 /**
  * Normalise the `stop` / `stop_sequences` field of a request body.
@@ -67,9 +76,9 @@ export function normaliseStopSequences(
     total += sequence.length;
   }
 
-  if (total > MAX_STOP_SEQUENCE_BYTES) {
+  if (total > MAX_STOP_SEQUENCE_CHARS) {
     throw ApiError.badRequest(
-      `\`${param}\` may declare at most ${MAX_STOP_SEQUENCE_BYTES} characters across all entries; ` +
+      `\`${param}\` may declare at most ${MAX_STOP_SEQUENCE_CHARS} characters across all entries; ` +
         `${total} were supplied.`,
       { code: "invalid_request", param },
     );

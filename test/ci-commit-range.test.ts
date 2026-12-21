@@ -26,6 +26,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { readRepoFile as read, repoRoot } from "./helpers/source-inventory.js";
 
 const resolver = path.join(repoRoot, "scripts/lint-commit-base.mjs");
+const rangeLinter = path.join(repoRoot, "scripts/lint-commit-range.mjs");
 const absentRevision = "fcb84df511821ae1ca7562147a8bdd16d96a142d";
 const zeroRevision = "0000000000000000000000000000000000000000";
 
@@ -219,5 +220,107 @@ describe("the commit-messages job resolves the floor through the script", () => 
   it("lints one revision, not the whole history, when no floor is left", () => {
     expect(step).toContain("pnpm exec commitlint --last --verbose");
     expect(step).not.toMatch(/commitlint --to /);
+  });
+});
+
+/** Run the range/head linter in a scratch repository and capture its verdict. */
+function lintRange(cwd: string, ...args: string[]): { status: number; output: string } {
+  try {
+    const output = execFileSync("node", [rangeLinter, ...args], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return { status: 0, output };
+  } catch (error) {
+    const failure = error as { status?: number; stdout?: string; stderr?: string };
+    return { status: failure.status ?? 1, output: `${failure.stdout ?? ""}${failure.stderr ?? ""}` };
+  }
+}
+
+describe("the local head mode lints raw messages with default ignores disabled", () => {
+  it("lints a root commit when it is named directly", () => {
+    const repo = scratchRepo();
+    const root = commit(repo, "feat(sessions): write the first commit");
+
+    const result = lintRange(repo, "--head", root);
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain("feat(sessions): write the first commit");
+  });
+
+  it("rejects an invalid root commit message", () => {
+    const repo = scratchRepo();
+    const root = commit(repo, "update stuff");
+
+    const result = lintRange(repo, "--head", root);
+
+    expect(result.status, result.output).toBe(1);
+    expect(result.output).toContain("type-empty");
+  });
+
+  it("rejects the default merge subject git writes, as CI does", () => {
+    const repo = scratchRepo();
+    commit(repo, "feat(history): write the first commit");
+    git(repo, "checkout", "--quiet", "-b", "feature/raw-head");
+    commit(repo, "fix(sessions): release the slot after a timeout");
+    git(repo, "checkout", "--quiet", "main");
+    git(repo, "merge", "--quiet", "--no-ff", "--message", "Merge branch 'feature/raw-head'", "feature/raw-head");
+
+    const result = lintRange(repo, "--head", "HEAD");
+
+    expect(result.status, result.output).toBe(1);
+    expect(result.output).toContain("Merge branch 'feature/raw-head'");
+    expect(result.output).toContain("subject-empty");
+  });
+
+  it("accepts a conventional merge subject through the same mode", () => {
+    const repo = scratchRepo();
+    commit(repo, "feat(history): write the first commit");
+    git(repo, "checkout", "--quiet", "-b", "feature/raw-head");
+    commit(repo, "fix(sessions): release the slot after a timeout");
+    git(repo, "checkout", "--quiet", "main");
+    git(
+      repo,
+      "merge",
+      "--quiet",
+      "--no-ff",
+      "--message",
+      "chore(release): merge the raw head guard",
+      "feature/raw-head",
+    );
+
+    const result = lintRange(repo, "--head", "HEAD");
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain("chore(release): merge the raw head guard");
+  });
+
+  it("is what pnpm lint:commits runs", () => {
+    const manifest = JSON.parse(read("package.json")) as { scripts?: Record<string, string> };
+    expect(manifest.scripts?.["lint:commits"]).toBe("node scripts/lint-commit-range.mjs --head HEAD");
+    expect(manifest.scripts?.["lint:commits"]).not.toContain("commitlint --last");
+  });
+});
+
+describe("the main-push gate handles a root commit through the range scripts", () => {
+  const workflow = read(".github/workflows/ci.yml");
+  const start = workflow.indexOf("- name: Lint the commits pushed to main, merges included");
+  const end = workflow.indexOf("- name: Lint the pull request title");
+  const mainStep = workflow.slice(start, end);
+
+  it("finds the main-only step", () => {
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+  });
+
+  it("resolves the floor through lint-commit-base instead of appending ^", () => {
+    expect(mainStep).toContain('node scripts/lint-commit-base.mjs "${PUSH_BEFORE_SHA:-}" "$PUSH_HEAD_SHA"');
+    expect(mainStep).not.toContain('"$PUSH_HEAD_SHA^"');
+  });
+
+  it("falls back to linting the head commit's raw message when no floor exists", () => {
+    expect(mainStep).toContain('pnpm lint:commits:range --head "$PUSH_HEAD_SHA"');
+    expect(mainStep).toContain('pnpm lint:commits:range "$base" "$PUSH_HEAD_SHA"');
   });
 });

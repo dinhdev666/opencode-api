@@ -40,6 +40,14 @@ interface StreamChunk {
   x_opencode?: Record<string, unknown>;
 }
 
+/** Terminal error frame: the OpenAI `error` object plus the gateway extension. */
+interface ErrorFrame {
+  error?: { message: string; type: string; code: string; param: string | null };
+  x_opencode?: Record<string, unknown>;
+  choices?: unknown;
+  usage?: unknown;
+}
+
 function textScript(request: InternalRequest): CompletionEvent[] {
   return [
     {
@@ -457,6 +465,38 @@ describe("POST /v1/completions (non-streaming)", () => {
   });
 });
 
+describe("pure request validation (I-01)", () => {
+  it("rejects an empty prompt and an oversized stop list before resolving the model", async () => {
+    const ran: InternalRequest[] = [];
+    const ctx = createTestContext({ script: textScript, onRun: (request) => ran.push(request) });
+    const app = await buildCompletionServer(ctx);
+
+    const cases: Array<{ payload: Record<string, unknown>; param: string }> = [
+      { payload: { prompt: "   " }, param: "prompt" },
+      { payload: { prompt: [""] }, param: "prompt" },
+      { payload: { prompt: "hi", stop: Array.from({ length: 17 }, (_, index) => `s${index}`) }, param: "stop" },
+      { payload: { prompt: "hi", stop: "x".repeat(300) }, param: "stop" },
+    ];
+
+    for (const entry of cases) {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/completions",
+        headers: AUTH,
+        // The model does not exist: a 404 would prove resolution ran first.
+        payload: { model: "opencode/does-not-exist", ...entry.payload },
+      });
+      expect(response.statusCode, JSON.stringify(entry.payload)).toBe(400);
+      const error = (response.json() as { error: { code: string; param: string | null } }).error;
+      expect(error.code, JSON.stringify(entry.payload)).toBe("invalid_request");
+      expect(error.param, JSON.stringify(entry.payload)).toBe(entry.param);
+    }
+
+    expect(ran).toHaveLength(0);
+    await app.close();
+  });
+});
+
 describe("POST /v1/completions (streaming)", () => {
   it("emits text_completion chunks in order and terminates with [DONE]", async () => {
     const ctx = createTestContext({ script: textScript });
@@ -595,6 +635,161 @@ describe("POST /v1/completions (streaming)", () => {
     expect(frames.some((frame) => frame.json.choices?.[0]?.finish_reason === "stop")).toBe(false);
     expect(parseSse(response.body).some((frame) => frame.data === "[DONE]")).toBe(false);
 
+    await app.close();
+  });
+
+  it("flushes stop-filter-held text through a content chunk before a mid-stream error frame", async () => {
+    // B-11: `stop: " world"` makes the filter hold the trailing " wor" (a prefix
+    // of the delimiter), so only "Hello" reaches the wire through the deltas.
+    // The held tail must be flushed before the terminal error frame.
+    const ctx = createTestContext({
+      script: (request: InternalRequest): CompletionEvent[] => [
+        ...textScript(request).slice(0, -2),
+        { kind: "text_delta", text: " wor", ordinal: 0 },
+        { kind: "error", error: ApiError.unavailable("late failure") },
+      ],
+    });
+    const app = await buildCompletionServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "Say hello", stream: true, stop: " world" },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const frames = parseSseJson<StreamChunk & ErrorFrame>(response.body);
+    const contentFrames = frames.filter((frame) => frame.json.error === undefined);
+    const text = contentFrames.map((frame) => frame.json.choices[0]?.text ?? "").join("");
+    expect(text).toBe("Hello wor");
+    expect(contentFrames.map((frame) => frame.json.choices[0]?.text)).toEqual(["Hello", " wor"]);
+    expect(contentFrames.every((frame) => frame.json.choices[0]?.finish_reason === null)).toBe(true);
+    expect(frames.at(-1)?.json.error?.message).toBe("late failure");
+    expect(frames.at(-1)?.json.choices).toBeUndefined();
+    expect(parseSse(response.body).some((frame) => frame.data === "[DONE]")).toBe(false);
+    await app.close();
+  });
+
+  it("still suppresses a completed stop delimiter when the stream then fails", async () => {
+    const ctx = createTestContext({
+      script: (request: InternalRequest): CompletionEvent[] => [
+        ...textScript(request).slice(0, -1),
+        { kind: "error", error: ApiError.unavailable("late failure") },
+      ],
+    });
+    const app = await buildCompletionServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "Say hello", stream: true, stop: ["lo world"] },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const frames = parseSseJson<StreamChunk & ErrorFrame>(response.body);
+    const text = frames
+      .filter((frame) => frame.json.error === undefined)
+      .map((frame) => frame.json.choices[0]?.text ?? "")
+      .join("");
+    expect(text).toBe("Hel");
+    expect(frames.at(-1)?.json.error?.message).toBe("late failure");
+    await app.close();
+  });
+
+  it("carries usage and cost in x_opencode on a mid-stream error frame without changing the OpenAI error object", async () => {
+    const failureUsage = { ...EMPTY_USAGE, inputTokens: 10, outputTokens: 3, totalTokens: 13 };
+    const ctx = createTestContext({
+      script: (request: InternalRequest): CompletionEvent[] => [
+        ...textScript(request).slice(0, -1),
+        { kind: "usage", usage: failureUsage },
+        { kind: "error", error: ApiError.unavailable("late failure"), usage: failureUsage, cost: 0.125 },
+      ],
+    });
+    const app = await buildCompletionServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "Say hello", stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const frames = parseSseJson<StreamChunk & ErrorFrame>(response.body);
+    const last = frames.at(-1)?.json;
+    expect(last?.error).toEqual({
+      message: "late failure",
+      type: "api_error",
+      code: "overloaded_error",
+      param: null,
+    });
+    expect(last?.x_opencode).toEqual({
+      usage: {
+        prompt_tokens: 10,
+        completion_tokens: 3,
+        total_tokens: 13,
+        completion_tokens_details: { reasoning_tokens: 0 },
+        prompt_tokens_details: { cached_tokens: 0 },
+      },
+      cost: 0.125,
+    });
+    expect(last?.usage).toBeUndefined();
+    expect(last?.choices).toBeUndefined();
+    expect(parseSse(response.body).some((frame) => frame.data === "[DONE]")).toBe(false);
+    await app.close();
+  });
+
+  it("carries usage and cost on the error frame of an errored turn", async () => {
+    const failureUsage = { ...EMPTY_USAGE, inputTokens: 12, outputTokens: 4, totalTokens: 16 };
+    const ctx = createTestContext({
+      script: (request: InternalRequest): CompletionEvent[] => [
+        ...textScript(request).slice(0, -1),
+        { kind: "end", finishReason: "error", usage: failureUsage, messageId: "msg_cmpl", cost: 0.25 },
+      ],
+    });
+    const app = await buildCompletionServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "Say hello", stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const last = parseSseJson<StreamChunk & ErrorFrame>(response.body).at(-1)?.json;
+    expect(last?.error?.code).toBe("upstream_error");
+    expect(last?.x_opencode).toEqual({
+      usage: {
+        prompt_tokens: 12,
+        completion_tokens: 4,
+        total_tokens: 16,
+        completion_tokens_details: { reasoning_tokens: 0 },
+        prompt_tokens_details: { cached_tokens: 0 },
+      },
+      cost: 0.25,
+    });
+    await app.close();
+  });
+
+  it("keeps the bare error frame when a failure reports no usage or cost", async () => {
+    const ctx = createTestContext({
+      script: (request: InternalRequest): CompletionEvent[] => [
+        ...textScript(request).slice(0, -1),
+        { kind: "error", error: ApiError.unavailable("late failure") },
+      ],
+    });
+    const app = await buildCompletionServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/completions",
+      headers: AUTH,
+      payload: { model: MODEL, prompt: "Say hello", stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const last = parseSseJson<StreamChunk & ErrorFrame>(response.body).at(-1)?.json;
+    expect(last?.error?.message).toBe("late failure");
+    expect(last?.x_opencode).toBeUndefined();
+    expect(Object.keys(last ?? {})).toEqual(["error"]);
     await app.close();
   });
 

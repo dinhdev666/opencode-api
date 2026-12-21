@@ -205,6 +205,50 @@ describe("the container base image matches the tested runtime", () => {
   });
 });
 
+describe("CI cancels superseded work and does not repeat the production audit", () => {
+  it("cancels every ref except main, matching the concurrency comment", () => {
+    const workflow = read(".github/workflows/ci.yml");
+    expect(workflow).toContain("cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}");
+    expect(workflow).not.toContain("cancel-in-progress: ${{ github.event_name == 'pull_request' }}");
+    expect(workflow).toMatch(/a new push cancels the previous run on every ref/);
+  });
+
+  it("runs the production audit once, on the oldest Ubuntu matrix entry", () => {
+    const manifest = JSON.parse(read("package.json")) as { scripts?: Record<string, string> };
+    expect(manifest.scripts?.["verify"]).toBe(
+      "pnpm typecheck && pnpm build && pnpm test && pnpm smoke:dist && pnpm audit --prod",
+    );
+    expect(manifest.scripts?.["verify:ci"]).toBe("pnpm typecheck && pnpm build && pnpm test && pnpm smoke:dist");
+
+    const workflow = read(".github/workflows/ci.yml");
+    const gate = workflow.slice(workflow.indexOf("      - name: The documented merge gate (pnpm verify)"));
+    expect(gate).toMatch(/if: matrix\.node == '22\.x'\n\s+run: pnpm verify\n/);
+    expect(gate).toMatch(/if: matrix\.node != '22\.x'\n\s+run: pnpm verify:ci\n/);
+    expect(gate).toContain("The documented merge gate (pnpm verify:ci)");
+    // The literal audit command belongs to `pnpm verify`; no job may repeat it.
+    expect(workflow).not.toContain("pnpm audit --prod");
+    expect(workflow).not.toMatch(/run: pnpm verify\n\s+.*\n\s+.*run: pnpm verify/);
+  });
+
+  it("builds the CI image with BuildKit and the GitHub Actions layer cache", () => {
+    const workflow = read(".github/workflows/ci.yml");
+    const dockerJob = workflow.slice(workflow.indexOf("  docker:"));
+    expect(dockerJob).toContain("docker buildx build");
+    expect(dockerJob).toContain("--cache-from type=gha");
+    expect(dockerJob).toContain("--cache-to type=gha,mode=max");
+  });
+});
+
+describe("hard performance budgets run in a dedicated benchmark job", () => {
+  it("exposes the benchmark and keeps it out of the required unit gate", () => {
+    const manifest = JSON.parse(read("package.json")) as { scripts?: Record<string, string> };
+    expect(manifest.scripts?.["bench:perf"]).toBe("tsx scripts/bench-perf.mjs");
+    const workflow = read(".github/workflows/ci.yml");
+    expect(workflow).toContain("name: Performance benchmarks");
+    expect(workflow).toContain("run: pnpm bench:perf");
+  });
+});
+
 /**
  * The Node floor declared in `package.json`.
  *

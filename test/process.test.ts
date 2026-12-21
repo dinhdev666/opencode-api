@@ -11,7 +11,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { ApiError } from "../src/errors.js";
 import { createLogger, type Logger } from "../src/logger.js";
@@ -86,6 +86,8 @@ interface HarnessOptions {
   upstreamPassword?: string;
   /** Override the readiness probe instead of performing a real request. */
   probe?: (endpoint: { url: string; password?: string }) => Promise<ProbeResult>;
+  /** Log-file byte cap; `0` disables rotation. */
+  upstreamLogMaxBytes?: number;
   /** Log directory root; defaults to the OS temp directory. */
   dataDir?: string;
   /** Keep discovery away from whatever `opencode serve` runs on this machine. */
@@ -117,6 +119,7 @@ function harness(options: HarnessOptions = {}): Harness {
     workdir: os.tmpdir(),
     upstreamAutostart: true,
     upstreamStartTimeoutMs: options.upstreamStartTimeoutMs ?? 2_000,
+    ...(options.upstreamLogMaxBytes === undefined ? {} : { upstreamLogMaxBytes: options.upstreamLogMaxBytes }),
     ...(options.upstreamUrl === undefined ? {} : { upstreamUrl: options.upstreamUrl }),
     ...(options.upstreamPassword === undefined ? {} : { upstreamPassword: options.upstreamPassword }),
   });
@@ -810,6 +813,212 @@ describe("UpstreamProcess readiness probe (COR-12)", () => {
       expect(error.message).toContain("is not reachable");
     } finally {
       await target.close();
+    }
+  });
+});
+
+// -------------------------------------------------------------------- B-04 ---
+
+describe("UpstreamProcess endpoint generations (B-04)", () => {
+  it("ignores a late markStale from an endpoint that was already replaced", async () => {
+    const { process, children } = harness();
+
+    const first = await process.resolve();
+    expect(typeof first.generation).toBe("number");
+    // The first endpoint failed: the process publishes a replacement.
+    process.markStale("first endpoint died", first.generation);
+    const second = await process.resolve();
+    expect(second.generation).not.toBe(first.generation);
+    expect(children).toHaveLength(2);
+
+    // A request that was still talking to the old endpoint now fails. It must
+    // not SIGKILL the healthy replacement every other turn is using.
+    process.markStale("late failure from the old endpoint", first.generation);
+
+    expect(children[1]?.signals ?? []).not.toContain("SIGKILL");
+    expect(process.status().ready).toBe(true);
+    expect(process.status().pid).toBe(second.pid);
+    expect(children).toHaveLength(2);
+  });
+
+  it("ignores a late reprobe from an endpoint that was already replaced", async () => {
+    const { process, children } = harness({ probe: async () => "ok" });
+
+    const first = await process.resolve();
+    await process.invalidate("operator restart");
+    const second = await process.resolve();
+    expect(children).toHaveLength(2);
+
+    // A timeout on the old endpoint must not unpublish the replacement.
+    process.reprobe("late timeout from the old endpoint", first.generation);
+
+    expect(process.status().ready).toBe(true);
+    expect(process.status().pid).toBe(second.pid);
+    expect(children).toHaveLength(2);
+  });
+
+  it("still honours an unscoped lifecycle call from a legacy caller", async () => {
+    const { process, children } = harness();
+
+    const first = await process.resolve();
+    process.markStale("unscoped failure");
+
+    expect(children[0]?.signals).toContain("SIGKILL");
+    const second = await process.resolve();
+    expect(second.pid).not.toBe(first.pid);
+  });
+});
+
+// -------------------------------------------------------------------- B-14 ---
+
+describe("UpstreamProcess.reprobe for discovered endpoints (B-14)", () => {
+  it("re-probes the remembered discovered service instead of spawning again", async () => {
+    const probes: string[] = [];
+    let discoveries = 0;
+    const discovered = {
+      url: "http://127.0.0.1:20999",
+      password: "discovered-password",
+      source: "discovered" as const,
+      pid: process.pid,
+    };
+    const { process: upstream, children } = harness({
+      ready: false,
+      discover: async () => {
+        discoveries += 1;
+        return discovered;
+      },
+      probe: async (endpoint) => {
+        probes.push(endpoint.url);
+        return endpoint.url === discovered.url ? "ok" : "absent";
+      },
+    });
+
+    const first = await upstream.resolve();
+    expect(first.url).toBe(discovered.url);
+    expect(children).toHaveLength(1);
+    expect(discoveries).toBe(1);
+
+    // A timeout only drops the published endpoint; the next resolve must
+    // cheaply re-verify the discovered service it already knows.
+    upstream.reprobe("Upstream request timed out: discovered");
+    const again = await upstream.resolve();
+
+    expect(again.url).toBe(discovered.url);
+    expect(again.password).toBe("discovered-password");
+    expect(probes).toEqual([discovered.url]);
+    // Without the remembered endpoint the spawn path ran again and discovered
+    // the same service a second time.
+    expect(children).toHaveLength(1);
+    expect(discoveries).toBe(1);
+  });
+});
+
+// -------------------------------------------------------------------- I-05 ---
+
+/** A log stream that can hold one write pending to model a slow disk. */
+class BlockingLogStream extends Writable {
+  block = false;
+  readonly chunks: string[] = [];
+  #pending?: (error?: Error | null) => void;
+
+  constructor() {
+    super({ highWaterMark: 1 });
+  }
+
+  override _write(chunk: Buffer | string, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
+    this.chunks.push(chunk.toString());
+    if (this.block) this.#pending = callback;
+    else callback();
+  }
+
+  release(): void {
+    const pending = this.#pending;
+    this.#pending = undefined;
+    pending?.();
+  }
+}
+
+describe("UpstreamProcess log rotation (I-05)", () => {
+  it("opens the replacement stream only after the old one has closed and keeps queued output in order", async () => {
+    const originalCreate = fs.createWriteStream.bind(fs);
+    const created: fs.WriteStream[] = [];
+    const previousClosed: Array<boolean | undefined> = [];
+    const spy = vi.spyOn(fs, "createWriteStream").mockImplementation(((
+      file: fs.PathLike,
+      options?: Parameters<typeof fs.createWriteStream>[1],
+    ) => {
+      previousClosed.push(created.at(-1)?.closed);
+      const stream = originalCreate(file, typeof options === "string" ? { encoding: options } : options);
+      created.push(stream);
+      return stream;
+    }) as unknown as typeof fs.createWriteStream);
+
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-rotate-"));
+    // Readiness lines are redacted before they are measured: 43 + 27 bytes.
+    // `old-line\n` fits under the cap, `new-line\n` crosses it.
+    const { process, children } = harness({ dataDir, upstreamLogMaxBytes: 80 });
+    try {
+      await process.resolve();
+      await tick();
+      const child = children[0];
+      expect(child).toBeDefined();
+      const logFile = path.join(dataDir, "logs", `opencode-${testConfig().upstreamPort}.log`);
+
+      child?.stdout.emit("data", "old-line\n");
+      // Crosses the 12-byte cap: rotation starts.
+      child?.stdout.emit("data", "new-line\n");
+      // Emitted while the old stream is still closing: must be queued, not lost.
+      child?.stdout.emit("data", "after\n");
+
+      for (let attempt = 0; attempt < 100 && created.length < 2; attempt += 1) await tick();
+      expect(created.length).toBeGreaterThanOrEqual(2);
+      // The replacement used to be opened with "w" while the old stream was
+      // still flushing, so old buffered bytes could land after the truncation.
+      expect(previousClosed[1]).toBe(true);
+
+      let content = "";
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        content = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "";
+        if (content.includes("after")) break;
+        await tick();
+      }
+      expect(content).toContain("new-line");
+      expect(content).toContain("after");
+      expect(content).not.toContain("old-line");
+    } finally {
+      await process.stop();
+      spy.mockRestore();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("pauses the child output while the log stream is backed up and resumes on drain", async () => {
+    const stream = new BlockingLogStream();
+    const spy = vi
+      .spyOn(fs, "createWriteStream")
+      .mockReturnValue(stream as unknown as fs.WriteStream);
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-backpressure-"));
+    const { process, children } = harness({ dataDir, upstreamLogMaxBytes: 0 });
+    try {
+      await process.resolve();
+      await tick();
+      const child = children[0];
+      expect(child).toBeDefined();
+      stream.block = true;
+
+      child?.stdout.emit("data", "a line while the disk is slow\n");
+
+      // `write()` returned false. Without pausing the pipe the child keeps
+      // writing into an ever-growing in-process buffer.
+      expect(child?.stdout.isPaused()).toBe(true);
+      stream.release();
+      for (let attempt = 0; attempt < 100 && child?.stdout.isPaused() !== false; attempt += 1) await tick();
+      expect(child?.stdout.isPaused()).toBe(false);
+    } finally {
+      stream.release();
+      await process.stop();
+      spy.mockRestore();
+      fs.rmSync(dataDir, { recursive: true, force: true });
     }
   });
 });

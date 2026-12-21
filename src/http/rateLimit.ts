@@ -17,7 +17,7 @@
  */
 import { createHash } from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
-import { classifyPath, extractApiKey, isPublicPath } from "../auth.js";
+import { classifyPath, extractApiKey, isPublicPath, requestKeyFingerprint } from "../auth.js";
 import type { Config } from "../config.js";
 import { ApiError } from "../errors.js";
 
@@ -33,8 +33,9 @@ interface BucketState {
  *
  * With `OPENCODE_ALLOW_NO_AUTH=true` callers are bucketed by client address, and
  * a spoofed or rotating address must not be able to grow the map without bound.
- * At the cap the oldest bucket is evicted; the evicted caller starts with a full
- * bucket again, which is the accepted trade-off for a bounded fairness map.
+ * At the cap an idle (fully refilled) bucket is dropped first, then the least
+ * recently used one; the evicted caller starts with a full bucket again, which is
+ * the accepted trade-off for a bounded fairness map.
  */
 export const MAX_RATE_LIMIT_BUCKETS = 10_000;
 
@@ -60,6 +61,7 @@ export class TokenBucketLimiter {
   readonly #now: () => number;
   readonly #maxBuckets: number;
   readonly #buckets = new Map<string, BucketState>();
+  #evictions = 0;
 
   constructor(options: TokenBucketLimiterOptions) {
     this.#rpm = Math.max(0, options.rpm);
@@ -78,9 +80,19 @@ export class TokenBucketLimiter {
     return this.#burst;
   }
 
+  /** Configured sustained requests per minute; `0` when disabled. */
+  get rpm(): number {
+    return this.#rpm;
+  }
+
   /** Number of live buckets, for tests and diagnostics. */
   get size(): number {
     return this.#buckets.size;
+  }
+
+  /** Buckets removed to stay under the cap, for tests and diagnostics. */
+  get evictions(): number {
+    return this.#evictions;
   }
 
   /**
@@ -96,17 +108,20 @@ export class TokenBucketLimiter {
     const refillPerMs = this.#rpm / 60_000;
     let bucket = this.#buckets.get(key);
     if (bucket === undefined) {
+      // Make room before inserting so the idle pass can never select the bucket
+      // being created (it starts full, but its token is about to be consumed).
+      if (this.#buckets.size >= this.#maxBuckets) this.#evict(now, refillPerMs, this.#maxBuckets - 1);
       bucket = { tokens: this.#burst, refreshedAt: now };
       this.#buckets.set(key, bucket);
-      // `Map` iterates in insertion order, so the first key is the oldest.
-      if (this.#buckets.size > this.#maxBuckets) {
-        const oldest = this.#buckets.keys().next();
-        if (!oldest.done) this.#buckets.delete(oldest.value);
-      }
     } else {
       const elapsed = Math.max(0, now - bucket.refreshedAt);
       bucket.tokens = Math.min(this.#burst, bucket.tokens + elapsed * refillPerMs);
       bucket.refreshedAt = now;
+      // Delete and reinsert to move a used bucket to the newest `Map` position:
+      // `Map` iteration order is then least-recently-used first, so a long-lived
+      // active caller is no longer the first eviction candidate.
+      this.#buckets.delete(key);
+      this.#buckets.set(key, bucket);
     }
 
     if (bucket.tokens >= 1) {
@@ -114,6 +129,32 @@ export class TokenBucketLimiter {
       return undefined;
     }
     return Math.max(1, Math.ceil((1 - bucket.tokens) / refillPerMs));
+  }
+
+  /**
+   * Bring the bucket map back under its cap.
+   *
+   * A fully refilled bucket carries no state worth keeping (a fresh bucket would
+   * start with the same capacity), so those are dropped first — oldest first.
+   * Only then does the least recently used bucket go. This keeps a rotating
+   * address space from evicting an actively limited caller while stale buckets
+   * that would reset to full anyway remain.
+   */
+  #evict(now: number, refillPerMs: number, target: number): void {
+    for (const [key, bucket] of this.#buckets) {
+      if (this.#buckets.size <= target) return;
+      const elapsed = Math.max(0, now - bucket.refreshedAt);
+      const tokens = Math.min(this.#burst, bucket.tokens + elapsed * refillPerMs);
+      if (tokens >= this.#burst) {
+        this.#buckets.delete(key);
+        this.#evictions += 1;
+      }
+    }
+    for (const key of this.#buckets.keys()) {
+      if (this.#buckets.size <= target) return;
+      this.#buckets.delete(key);
+      this.#evictions += 1;
+    }
   }
 }
 
@@ -232,6 +273,15 @@ export interface RateLimiters {
    */
   readonly metrics: TokenBucketLimiter;
   /**
+   * Per-key limiter overrides from `OPENCODE_KEY_POLICIES`, keyed by caller
+   * fingerprint (`key:<16 hex>`).
+   *
+   * A key with an entry here is charged to its own limiter instead of `api`,
+   * so one tenant's tighter or looser budget cannot spend another's bucket.
+   * Empty when no policy sets `rpm` or `burst`.
+   */
+  readonly keyPolicies: ReadonlyMap<string, TokenBucketLimiter>;
+  /**
    * Observer for every request a limiter answered with a `429`.
    *
    * `chargeFailedAuth()` uses it for the auth buckets, which have no other
@@ -254,6 +304,22 @@ export function createRateLimiters(
   // documented 60 rpm floor as a hard lower bound: a non-zero override raises the
   // budget (or sets it to the floor) but can never disable the always-on control.
   const metricsRpm = Math.max(config.metricsRateLimitRpm, METRICS_RATE_LIMIT_RPM);
+  const keyPolicies = new Map<string, TokenBucketLimiter>();
+  for (const [fingerprint, policy] of Object.entries(config.keyPolicies ?? {})) {
+    // A policy without either rate-limit field leaves this caller on the
+    // global limiter. `rpm: 0` means "inherit", never "disable": a policy can
+    // tighten or raise a budget but cannot switch the deployment control off.
+    if (policy.rpm === undefined && policy.burst === undefined) continue;
+    const rpm = policy.rpm !== undefined && policy.rpm > 0 ? policy.rpm : config.rateLimitRpm;
+    if (rpm <= 0) continue;
+    const burst =
+      policy.burst !== undefined && policy.burst > 0
+        ? policy.burst
+        : policy.rpm !== undefined
+          ? 0
+          : config.rateLimitBurst;
+    keyPolicies.set(fingerprint, new TokenBucketLimiter({ rpm, burst, ...clock }));
+  }
   return {
     api: new TokenBucketLimiter(options),
     admin: new TokenBucketLimiter(options),
@@ -272,6 +338,7 @@ export function createRateLimiters(
       burst: metricsRpm === METRICS_RATE_LIMIT_RPM ? METRICS_RATE_LIMIT_BURST : derivedBurst(metricsRpm),
       ...clock,
     }),
+    keyPolicies,
     ...(onReject === undefined ? {} : { onReject }),
   };
 }
@@ -380,7 +447,10 @@ export function requireRateLimit(
     const metricsRead = path === "/metrics" && (request.method === "GET" || request.method === "HEAD");
     const anonymousMetrics =
       metricsRead && config.metricsPublic && config.metricsToken === undefined && !keyedCaller;
-    if (!limiters.api.enabled && !anonymousMetrics) return;
+    const fingerprint = requestKeyFingerprint(request);
+    const policyLimiter = anonymousMetrics ? undefined : limiters.keyPolicies.get(fingerprint);
+    const policyActive = policyLimiter?.enabled === true;
+    if (!limiters.api.enabled && !anonymousMetrics && !policyActive) return;
 
     // The scope names the bucket that is consulted, not just the path: the
     // anonymous `/metrics` bucket used to report itself as `api`, even though the
@@ -391,7 +461,11 @@ export function requireRateLimit(
         ? "admin"
         : "api";
     const limiter = anonymousMetrics ? limiters.metrics : scope === "admin" ? limiters.admin : limiters.api;
-    const retryAfterMs = limiter.take(bucketKey(scope, bucketIdentity(request, keySet)));
+    const usePolicy = policyActive && scope === "api";
+    const retryAfterMs =
+      usePolicy && policyLimiter !== undefined
+        ? policyLimiter.take(bucketKey("policy", fingerprint))
+        : limiter.take(bucketKey(scope, bucketIdentity(request, keySet)));
     if (retryAfterMs === undefined) return;
 
     onReject?.(scope);
@@ -401,8 +475,11 @@ export function requireRateLimit(
       anonymousMetrics
         ? `Rate limit exceeded: at most ${Math.max(config.metricsRateLimitRpm, METRICS_RATE_LIMIT_RPM)} anonymous scrapes ` +
             `per minute per client address. Retry in ${Math.ceil(retryAfterMs / 1000)}s.`
-        : `Rate limit exceeded: at most ${config.rateLimitRpm} requests per minute per API key. ` +
-            `Retry in ${Math.ceil(retryAfterMs / 1000)}s.`,
+        : usePolicy
+          ? `Rate limit exceeded: at most ${policyLimiter?.rpm ?? config.rateLimitRpm} requests per minute for this API key policy. ` +
+              `Retry in ${Math.ceil(retryAfterMs / 1000)}s.`
+          : `Rate limit exceeded: at most ${config.rateLimitRpm} requests per minute per API key. ` +
+              `Retry in ${Math.ceil(retryAfterMs / 1000)}s.`,
       { code: "rate_limit_exceeded", retryAfterMs },
     );
   };

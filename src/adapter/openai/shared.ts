@@ -13,17 +13,69 @@ import type { FinishReason, InternalMessage, Usage } from "../../types/internal.
 import { openAiTokenTotals } from "../common/usage.js";
 
 /**
+ * Accounting the orchestrator reported before a terminal stream error.
+ *
+ * `usage` is the internal usage snapshot accumulated before the failure;
+ * `cost` is the provider-reported spend for the steps that completed. Either
+ * may be absent when the failure happened before anything was billed.
+ */
+export interface OpenAiErrorMetadata {
+  usage?: Usage;
+  /** Provider-reported spend accumulated before the failure, when positive. */
+  cost?: number;
+}
+
+/**
+ * The `x_opencode` extension carried beside the OpenAI `error` object on a
+ * terminal chat/completions error frame (F-12).
+ *
+ * Chat and legacy completions have no `response.failed` object to attach
+ * accounting to, so a mid-stream failure reports what was consumed before it
+ * through this extension instead:
+ *
+ * - `usage`: the tokens consumed before the failure, in the same OpenAI shape
+ *   as the buffered body's `usage` and the streamed usage chunk
+ *   (`prompt_tokens`, `completion_tokens`, `total_tokens`, plus the reasoning
+ *   and cached-token details).
+ * - `cost`: the provider-reported spend accumulated before the failure, omitted
+ *   unless the orchestrator reported a positive value.
+ *
+ * The standard OpenAI `error` object (`{ message, type, code, param }`) is left
+ * untouched, and no standard `usage`/`choices` field is added to the frame. The
+ * extension is omitted entirely when neither a usage snapshot nor a positive
+ * cost is known, so a failure without billed work keeps the bare `{ error }`
+ * frame. A failure reported before the SSE head is committed stays a plain HTTP
+ * error status with the standard OpenAI error body.
+ */
+export function openAiErrorExtension(metadata: OpenAiErrorMetadata = {}): Record<string, unknown> | undefined {
+  const cost = completionCost(metadata);
+  if (metadata.usage === undefined && cost === undefined) return undefined;
+  return {
+    ...(metadata.usage === undefined ? {} : { usage: openAiUsage(metadata.usage) }),
+    ...(cost === undefined ? {} : { cost }),
+  };
+}
+
+/**
  * Build an in-stream OpenAI error frame.
  *
  * Headers are already committed by the time a mid-stream failure happens, so the
  * rate-limit hint that would normally be a `retry-after` header is carried in the
  * frame itself as the non-standard `retry_after_ms` field.
+ *
+ * `metadata` adds the `x_opencode` extension described on
+ * `openAiErrorExtension()`: `{ usage?, cost? }` with the tokens and spend
+ * consumed before the failure. It is additive: the `error` object keeps its
+ * standard OpenAI shape, and a failure without accounting produces exactly the
+ * previous frame.
  */
-export function openAiErrorFrame(error: ApiError): Record<string, unknown> {
+export function openAiErrorFrame(error: ApiError, metadata: OpenAiErrorMetadata = {}): Record<string, unknown> {
   const body = toOpenAiError(error) as unknown as Record<string, unknown>;
   if (error.retryAfterMs !== undefined && error.retryAfterMs > 0) {
     body["retry_after_ms"] = error.retryAfterMs;
   }
+  const extension = openAiErrorExtension(metadata);
+  if (extension !== undefined) body["x_opencode"] = extension;
   return body;
 }
 

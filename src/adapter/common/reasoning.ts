@@ -174,6 +174,15 @@ export function resolveVariant(input: ResolveVariantInput): VariantDecision {
   const reasoning = input.reasoning;
   const wantsReasoning = reasoning !== undefined && reasoning.enabled && reasoning.disabled !== true;
 
+  // The kill switch outranks every other spelling, including an explicit
+  // `model#variant`. Checking it after the explicit branch let `model#high`
+  // select the `high` variant upstream and report `reasoningEnabled: true`
+  // under `OPENCODE_REASONING_DEFAULT=off`, contradicting the documented
+  // "never select a variant, never surface reasoning" policy.
+  if (input.mode === "off") {
+    return { reasoningEnabled: false, available, note: "reasoning is disabled by server configuration" };
+  }
+
   if (
     input.explicitVariant !== undefined &&
     input.explicitVariant !== "" &&
@@ -203,10 +212,6 @@ export function resolveVariant(input: ResolveVariantInput): VariantDecision {
       available,
       note: `variant '${input.explicitVariant}' is not available for this model; using the provider default`,
     };
-  }
-
-  if (input.mode === "off") {
-    return { reasoningEnabled: false, available, note: "reasoning is disabled by server configuration" };
   }
 
   if (!wantsReasoning && input.mode !== "always") {
@@ -278,7 +283,15 @@ export function reasoningFromEffort(
   return { enabled: true, effort: normalised };
 }
 
-/** Build a normalised reasoning request from an Anthropic `thinking` object. */
+/**
+ * Build a normalised reasoning request from an Anthropic `thinking` object.
+ *
+ * `type: "adaptive"` is the current Anthropic spelling for "let the model
+ * decide how much to think"; OpenCode only exposes discrete effort variants, so
+ * it maps to the documented medium bucket. An explicit `effort` or
+ * `budget_tokens` on the object still takes precedence, and the Anthropic
+ * adapter may refine the medium bucket with `output_config.effort`.
+ */
 export function reasoningFromThinking(
   thinking: { type?: string; budget_tokens?: number; effort?: string } | undefined | null,
 ): ReasoningRequest | undefined {
@@ -294,6 +307,6 @@ export function reasoningFromThinking(
   if (typeof thinking.effort === "string" && thinking.effort.trim() !== "") {
     return reasoningFromEffort(thinking.effort, "thinking.effort");
   }
-  if (type === "enabled") return { enabled: true, effort: "medium" };
+  if (type === "enabled" || type === "adaptive") return { enabled: true, effort: "medium" };
   return undefined;
 }

@@ -32,11 +32,12 @@ describe("reasoning effort helpers", () => {
     expect(normaliseEffort(undefined)).toBeUndefined();
   });
 
-  it("normalises every accepted spelling without rebuilding the alias table", () => {
+  it("normalises every accepted spelling", () => {
     // The 21-entry alias object used to be allocated inside `normaliseEffort()`,
     // which runs for every model variant on GET /v1/models and several times per
-    // completion. The table is now module-level, so this pins every spelling it
-    // answers and bounds the cost of a full pass over it.
+    // completion. The table is now module-level; this pins every spelling it
+    // answers, while the allocation budget is measured by `pnpm bench:perf`
+    // rather than by a wall-clock assertion in the unit gate.
     const table: Array<[string, string]> = [
       ["none", "none"],
       ["off", "none"],
@@ -66,11 +67,6 @@ describe("reasoning effort helpers", () => {
     expect(normaliseEffort(" extra-high ")).toBe("xhigh");
     expect(normaliseEffort("very_high")).toBe("xhigh");
 
-    const startedAt = performance.now();
-    for (let round = 0; round < 20_000; round += 1) {
-      for (const [spelling] of table) normaliseEffort(spelling);
-    }
-    expect(performance.now() - startedAt).toBeLessThan(500);
   });
 
   it("buckets budgets and back again", () => {
@@ -196,6 +192,43 @@ describe("reasoning effort helpers", () => {
     expect(decision.reasoningEnabled).toBe(false);
   });
 
+  it("keeps the 'off' policy authoritative over an explicit model#variant (B-05)", () => {
+    for (const explicitVariant of ["minimal", "low", "medium", "high", "xhigh", "max", "none", "unknown"]) {
+      const decision = resolveVariant({
+        available: FULL_LADDER,
+        explicitVariant,
+        reasoning: { enabled: true, effort: "high" },
+        mode: "off",
+      });
+      expect(decision.variant, explicitVariant).toBeUndefined();
+      expect(decision.reasoningEnabled, explicitVariant).toBe(false);
+      expect(decision.effort, explicitVariant).toBeUndefined();
+      expect(decision.note).toContain("disabled by server configuration");
+    }
+  });
+
+  it("keeps explicit variants working under on-request and always (B-05)", () => {
+    const quiet = resolveVariant({ available: FULL_LADDER, explicitVariant: "high", mode: "on-request" });
+    expect(quiet.variant).toBe("high");
+    expect(quiet.reasoningEnabled).toBe(false);
+    expect(quiet.effort).toBe("high");
+
+    const requested = resolveVariant({
+      available: FULL_LADDER,
+      explicitVariant: "high",
+      reasoning: { enabled: true, effort: "high" },
+      mode: "on-request",
+    });
+    expect(requested.variant).toBe("high");
+    expect(requested.reasoningEnabled).toBe(true);
+    expect(requested.effort).toBe("high");
+
+    const forced = resolveVariant({ available: FULL_LADDER, explicitVariant: "xhigh", mode: "always" });
+    expect(forced.variant).toBe("xhigh");
+    expect(forced.reasoningEnabled).toBe(true);
+    expect(forced.effort).toBe("xhigh");
+  });
+
   it("passes through an explicit variant from the model name", () => {
     const decision = resolveVariant({
       available: FULL_LADDER,
@@ -227,6 +260,17 @@ describe("reasoning effort helpers", () => {
     expect(reasoningFromThinking({ type: "disabled" })).toMatchObject({ enabled: false, disabled: true });
     expect(reasoningFromThinking({ type: "enabled" })).toMatchObject({ enabled: true, effort: "medium" });
     expect(reasoningFromThinking(undefined)).toBeUndefined();
+  });
+
+  it("maps Anthropic adaptive thinking to enabled medium effort", () => {
+    // Current Anthropic clients send `{"type":"adaptive"}` instead of an
+    // explicit budget. The gateway cannot ask the provider to decide, so it
+    // selects the documented medium bucket; an explicit effort still wins.
+    expect(reasoningFromThinking({ type: "adaptive" })).toEqual({ enabled: true, effort: "medium" });
+    expect(reasoningFromThinking({ type: "adaptive", effort: "HIGH" })).toEqual({
+      enabled: true,
+      effort: "high",
+    });
   });
 
   it("rejects a non-empty effort the alias table does not know", () => {

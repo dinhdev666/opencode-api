@@ -52,16 +52,15 @@ services:
     # the default configuration; only an unreachable OPENCODE_SERVER_URL leaves
     # the container `unhealthy`.
     #
-    # `PORT` is interpolated by the container's Node, not by compose, so the `$`
-    # is doubled to stop compose substituting it (an unescaped `${…}` makes
-    # `docker compose config` fail with "invalid interpolation format"). Keep the
-    # probe port in step with the `PORT` environment entry above.
+    # The probe script normalises the container's PORT with the same rules as
+    # the gateway (trim, strict integer, fallback 20123, clamp to 1-65535), so an
+    # invalid or out-of-range value cannot make a healthy container look
+    # unhealthy. No compose interpolation is involved.
     healthcheck:
       test:
         - CMD
         - node
-        - -e
-        - "fetch(`http://127.0.0.1:$${process.env.PORT ?? 20123}/ready`).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        - scripts/docker-healthcheck.mjs
       interval: 30s
       timeout: 5s
       start_period: 20s

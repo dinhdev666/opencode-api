@@ -11,11 +11,15 @@
  * lints each one against `commitlint.config.mjs`, with the ignore list disabled
  * so nothing is skipped.
  *
- * Usage: node scripts/lint-commit-range.mjs <from> <to> | --message-file <path>
+ * Usage: node scripts/lint-commit-range.mjs <from> <to> | --head <revision>
+ *        node scripts/lint-commit-range.mjs --message-file <path>
  *        node scripts/lint-commit-range.mjs --message "<subject>"
  *
  * `--message` exists so the guard can be tested against known-bad subjects
- * without creating a commit; CI uses the two-revision form.
+ * without creating a commit; `--head` lints one existing commit's raw message,
+ * which is what `pnpm lint:commits` uses for the local HEAD and what the
+ * main-push gate uses when a root commit has no parent to serve as a floor.
+ * CI uses the two-revision form.
  */
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -27,9 +31,11 @@ import lint from "@commitlint/lint";
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 async function loadConfig() {
-  // `defaultIgnores: false` is the whole point: the range's commits are this
-  // repository's own, so every one of them has to satisfy the convention.
-  return await load({ cwd: repoRoot }, { defaultIgnores: false });
+  // The range's commits are this repository's own, so every one of them has to
+  // satisfy the convention; `lintOne()` passes `defaultIgnores: false`.
+  // `cwd` belongs in load's options argument: passing it in the seed object
+  // silently found no config when the script ran outside the repository root.
+  return await load({}, { cwd: repoRoot });
 }
 
 /**
@@ -40,7 +46,7 @@ async function loadConfig() {
  * message is everything after the *first* blank line rather than a fixed slice.
  */
 function messageOf(revision) {
-  const raw = execFileSync("git", ["cat-file", "commit", revision], { cwd: repoRoot, encoding: "utf8" });
+  const raw = execFileSync("git", ["cat-file", "commit", revision], { cwd: process.cwd(), encoding: "utf8" });
   const separator = raw.indexOf("\n\n");
   if (separator < 0) return `${raw}\n`;
   const message = raw.slice(separator + 2);
@@ -48,7 +54,7 @@ function messageOf(revision) {
 }
 
 function revisionsInRange(from, to) {
-  const output = execFileSync("git", ["rev-list", `${from}..${to}`], { cwd: repoRoot, encoding: "utf8" });
+  const output = execFileSync("git", ["rev-list", `${from}..${to}`], { cwd: process.cwd(), encoding: "utf8" });
   return output.split("\n").map((line) => line.trim()).filter((line) => line !== "");
 }
 
@@ -68,7 +74,9 @@ function subjectOf(message) {
 async function main() {
   const [first, second] = process.argv.slice(2);
   if (first === undefined) {
-    console.error("usage: node scripts/lint-commit-range.mjs <from> <to> | --message \"<subject>\" | --message-file <path>");
+    console.error(
+      "usage: node scripts/lint-commit-range.mjs <from> <to> | --head <revision> | --message \"<subject>\" | --message-file <path>",
+    );
     process.exit(2);
   }
 
@@ -78,6 +86,12 @@ async function main() {
     targets = [{ revision: null, message: `${second ?? ""}\n` }];
   } else if (first === "--message-file") {
     targets = [{ revision: null, message: readFileSync(String(second), "utf8") }];
+  } else if (first === "--head") {
+    if (second === undefined) {
+      console.error("lint-commit-range: --head needs a revision");
+      process.exit(2);
+    }
+    targets = [{ revision: second, message: messageOf(second) }];
   } else {
     const revisions = revisionsInRange(first, String(second));
     if (revisions.length === 0) {

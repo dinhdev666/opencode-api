@@ -55,7 +55,7 @@ import {
 import { reasoningFromEffort } from "../common/reasoning.js";
 import { stripNullFields } from "../common/request.js";
 import { normaliseArguments } from "../common/tools.js";
-import { EMPTY_USAGE, openAiTokenTotals } from "../common/usage.js";
+import { EMPTY_USAGE, estimateConversationTokens, openAiTokenTotals } from "../common/usage.js";
 import {
   assertHonouredParameters,
   assertMediaRole,
@@ -71,6 +71,7 @@ import { requestKeyFingerprint } from "../../auth.js";
 import { ApiError, toApiError } from "../../errors.js";
 import { createDisconnectSignal } from "../../http/disconnect.js";
 import { SseWriter, combineStreamSignal, sseWriterOptions } from "../../http/sse.js";
+import { estimatePromptTokens } from "../../upstream/completion.js";
 import {
   createMediaBudget,
   type MediaBudget,
@@ -83,6 +84,7 @@ import type {
   InternalMessage,
   InternalRequest,
   NativeToolActivity,
+  ReasoningRequest,
   ResponseFormat,
   ToolCall,
   ToolDefinition,
@@ -175,7 +177,7 @@ const itemReference = z.object({ type: z.literal("item_reference"), id: z.string
  * One `summary`/`content` part of an echoed `reasoning` item.
  *
  * Only the shape matters: the item is validated and then ignored (see
- * `mapInputItems`), exactly like the Anthropic surface's `thinking` and
+ * `planResponsesInput`), exactly like the Anthropic surface's `thinking` and
  * `redacted_thinking` blocks.
  */
 const reasoningPart = z.object({ type: z.string(), text: z.string().optional() }).passthrough();
@@ -204,7 +206,7 @@ const inputItem = z.union([
   itemReference,
   // Before `messageItemSchema`: a reasoning item has no `role`/`content`, so it
   // is recognised by its `type`, while the type-less message fallback in
-  // `mapInputItems` stays last.
+  // `planResponsesInput` stays last.
   reasoningInputItem,
   messageItemSchema,
 ]);
@@ -224,6 +226,13 @@ const textFormat = z
     strict: z.boolean().optional(),
   })
   .passthrough();
+
+/** The bounded verbosity vocabulary echoed back on `text.verbosity`. */
+const textVerbosity = z.enum(["low", "medium", "high"]);
+type TextVerbosity = z.infer<typeof textVerbosity>;
+
+/** The only truncation policies the gateway implements. */
+const truncationPolicy = z.enum(["auto", "disabled"]);
 
 const responseTool = z
   .object({
@@ -278,12 +287,15 @@ const responsesRequest = z
     reasoning: reasoningOptions.optional(),
     tools: z.array(responseTool).optional(),
     tool_choice: toolChoice.optional(),
-    text: z.object({ format: textFormat.optional() }).passthrough().optional(),
+    text: z
+      .object({ format: textFormat.optional(), verbosity: textVerbosity.optional() })
+      .passthrough()
+      .optional(),
     metadata: z.record(z.string(), z.unknown()).optional(),
     user: z.string().optional(),
     previous_response_id: z.string().nullable().optional(),
     store: z.boolean().optional(),
-    truncation: z.string().optional(),
+    truncation: truncationPolicy.optional(),
     parallel_tool_calls: z.boolean().optional(),
     include: z.array(z.string()).optional(),
     service_tier: z.string().optional(),
@@ -328,7 +340,37 @@ type InputItem = z.infer<typeof inputItem>;
  * `validateInput()` replaces it, so every consumer below sees a real `InputItem`
  * while a malformed element still names its own path in the 400.
  */
-type ResponsesRequest = Omit<RawResponsesRequest, "input"> & { input: string | InputItem[] };
+export type ResponsesRequest = Omit<RawResponsesRequest, "input"> & { input: string | InputItem[] };
+
+/** Every schema a member of the `input` union can be validated against. */
+type InputItemSchema =
+  | typeof functionCallItemSchema
+  | typeof functionCallOutputItem
+  | typeof itemReference
+  | typeof reasoningInputItem
+  | typeof messageItemSchema;
+
+/**
+ * Item schema selected from the item's own discriminator.
+ *
+ * `inputItem` is a union whose first member is `function_call`, so validating
+ * an arbitrary item against it reported the first branch that had any leaf:
+ * a malformed user message, a bad `function_call_output` and a malformed
+ * reasoning item were all diagnosed as `input.N.type` expecting
+ * `"function_call"` instead of naming the field that was actually wrong
+ * (B-16). The discriminator is the item `type`; a message item may omit it, so
+ * the role-bearing fallback stays the message schema.
+ */
+const INPUT_ITEM_SCHEMAS: Readonly<Record<string, InputItemSchema>> = Object.assign(
+  Object.create(null) as Record<string, InputItemSchema>,
+  {
+    function_call: functionCallItemSchema,
+    function_call_output: functionCallOutputItem,
+    item_reference: itemReference,
+    reasoning: reasoningInputItem,
+    message: messageItemSchema,
+  },
+);
 
 /**
  * The most specific issue behind a zod union failure.
@@ -350,20 +392,48 @@ function deepestIssue(issue: z.core.$ZodIssue | undefined): z.core.$ZodIssue | u
   return issue;
 }
 
+/** Render a per-item zod failure as the documented `400 invalid_request`. */
+function invalidInputItem(index: number, issue: z.core.$ZodIssue | undefined): never {
+  const suffix = issue !== undefined && issue.path.length > 0 ? `.${issue.path.join(".")}` : "";
+  throw ApiError.badRequest(`${issue?.message ?? "Invalid input"} (at input.${index}${suffix})`, {
+    code: "invalid_request",
+    param: `input.${index}${suffix}`,
+  });
+}
+
 /** Validate every `input` item individually, so the 400 names its own path. */
 function validateInput(body: RawResponsesRequest): ResponsesRequest {
   if (typeof body.input === "string") return { ...body, input: body.input };
   const items: InputItem[] = [];
   for (const [index, raw] of body.input.entries()) {
-    const parsed = inputItem.safeParse(raw);
-    if (!parsed.success) {
-      const issue = deepestIssue(parsed.error.issues[0]);
-      const suffix = issue !== undefined && issue.path.length > 0 ? `.${issue.path.join(".")}` : "";
-      throw ApiError.badRequest(`${issue?.message ?? "Invalid input"} (at input.${index}${suffix})`, {
-        code: "invalid_request",
-        param: `input.${index}${suffix}`,
-      });
+    const record =
+      typeof raw === "object" && raw !== null && !Array.isArray(raw)
+        ? (raw as Record<string, unknown>)
+        : undefined;
+    const type = record?.["type"];
+    if (typeof type === "string") {
+      const schema = INPUT_ITEM_SCHEMAS[type];
+      if (schema === undefined) {
+        throw ApiError.badRequest(`Unsupported input item type \`${type}\`. (at input.${index}.type)`, {
+          code: "invalid_request",
+          param: `input.${index}.type`,
+        });
+      }
+      const parsed = schema.safeParse(raw);
+      if (!parsed.success) invalidInputItem(index, deepestIssue(parsed.error.issues[0]));
+      items.push(parsed.data);
+      continue;
     }
+    if (record !== undefined) {
+      // A message item may omit `type`; declaring a non-string `type` is still
+      // reported at `input.N.type` by the message schema's optional literal.
+      const parsed = messageItemSchema.safeParse(record);
+      if (!parsed.success) invalidInputItem(index, deepestIssue(parsed.error.issues[0]));
+      items.push(parsed.data);
+      continue;
+    }
+    const parsed = inputItem.safeParse(raw);
+    if (!parsed.success) invalidInputItem(index, deepestIssue(parsed.error.issues[0]));
     items.push(parsed.data);
   }
   return { ...body, input: items };
@@ -487,6 +557,17 @@ interface TextFormatEcho {
   schema?: Record<string, unknown>;
 }
 
+/**
+ * The `text` object echoed on every response payload.
+ *
+ * The Responses wire contract nests the output format under `text.format`, and
+ * `text.verbosity` is echoed when the caller supplied one (B-02, B-21).
+ */
+interface TextEcho {
+  format: TextFormatEcho;
+  verbosity?: TextVerbosity;
+}
+
 interface ResponseBody {
   id: string;
   object: "response";
@@ -501,7 +582,7 @@ interface ResponseBody {
   tools: Array<Record<string, unknown>>;
   temperature: number | null;
   top_p: number | null;
-  text: TextFormatEcho;
+  text: TextEcho;
   reasoning: { effort: string | null; summary: string | null };
   metadata: Record<string, unknown>;
   incomplete_details: { reason: string } | null;
@@ -521,6 +602,12 @@ interface ResponseBody {
     interrupted: boolean;
     /** Per-turn spend the orchestrator accumulated (P-22). */
     cost?: number;
+    /**
+     * Input messages dropped by `truncation: "auto"`, when that policy was
+     * requested. Present (possibly `0`) on every frame of an auto response so a
+     * caller can see the best-effort policy ran (F-08).
+     */
+    dropped_input_items?: number;
     fallback_from?: string;
     fallback_attempts?: number;
   };
@@ -538,8 +625,8 @@ interface ResponseEcho {
   parallelToolCalls: boolean;
   truncation: string;
   store: boolean;
-  /** `text.format` the caller sent, echoed back like the real API does. */
-  text: TextFormatEcho;
+  /** `text.format` / `text.verbosity` the caller sent, echoed like the real API. */
+  text: TextEcho;
   reasoningEffort: string | null;
   reasoningSummary: string | null;
   /** `instructions` the caller sent, echoed back like the real API does. */
@@ -569,6 +656,8 @@ interface Prepared {
   createdAt: number;
   requestId: string;
   keyFingerprint: string;
+  /** Input messages dropped by `truncation: "auto"`, zero otherwise. */
+  droppedInputItems: number;
 }
 
 /**
@@ -581,6 +670,165 @@ const FAILED_TURN: { code: string; message: string } = {
   code: "upstream_error",
   message: "The upstream completion ended with an error.",
 };
+
+/**
+ * Result of the Responses-owned buffered collector (B-12).
+ *
+ * Mirrors `CollectedCompletion` field for field, plus the terminal error a
+ * yielded `kind: "error"` event carries. `collectCompletion()` rethrows that
+ * event, which turned a buffered failed turn into Fastify's 502 envelope while
+ * the streamed twin rendered `response.failed` with its partial output. The
+ * frozen completion contract is left untouched: this route consumes
+ * `ctx.completion.run()` directly.
+ */
+interface BufferedResponseTurn {
+  text: string;
+  reasoning: string;
+  calls: ToolCall[];
+  finishReason: FinishReason;
+  usage: Usage;
+  /** True once any `usage`/`end`/`error` event reported token accounting. */
+  usageSeen: boolean;
+  sessionId: string;
+  messageId: string;
+  model: string;
+  agent: string;
+  variant?: string;
+  reasoningEnabled: boolean;
+  reusedSession: boolean;
+  nativeTools: NativeToolActivity[];
+  note?: string;
+  cost?: number;
+  outputOrder: Array<"text" | "reasoning">;
+  fallbackFrom?: string;
+  fallbackAttempts?: number;
+  /** The yielded terminal error, when the turn failed in-band. */
+  error?: ApiError;
+}
+
+/**
+ * Aggregate one buffered Responses turn from `ctx.completion.run()`.
+ *
+ * The aggregation rules mirror `collectCompletion()` so buffered and streamed
+ * turns agree. A `kind: "error"` event is recorded instead of thrown, except
+ * when it is the very first event: the streamed path reports that pre-flight
+ * failure as a real HTTP status before committing its head, and the buffered
+ * route keeps the same status contract.
+ */
+async function collectResponseTurn(
+  request: InternalRequest,
+  ctx: AppContext,
+  options: { signal?: AbortSignal; requestId?: string; keyFingerprint?: string },
+): Promise<BufferedResponseTurn> {
+  const turn: BufferedResponseTurn = {
+    text: "",
+    reasoning: "",
+    calls: [],
+    finishReason: "stop",
+    usage: { ...EMPTY_USAGE },
+    usageSeen: false,
+    sessionId: "",
+    messageId: "",
+    model: request.model,
+    agent: request.agent ?? ctx.config.agent,
+    reasoningEnabled: false,
+    reusedSession: false,
+    nativeTools: [],
+    outputOrder: [],
+  };
+  let sawTextOutput = false;
+  let sawReasoningOutput = false;
+  let first = true;
+
+  try {
+    for await (const event of ctx.completion.run(request, completionDeps(ctx), options)) {
+      if (first && event.kind === "error") throw event.error;
+      first = false;
+      switch (event.kind) {
+        case "start":
+          turn.sessionId = event.sessionId;
+          turn.messageId = event.messageId;
+          turn.model = event.model;
+          turn.agent = event.agent ?? turn.agent;
+          turn.variant = event.variant;
+          turn.reasoningEnabled = event.reasoningEnabled;
+          turn.reusedSession = event.reusedSession;
+          turn.note = event.note;
+          if (event.fallbackFrom !== undefined) turn.fallbackFrom = event.fallbackFrom;
+          if (event.fallbackAttempts !== undefined) turn.fallbackAttempts = event.fallbackAttempts;
+          break;
+        case "text_delta":
+          if (event.text.length > 0 && !sawTextOutput) {
+            sawTextOutput = true;
+            turn.outputOrder.push("text");
+          }
+          turn.text += event.text;
+          break;
+        case "text_end":
+          if (event.text.length > turn.text.length) {
+            if (!sawTextOutput) {
+              sawTextOutput = true;
+              turn.outputOrder.push("text");
+            }
+            turn.text = event.text;
+          }
+          break;
+        case "reasoning_delta":
+          if (event.text.length > 0 && !sawReasoningOutput) {
+            sawReasoningOutput = true;
+            turn.outputOrder.push("reasoning");
+          }
+          turn.reasoning += event.text;
+          break;
+        case "reasoning_end":
+          if (event.text.length > turn.reasoning.length) {
+            if (!sawReasoningOutput) {
+              sawReasoningOutput = true;
+              turn.outputOrder.push("reasoning");
+            }
+            turn.reasoning = event.text;
+          }
+          break;
+        case "tool_calls":
+          turn.calls.push(...event.calls);
+          break;
+        case "native_tool":
+          turn.nativeTools.push(event.activity);
+          break;
+        case "usage":
+          turn.usage = event.usage;
+          turn.usageSeen = true;
+          break;
+        case "end":
+          turn.finishReason = event.finishReason;
+          turn.usage = event.usage;
+          turn.usageSeen = true;
+          turn.messageId = event.messageId || turn.messageId;
+          if (event.cost !== undefined) turn.cost = event.cost;
+          break;
+        case "error":
+          turn.finishReason = "error";
+          turn.error = event.error;
+          if (event.usage !== undefined) {
+            turn.usage = event.usage;
+            turn.usageSeen = true;
+          }
+          if (event.cost !== undefined) turn.cost = event.cost;
+          break;
+        default:
+          break;
+      }
+    }
+  } catch (error) {
+    // Before the first event the streamed path commits no head and reports a
+    // real HTTP status; after it, a thrown failure is an in-band
+    // `response.failed` just like a yielded one.
+    if (first) throw error;
+    turn.finishReason = "error";
+    turn.error = toApiError(error, "OpenCode completion failed.");
+  }
+  return turn;
+}
 
 /**
  * Reject every request field this surface cannot honour without changing the
@@ -647,43 +895,144 @@ function assertInputMediaRoles(input: ResponsesRequest["input"]): void {
   if (typeof input === "string") return;
   for (const item of input) {
     if (item.type === "function_call" || item.type === "function_call_output" || item.type === "item_reference") {
-      // `function_call_output` handles its own media (see `mapInputItems`).
+      // `function_call_output` handles its own media (see `planResponsesInput`).
       continue;
     }
     if (typeof item.role !== "string" || !Array.isArray(item.content)) continue;
     const role = item.role as InternalMessage["role"];
     const parts = item.content as ContentPart[];
-    assertMediaRole(role, parts.filter(isMediaPart).length, "input");
+    // Counted loop rather than `filter(isMediaPart)`: this runs before model
+    // resolution on every request, and the allocation bought nothing.
+    let mediaCount = 0;
+    for (const part of parts) {
+      if (isMediaPart(part)) mediaCount += 1;
+    }
+    assertMediaRole(role, mediaCount, "input");
   }
+}
+
+/** True when a content part carries the media the renderer attaches. */
+function contentHasMedia(content: ContentPart[]): boolean {
+  for (const part of content) {
+    if (isMediaPart(part)) return true;
+  }
+  return false;
+}
+
+/**
+ * True when one input item becomes a message the upstream prompt can use.
+ *
+ * Mirrors `planResponsesInput` without resolving media: a `function_call` and a
+ * `function_call_output` always render, `item_reference` and reasoning replay
+ * are dropped, and a message renders only text or media. Runtime validation of
+ * the media itself still happens during mapping, but a request whose every item
+ * is dropped must fail before the model is resolved (I-01).
+ */
+function inputItemRenderable(item: InputItem): boolean {
+  if (item.type === "function_call" || item.type === "function_call_output") return true;
+  if (item.type === "item_reference" || item.type === "reasoning") return false;
+  if (typeof item.content === "string") return item.content.trim().length > 0;
+  if (!Array.isArray(item.content)) return false;
+  return contentToText(item.content).trim().length > 0 || contentHasMedia(item.content);
+}
+
+/** Reject an `input` whose every item the renderer would drop. */
+function assertRenderableInput(input: ResponsesRequest["input"]): void {
+  if (typeof input === "string") return;
+  for (const item of input) {
+    if (inputItemRenderable(item)) return;
+  }
+  throw ApiError.badRequest("At least one input item must carry text, media or a tool call.", {
+    code: "invalid_request",
+    param: "input",
+  });
+}
+
+/** Normalised pure request options: everything that needs no model or media. */
+interface NormalisedOptions {
+  tools: ToolDefinition[];
+  choice: InternalRequest["toolChoice"] | undefined;
+  reasoning: ReasoningRequest | undefined;
+  responseFormat: ResponseFormat | undefined;
+}
+
+/**
+ * Validate and normalise every option that needs no model and no media bytes.
+ *
+ * `tools.strict`, `reasoning.effort` and `text.format.strict` used to be checked
+ * during `prepare()`, after model resolution and every attachment download, so
+ * an invalid request could spend budget before its 400 (I-01). Both the run
+ * route and `/v1/responses/input_tokens` call this before anything async.
+ */
+function normaliseOptions(body: ResponsesRequest): NormalisedOptions {
+  const tools: ToolDefinition[] = (body.tools ?? []).map((tool) => {
+    // `strict: true` promises server-enforced conformance the gateway cannot
+    // provide (the schema only reaches the prompt), so it is rejected instead of
+    // disappearing — the same policy as `text.format.strict`.
+    if (tool.strict === true) {
+      rejectUnsupported("tools.strict", "the gateway cannot enforce a tool schema");
+    }
+    return {
+      name: tool.name,
+      parameters: tool.parameters ?? { type: "object", properties: {} },
+      ...(tool.description !== undefined ? { description: tool.description } : {}),
+    };
+  });
+
+  return {
+    tools,
+    choice: mapToolChoice(body.tool_choice),
+    reasoning: reasoningFromEffort(body.reasoning?.effort, "reasoning.effort"),
+    responseFormat: mapResponseFormat(body.text?.format),
+  };
+}
+
+/**
+ * Parse and validate one Responses request body.
+ *
+ * Shared with `/v1/responses/input_tokens` so both routes accept exactly the
+ * same items, tools and options (B-20, I-02). Every check here is pure: no
+ * model resolution, no attachment fetch.
+ */
+export function parseResponsesRequest(rawBody: unknown): ResponsesRequest {
+  const parsed = responsesRequest.safeParse(stripNullFields(rawBody ?? {}, NULL_MEANS_UNSET_FIELDS));
+  if (!parsed.success) {
+    const invalidChoice = parsed.error.issues.find((issue) => issue.path[0] === "tool_choice");
+    if (invalidChoice !== undefined) {
+      // A `tool_choice` value outside the accepted vocabulary is an
+      // unsupported parameter, not a malformed body: the chat surface answers
+      // the same way for the same field.
+      throw ApiError.badRequest("`tool_choice` must be `auto`, `none`, `required`, or a named `function`.", {
+        code: "unsupported_parameter",
+        param: "tool_choice",
+      });
+    }
+    const issue = deepestIssue(parsed.error.issues[0]);
+    const param = issue !== undefined && issue.path.length > 0 ? issue.path.join(".") : undefined;
+    throw ApiError.badRequest(issue?.message ?? "Invalid request body.", {
+      code: "invalid_request",
+      ...(param !== undefined ? { param } : {}),
+    });
+  }
+
+  const body = validateInput(parsed.data);
+  assertSupportedRequest(body);
+  assertInputMediaRoles(body.input);
+  assertRenderableInput(body.input);
+  // Run the pure option checks here too: rejecting an invalid `tools.strict`
+  // after a media download was the I-01 defect.
+  normaliseOptions(body);
+  return body;
 }
 
 // ------------------------------------------------------------------ routing ---
 
 export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppContext): void {
   app.post("/v1/responses", async (request: FastifyRequest, reply: FastifyReply) => {
-    const parsed = responsesRequest.safeParse(stripNullFields(request.body ?? {}, NULL_MEANS_UNSET_FIELDS));
-    if (!parsed.success) {
-      const invalidChoice = parsed.error.issues.find((issue) => issue.path[0] === "tool_choice");
-      if (invalidChoice !== undefined) {
-        // A `tool_choice` value outside the accepted vocabulary is an
-        // unsupported parameter, not a malformed body: the chat surface answers
-        // the same way for the same field.
-        throw ApiError.badRequest(
-          "`tool_choice` must be `auto`, `none`, `required`, or a named `function`.",
-          { code: "unsupported_parameter", param: "tool_choice" },
-        );
-      }
-      const issue = deepestIssue(parsed.error.issues[0]);
-      const param = issue !== undefined && issue.path.length > 0 ? issue.path.join(".") : undefined;
-      throw ApiError.badRequest(issue?.message ?? "Invalid request body.", {
-        code: "invalid_request",
-        ...(param !== undefined ? { param } : {}),
-      });
-    }
-
-    const body = validateInput(parsed.data);
-    assertSupportedRequest(body);
-    assertInputMediaRoles(body.input);
+    // All pure validation (schema, supported/unsupported fields, item
+    // discriminators, tools.strict, reasoning.effort, text.format.strict)
+    // happens before model resolution and any media fetch (I-01).
+    const body = parseResponsesRequest(request.body ?? {});
     // The response is created here: `created_at` is a property of the response,
     // not of the frame or of the moment the turn happens to finish.
     const createdAt = unixSeconds();
@@ -692,48 +1041,61 @@ export function registerOpenAiResponsesRoutes(app: FastifyInstance, ctx: AppCont
     const abort = createDisconnectSignal(request, reply);
 
     try {
+      // Pure input mapping (including every media-shape check) runs before the
+      // model is resolved and before any outbound fetch (I-01). The plan's
+      // media is resolved later by `prepare()`, once the model is known.
+      const inputPlan = typeof body.input === "string" ? undefined : planResponsesInput(body.input);
       // Resolve the model before opening a stream so an unknown model is
       // reported as an HTTP 404 rather than as an in-stream error event. The
       // orchestrator needs the canonical id plus any `#variant` suffix; the raw
       // caller string is never forwarded or echoed.
       const resolved = await ctx.models.resolve(body.model);
-      const prepared = await prepare(body, resolved, request, ctx, abort.signal, createdAt);
+      const prepared = await prepare(body, resolved, request, ctx, abort.signal, createdAt, inputPlan);
 
       if (body.stream === true) {
         await streamResponse(prepared, reply, ctx, abort.signal);
         return reply;
       }
 
-      const collected = await ctx.completion.collect(prepared.request, completionDeps(ctx), {
+      const turn = await collectResponseTurn(prepared.request, ctx, {
         signal: abort.signal,
         requestId: prepared.requestId,
         keyFingerprint: prepared.keyFingerprint,
       });
       const output = buildOutput(
-        collected.reasoning,
-        collected.text,
-        collected.calls,
-        collected.finishReason,
-        collected.outputOrder,
+        turn.reasoning,
+        turn.text,
+        turn.calls,
+        turn.finishReason,
+        turn.outputOrder,
       );
+      const failed = turn.finishReason === "error";
+      const error =
+        turn.error !== undefined
+          ? { code: turn.error.code, message: turn.error.message }
+          : failed
+            ? FAILED_TURN
+            : null;
       return reply.status(200).send(
         baseResponse(prepared, {
           id: newId("resp"),
           createdAt,
-          status: responseStatus(collected.finishReason),
+          status: responseStatus(turn.finishReason),
           output,
-          outputText: collected.text,
-          usage: toResponseUsage(collected.usage),
-          finishReason: collected.finishReason,
-          sessionId: collected.sessionId,
-          agent: collected.agent,
-          variant: collected.variant ?? null,
-          reusedSession: collected.reusedSession,
-          nativeTools: collected.nativeTools,
-          cost: completionCost(collected),
-          fallbackFrom: collected.fallbackFrom,
-          fallbackAttempts: collected.fallbackAttempts,
-          error: collected.finishReason === "error" ? FAILED_TURN : null,
+          outputText: turn.text,
+          // A failed turn that never reported usage carries `null` rather than
+          // fabricated zeros, matching the streamed `response.failed` payload.
+          usage: failed && !turn.usageSeen ? null : toResponseUsage(turn.usage),
+          finishReason: turn.finishReason,
+          sessionId: turn.sessionId,
+          agent: turn.agent,
+          variant: turn.variant ?? null,
+          reusedSession: turn.reusedSession,
+          nativeTools: turn.nativeTools,
+          cost: completionCost(turn),
+          fallbackFrom: turn.fallbackFrom,
+          fallbackAttempts: turn.fallbackAttempts,
+          error,
         }),
       );
     } finally {
@@ -757,15 +1119,14 @@ async function prepare(
   ctx: AppContext,
   signal: AbortSignal,
   createdAt: number,
+  /** Result of the pure `planResponsesInput()` pass the route already ran. */
+  inputPlan: InputPlan | undefined,
 ): Promise<Prepared> {
-  const messages: InternalMessage[] = [];
-  if (body.instructions !== undefined && body.instructions.trim().length > 0) {
-    messages.push({ role: "system", text: body.instructions });
-  }
-
+  const options = normaliseOptions(body);
+  const inputMessages: InternalMessage[] = [];
   let hasRenderableInput = false;
   if (typeof body.input === "string") {
-    messages.push({ role: "user", text: body.input });
+    inputMessages.push({ role: "user", text: body.input });
     hasRenderableInput = true;
   } else {
     // One budget for the whole request: the caps bound every input item together.
@@ -776,13 +1137,16 @@ async function prepare(
     // Appended one by one: `push(...array)` throws `RangeError` once the array
     // grows past the engine's argument limit (~125 000 elements), which a body
     // far below `bodyLimitBytes` can reach with minimal input items.
-    for (const message of await mapInputItems(body.input, ctx, signal, budget)) {
+    // The route builds this plan before model resolution; the fallback keeps
+    // `prepare()` self-contained for a direct caller.
+    const plan = inputPlan ?? planResponsesInput(body.input);
+    for (const message of await resolveInputPlan(plan, ctx, signal, budget)) {
       // A-03, mirroring COR-05 on `/v1/messages`: an item whose normalised form
       // carries no text, no attachment and no tool call is dropped, so
       // `input: [{role:"user",content:[]}]` and `input: [{type:"item_reference"}]`
       // cannot run a billed turn on the literal `"Continue."` fallback.
       if (hasRenderableContent(message)) {
-        messages.push(message);
+        inputMessages.push(message);
         hasRenderableInput = true;
       }
     }
@@ -795,23 +1159,31 @@ async function prepare(
     );
   }
 
-  const tools: ToolDefinition[] = (body.tools ?? []).map((tool) => {
-    // `strict: true` promises server-enforced conformance the gateway cannot
-    // provide (the schema only reaches the prompt), so it is rejected instead of
-    // disappearing — the same policy as `text.format.strict`.
-    if (tool.strict === true) {
-      rejectUnsupported("tools.strict", "the gateway cannot enforce a tool schema");
-    }
-    return {
-      name: tool.name,
-      parameters: tool.parameters ?? { type: "object", properties: {} },
-      ...(tool.description !== undefined ? { description: tool.description } : {}),
-    };
-  });
+  // `instructions` and the best-effort verbosity directive share one leading
+  // system turn, so a caller's instructions keep their position and the
+  // directive cannot be dropped by history trimming below.
+  const systemText = [
+    body.instructions !== undefined && body.instructions.trim().length > 0 ? body.instructions : undefined,
+    verbosityInstruction(body.text?.verbosity),
+  ]
+    .filter((part): part is string => part !== undefined)
+    .join("\n\n");
 
-  const choice = mapToolChoice(body.tool_choice);
-  const reasoning = reasoningFromEffort(body.reasoning?.effort, "reasoning.effort");
-  const responseFormat = mapResponseFormat(body.text?.format);
+  // F-08: `truncation: "auto"` is a best-effort, conservative policy that drops
+  // the oldest complete input turns until the estimated prompt fits the model's
+  // context window (minus an output reserve). The count is reported on the
+  // response so the caller can see the policy ran.
+  const truncation =
+    body.truncation === "auto"
+      ? trimOldestInput(inputMessages, systemText, options.tools, resolved.info?.limit)
+      : { messages: inputMessages, dropped: 0 };
+  const messages: InternalMessage[] = [];
+  if (systemText.length > 0) messages.push({ role: "system", text: systemText });
+  // Appended one by one for the same `push(...array)` argument-limit reason as
+  // the media mapping above.
+  for (const message of truncation.messages) messages.push(message);
+
+  const { tools, choice, reasoning, responseFormat } = options;
   const conversationKey = headerValue(request, "x-conversation-id");
   const agent = headerValue(request, "x-opencode-agent");
 
@@ -854,7 +1226,7 @@ async function prepare(
     parallelToolCalls: body.parallel_tool_calls !== false,
     truncation: body.truncation ?? "disabled",
     store: body.store === true,
-    text: echoTextFormat(body.text?.format),
+    text: echoText(body.text),
     reasoningEffort: reasoning?.effort ?? null,
     reasoningSummary: body.reasoning?.summary ?? null,
     instructions: body.instructions ?? null,
@@ -868,16 +1240,28 @@ async function prepare(
     createdAt,
     requestId: request.id,
     keyFingerprint: requestKeyFingerprint(request),
+    droppedInputItems: truncation.dropped,
   };
 }
 
-/** Map the `input` array onto internal messages, preserving order. */
-async function mapInputItems(
-  items: InputItem[],
-  ctx: AppContext,
-  signal: AbortSignal,
-  budget: MediaBudget,
-): Promise<InternalMessage[]> {
+/** Pure mapping of one `input` array: messages plus the media awaiting resolution. */
+export interface InputPlan {
+  messages: InternalMessage[];
+  drafts: MessageMediaDraft[];
+}
+
+/**
+ * Map the `input` array onto internal messages, preserving order, without
+ * resolving any media.
+ *
+ * This half is pure: it validates every content part (including `file_id`
+ * references, `input_image.detail` and missing `input_file` sources) and builds
+ * the drafts the async resolver fills in place. Splitting it from
+ * `resolveInputPlan()` lets the route reject a malformed request before model
+ * resolution or any outbound fetch (I-01), while `/v1/responses/input_tokens`
+ * reuses the same validation without downloading anything (B-20, I-02).
+ */
+export function planResponsesInput(items: InputItem[]): InputPlan {
   const messages: InternalMessage[] = [];
   const drafts: MessageMediaDraft[] = [];
 
@@ -942,16 +1326,29 @@ async function mapInputItems(
     messages.push(draft.message);
   }
 
+  return { messages, drafts };
+}
+
+/**
+ * Resolve the media collected by `planResponsesInput()`, filling each draft's
+ * message in place so the declaration order is kept.
+ */
+async function resolveInputPlan(
+  plan: InputPlan,
+  ctx: AppContext,
+  signal: AbortSignal,
+  budget: MediaBudget,
+): Promise<InternalMessage[]> {
   // One `resolveAttachments` call for the whole request: the per-item pools used
   // to run one after another, so N media messages cost the sum of their
   // download times instead of the maximum.
-  await resolveMessageMedia(drafts, ctx.config, {
+  await resolveMessageMedia(plan.drafts, ctx.config, {
     signal,
     budget,
     field: "input",
     onOmit: (omission) => recordAttachmentOmission(ctx, omission),
   });
-  return messages;
+  return plan.messages;
 }
 
 /**
@@ -962,7 +1359,7 @@ async function mapInputItems(
  *
  * Media is only legal on a `user` input message or inside a
  * `function_call_output` (which re-homes it onto a synthetic user turn, see
- * `mapInputItems`). Media on an `assistant` / `system` / `developer` message
+ * `planResponsesInput`). Media on an `assistant` / `system` / `developer` message
  * would be downloaded, billed against the request budget and then dropped,
  * because the orchestrator forwards user-turn attachments only, so it is
  * rejected with the same `400 invalid_request` the chat surface returns.
@@ -1156,6 +1553,161 @@ function echoTextFormat(format: z.infer<typeof textFormat> | undefined): TextFor
     };
   }
   return { type: format.type };
+}
+
+/**
+ * Bounded, best-effort prompt directives for `text.verbosity`.
+ *
+ * OpenCode exposes no verbosity knob, so the request is mapped into a short
+ * system instruction and echoed back; it steers the model but is not enforced
+ * (F-08). Each value is a bounded, fixed string so the caller cannot inject
+ * arbitrary prompt text through the field.
+ */
+const VERBOSITY_INSTRUCTIONS: Readonly<Record<TextVerbosity, string>> = {
+  low: "Verbosity: answer concisely with the shortest correct response and omit optional detail.",
+  medium: "Verbosity: answer with balanced detail, including only the context needed to be useful.",
+  high: "Verbosity: answer with thorough detail, explaining relevant context and edge cases.",
+};
+
+/** Prompt directive for one validated verbosity value, if any. */
+function verbosityInstruction(verbosity: TextVerbosity | undefined): string | undefined {
+  return verbosity === undefined ? undefined : VERBOSITY_INSTRUCTIONS[verbosity];
+}
+
+/** Echo the validated `text` options back in the nested wire shape. */
+function echoText(text: { format?: z.infer<typeof textFormat>; verbosity?: TextVerbosity } | undefined): TextEcho {
+  const format = echoTextFormat(text?.format);
+  return text?.verbosity === undefined ? { format } : { format, verbosity: text.verbosity };
+}
+
+/** The tool declaration text counted by the token estimator. */
+function toolTokenText(tool: { name: string; description?: string; parameters?: Record<string, unknown> }): string {
+  return `${tool.name}\n${tool.description ?? ""}\n${JSON.stringify(tool.parameters ?? {})}`;
+}
+
+/**
+ * Text one internal message contributes to the upstream prompt, for the
+ * conservative truncation estimate only. Attachments are left out: their token
+ * cost is provider-specific, and over-counting them would trim history the
+ * model could still accept.
+ */
+function messagePromptText(message: InternalMessage): string {
+  const fragments: string[] = [message.text];
+  for (const call of message.toolCalls ?? []) fragments.push(`${call.name}\n${call.arguments}`);
+  if (message.toolCallId !== undefined) fragments.push(message.toolCallId);
+  return fragments.filter((part) => part.length > 0).join("\n");
+}
+
+/** Conservative prompt-size estimate used by `truncation: "auto"`. */
+function promptTokenEstimate(
+  messages: readonly InternalMessage[],
+  systemText: string,
+  tools: readonly ToolDefinition[],
+): number {
+  const parts: string[] = [];
+  if (systemText.length > 0) parts.push(systemText);
+  for (const message of messages) {
+    const text = messagePromptText(message);
+    if (text.length > 0) parts.push(text);
+  }
+  for (const tool of tools) parts.push(toolTokenText(tool));
+  return estimateConversationTokens(parts);
+}
+
+/**
+ * Split input messages into complete turns for oldest-first trimming.
+ *
+ * An assistant tool-call message and the tool results answering it are one
+ * group: dropping only half of the exchange would leave an orphaned call or
+ * result in the transcript.
+ */
+function inputTurnGroups(messages: readonly InternalMessage[]): InternalMessage[][] {
+  const groups: InternalMessage[][] = [];
+  let current: InternalMessage[] | undefined;
+  for (const message of messages) {
+    if (message.role === "assistant" && (message.toolCalls?.length ?? 0) > 0) {
+      current = [message];
+      groups.push(current);
+      continue;
+    }
+    if (message.role === "tool" && current !== undefined) {
+      current.push(message);
+      continue;
+    }
+    current = undefined;
+    groups.push([message]);
+  }
+  return groups;
+}
+
+/**
+ * Apply the best-effort `truncation: "auto"` policy (F-08).
+ *
+ * Drops the oldest complete input turns while the estimated prompt exceeds the
+ * model's context window minus an output reserve. The newest turn is always
+ * kept, even when it alone exceeds the budget: dropping it would leave nothing
+ * to answer. Returns the dropped input-message count for `x_opencode`.
+ */
+function trimOldestInput(
+  messages: readonly InternalMessage[],
+  systemText: string,
+  tools: readonly ToolDefinition[],
+  limit: { context: number; output: number } | undefined,
+): { messages: InternalMessage[]; dropped: number } {
+  if (limit === undefined || !Number.isFinite(limit.context) || limit.context <= 0 || messages.length <= 1) {
+    return { messages: [...messages], dropped: 0 };
+  }
+  const output = Number.isFinite(limit.output) && limit.output > 0 ? limit.output : 0;
+  const reserve = Math.min(output, Math.floor(limit.context / 2));
+  const budget = Math.max(1, limit.context - reserve);
+  const groups = inputTurnGroups(messages);
+  let dropped = 0;
+  let total = promptTokenEstimate(messages, systemText, tools);
+  while (total > budget && groups.length > 1) {
+    const removed = groups.shift();
+    if (removed === undefined) break;
+    dropped += removed.length;
+    total = promptTokenEstimate(groups.flat(), systemText, tools);
+  }
+  return { messages: groups.flat(), dropped };
+}
+
+/**
+ * Estimate the prompt size of a validated Responses request (B-20, I-02).
+ *
+ * Builds the same normalised prompt the run route sends and delegates to the
+ * shared text estimator (I-03), so the bridge, response format, transcript
+ * renderer and message overhead cannot drift from the real prompt. Media bytes
+ * are charged separately by `estimateResponsesMediaTokens()`.
+ */
+export function estimateResponsesInputTokens(body: ResponsesRequest): number {
+  const options = normaliseOptions(body);
+  const systemText = [
+    body.instructions !== undefined && body.instructions.trim().length > 0 ? body.instructions : undefined,
+    verbosityInstruction(body.text?.verbosity),
+  ]
+    .filter((part): part is string => part !== undefined)
+    .join("\n\n");
+  const messages: InternalMessage[] = [];
+  if (systemText.length > 0) messages.push({ role: "system", text: systemText });
+
+  if (typeof body.input === "string") {
+    messages.push({ role: "user", text: body.input });
+  } else {
+    messages.push(...planResponsesInput(body.input).messages);
+  }
+  const request: InternalRequest = {
+    surface: "openai.responses",
+    model: body.model,
+    messages,
+    stream: false,
+    tools: options.tools,
+    ...(options.choice !== undefined ? { toolChoice: options.choice } : {}),
+    ...(options.reasoning !== undefined ? { reasoning: options.reasoning } : {}),
+    ...(options.responseFormat !== undefined ? { responseFormat: options.responseFormat } : {}),
+    ...(body.parallel_tool_calls !== undefined ? { parallelToolCalls: body.parallel_tool_calls } : {}),
+  };
+  return estimatePromptTokens(request);
 }
 
 /** The name of a named-function `tool_choice`, whichever SDK spelling it used. */
@@ -1375,6 +1927,9 @@ function baseResponse(prepared: Prepared, state: ResponseState): ResponseBody {
       // Omitted when the orchestrator reported no spend, so a turn without one
       // keeps exactly its previous payload shape (P-22).
       ...(state.cost === undefined ? {} : { cost: state.cost }),
+      // Present on every frame of a `truncation: "auto"` response (including
+      // zero) so the caller can tell the policy ran and how much it removed.
+      ...(prepared.echo.truncation === "auto" ? { dropped_input_items: prepared.droppedInputItems } : {}),
       // Omitted when the caller sent no unapplied generation knob, so payloads
       // that do not use them keep exactly their previous shape.
       ...(prepared.echo.unapplied.length > 0 ? { unapplied: [...prepared.echo.unapplied] } : {}),
@@ -1880,6 +2435,17 @@ async function pipeEvents(
           break;
 
         case "error":
+          // B-10: a terminal error can carry the tokens and spend accumulated
+          // before the failure. Adopt them before rendering `response.failed`
+          // so a billed turn does not report `usage: null` and omit its cost.
+          // Usage already reported by an earlier `usage` event is kept when the
+          // error event itself carries none.
+          state.finishReason = "error";
+          if (event.usage !== undefined) state.usage = event.usage;
+          {
+            const cost = completionCost(event);
+            if (cost !== undefined) state.cost = cost;
+          }
           sendFailure(writer, prepared, state, event.error);
           // Close the orchestrator generator: its cleanup is a `finally`
           // (`unsubscribe()` then `sessions.release(...)`), so returning without
@@ -2031,7 +2597,12 @@ function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamStat
   for (const call of state.calls) {
     const outputIndex = nextIndex;
     nextIndex += 1;
-    const item = functionCallItem(call, "in_progress");
+    // B-09: the in-progress announcement carries an empty `arguments` string;
+    // the full value reaches the client through the delta channel (and the
+    // `.done` / completed item). Announcing the full arguments here and again
+    // as a delta duplicated them for clients that accumulate onto the item.
+    const announced = functionCallItem(call, "in_progress");
+    const item: FunctionCallItem = { ...announced, arguments: "" };
     emitFrame(writer, state, "response.output_item.added", (sequence) => ({
       type: "response.output_item.added",
       sequence_number: sequence,
@@ -2052,7 +2623,7 @@ function finaliseStream(writer: SseWriter, prepared: Prepared, state: StreamStat
       output_index: outputIndex,
       arguments: call.arguments,
     }));
-    const completedItem = { ...item, status: "completed" } as ResponseOutputItem;
+    const completedItem: FunctionCallItem = { ...item, status: "completed", arguments: call.arguments };
     emitFrame(writer, state, "response.output_item.done", (sequence) => ({
       type: "response.output_item.done",
       sequence_number: sequence,

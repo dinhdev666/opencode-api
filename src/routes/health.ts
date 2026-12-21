@@ -36,14 +36,19 @@ function livenessPayload(): { status: string; service: string; version: string }
 }
 
 export function registerHealthRoutes(app: FastifyInstance, ctx: AppContext): void {
-  app.get("/health", async () => ({
-    ...livenessPayload(),
-    uptimeSeconds: Math.round(process.uptime()),
-    upstream: {
-      ready: ctx.upstream.status().ready,
-      source: ctx.upstream.status().source ?? null,
-    },
-  }));
+  app.get("/health", async () => {
+    // One snapshot for both fields: a concurrent restart transition must never
+    // report `ready` from one status and `source` from another.
+    const status = ctx.upstream.status();
+    return {
+      ...livenessPayload(),
+      uptimeSeconds: Math.round(process.uptime()),
+      upstream: {
+        ready: status.ready,
+        source: status.source ?? null,
+      },
+    };
+  });
 
   /**
    * Readiness probe.

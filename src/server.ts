@@ -12,7 +12,7 @@ import { registerOpenAiModelRoutes } from "./adapter/openai/models.js";
 import { registerOpenAiResponsesRoutes } from "./adapter/openai/responses.js";
 import { registerAnthropicCountTokenRoutes } from "./adapter/anthropic/countTokens.js";
 import { registerAnthropicMessageRoutes } from "./adapter/anthropic/messages.js";
-import { classifyPath, isPublicPath, requireApiKey } from "./auth.js";
+import { classifyPath, isPublicPath, requestKeyFingerprint, requireApiKey } from "./auth.js";
 import type { AppContext } from "./context.js";
 import type { Config } from "./config.js";
 import { ApiError, toAnthropicError, toApiError, toOpenAiError } from "./errors.js";
@@ -28,6 +28,7 @@ import { IdempotencyStore } from "./http/idempotency.js";
 import { registerAdminRoutes } from "./routes/admin.js";
 import { registerHealthRoutes } from "./routes/health.js";
 import { registerMetricsRoutes } from "./routes/metrics.js";
+import { isRecord } from "./util.js";
 import { SERVICE_NAME, VERSION } from "./version.js";
 
 /**
@@ -133,6 +134,52 @@ function fastifyTrustProxy(
   return value;
 }
 
+/** Remove a trailing `#variant` selector from a model reference. */
+function stripModelVariant(reference: string): string {
+  const hash = reference.indexOf("#");
+  return (hash >= 0 ? reference.slice(0, hash) : reference).trim();
+}
+
+/**
+ * Every reference a model name may resolve to: the name itself, then any alias
+ * target chain (bounded, so a cyclic alias map cannot loop here).
+ */
+function modelReferenceForms(reference: string, aliases: Readonly<Record<string, string>> | undefined): string[] {
+  const forms: string[] = [];
+  let current = stripModelVariant(reference);
+  for (let depth = 0; depth < 8; depth += 1) {
+    if (current === "" || forms.includes(current)) break;
+    forms.push(current);
+    const target = aliases?.[current];
+    if (target === undefined) break;
+    current = stripModelVariant(target);
+  }
+  return forms;
+}
+
+/**
+ * True when two model references name the same model under the gateway's
+ * matching rules: exact canonical equality, or a bare id matching a
+ * `provider/model` id. Two different explicit providers never match by bare id.
+ */
+function sameModelReference(left: string, right: string): boolean {
+  if (left === right) return true;
+  if (left.includes("/") && right.includes("/")) return false;
+  const bare = (value: string): string => value.slice(value.lastIndexOf("/") + 1);
+  return bare(left) === bare(right);
+}
+
+/** True when a per-key model allow-list admits the requested reference. */
+function keyPolicyAllowsModel(
+  allowed: readonly string[],
+  requested: string,
+  aliases: Readonly<Record<string, string>> | undefined,
+): boolean {
+  const requestedForms = modelReferenceForms(requested, aliases);
+  const allowedForms = allowed.flatMap((entry) => modelReferenceForms(entry, aliases));
+  return requestedForms.some((candidate) => allowedForms.some((entry) => sameModelReference(candidate, entry)));
+}
+
 export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
   /**
    * Replies whose HTTP metrics have already been recorded.
@@ -145,7 +192,9 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
    * finish is never counted twice.
    */
   const accountedReplies = new WeakSet<FastifyReply>();
-  const idempotency = new IdempotencyStore();
+  const idempotency = new IdempotencyStore({ persistPath: ctx.config.idempotencyPath });
+  /** Model-executing POSTs currently in flight, counted per caller fingerprint. */
+  const activeModelRequests = new Map<string, number>();
 
   /** Record the counter and the duration histogram for one request exactly once. */
   const recordRequestMetrics = (
@@ -455,6 +504,88 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
     if (await idempotency.handle(request, reply)) return reply;
   });
 
+  // Per-key admission control runs after the parsed body is available and after
+  // idempotency replay, so a replay of an already-executed turn is never charged
+  // a second concurrency slot or blocked by a budget the original consumed.
+  app.addHook("preHandler", async (request, reply) => {
+    if (reply.sent) return;
+    if (!MODEL_EXECUTING_PATHS.has(classifyPath(request))) return;
+    const fingerprint = requestKeyFingerprint(request);
+    const policy = ctx.config.keyPolicies?.[fingerprint];
+    if (policy === undefined) return;
+
+    try {
+      const body = isRecord(request.body) ? request.body : undefined;
+      const model = body !== undefined && typeof body["model"] === "string" ? body["model"] : undefined;
+      if (
+        policy.models !== undefined &&
+        model !== undefined &&
+        !keyPolicyAllowsModel(policy.models, model, ctx.config.modelAliases)
+      ) {
+        // Reuses the existing `model_disabled` status and envelope: the request
+        // is valid, but this caller's policy does not permit the model.
+        throw ApiError.badRequest("The configured API key policy does not allow this model.", {
+          code: "key_model_denied",
+          param: "model",
+        });
+      }
+
+      const active = activeModelRequests.get(fingerprint) ?? 0;
+      if (policy.maxConcurrent !== undefined && active >= policy.maxConcurrent) {
+        throw new ApiError(
+          429,
+          "rate_limit_error",
+          `Key concurrency limit exceeded: at most ${policy.maxConcurrent} model requests may run at once for this API key. ` +
+            "Retry when an in-flight request completes.",
+          { code: "key_concurrency_exceeded", retryAfterMs: 1_000 },
+        );
+      }
+
+      const consumed = ctx.usage.snapshot().byKey[fingerprint];
+      if (policy.tokenBudget !== undefined) {
+        const usedTokens =
+          consumed === undefined ? 0 : consumed.inputTokens + consumed.outputTokens + consumed.reasoningTokens;
+        if (usedTokens >= policy.tokenBudget) {
+          throw new ApiError(
+            429,
+            "rate_limit_error",
+            `The API key has exhausted its configured token budget (${policy.tokenBudget} tokens). ` +
+              "An operator must reset the usage ledger with DELETE /admin/usage.",
+            { code: "key_budget_exceeded", retryAfterMs: 60_000 },
+          );
+        }
+      }
+      if (policy.costBudget !== undefined) {
+        const usedCost = consumed?.cost ?? 0;
+        if (usedCost >= policy.costBudget) {
+          throw new ApiError(
+            429,
+            "rate_limit_error",
+            `The API key has exhausted its configured cost budget (${policy.costBudget}). ` +
+              "An operator must reset the usage ledger with DELETE /admin/usage.",
+            { code: "key_budget_exceeded", retryAfterMs: 60_000 },
+          );
+        }
+      }
+
+      if (policy.maxConcurrent !== undefined) {
+        activeModelRequests.set(fingerprint, active + 1);
+        // `close` covers every exit from the response: a normal JSON finish, a
+        // hijacked SSE stream ending, a route error and a client disconnect.
+        reply.raw.once("close", () => {
+          const current = activeModelRequests.get(fingerprint) ?? 0;
+          if (current <= 1) activeModelRequests.delete(fingerprint);
+          else activeModelRequests.set(fingerprint, current - 1);
+        });
+      }
+    } catch (error) {
+      // Admission rejections happen before the route executes, so the pending
+      // idempotency capture must not cache or persist them as a completed turn.
+      idempotency.abandon(request);
+      throw error;
+    }
+  });
+
   // ------------------------------------------------------------- metrics ---
   // The normal exit. The `close` fallback attached in the first `onRequest` hook
   // covers the sockets that die before this one can run.
@@ -560,7 +691,11 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
       "GET  /metrics",
       "GET  /admin/status",
       "GET  /admin/config",
+      "GET  /admin/models",
+      "GET  /admin/events",
       "POST /admin/models/refresh",
+      "DELETE /admin/turns",
+      "DELETE /admin/turns/by-request/{requestId}",
       "GET  /admin/sessions",
       "DELETE /admin/sessions",
       "DELETE /admin/sessions/{key}",
@@ -569,6 +704,7 @@ export async function buildServer(ctx: AppContext): Promise<FastifyInstance> {
       "POST /admin/drain",
       "POST /admin/resume",
       "GET  /admin/usage",
+      "DELETE /admin/usage",
       "GET  /admin/turns",
       "DELETE /admin/turns/{turnId}",
     ],

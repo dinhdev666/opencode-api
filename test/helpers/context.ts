@@ -16,11 +16,11 @@ import {
   EMPTY_USAGE,
   type CompletionEvent,
   type InternalRequest,
-  type NativeToolActivity,
   type Usage,
 } from "../../src/types/internal.js";
 import type { OpencodeModelInfo } from "../../src/types/opencode.js";
 import { OpencodeClient } from "../../src/upstream/client.js";
+import { aggregateCompletionEvents, type CollectedCompletion } from "../../src/upstream/completion.js";
 import { EventHub } from "../../src/upstream/events.js";
 import { ModelRegistry } from "../../src/upstream/models.js";
 import { UpstreamProcess } from "../../src/upstream/process.js";
@@ -125,7 +125,7 @@ export function createTestContext(options: TestContextOptions = {}): AppContext 
   const events = new EventHub(upstream, config, log, metrics);
   const sessions = new SessionStore(config, log, metrics);
   const drain = new DrainController();
-  const usage = new UsageLedger();
+  const usage = new UsageLedger({ persistPath: config.usageLedgerPath });
   const turns = new TurnRegistry();
 
   const runner: CompletionRunner = {
@@ -159,107 +159,11 @@ export function defaultScript(request: InternalRequest): CompletionEvent[] {
 /**
  * Aggregate a scripted event list the same way `collectCompletion` does.
  *
- * The cases mirror `collectCompletion()` field for field: the helper used to
- * drop `native_tool`, `agent`, `model` and `note`, so every buffered adapter
- * test bypassed the real collector and the buffered
- * `x_opencode.native_tool_calls` path was never exercised.
+ * Delegates to the same pure fold the production collector uses, so a new
+ * completion field can never reach one path and miss the other.
  */
-export function aggregate(request: InternalRequest, events: CompletionEvent[]) {
-  const result = {
-    text: "",
-    reasoning: "",
-    calls: [] as { id: string; name: string; arguments: string }[],
-    finishReason: "stop" as const,
-    usage: { ...EMPTY_USAGE },
-    sessionId: "",
-    messageId: "",
-    model: request.model,
-    agent: "build",
-    variant: undefined as string | undefined,
-    reasoningEnabled: false,
-    reusedSession: false,
-    nativeTools: [] as NativeToolActivity[],
-    note: undefined as string | undefined,
-    cost: undefined as number | undefined,
-    outputOrder: [] as Array<"text" | "reasoning">,
-    fallbackFrom: undefined as string | undefined,
-    fallbackAttempts: undefined as number | undefined,
-  };
-  let sawText = false;
-  let sawReasoning = false;
-  for (const event of events) {
-    switch (event.kind) {
-      case "start":
-        result.sessionId = event.sessionId;
-        result.messageId = event.messageId;
-        result.model = event.model;
-        result.agent = event.agent ?? result.agent;
-        result.variant = event.variant;
-        result.reasoningEnabled = event.reasoningEnabled;
-        result.reusedSession = event.reusedSession;
-        result.note = event.note;
-        result.fallbackFrom = event.fallbackFrom;
-        result.fallbackAttempts = event.fallbackAttempts;
-        break;
-      case "text_delta":
-        if (event.text.length > 0 && !sawText) {
-          sawText = true;
-          result.outputOrder.push("text");
-        }
-        result.text += event.text;
-        break;
-      case "text_end":
-        // Mirrors `collectCompletion`: a consolidated `text_end` is adopted only
-        // when it is longer than what the deltas produced, so a text_end-only
-        // turn is scriptable without changing any delta-based expectation.
-        if (event.text.length > result.text.length) {
-          if (!sawText) {
-            sawText = true;
-            result.outputOrder.push("text");
-          }
-          result.text = event.text;
-        }
-        break;
-      case "reasoning_delta":
-        if (event.text.length > 0 && !sawReasoning) {
-          sawReasoning = true;
-          result.outputOrder.push("reasoning");
-        }
-        result.reasoning += event.text;
-        break;
-      case "reasoning_end":
-        if (event.text.length > result.reasoning.length) {
-          if (!sawReasoning) {
-            sawReasoning = true;
-            result.outputOrder.push("reasoning");
-          }
-          result.reasoning = event.text;
-        }
-        break;
-      case "tool_calls":
-        result.calls.push(...event.calls);
-        break;
-      case "native_tool":
-        result.nativeTools.push(event.activity);
-        break;
-      case "usage":
-        result.usage = event.usage;
-        break;
-      case "end":
-        result.finishReason = event.finishReason as never;
-        result.usage = event.usage;
-        // Mirror `collectCompletion`: the terminal event carries the upstream
-        // assistant message id, which the surfaces use for thinking signatures.
-        result.messageId = event.messageId || result.messageId;
-        result.cost = event.cost;
-        break;
-      case "error":
-        throw event.error;
-      default:
-        break;
-    }
-  }
-  return result;
+export function aggregate(request: InternalRequest, events: CompletionEvent[]): CollectedCompletion {
+  return aggregateCompletionEvents(request, events, "build");
 }
 
 /** Collect the frames of an SSE response body into `{event, data}` records. */

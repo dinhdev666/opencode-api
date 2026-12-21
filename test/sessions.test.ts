@@ -408,6 +408,56 @@ describe("SessionStore", () => {
     }
   });
 
+  it("rejects a persisted record whose deliveredCount is not a safe integer (I-04)", () => {
+    const now = Date.now();
+    const base = {
+      model: "opencode/big-pickle",
+      agent: "build",
+      prefixHash: "hash",
+      createdAt: now,
+      busy: false,
+      reusedCount: 0,
+      lastUsedAt: now,
+    };
+    const sessions = persistedStore({
+      "k-fraction:ses_fraction": {
+        ...base,
+        key: "k-fraction",
+        sessionId: "ses_fraction",
+        deliveredCount: 1.5,
+      },
+      "k-valid:ses_valid": { ...base, key: "k-valid", sessionId: "ses_valid", deliveredCount: 1 },
+    });
+
+    try {
+      // `slice(1.5)` truncates while `hashFeedRange()` walks whole messages, so a
+      // fractional count makes the two halves of the prefix check disagree.
+      expect(sessions.list().map((record) => record.sessionId)).toEqual(["ses_valid"]);
+      expect(sessions.size()).toBe(1);
+    } finally {
+      sessions.stop();
+    }
+  });
+
+  it("warns when a persisted session file is corrupt instead of treating it as absent (I-04)", () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sessions-"));
+    tempDirs.push(dataDir);
+    const config = testConfig({ sessionPersist: true, dataDir });
+    fs.writeFileSync(path.join(dataDir, "sessions.json"), "{not json", "utf8");
+    const log = createLogger(config);
+    const warn = vi.spyOn(log, "warn");
+
+    const sessions = new SessionStore(config, log, createMetrics({ enabled: false }));
+
+    try {
+      expect(warn).toHaveBeenCalled();
+      expect(sessions.size()).toBe(0);
+    } finally {
+      sessions.stop();
+      warn.mockRestore();
+    }
+  });
+
   it("evicts the least recently used session past the limit", () => {
     const sessions = store({ sessionMaxEntries: 2 });
     for (const id of ["a", "b", "c"]) {
@@ -495,6 +545,41 @@ describe("SessionStore", () => {
     for (const sessionId of busy) {
       expect(sessions.list().map((record) => record.sessionId)).toContain(sessionId);
     }
+  });
+
+  it("trims the root back to its cap once every busy turn has released (B-17)", () => {
+    const sessions = store();
+    const evicted: string[] = [];
+    sessions.onEvict((sessionId) => evicted.push(sessionId));
+
+    const conversation: InternalMessage[] = Array.from({ length: 5 }, (_, index) => ({
+      role: "user",
+      text: `turn ${index}`,
+    }));
+    for (const [index, count] of [1, 2, 3, 4].entries()) {
+      sessions.commit("root", `ses_${index}`, { ...BASE_INPUT, messages: conversation.slice(0, count) });
+    }
+    const busy: string[] = [];
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const result = sessions.acquire({ ...BASE_INPUT, key: "root", messages: conversation });
+      expect(result.reused).toBe(true);
+      if (result.sessionId !== undefined) busy.push(result.sessionId);
+    }
+    sessions.commit("root", "ses_5", { ...BASE_INPUT, messages: conversation });
+    expect(sessions.list()).toHaveLength(5);
+    expect(evicted).toEqual([]);
+
+    // Each finished turn releases its record. The last release must trim the
+    // bucket the committer deliberately left above the cap.
+    for (const sessionId of busy) sessions.release("root", sessionId);
+    sessions.release("root", "ses_5");
+
+    expect(sessions.list()).toHaveLength(4);
+    expect(sessions.size()).toBe(4);
+    expect(evicted).toHaveLength(1);
+    // The newest commit survives; the trim drops the least recently used idle
+    // record, which here is the first turn to release.
+    expect(sessions.list().map((record) => record.sessionId)).toContain("ses_5");
   });
 
   it("calls the eviction hook", () => {
@@ -807,6 +892,34 @@ describe("session persistence debounce", () => {
       records: Record<string, unknown>;
     };
     expect(Object.keys(written.records)).toHaveLength(1);
+  });
+
+  it("replaces sessions.json atomically through a temporary file in dataDir (I-04)", () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-sessions-"));
+    tempDirs.push(dataDir);
+    const config = testConfig({ sessionPersist: true, dataDir });
+    const rename = vi.spyOn(fs, "renameSync");
+    const sessions = new SessionStore(config, createLogger(config), createMetrics({ enabled: false }));
+
+    try {
+      sessions.commit("k", "ses_atomic", { ...BASE_INPUT, messages: [USER_1] });
+      sessions.stop();
+
+      expect(rename).toHaveBeenCalled();
+      const call = rename.mock.calls.at(-1);
+      expect(call).toBeDefined();
+      const [from, to] = call as [fs.PathLike, fs.PathLike];
+      expect(path.dirname(String(from))).toBe(dataDir);
+      expect(String(to)).toBe(path.join(dataDir, "sessions.json"));
+      expect(fs.readdirSync(dataDir).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+      const written = JSON.parse(fs.readFileSync(path.join(dataDir, "sessions.json"), "utf8")) as {
+        records: Record<string, unknown>;
+      };
+      expect(Object.keys(written.records)).toHaveLength(1);
+    } finally {
+      sessions.stop();
+      rename.mockRestore();
+    }
   });
 });
 

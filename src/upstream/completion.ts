@@ -10,7 +10,7 @@
  */
 import { DEFAULT_VARIANT, resolveVariant, type VariantDecision } from "../adapter/common/reasoning.js";
 import { createToolBridge, renderTranscript, type ToolBridge } from "../adapter/common/tools.js";
-import { EMPTY_USAGE, addUsage, toUsage } from "../adapter/common/usage.js";
+import { EMPTY_USAGE, addUsage, estimateConversationTokens, estimateTokens, toUsage } from "../adapter/common/usage.js";
 import type { Config } from "../config.js";
 import { ApiError, fromUpstreamError, toApiError } from "../errors.js";
 import { buildDataUri } from "../media/resolve.js";
@@ -29,9 +29,11 @@ import type {
   Usage,
 } from "../types/internal.js";
 import type {
+  OpencodeAssistantMessage,
   OpencodeEvent,
   OpencodeFinish,
   OpencodeModelInfo,
+  OpencodeMessage,
   OpencodePromptFileAttachment,
   OpencodeStructuredError,
 } from "../types/opencode.js";
@@ -229,6 +231,7 @@ export async function* runCompletion(
   let finishReason: FinishReason | undefined;
   let firstTokenSeconds: number | undefined;
   let attempts = 0;
+  let usedFallback = false;
   let settled = false;
 
   const elapsedMs = (): number => Number(process.hrtime.bigint() - startedAt) / 1_000_000;
@@ -257,7 +260,7 @@ export async function* runCompletion(
         sessionId: sessionId === "" ? null : sessionId,
         reusedSession,
         attempts,
-        ...(attempts > 1 ? { fallbackFrom: request.model } : {}),
+        ...(usedFallback ? { fallbackFrom: request.model } : {}),
         durationMs: Math.round(milliseconds),
         ...(firstTokenSeconds === undefined ? {} : { firstTokenMs: Math.round(firstTokenSeconds * 1000) }),
         inputTokens: latestUsage.inputTokens,
@@ -291,11 +294,13 @@ export async function* runCompletion(
   for (const fallback of fallbacks) {
     if (!candidates.includes(fallback)) candidates.push(fallback);
   }
+  const orderedCandidates = orderCandidatesByHealth(deps.models, candidates);
 
   let observedFirstToken = false;
   try {
-    for (let index = 0; index < candidates.length; index += 1) {
-      const candidate = candidates[index] as string;
+    for (let index = 0; index < orderedCandidates.length; index += 1) {
+      const candidate = orderedCandidates[index] as string;
+      if (candidate !== request.model) usedFallback = true;
       const attemptRequest: InternalRequest =
         candidate === request.model ? request : { ...request, model: candidate };
       attempts = index + 1;
@@ -304,10 +309,11 @@ export async function* runCompletion(
 
       try {
         for await (const event of runCompletionCore(attemptRequest, deps, coreOptions)) {
+          if (event.kind === "error") rememberModelFailure(deps.models, candidate, event.error);
           if (!attemptEmitted && event.kind === "error") {
             if (
               isFallbackEligible(event.error) &&
-              index < candidates.length - 1 &&
+              index < orderedCandidates.length - 1 &&
               deps.turns?.wasCancelledByOperator(turnId ?? "") !== true
             ) {
               retry = true;
@@ -318,7 +324,7 @@ export async function* runCompletion(
           let outgoing: CompletionEvent = event;
           if (!attemptEmitted) {
             attemptEmitted = true;
-            if (event.kind === "start" && attempts > 1) {
+            if (event.kind === "start" && candidate !== request.model) {
               outgoing = { ...event, fallbackFrom: request.model, fallbackAttempts: attempts };
             }
           }
@@ -331,6 +337,9 @@ export async function* runCompletion(
           } else if (outgoing.kind === "usage") {
             latestUsage = outgoing.usage;
           } else if (outgoing.kind === "end") {
+            if (outgoing.finishReason !== "error" && outgoing.finishReason !== "cancelled") {
+              rememberModelSuccess(deps.models, candidate);
+            }
             latestUsage = outgoing.usage;
             if (outgoing.cost !== undefined) latestCost = outgoing.cost;
             finishReason = outgoing.finishReason;
@@ -365,7 +374,8 @@ export async function* runCompletion(
         }
       } catch (error) {
         const apiError = toApiError(error, "OpenCode completion failed.");
-        if (!attemptEmitted && isFallbackEligible(apiError) && index < candidates.length - 1) {
+        rememberModelFailure(deps.models, candidate, apiError);
+        if (!attemptEmitted && isFallbackEligible(apiError) && index < orderedCandidates.length - 1) {
           retry = true;
         } else {
           settle(outcomeForError(apiError), "error", apiError);
@@ -409,6 +419,33 @@ function isFallbackEligible(error: ApiError): boolean {
     error.code === "upstream_unavailable" ||
     error.code === "upstream_unreachable"
   );
+}
+
+function rememberModelFailure(models: ModelRegistry, model: string, error: ApiError): void {
+  if (typeof models.recordModelFailure === "function") models.recordModelFailure(model, error);
+}
+
+function rememberModelSuccess(models: ModelRegistry, model: string): void {
+  if (typeof models.recordModelSuccess === "function") models.recordModelSuccess(model);
+}
+
+/**
+ * Put healthy candidates first while keeping every configured candidate.
+ *
+ * When nothing is healthy the configured order is preserved, so the caller's
+ * primary model is still attempted instead of failing locally on an open
+ * circuit. A healthy fallback is tried before an unhealthy primary; an
+ * unhealthy fallback is skipped while any healthy candidate remains. The
+ * primary is appended as a last resort when only fallbacks were healthy.
+ */
+function orderCandidatesByHealth(models: ModelRegistry, candidates: readonly string[]): string[] {
+  if (typeof models.isModelHealthy !== "function") return [...candidates];
+  const primary = candidates[0];
+  if (primary === undefined) return [];
+  const healthy = candidates.filter((candidate) => models.isModelHealthy(candidate));
+  if (healthy.length === 0) return [...candidates];
+  if (!healthy.includes(primary)) healthy.push(primary);
+  return healthy;
 }
 
 /**
@@ -506,12 +543,25 @@ function metricErrorCode(code: string, log: Logger): string {
   return OTHER_ERROR_CODE;
 }
 
-/** Run a completion and aggregate the events into a single response. */
-export async function collectCompletion(
+export interface CompletionAggregator {
+  /** Fold one normalised completion event into the aggregate. */
+  apply(event: CompletionEvent): void;
+  /** Snapshot of the aggregate after the events applied so far. */
+  result(): CollectedCompletion;
+}
+
+/**
+ * Pure event consumer shared by `collectCompletion()` and the unit-test helper.
+ *
+ * Both paths used to maintain their own switch over `CompletionEvent`, so a new
+ * event field could reach one and silently miss the other. Keeping the fold here
+ * makes the buffered collector, the scripted test helper and the pure event-list
+ * aggregator byte-for-byte identical.
+ */
+export function createCompletionAggregator(
   request: InternalRequest,
-  deps: CompletionDeps,
-  options: CompletionOptions = {},
-): Promise<CollectedCompletion> {
+  defaultAgent: string,
+): CompletionAggregator {
   const result: CollectedCompletion = {
     text: "",
     reasoning: "",
@@ -521,7 +571,7 @@ export async function collectCompletion(
     sessionId: "",
     messageId: "",
     model: request.model,
-    agent: request.agent ?? deps.config.agent,
+    agent: request.agent ?? defaultAgent,
     reasoningEnabled: false,
     reusedSession: false,
     nativeTools: [],
@@ -530,7 +580,7 @@ export async function collectCompletion(
   let sawTextOutput = false;
   let sawReasoningOutput = false;
 
-  for await (const event of runCompletion(request, deps, options)) {
+  const apply = (event: CompletionEvent): void => {
     switch (event.kind) {
       case "start":
         result.sessionId = event.sessionId;
@@ -601,9 +651,34 @@ export async function collectCompletion(
       default:
         break;
     }
+  };
+
+  return { apply, result: () => result };
+}
+
+/** Aggregate a complete event list without driving the completion runner. */
+export function aggregateCompletionEvents(
+  request: InternalRequest,
+  events: Iterable<CompletionEvent>,
+  defaultAgent: string,
+): CollectedCompletion {
+  const aggregator = createCompletionAggregator(request, defaultAgent);
+  for (const event of events) aggregator.apply(event);
+  return aggregator.result();
+}
+
+/** Run a completion and aggregate the events into a single response. */
+export async function collectCompletion(
+  request: InternalRequest,
+  deps: CompletionDeps,
+  options: CompletionOptions = {},
+): Promise<CollectedCompletion> {
+  const aggregator = createCompletionAggregator(request, deps.config.agent);
+  for await (const event of runCompletion(request, deps, options)) {
+    aggregator.apply(event);
   }
 
-  return result;
+  return aggregator.result();
 }
 
 async function prepare(
@@ -715,12 +790,24 @@ async function prepare(
  * stream reconnected, when the loaded configuration does not say.
  *
  * The frames inside the gap are gone for good, so the wait is bounded: a terminal
- * event that arrives inside the window still completes the turn normally, and
- * anything later fails the turn explicitly. `Config.eventGraceMs`
- * (`OPENCODE_EVENT_GRACE_MS`) is the configured value; this is only the fallback
- * for a partial config object that never went through `loadConfig()`.
+ * event that arrives inside the window still completes the turn normally. When
+ * it expires, `execute()` makes one bounded best-effort `getMessages()` call to
+ * recover a provably terminal assistant message before falling back to the
+ * explicit interrupt plus `event_stream_lost` failure.
+ * `Config.eventGraceMs` (`OPENCODE_EVENT_GRACE_MS`) is the configured value;
+ * this is only the fallback for a partial config object that never went through
+ * `loadConfig()`.
  */
 const DEFAULT_STREAM_GAP_GRACE_MS = 5_000;
+
+/**
+ * Upper bound on the best-effort session-message reconciliation attempted when
+ * the gap grace window expires. The wait is capped by the remaining request
+ * budget but never drops below a short floor, so a turn whose budget just
+ * elapsed can still prove its terminal state.
+ */
+const RECONCILE_TIMEOUT_MS = 2_000;
+const RECONCILE_MIN_TIMEOUT_MS = 250;
 
 /**
  * Frames a single completion may hold for a consumer that stopped reading.
@@ -802,11 +889,14 @@ async function* execute(
   let leftoverGuard = prepared.reused && prepared.possibleLeftovers;
   const previousMessageIds = new Set(prepared.previousMessageIds);
   const turnMessageIds = new Set<string>();
+  /** Assistant message ids whose step usage/cost was already accounted. */
+  const endedMessageIds = new Set<string>();
   /** True when finalise() runs before the upstream's turn-level terminal. */
   let earlyFinalise = false;
   // A reconnect means the frames inside the gap were dropped, so this turn can no
   // longer be trusted to reach a terminal event. Record the gap and bound the
-  // wait in the loop below; the same flag decides whether the turn fails.
+  // wait in the loop below; at expiry the loop attempts to prove the terminal
+  // state from session messages before it fails the turn.
   //
   // The gap is only recorded once the turn has something to lose. An unguarded
   // flag armed the gap on any reconnect of the global `/api/event` stream — even
@@ -814,6 +904,7 @@ async function* execute(
   // then failed a healthy turn with `503 event_stream_lost` after the grace
   // window although not a single frame of that turn had been delivered.
   let streamGap = false;
+  let gapReconcileAttempted = false;
   const offReconnect = events.onReconnect(() => {
     if (promptIssued && sawFrame) streamGap = true;
   });
@@ -856,6 +947,13 @@ async function* execute(
   let usage: Usage = { ...EMPTY_USAGE };
   /** Provider cost summed over the steps of this turn, when any step reported one. */
   let totalCost = 0;
+  /**
+   * True once any `session.step.ended` carried a numeric `cost`, including `0`.
+   *
+   * `totalCost > 0` cannot tell "free" from "unknown", so the event field is
+   * gated on this flag while the Prometheus counter stays positive-only.
+   */
+  let costReported = false;
   let tokensRecorded = false;
   /**
    * Publish the accumulated token counts.
@@ -971,6 +1069,8 @@ async function* execute(
      * payload every surface copies out.
      */
     const toolNames = new Map<string, string>();
+    /** Keys of native tool activity already emitted, used to recover only unseen parts. */
+    const nativeToolEvents = new Set<string>();
     tokensRecorded = false;
     /**
      * Publish the usage of a turn that ends in an error.
@@ -991,7 +1091,7 @@ async function* execute(
       kind: "error",
       error,
       usage: { ...usage },
-      ...(totalCost > 0 ? { cost: totalCost } : {}),
+      ...(costReported ? { cost: totalCost } : {}),
     });
     let messageId = "";
     let finishReason: FinishReason = "stop";
@@ -1052,6 +1152,194 @@ async function* execute(
       firstTokenDeadline = Date.now() + config.upstreamFirstTokenTimeoutMs;
     };
 
+    /**
+     * Best-effort recovery from `GET /api/session/{id}/message` after a gap.
+     *
+     * The event stream is volatile, but the terminal assistant message remains
+     * queryable. A turn is recovered only when the last assistant message that
+     * belongs to it is provably terminal: either its id was already observed in
+     * this turn, or its `time.created` is an epoch-millisecond value at or after
+     * `turnFloor`. Anything else keeps the existing interrupt plus
+     * `event_stream_lost` failure path.
+     */
+    const recoverFromGap = async (): Promise<
+      { events: CompletionEvent[]; error?: ApiError } | undefined
+    > => {
+      const remaining = deadline - Date.now();
+      const timeoutMs = Math.max(
+        1,
+        Math.min(RECONCILE_TIMEOUT_MS, Math.max(remaining, RECONCILE_MIN_TIMEOUT_MS)),
+      );
+      let messages: OpencodeMessage[];
+      try {
+        const request = client.getMessages(sessionId, {
+          timeoutMs,
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+        });
+        messages = await withBoundedTimeout(request, timeoutMs, "session message reconciliation");
+      } catch (error) {
+        log.debug(
+          { sessionId, err: error instanceof Error ? error.message : String(error) },
+          "could not reconcile a gapped turn from session messages",
+        );
+        return undefined;
+      }
+      if (!Array.isArray(messages)) return undefined;
+
+      /** Assistant messages that can be attributed to this turn, in list order. */
+      const belonging: OpencodeAssistantMessage[] = [];
+      for (const raw of messages) {
+        if (typeof raw !== "object" || raw === null) continue;
+        const candidate = raw as Partial<OpencodeAssistantMessage> & { type?: unknown };
+        if (candidate.type !== "assistant" || typeof candidate.id !== "string" || candidate.id === "") continue;
+        const created = candidate.time?.created;
+        const hasSaneEpoch =
+          typeof created === "number" && Number.isFinite(created) && created >= EPOCH_MS_FLOOR;
+        if (!turnMessageIds.has(candidate.id) && !(hasSaneEpoch && created >= turnFloor)) continue;
+        belonging.push(candidate as OpencodeAssistantMessage);
+      }
+      const message = belonging.at(-1);
+      if (message === undefined) return undefined;
+
+      const completed = message.time?.completed;
+      const terminal =
+        (typeof message.finish === "string" && message.finish.length > 0) ||
+        (typeof completed === "number" && Number.isFinite(completed)) ||
+        message.error !== undefined;
+      if (!terminal) return undefined;
+
+      const parts = Array.isArray(message.content) ? message.content : [];
+      let rawText = "";
+      let rawReasoning = "";
+      const toolParts: Array<{ id: string; name: string; state: Record<string, unknown> }> = [];
+      for (const part of parts) {
+        if (typeof part !== "object" || part === null) continue;
+        const record = part as unknown as Record<string, unknown>;
+        if (record["type"] === "text" && typeof record["text"] === "string") {
+          rawText += record["text"];
+        } else if (record["type"] === "reasoning" && typeof record["text"] === "string") {
+          rawReasoning += record["text"];
+        } else if (record["type"] === "tool") {
+          const id = stringValue(record["id"]);
+          if (id === "") continue;
+          const rawState = record["state"];
+          toolParts.push({
+            id,
+            name: stringValue(record["name"]),
+            state: typeof rawState === "object" && rawState !== null ? (rawState as Record<string, unknown>) : {},
+          });
+        }
+      }
+
+      // The consolidated message is authoritative, exactly like a non-empty
+      // `session.text.ended` snapshot: discard the streaming filter's held
+      // lookahead so `finalise()` cannot replay it after the recovered text.
+      if (bridge.active && filter) filter = bridge.createFilter();
+      let visibleText = rawText;
+      let freshCalls: ToolCall[] = [];
+      if (bridge.active) {
+        const parsed = bridge.parse(rawText);
+        visibleText = parsed.text;
+        freshCalls = parsed.calls.slice(stepCalls);
+      }
+      const unseenText = unseenStepText(visibleText, stepText);
+      const unseenReasoning = unseenStepText(rawReasoning, stepReasoning);
+
+      const events: CompletionEvent[] = [];
+      if (freshCalls.length > 0) {
+        bridgedToolCalls += freshCalls.length;
+        stepCalls += freshCalls.length;
+        events.push({ kind: "tool_calls", calls: freshCalls });
+      }
+      if (unseenText.length > 0) {
+        appendCollectedText(unseenText);
+        stepText += unseenText;
+        sawText = true;
+        refreshFirstTokenDeadline();
+        events.push({ kind: "text_delta", text: unseenText, ordinal: 0 });
+      }
+      if (unseenReasoning.length > 0) {
+        appendCollectedReasoning(unseenReasoning);
+        stepReasoning += unseenReasoning;
+        sawText = true;
+        refreshFirstTokenDeadline();
+        if (prepared.decision.reasoningEnabled) {
+          events.push({ kind: "reasoning_delta", text: unseenReasoning, ordinal: 0 });
+        }
+      }
+
+      const recoverNativeTool = (activity: NativeToolActivity): void => {
+        const key = `${activity.id}\u0000${activity.status}`;
+        if (nativeToolEvents.has(key)) return;
+        nativeToolEvents.add(key);
+        if (activity.status === "started") nativeTools.push(activity);
+        events.push({ kind: "native_tool", activity });
+      };
+      for (const part of toolParts) {
+        const name = part.name !== "" ? part.name : (toolNames.get(part.id) ?? "");
+        if (name !== "") toolNames.set(part.id, name);
+        recoverNativeTool({ id: part.id, name, status: "started" });
+        const input = part.state["input"];
+        const status = stringValue(part.state["status"]).toLowerCase();
+        const succeeded = status === "completed" || status === "complete" || status === "succeeded" || status === "success";
+        const failed = status === "error" || status === "failed" || status === "failure";
+        if (input !== undefined || (!succeeded && !failed)) {
+          recoverNativeTool({
+            id: part.id,
+            name,
+            status: "called",
+            ...(input === undefined ? {} : { input }),
+          });
+        }
+        if (succeeded) {
+          recoverNativeTool({ id: part.id, name, status: "succeeded" });
+        } else if (failed) {
+          recoverNativeTool({
+            id: part.id,
+            name,
+            status: "failed",
+            error: structuredErrorMessage(part.state["error"]),
+          });
+        }
+      }
+
+      if (!endedMessageIds.has(message.id) && message.tokens !== undefined) {
+        usage = addUsage(usage, toUsage(message.tokens));
+        events.push({ kind: "usage", usage });
+      }
+      if (
+        !endedMessageIds.has(message.id) &&
+        typeof message.cost === "number" &&
+        Number.isFinite(message.cost)
+      ) {
+        costReported = true;
+        totalCost += message.cost;
+      }
+      // The terminal message is authoritative for the recovered turn's id.
+      messageId = message.id;
+      turnMessageIds.add(message.id);
+      if (typeof message.finish === "string" && message.finish.length > 0) {
+        finishReason = mapFinish(message.finish);
+      }
+      if (typeof message.rawFinish === "string" && message.rawFinish.length > 0) {
+        rawFinish = message.rawFinish;
+      }
+      log.info(
+        {
+          sessionId,
+          messageId: message.id,
+          recoveredText: unseenText.length,
+          recoveredReasoning: unseenReasoning.length,
+          recoveredCalls: freshCalls.length,
+        },
+        "recovered terminal turn from session messages after an event-stream gap",
+      );
+      if (message.error !== undefined) {
+        return { events, error: structuredError(message.error) };
+      }
+      return { events };
+    };
+
     /** The frame the current iteration dispatches: the pending one, or a held terminal. */
     let current: OpencodeEvent;
 
@@ -1063,10 +1351,30 @@ async function* execute(
         // budget (default 10 min) would either 504 or, worse, report a truncated
         // answer as a normal stop. `Math.min(remaining, …)` keeps a short global
         // budget authoritative, and the specific error wins over a generic timeout.
+        // Once the grace expires, a bounded `getMessages()` reconciliation runs
+        // before the interrupt/error fallback.
         const graceMs = config.eventGraceMs ?? DEFAULT_STREAM_GAP_GRACE_MS;
         const graceExpiry = gapDeadline ?? Date.now() + Math.min(Math.max(remaining, 0), graceMs);
         gapDeadline = graceExpiry;
         if (Date.now() >= graceExpiry && queue.pending === 0) {
+          if (!gapReconcileAttempted) {
+            gapReconcileAttempted = true;
+            const recovered = await recoverFromGap();
+            if (recovered !== undefined) {
+              for (const event of recovered.events) yield event;
+              if (recovered.error !== undefined) {
+                recordTokenUsageThenError(recovered.error);
+                yield terminalErrorEvent(recovered.error);
+                return;
+              }
+              yield* finalise();
+              return;
+            }
+            // A frame may have arrived while the reconciliation request was in
+            // flight; process it (a late terminal frame still wins) instead of
+            // failing with frames still queued.
+            if (queue.pending > 0) continue;
+          }
           await safeInterrupt(client, sessionId, log);
           const error = ApiError.unavailable("OpenCode event stream reconnected mid-turn; the response may be incomplete.", {
             code: "event_stream_lost",
@@ -1265,6 +1573,8 @@ async function* execute(
         case "session.text.ended": {
           const raw = typeof data["text"] === "string" ? data["text"] : "";
           const ordinal = numberOrZero(data["ordinal"]);
+          /** True when this snapshot itself delivered visible output. */
+          let contributedOutput = false;
           // The consolidated step text is the *raw* upstream text, so on a
           // bridged turn it still contains the `[[OPENCODE_TOOL_CALL]]` envelope
           // that the deltas above were filtered for. Filter it through the same
@@ -1279,11 +1589,13 @@ async function* execute(
               if (held.text) {
                 appendCollectedText(held.text);
                 stepText += held.text;
+                contributedOutput = true;
                 yield { kind: "text_delta", text: held.text, ordinal };
               }
               if (held.calls.length > 0) {
                 bridgedToolCalls += held.calls.length;
                 stepCalls += held.calls.length;
+                contributedOutput = true;
                 yield { kind: "tool_calls", calls: held.calls };
               }
             } else {
@@ -1302,6 +1614,9 @@ async function* execute(
           if (fresh.length > 0) {
             bridgedToolCalls += fresh.length;
             stepCalls += fresh.length;
+            // A bridged call recovered only from the consolidated snapshot is
+            // visible output too, so it must disarm the watchdog as well.
+            contributedOutput = true;
             yield { kind: "tool_calls", calls: fresh };
           }
           const unseen = unseenStepText(snapshot, stepText);
@@ -1311,7 +1626,15 @@ async function* execute(
             // it identically to the buffered route.
             appendCollectedText(unseen);
             stepText += unseen;
+            contributedOutput = true;
             yield { kind: "text_delta", text: unseen, ordinal };
+          }
+          if (contributedOutput) {
+            // A delta-less step that delivers its whole answer in the
+            // consolidated snapshot produced real output: disarm the
+            // first-token watchdog exactly like a text delta does.
+            sawText = true;
+            refreshFirstTokenDeadline();
           }
           if (collectedText.length > 0) {
             // The turn-level snapshot is what every surface adopts when it is
@@ -1351,6 +1674,8 @@ async function* execute(
             // turn's cumulative reasoning.
             appendCollectedReasoning(unseen);
             stepReasoning += unseen;
+            sawText = true;
+            refreshFirstTokenDeadline();
             if (prepared.decision.reasoningEnabled) {
               yield { kind: "reasoning_delta", text: unseen, ordinal: numberOrZero(data["ordinal"]) };
             }
@@ -1371,6 +1696,7 @@ async function* execute(
           const id = stringValue(data["id"]);
           const name = stringValue(data["name"]);
           if (name !== "") toolNames.set(id, name);
+          nativeToolEvents.add(`${id}\u0000started`);
           const activity: NativeToolActivity = {
             id,
             name,
@@ -1384,6 +1710,7 @@ async function* execute(
         case "session.tool.called": {
           refreshFirstTokenDeadline();
           const id = stringValue(data["id"]);
+          nativeToolEvents.add(`${id}\u0000called`);
           const activity: NativeToolActivity = {
             id,
             name: toolNames.get(id) ?? "",
@@ -1397,6 +1724,7 @@ async function* execute(
         case "session.tool.success": {
           refreshFirstTokenDeadline();
           const id = stringValue(data["id"]);
+          nativeToolEvents.add(`${id}\u0000succeeded`);
           const activity: NativeToolActivity = {
             id,
             name: toolNames.get(id) ?? "",
@@ -1409,6 +1737,7 @@ async function* execute(
         case "session.tool.failed": {
           refreshFirstTokenDeadline();
           const id = stringValue(data["id"]);
+          nativeToolEvents.add(`${id}\u0000failed`);
           const activity: NativeToolActivity = {
             id,
             name: toolNames.get(id) ?? "",
@@ -1421,9 +1750,13 @@ async function* execute(
 
         case "session.step.ended": {
           usage = addUsage(usage, toUsage(data["tokens"] as never));
+          if (eventMessageId) endedMessageIds.add(eventMessageId);
           finishReason = mapFinish(data["finish"] as OpencodeFinish | undefined);
           rawFinish = typeof data["rawFinish"] === "string" ? data["rawFinish"] : undefined;
-          totalCost += numberOrZero(data["cost"]);
+          if (typeof data["cost"] === "number" && Number.isFinite(data["cost"])) {
+            costReported = true;
+            totalCost += data["cost"];
+          }
           yield { kind: "usage", usage };
           const nativeToolFinished = finishReason === "tool_calls";
           // A bridged turn may only end on the first step when a bridged tool
@@ -1467,6 +1800,12 @@ async function* execute(
         }
 
         case "session.execution.succeeded":
+        // `session.execution.stopped` is kept as a successful terminal: the
+        // installed OpenCode 2.5.1 binary defines no such event (terminal
+        // execution events are succeeded/failed/interrupted), and no supported
+        // CLI has been observed emitting it with cancellation semantics. If a
+        // future upstream uses it for a server-side stop, map it to `cancelled`
+        // like `session.execution.interrupted`.
         case "session.execution.stopped":
         case "session.idle": {
           const outcome = event.type === "session.idle" ? stringValue(data["outcome"]) : "";
@@ -1571,7 +1910,7 @@ async function* execute(
           usage,
           messageId,
           ...(rawFinish ? { rawFinish } : {}),
-          ...(totalCost > 0 ? { cost: totalCost } : {}),
+          ...(costReported ? { cost: totalCost } : {}),
         };
       }
     }
@@ -1697,6 +2036,40 @@ export function renderPromptPreamble(
   const current = pending[pending.length - 1];
   if (current && (current.role === "assistant" || current.role === "tool")) sections.push(CONTINUATION_PROMPT);
   return sections;
+}
+
+/**
+ * Estimate the prompt size of a normalised request.
+ *
+ * The count endpoints must describe the prompt the gateway will really send,
+ * not a second approximation of the messages. This uses the same bridge,
+ * response-format section and transcript renderer as `buildPrompt()`, so a
+ * change to the prompt composition cannot leave either counter behind.
+ *
+ * Attachments are not part of this text estimate: the count endpoints charge
+ * media separately and do not download bytes. A media-only request still
+ * contributes its placeholder text through the normalised message body.
+ */
+export function estimatePromptTokens(request: InternalRequest): number {
+  const parts: string[] = [];
+  for (const message of request.messages) {
+    const fragments: string[] = [];
+    if (message.text.length > 0) fragments.push(message.text);
+    for (const call of message.toolCalls ?? []) {
+      fragments.push(`${call.name} ${call.arguments}`);
+    }
+    parts.push(fragments.join("\n"));
+  }
+  const conversationTokens = estimateConversationTokens(parts);
+  const bridge = createToolBridge(request.tools, request.toolChoice, {
+    parallelToolCalls: request.parallelToolCalls,
+  });
+  const overheadTokens = bridge.active ? request.tools.length * 4 : 0;
+  const preambleTokens = renderPromptPreamble(request.messages, bridge, request.responseFormat).reduce(
+    (total, section) => total + estimateTokens(section),
+    0,
+  );
+  return Math.max(1, conversationTokens + overheadTokens + preambleTokens);
 }
 
 function renderPreambleSections(bridge: ToolBridge, responseFormat: ResponseFormat | undefined): string[] {
@@ -1885,11 +2258,20 @@ function structuredError(value: unknown): ApiError {
   // never checked `provider.unavailable`, so the same provider condition
   // produced a different status — and a different metric label — depending on
   // whether it arrived in a response or an event.
+  // Event payloads come from the same untrusted JSON boundary as HTTP error
+  // bodies: only strings and finite numbers may reach `fromUpstreamError()`.
+  const type = typeof record.type === "string" && record.type.length > 0 ? record.type : undefined;
+  const status =
+    typeof record.status === "number" && Number.isFinite(record.status) ? record.status : undefined;
+  const retryAfterMs =
+    typeof record.retryAfterMs === "number" && Number.isFinite(record.retryAfterMs) && record.retryAfterMs > 0
+      ? record.retryAfterMs
+      : undefined;
   return fromUpstreamError({
-    ...(record.type === undefined ? {} : { type: record.type }),
+    ...(type === undefined ? {} : { type }),
     message: typeof record.message === "string" ? record.message : "OpenCode reported a failure.",
-    ...(record.status === undefined ? {} : { status: record.status }),
-    ...(record.retryAfterMs === undefined ? {} : { retryAfterMs: record.retryAfterMs }),
+    ...(status === undefined ? {} : { status }),
+    ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
   });
 }
 
@@ -1909,6 +2291,21 @@ async function safeInterrupt(client: OpencodeClient, sessionId: string, log: Log
     await client.interrupt(sessionId);
   } catch (error) {
     log.debug({ err: error instanceof Error ? error.message : String(error) }, "could not interrupt upstream session");
+  }
+}
+
+/** Bound a best-effort promise even when the callee ignores its timeout hint. */
+async function withBoundedTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs} ms`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 

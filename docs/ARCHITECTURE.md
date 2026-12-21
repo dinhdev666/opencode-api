@@ -174,12 +174,16 @@ types are held, so a turn that ends on a terminal `session.step.ended` — a
 
 The stream is documented as volatile: a slow consumer overflows and fails it, and
 events during a disconnect are lost. `EventHub` reconnects with backoff and
-notifies subscribers through `onReconnect`. In-flight completions do **not**
-reconcile from `GET /api/session/{id}/message`: `runCompletion` records the gap,
+notifies subscribers through `onReconnect`. `runCompletion` records the gap and
 keeps consuming for a 5 s grace window (bounded by the remaining request budget)
-so a terminal event that arrives in time still completes the turn, and otherwise
-interrupts the session and fails the turn with `503 event_stream_lost` instead of
-returning a silently truncated answer. A reconnect only counts as a gap for a
+so a terminal event that arrives in time still completes the turn. If the grace
+window expires, it makes one bounded best-effort reconciliation call to
+`GET /api/session/{id}/message` and recovers a terminal assistant message that
+belongs to this turn (matching the turn's assistant ids or a sane epoch
+`created` at/after the turn floor), emitting the unseen text/reasoning/tool
+content and usage; an unprovable, rejected or hanging reconciliation keeps the
+original behavior and fails with `503 event_stream_lost` rather than returning
+a silently truncated answer. A reconnect only counts as a gap for a
 turn that could have lost a frame: the hub's listener is global, so a reconnect
 that lands while the prompt POST is still in flight — or before this turn has
 accepted its first frame — is ignored, because nothing of this turn has been
@@ -314,16 +318,21 @@ class OpencodeClient  { request<T>(path, options): Promise<T>; endpoint(); confi
                         createSession(payload, options?: { signal?: AbortSignal }); getSession(id); getMessages(id);
                         prompt(id, text, files?, options?: { signal?: AbortSignal });
                         interrupt(id); deleteSession(id); generate(id, prompt, opts); ping() }
-class EventHub        { start(); stop(); ensureConnected(timeoutMs); subscribe(sessionId, listener); onReconnect(cb) }
+class EventHub        { start(); stop(); ensureConnected(timeoutMs); subscribe(sessionId, listener); onReconnect(cb);
+                        snapshot(); lastConnectedAt; lastFrameAt; lastReconnectAt; reconnectCount; frameCount }
 class ModelRegistry   { catalog(force?); list(); agents(); providers(); find(name); resolve(name);
-                        variantsOf(info); supportsInput(info, modality) }
+                        variantsOf(info); supportsInput(info, modality);
+                        isModelHealthy(model); recordModelFailure(model, error); recordModelSuccess(model);
+                        modelHealth(model); healthSnapshot() }
 class SessionStore    { acquire(input): AcquireResult; commit(key, sessionId, input);
                         release(key, sessionId?, keep?); invalidate(key, reason, sessionId?);
                         clear(); sweep(now?); list(); size(); startSweeper(intervalMs?); stop(); onEvict(handler) }
-class TurnRegistry    { register(input); update(turnId, patch); cancel(turnId); wasCancelledByOperator(turnId);
-                        remove(turnId); size(); list() }
+class TurnRegistry    { register(input); update(turnId, patch); cancel(turnId); cancelByRequestId(requestId);
+                        cancelAll(); findByRequestId(requestId); wasCancelledByOperator(turnId);
+                        remove(turnId); size(); list(filter?) }
 runCompletion(request, deps, options?): AsyncGenerator<CompletionEvent>
 collectCompletion(request, deps, options?): Promise<CollectedCompletion>
+estimatePromptTokens(request): number
 hashTools(tools): string
 deriveKey(input): string
 hashMessages(messages): string
@@ -518,11 +527,12 @@ one that reads the final payload always agree.
 
 The per-turn bridge between the shared event hub and a completion is a bounded
 queue: `EventQueue` appends in O(1) and drains through a head cursor, and it holds
-at most `MAX_QUEUED_EVENTS` (10 000) frames. Past that the frame is dropped and the
-turn fails through the existing `event_stream_lost` path — a dropped frame leaves a
-gap, so failing is the only honest outcome — and the sticky slot is released in
-`finally`. A consumer parked on a slow reader can therefore not grow the heap
-without bound.
+at most `config.queueMaxEvents` frames (`OPENCODE_QUEUE_MAX_EVENTS`, default
+10 000; `MAX_QUEUED_EVENTS` is only the default the constructor uses). Past that
+the frame is dropped and the turn fails through the existing
+`event_stream_lost` path — a dropped frame leaves a gap, so failing is the only
+honest outcome — and the sticky slot is released in `finally`. A consumer parked
+on a slow reader can therefore not grow the heap without bound.
 
 `completions_total` records an outcome for every exit, including failures:
 `finish_reason` stays within the documented `FinishReason` values and a failure
@@ -548,35 +558,6 @@ drop-until-newline after truncation), so a credential marker/value split across
 pipe writes cannot leak a suffix. Catalogue entries are normalised at the client
 boundary (optional `variants`, `name`, capability arrays) so one malformed
 optional field cannot break listing/completion.
-
-### 4.7 `src/http/*` lifecycle and feature modules
-
-`DrainController` (`src/http/drain.ts`) holds process-local drain state exposed
-on `AppContext.drain`. While draining, `/ready` answers `503` with
-`error: "gateway is draining"`, and the server's `onRequest` hook rejects new
-model-executing POSTs with `503 gateway_draining` before body parsing; in-flight
-turns, probes, models, token counting and admin routes stay available.
-`POST /admin/drain` and `/admin/resume` are idempotent.
-
-`UsageLedger` (`src/usage/ledger.ts`) is the bounded in-memory ledger behind
-`GET /admin/usage`; it stores non-reversible caller fingerprints (from
-`requestKeyFingerprint()` in `src/auth.ts`) or `anonymous`, never raw keys.
-`IdempotencyStore` (`src/http/idempotency.ts`) implements the bounded in-memory
-`Idempotency-Key` cache (10 min, 1,000 entries, 2 MiB per response, 64 MiB total)
-for the four
-model POST routes, capturing both JSON and hijacked SSE raw responses, replaying
-with the current `x-request-id` plus `idempotency-replayed: true`, and releasing
-on disconnect/oversize.
-
-`AppContext` now includes `drain`, `usage` and `turns` alongside the existing
-modules. Admin routes include `GET /admin/usage`, `GET /admin/turns`,
-`DELETE /admin/turns/{turnId}`, `POST /admin/drain` and `POST /admin/resume`.
-CORS exposes `retry-after` and includes the additional official SDK headers
-`x-stainless-retry-count`, `x-stainless-timeout`, `x-stainless-helper-method`.
-The `/metrics` public exemption and anonymous bucket apply only to `GET`/`HEAD`
-and only to credential-less requests; a valid key uses the API bucket. Request
-id and CORS headers are attached before the public-body guard, and throttled
-malformed-target rejections log at `warn`.
 
 ### 4.4 `src/adapter/common/*` (frozen)
 
@@ -658,12 +639,12 @@ headerValue(request, name)
 // `/v1/completions` and `/v1/messages`. Each streaming stop filter re-scans its
 // held lookahead window for every declared sequence on every delta, so the
 // field is bounded: `MAX_STOP_SEQUENCES` (16), `MAX_STOP_SEQUENCE_LENGTH` (256)
-// and `MAX_STOP_SEQUENCE_BYTES` (1024, combined). `normaliseStopSequences()`
+// and `MAX_STOP_SEQUENCE_CHARS` (1024, combined characters). `normaliseStopSequences()`
 // accepts the string and array spellings, drops empty entries (their historical
 // meaning) and throws `400 invalid_request` naming `param` past a cap, so an
 // unbounded delimiter list can no longer block the event loop for seconds per
 // request.
-MAX_STOP_SEQUENCES, MAX_STOP_SEQUENCE_LENGTH, MAX_STOP_SEQUENCE_BYTES,
+MAX_STOP_SEQUENCES, MAX_STOP_SEQUENCE_LENGTH, MAX_STOP_SEQUENCE_CHARS,
 normaliseStopSequences(value, param): string[]
 ```
 
@@ -890,6 +871,57 @@ Shared helpers each adapter may use:
 **Never import `runCompletion` directly.** Always go through `ctx.completion`, so
 tests can substitute a scripted runner (`test/helpers/context.ts`).
 
+### 4.7 `src/http/*` lifecycle and feature modules
+
+`DrainController` (`src/http/drain.ts`) holds process-local drain state exposed
+on `AppContext.drain`. While draining, `/ready` answers `503` with
+`error: "gateway is draining"`, and the server's `onRequest` hook rejects new
+model-executing POSTs with `503 gateway_draining` before body parsing; in-flight
+turns, probes, models, token counting and admin routes stay available.
+`POST /admin/drain` and `/admin/resume` are idempotent.
+
+`UsageLedger` (`src/usage/ledger.ts`) is the bounded ledger behind
+`GET /admin/usage`; it stores non-reversible caller fingerprints (from
+`requestKeyFingerprint()` in `src/auth.ts`) or `anonymous`, never raw keys. A
+bounded recent-entry ring supports `?windowMs=` recomputation, and
+`OPENCODE_USAGE_LEDGER_PATH` optionally persists/restores atomic JSONL history;
+`DELETE /admin/usage` resets memory and the persisted file. Zero reported cost is
+tracked as reported while the Prometheus cost counter remains positive-only.
+`IdempotencyStore` (`src/http/idempotency.ts`) implements the bounded
+`Idempotency-Key` cache (10 min, 1,000 entries, 2 MiB per response, 64 MiB total)
+for the four model POST routes, capturing both JSON and hijacked SSE raw
+responses, replaying with the current `x-request-id` plus
+`idempotency-replayed: true`, and releasing on disconnect/oversize. Only
+representation headers are replayed (CORS, `vary` and `retry-after` stay
+request-current); `OPENCODE_IDEMPOTENCY_PATH` optionally persists completed
+entries atomically as bounded JSONL.
+
+`OPENCODE_KEY_POLICIES` adds optional per-key policy tiers keyed by configured
+key literals (hashed at startup) or `key:<16-hex>` fingerprints: RPM/burst
+(policy limiter replaces the global API bucket), model allow-list, concurrent
+model-POST cap and lifetime token/cost budgets checked against the usage ledger.
+Admission runs after body parsing and before the route handler; idempotent
+replays bypass it, and rejected admissions are not cached.
+
+`ModelRegistry` also owns a bounded per-model health/circuit breaker: retryable
+429/502/503/provider-limit failures open a cooldown (from `retryAfterMs` or a
+30 s default), fallback candidate ordering prefers healthy models while never
+removing the requested model entirely, and `GET /admin/models` exposes the
+snapshot. `EventHub.snapshot()` powers read-only `GET /admin/events`.
+
+`AppContext` includes `drain`, `usage` and `turns` alongside the existing
+modules. Admin routes include `GET /admin/usage` (and `DELETE /admin/usage`),
+`GET /admin/turns` (with `requestId` filter), `DELETE /admin/turns/{turnId}`,
+`DELETE /admin/turns/by-request/{requestId}`, `DELETE /admin/turns`,
+`GET /admin/models`, `GET /admin/events`, `POST /admin/drain` and
+`POST /admin/resume`.
+CORS exposes `retry-after` and includes the additional official SDK headers
+`x-stainless-retry-count`, `x-stainless-timeout`, `x-stainless-helper-method`.
+The `/metrics` public exemption and anonymous bucket apply only to `GET`/`HEAD`
+and only to credential-less requests; a valid key uses the API bucket. Request
+id and CORS headers are attached before the public-body guard, and throttled
+malformed-target rejections log at `warn`.
+
 ## 5. Conventions
 
 * ESM only. **Every relative import must end in `.js`** (NodeNext resolution).
@@ -1023,8 +1055,12 @@ tests can substitute a scripted runner (`test/helpers/context.ts`).
   `response_format` (chat) and `text.format` (responses) become a
   `# Response format` prompt section (`InternalRequest.responseFormat`). Nothing
   validates the reply server-side, so `strict: true` is rejected rather than
-  accepted-and-ignored, and `/v1/responses` echoes the effective `text.format`
-  (`{"type":"text"}` by default) on the response object.
+  accepted-and-ignored, and `/v1/responses` echoes the effective nested object
+  `text: {format: {"type":"text"}, verbosity?}` (format defaults to text).
+  `text.verbosity` is a bounded best-effort prompt instruction; `truncation:
+  "auto"` conservatively drops oldest complete input turns against the model
+  context and reports `x_opencode.dropped_input_items` (`"disabled"` is the
+  default and trims nothing).
 * Client disconnects are detected from the response connection
   (`src/http/disconnect.ts`); an in-flight turn is interrupted, the sticky slot
   is released and a pending media download is aborted.

@@ -29,7 +29,7 @@
  */
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
-import type { Config } from "./config.js";
+import { credentialFingerprint, type Config } from "./config.js";
 import { ApiError } from "./errors.js";
 import { chargeFailedAuth, type RateLimiters } from "./http/rateLimit.js";
 
@@ -118,11 +118,6 @@ const presentedKeys = new WeakMap<FastifyRequest, { value: string | undefined }>
 
 /** Per-request non-reversible caller identity for usage accounting. */
 const callerFingerprints = new WeakMap<FastifyRequest, string>();
-
-/** Stable, non-reversible fingerprint of a configured credential. */
-function fingerprintCredential(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex").slice(0, 16);
-}
 
 /**
  * Accounting identity for an authenticated request.
@@ -329,6 +324,6 @@ export function requireApiKey(config: Config, limiters: RateLimiters) {
 
     if (!isAuthorized(config, presented)) throw authRejection(limiters, request);
     if (config.allowNoAuth) callerFingerprints.set(request, "anonymous");
-    else if (presented !== undefined) callerFingerprints.set(request, `key:${fingerprintCredential(presented)}`);
+    else if (presented !== undefined) callerFingerprints.set(request, `key:${credentialFingerprint(presented)}`);
   };
 }

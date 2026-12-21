@@ -294,9 +294,9 @@ describe("O5 a malformed /v1/responses input item names its path", () => {
     const error = (response.json() as OpenAiError).error;
     expect(error.code).toBe("invalid_request");
     // Used to be exactly `"input"`, which identified neither the item nor field.
-    expect(error.param).not.toBeNull();
-    expect(error.param?.startsWith("input.0")).toBe(true);
-    expect(error.param).not.toBe("input");
+    // The branch is now selected from the item discriminator, so the union no
+    // longer reports `input.0.type` for a malformed message.
+    expect(error.param).toBe("input.0.content");
     expect(error.message).toContain("input.0");
   });
 });

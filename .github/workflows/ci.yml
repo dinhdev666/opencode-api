@@ -18,10 +18,12 @@ on:
   pull_request:
     branches: [main]
 
-# Only one run per branch/PR; a new push cancels the previous run.
+# Only one run per branch/PR; a new push cancels the previous run on every ref
+# except `main`. A `main` push only runs the commit-message gate, and cancelling
+# it would let a rapid follow-up push hide a failed merge-message verdict.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -146,15 +148,18 @@ jobs:
           PUSH_HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [ -n "${PUSH_BEFORE_SHA:-}" ] \
-            && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] \
-            && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
-            pnpm lint:commits:range "$PUSH_BEFORE_SHA" "$PUSH_HEAD_SHA"
+          # Reuse the same floor resolver as the generic gate: the event's
+          # `before` may be absent, all zeros, unfetched or introduce nothing.
+          # It answers nothing only for a root commit, which has no parent to
+          # serve as a floor.
+          base="$(node scripts/lint-commit-base.mjs "${PUSH_BEFORE_SHA:-}" "$PUSH_HEAD_SHA")"
+          if [ -n "$base" ]; then
+            pnpm lint:commits:range "$base" "$PUSH_HEAD_SHA"
           else
-            # A first push carries no usable base revision. Linting an empty
-            # range is not an option — it would pass without checking anything
-            # — so the pushed commit is linted on its own.
-            pnpm lint:commits:range "$PUSH_HEAD_SHA^" "$PUSH_HEAD_SHA"
+            # A root commit has no `<head>^`: `${PUSH_HEAD_SHA}^` did not
+            # resolve and `git rev-list` failed the job. Lint its raw message
+            # directly instead, with the same default-ignore-free rules.
+            pnpm lint:commits:range --head "$PUSH_HEAD_SHA"
           fi
 
       # A squash merge turns the pull request title into the commit subject,
@@ -204,9 +209,16 @@ jobs:
       # The documented merge gate, run as the one command `README.md`, `AGENTS.md`
       # and `CONTRIBUTING.md` name: typecheck, build, unit tests, a probe of the
       # emitted `dist/` and `audit --prod`. Re-listing the steps by hand let CI and
-      # the documented command drift apart with nothing to catch it.
+      # the documented command drift apart with nothing to catch it. The full
+      # `pnpm verify` (including the production audit) runs once on the oldest
+      # supported Node; the other matrix entries skip the duplicate audit.
       - name: The documented merge gate (pnpm verify)
+        if: matrix.node == '22.x'
         run: pnpm verify
+
+      - name: Typecheck, build, tests and dist smoke (audit already ran on Node 22.x)
+        if: matrix.node != '22.x'
+        run: pnpm verify:ci
 
       # The `audit --prod` inside `verify` is the merge gate (`--prod` covers what
       # ships). This one reports advisories in the dev toolchain too, without
@@ -251,10 +263,44 @@ jobs:
       - name: Install the dependencies
         run: pnpm install --frozen-lockfile
 
-      # Same single command as the Ubuntu matrix, so the Windows job cannot drift
-      # from the documented gate either.
-      - name: The documented merge gate (pnpm verify)
-        run: pnpm verify
+      # Same checks as the other Ubuntu matrix entries; the production audit
+      # runs once on the oldest Ubuntu Node entry, not again on Windows.
+      - name: The documented merge gate (pnpm verify:ci)
+        run: pnpm verify:ci
+
+  # Hard wall-clock performance budgets run here, once on Ubuntu, instead of
+  # inside the required unit matrix. Loaded shared runners made strict timing
+  # assertions flaky without any code regression; deterministic work counters
+  # and correctness stay in the unit gate.
+  benchmark:
+    name: Performance benchmarks
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: 12.25.1
+
+      - name: Set up Node.js 22.x
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22.x
+          cache: pnpm
+
+      - name: Install the dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run the performance benchmarks
+        run: pnpm bench:perf
 
   # The README documents a Docker deployment; nothing verified the Dockerfile
   # until this job existed, so a broken image could merge unnoticed. Building is
@@ -275,7 +321,13 @@ jobs:
           persist-credentials: false
 
       - name: Build the image
-        run: docker build --tag opencode-api:ci .
+        run: |
+          docker buildx build \
+            --load \
+            --tag opencode-api:ci \
+            --cache-from type=gha \
+            --cache-to type=gha,mode=max \
+            .
 
       # `env_file: .env` has to exist for the file to parse, and the repository
       # does not ship a `.env`; the example file is a valid stand-in. This

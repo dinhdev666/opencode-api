@@ -31,10 +31,11 @@ function tempDir(): string {
   return dir;
 }
 
-/** Create a regular file, so `isFile()` accepts it. */
-function createFile(file: string, contents = ""): void {
+/** Create a regular file; executable by default so POSIX discovery accepts it. */
+function createFile(file: string, contents = "", mode = 0o755): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, contents, "utf8");
+  if (process.platform !== "win32") fs.chmodSync(file, mode);
 }
 
 afterEach(() => {
@@ -64,6 +65,33 @@ describe("findOpencodeBinary", () => {
     vi.stubEnv("PATH", dir);
 
     expect(findOpencodeBinary()).toBe(binary);
+  });
+
+  it("skips a non-executable candidate earlier on PATH (I-06)", () => {
+    if (process.platform === "win32") return;
+    const shadowed = tempDir();
+    const real = tempDir();
+    const stray = path.join(shadowed, EXECUTABLE);
+    const binary = path.join(real, EXECUTABLE);
+    createFile(stray, "", 0o644);
+    createFile(binary, "", 0o755);
+    vi.stubEnv("PATH", [shadowed, real].join(path.delimiter));
+
+    // A stray plain file used to shadow the real CLI; spawning it then failed
+    // with EACCES and the gateway entered start backoff instead of trying the
+    // next candidate.
+    expect(findOpencodeBinary()).toBe(binary);
+  });
+
+  it("rejects an explicit path that is not executable (I-06)", () => {
+    if (process.platform === "win32") return;
+    const dir = tempDir();
+    const binary = path.join(dir, EXECUTABLE);
+    createFile(binary, "", 0o644);
+
+    expect(findOpencodeBinary(binary)).toBeUndefined();
+    fs.chmodSync(binary, 0o755);
+    expect(findOpencodeBinary(binary)).toBe(binary);
   });
 });
 

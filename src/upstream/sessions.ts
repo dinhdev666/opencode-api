@@ -175,6 +175,8 @@ export class SessionStore {
    * starting a second one.
    */
   #saving = false;
+  /** Suffix for the next atomic-write temporary file. */
+  #saveSequence = 0;
   #onEvict?: (sessionId: string) => void;
   /**
    * Sessions evicted before an `onEvict` handler was attached.
@@ -468,11 +470,31 @@ export class SessionStore {
     }
 
     // A release that keeps the record only rewrites it; the failed-turn drop is
-    // the path that removes entries.
-    this.#entryCount -= dropped;
+    // the path that removes entries. Clearing `busy` can also make a bucket that
+    // `commit()` deliberately left above the per-root cap trimmable again: until
+    // this ran, the overflow stayed until the next commit or sweep.
+    let trimmed = 0;
+    while (remaining.length > MAX_CANDIDATES_PER_ROOT) {
+      let victimIndex = -1;
+      for (let index = 0; index < remaining.length; index += 1) {
+        const record = remaining[index];
+        if (record === undefined || record.busy) continue;
+        const current = victimIndex === -1 ? undefined : remaining[victimIndex];
+        // Ties fall back to insertion order: the bucket is newest-first, so the
+        // later entry is the older record (the same rule `commit()` uses).
+        if (current === undefined || record.lastUsedAt <= current.lastUsedAt) victimIndex = index;
+      }
+      if (victimIndex === -1) break;
+      const [removed] = remaining.splice(victimIndex, 1);
+      if (removed === undefined) break;
+      trimmed += 1;
+      this.#notifyEvict(removed.sessionId);
+    }
+    this.#entryCount -= dropped + trimmed;
     if (remaining.length === 0) this.#records.delete(key);
     else this.#records.set(key, remaining);
 
+    this.#evictIfNeeded();
     this.#publishGauges();
     this.#scheduleSave();
   }
@@ -626,46 +648,69 @@ export class SessionStore {
   }
 
   #load(): void {
+    let raw: string;
     try {
-      const raw = fs.readFileSync(this.#persistPath(), "utf8");
-      const parsed: unknown = JSON.parse(raw);
-      if (typeof parsed !== "object" || parsed === null) return;
-      const envelope = parsed as Record<string, unknown>;
-      const fingerprint = envelope["fingerprint"];
-      // An unversioned file (written before this format) has no fingerprint and
-      // is treated like a foreign one: its ids cannot be proven to belong to the
-      // upstream this process is talking to.
-      if (envelope["version"] !== PERSIST_VERSION || fingerprint !== this.#fingerprint()) {
-        this.#log.info(
-          { persistedBy: typeof fingerprint === "string" ? fingerprint : "unknown" },
-          "ignoring sticky sessions persisted by another gateway instance",
+      raw = fs.readFileSync(this.#persistPath(), "utf8");
+    } catch (error) {
+      // No persisted state yet is the normal first-run case; any other read
+      // failure is worth one warning instead of silently losing the cache.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        this.#log.warn(
+          { err: error instanceof Error ? error.message : String(error) },
+          "could not read persisted sessions",
         );
-        return;
       }
-      const records = envelope["records"];
-      if (typeof records !== "object" || records === null) return;
-      const now = Date.now();
-      let restored = 0;
-      for (const value of Object.values(records as Record<string, unknown>)) {
-        const record = restoreRecord(value);
-        if (!record) continue;
-        if (now - record.lastUsedAt > this.#config.sessionTtlMs) {
-          // The upstream this record names may still be alive (a pinned instance
-          // with a configured server), so an expired record must go through the
-          // eviction hook rather than disappear with its upstream session.
-          this.#pendingEvictions.push(record.sessionId);
-          continue;
-        }
-        const candidates = this.#records.get(record.key) ?? [];
-        candidates.push(record);
-        this.#records.set(record.key, candidates);
-        restored += 1;
-      }
-      this.#entryCount += restored;
-      if (restored > 0) this.#log.info({ restored }, "restored sticky sessions from disk");
-    } catch {
-      /* no persisted state yet */
+      return;
     }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      // A crash or ENOSPC during the old direct write left a truncated file that
+      // used to be treated as absent without a trace.
+      this.#log.warn(
+        { err: error instanceof Error ? error.message : String(error) },
+        "persisted sessions file is corrupt; ignoring it",
+      );
+      return;
+    }
+    if (typeof parsed !== "object" || parsed === null) {
+      this.#log.warn("persisted sessions file has an unexpected shape; ignoring it");
+      return;
+    }
+    const envelope = parsed as Record<string, unknown>;
+    const fingerprint = envelope["fingerprint"];
+    // An unversioned file (written before this format) has no fingerprint and
+    // is treated like a foreign one: its ids cannot be proven to belong to the
+    // upstream this process is talking to.
+    if (envelope["version"] !== PERSIST_VERSION || fingerprint !== this.#fingerprint()) {
+      this.#log.info(
+        { persistedBy: typeof fingerprint === "string" ? fingerprint : "unknown" },
+        "ignoring sticky sessions persisted by another gateway instance",
+      );
+      return;
+    }
+    const records = envelope["records"];
+    if (typeof records !== "object" || records === null) return;
+    const now = Date.now();
+    let restored = 0;
+    for (const value of Object.values(records as Record<string, unknown>)) {
+      const record = restoreRecord(value);
+      if (!record) continue;
+      if (now - record.lastUsedAt > this.#config.sessionTtlMs) {
+        // The upstream this record names may still be alive (a pinned instance
+        // with a configured server), so an expired record must go through the
+        // eviction hook rather than disappear with its upstream session.
+        this.#pendingEvictions.push(record.sessionId);
+        continue;
+      }
+      const candidates = this.#records.get(record.key) ?? [];
+      candidates.push(record);
+      this.#records.set(record.key, candidates);
+      restored += 1;
+    }
+    this.#entryCount += restored;
+    if (restored > 0) this.#log.info({ restored }, "restored sticky sessions from disk");
     // A file written under a higher cap (or a lowered
     // `OPENCODE_SESSION_MAX_ENTRIES`) used to stay above the maximum until the
     // next successful commit, so `session_entries` over-reported the cap.
@@ -705,7 +750,26 @@ export class SessionStore {
         fingerprint: this.#fingerprint(),
         records,
       };
-      fs.writeFileSync(this.#persistPath(), JSON.stringify(payload), "utf8");
+      // Write to a temporary file in the same directory and rename it over the
+      // target: a crash or ENOSPC mid-write leaves the previous complete file
+      // instead of a truncated one that the next start would silently drop.
+      const target = this.#persistPath();
+      this.#saveSequence += 1;
+      const temporary = path.join(
+        this.#config.dataDir,
+        `.sessions.json.${process.pid}.${this.#saveSequence}.tmp`,
+      );
+      try {
+        fs.writeFileSync(temporary, JSON.stringify(payload), "utf8");
+        fs.renameSync(temporary, target);
+      } catch (error) {
+        try {
+          fs.unlinkSync(temporary);
+        } catch {
+          /* the temporary file may never have been created */
+        }
+        throw error;
+      }
     } catch (error) {
       this.#log.warn({ err: error instanceof Error ? error.message : String(error) }, "could not persist sessions");
     } finally {
@@ -763,7 +827,9 @@ function restoreRecord(value: unknown): SessionRecord | undefined {
   if (!isNonEmptyString(prefixHash)) return undefined;
 
   const deliveredCount = candidate["deliveredCount"];
-  if (!isFiniteNumber(deliveredCount) || deliveredCount <= 0) return undefined;
+  if (typeof deliveredCount !== "number" || !Number.isSafeInteger(deliveredCount) || deliveredCount <= 0) {
+    return undefined;
+  }
 
   const createdAt = candidate["createdAt"];
   if (!isFiniteNumber(createdAt)) return undefined;

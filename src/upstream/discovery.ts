@@ -22,6 +22,25 @@ function isFile(candidate: string): boolean {
 }
 
 /**
+ * True when `candidate` is a file this process may execute.
+ *
+ * Windows has no `X_OK` semantics, so a regular file is enough there. On POSIX a
+ * stray non-executable `opencode` earlier on `PATH` used to shadow the real CLI;
+ * spawning it then failed with EACCES and the gateway entered start backoff
+ * instead of trying the next candidate.
+ */
+function isRunnable(candidate: string): boolean {
+  if (!isFile(candidate)) return false;
+  if (process.platform === "win32") return true;
+  try {
+    fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Candidate executable names, most specific first.
  *
  * Windows `.ps1`/`.cmd` shims are deliberately excluded: they cannot be spawned
@@ -71,21 +90,21 @@ function knownInstallDirs(): string[] {
 export function findOpencodeBinary(explicit?: string): string | undefined {
   if (explicit) {
     const resolved = path.resolve(explicit);
-    return isFile(resolved) ? resolved : undefined;
+    return isRunnable(resolved) ? resolved : undefined;
   }
 
   const pathEntries = (process.env["PATH"] ?? "").split(path.delimiter).filter(Boolean);
   for (const dir of pathEntries) {
     for (const name of EXECUTABLE_NAMES) {
       const candidate = path.join(dir, name);
-      if (isFile(candidate)) return candidate;
+      if (isRunnable(candidate)) return candidate;
     }
   }
 
   for (const dir of knownInstallDirs()) {
     for (const name of EXECUTABLE_NAMES) {
       const candidate = path.join(dir, name);
-      if (isFile(candidate)) return candidate;
+      if (isRunnable(candidate)) return candidate;
     }
   }
 

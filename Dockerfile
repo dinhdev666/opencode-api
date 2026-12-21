@@ -81,6 +81,12 @@ RUN set -eux; \
     npm cache clean --force; \
     pnpm --version
 
+# Install the locked dependency tree before copying source and building.
+# `pnpm build` runs `tsc` from the devDependencies, and the production-only
+# prune below needs a `node_modules` tree to prune; without this step the build
+# stage failed with `tsc: not found` and the runtime stage copied nothing.
+RUN pnpm install --frozen-lockfile
+
 COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
 # `pnpm build` runs `scripts/clean-dist.mjs` before `tsc`, so the build stage
@@ -112,6 +118,9 @@ RUN ln -s ../lib/node_modules/@opencode/cli/bin/opencode.exe /usr/local/bin/open
 COPY --from=build --chown=node:node /app/node_modules ./node_modules
 COPY --from=build --chown=node:node /app/dist ./dist
 COPY --from=build --chown=node:node /app/package.json ./package.json
+# The healthcheck normalises PORT exactly as src/config.ts does, so an invalid
+# or out-of-range value probes the port the gateway actually bound.
+COPY --from=build --chown=node:node /app/scripts/docker-healthcheck.mjs ./scripts/docker-healthcheck.mjs
 
 # Default state and workspace directories. Mount volumes over these so state
 # survives a container replacement. `COPY --chown` above keeps them writable by
@@ -127,15 +136,16 @@ USER node
 
 EXPOSE 20123
 
-# Probe the readiness endpoint: /health is liveness only, so it answers 200 even
+# Probe `/ready`: /health is liveness only, so it answers 200 even
 # when the upstream is unreachable and an orchestrator would keep routing
 # traffic into a gateway whose completions all fail. With the bundled CLI the
 # default configuration reaches readiness within seconds and without network
 # access or provider credentials, so this passes out of the box; a deployment
 # that points `OPENCODE_SERVER_URL` at an unreachable server is reported
-# `unhealthy` on purpose. Uses `node -e` rather than wget/curl so no extra
-# packages are needed.
+# `unhealthy` on purpose. Runs a small Node script rather than wget/curl so no
+# extra packages are needed and the probe shares the gateway's PORT rules
+# (trim, strict integer, fallback 20123, clamp to 1-65535).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD ["node", "-e", "fetch(`http://127.0.0.1:${process.env.PORT ?? 20123}/ready`).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+  CMD ["node", "scripts/docker-healthcheck.mjs"]
 
 CMD ["node", "dist/index.js"]

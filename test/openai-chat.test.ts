@@ -4,8 +4,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { createToolBridge } from "../src/adapter/common/tools.js";
-import type { AppContext } from "../src/context.js";
 import { ApiError } from "../src/errors.js";
 import { buildServer } from "../src/server.js";
 import { EMPTY_USAGE, type CompletionEvent, type InternalRequest, type Usage } from "../src/types/internal.js";
@@ -75,6 +73,14 @@ interface Chunk {
   choices: Array<{ index: number; delta: Record<string, unknown>; finish_reason: string | null }>;
   usage?: Record<string, unknown>;
   x_opencode?: Record<string, unknown>;
+}
+
+/** Terminal error frame: the OpenAI `error` object plus the gateway extension. */
+interface ErrorFrame {
+  error?: { message: string; type: string; code: string; param: string | null };
+  x_opencode?: Record<string, unknown>;
+  choices?: unknown;
+  usage?: unknown;
 }
 
 interface ChatMessageBody {
@@ -202,6 +208,131 @@ describe("response_format", () => {
       payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], reasoning_effort: "x-high" },
     });
     expect(accepted.statusCode).toBe(200);
+  });
+});
+
+describe("pure request validation (I-01)", () => {
+  it("reports invalid tool, reasoning, format and tool_choice fields before resolving the model", async () => {
+    // Every case pairs an invalid pure field with a nonexistent model. A 404
+    // would mean the model lookup ran first; the gateway must answer the 400
+    // that names the invalid field instead.
+    const app = await buildServer(createTestContext());
+    const base = {
+      model: "opencode/does-not-exist",
+      messages: [{ role: "user", content: "Hi" }],
+    };
+    const cases: Array<{ payload: Record<string, unknown>; code: string; param: string }> = [
+      {
+        payload: { tools: [{ type: "function", function: { name: "ping", parameters: "oops" } }] },
+        code: "invalid_request",
+        param: "tools.0.function.parameters",
+      },
+      {
+        payload: { tools: [{ type: "computer", function: { name: "ping" } }] },
+        code: "invalid_request",
+        param: "tools.0.type",
+      },
+      {
+        payload: { tools: [{ type: "function", function: { name: "ping", strict: true } }] },
+        code: "unsupported_parameter",
+        param: "tools.function.strict",
+      },
+      { payload: { reasoning_effort: "banana" }, code: "invalid_request", param: "reasoning_effort" },
+      { payload: { reasoning: { effort: "banana" } }, code: "invalid_request", param: "reasoning.effort" },
+      {
+        payload: {
+          response_format: { type: "json_schema", json_schema: { name: "answer", schema: { type: "object" }, strict: true } },
+        },
+        code: "unsupported_parameter",
+        param: "response_format.json_schema.strict",
+      },
+      { payload: { tool_choice: "required" }, code: "invalid_request", param: "tool_choice" },
+      {
+        payload: {
+          tools: [{ type: "function", function: { name: "declared" } }],
+          tool_choice: { type: "function", function: { name: "undeclared" } },
+        },
+        code: "invalid_request",
+        param: "tool_choice",
+      },
+      { payload: { stop: Array.from({ length: 17 }, (_, index) => `s${index}`) }, code: "invalid_request", param: "stop" },
+      { payload: { n: 2 }, code: "invalid_request", param: "n" },
+      {
+        payload: {
+          messages: [
+            {
+              role: "user",
+              content: [{ type: "image_url", image_url: { url: "https://example.invalid/a.png", detail: "high" } }],
+            },
+          ],
+        },
+        code: "unsupported_parameter",
+        param: "messages",
+      },
+      {
+        payload: {
+          messages: [{ role: "user", content: [{ type: "file", file: { file_id: "file-abc" } }] }],
+        },
+        code: "unsupported_file_reference",
+        param: "messages",
+      },
+    ];
+
+    for (const entry of cases) {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: AUTH,
+        payload: { ...base, ...entry.payload },
+      });
+      expect(response.statusCode, JSON.stringify(entry.payload)).toBe(400);
+      const error = (response.json() as { error: { code: string; param: string | null } }).error;
+      expect(error.code, JSON.stringify(entry.payload)).toBe(entry.code);
+      expect(error.param, JSON.stringify(entry.payload)).toBe(entry.param);
+    }
+    await app.close();
+  });
+
+  it("rejects invalid pure fields before downloading remote media", async () => {
+    const fixture = await startPngFixture(0);
+    try {
+      const ran: InternalRequest[] = [];
+      const ctx = createTestContext({ config: { allowPrivateMediaUrls: true }, onRun: (request) => ran.push(request) });
+      const app = await buildServer(ctx);
+      const messages = [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "look" },
+            { type: "image_url", image_url: { url: `${fixture.origin}/image.png` } },
+          ],
+        },
+      ];
+      const invalid: Array<Record<string, unknown>> = [
+        { reasoning_effort: "banana" },
+        { tools: [{ type: "function", function: { name: "ping", parameters: "oops" } }] },
+        { tools: [{ type: "function", function: { name: "ping", strict: true } }] },
+        { response_format: { type: "json_schema", json_schema: { name: "answer", schema: { type: "object" }, strict: true } } },
+        { tool_choice: "required" },
+        { stop: Array.from({ length: 17 }, (_, index) => `s${index}`) },
+      ];
+
+      for (const extra of invalid) {
+        const response = await app.inject({
+          method: "POST",
+          url: "/v1/chat/completions",
+          headers: AUTH,
+          payload: { model: MODEL, messages, ...extra },
+        });
+        expect(response.statusCode, JSON.stringify(extra)).toBe(400);
+      }
+
+      expect(fixture.observed.requests).toEqual([]);
+      expect(ran).toHaveLength(0);
+      await app.close();
+    } finally {
+      await fixture.close();
+    }
   });
 });
 
@@ -545,20 +676,9 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
   });
 
   it("rejects a tool_choice naming an undeclared tool", async () => {
-    // The real `runCompletion` builds the shared tool bridge; the scripted test
-    // runner replaces it, so invoke the same assertion the orchestrator runs.
-    const base = createTestContext();
-    const ctx: AppContext = {
-      ...base,
-      completion: {
-        ...base.completion,
-        collect: async (request, deps, options) => {
-          createToolBridge(request.tools, request.toolChoice);
-          return base.completion.collect(request, deps, options);
-        },
-      },
-    };
-    const app = await buildServer(ctx);
+    // The adapter now mirrors the orchestrator's tool-bridge assertion as a
+    // pure check before the model is resolved (see the I-01 block above).
+    const app = await buildServer(createTestContext());
     const response = await app.inject({
       method: "POST",
       url: "/v1/chat/completions",
@@ -918,6 +1038,96 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
     await app.close();
   });
 
+  it("rejects a non-record tool parameters value instead of replacing it with an empty schema", async () => {
+    // B-19: `parameters: "oops"`, `[]` or `null` used to be silently replaced
+    // with `{type:"object",properties:{}}`, changing the caller's tool contract.
+    // Defined non-record values are now a `400 invalid_request` naming the
+    // exact field.
+    const captured: InternalRequest[] = [];
+    const ctx = createTestContext({ onRun: (request) => captured.push(request) });
+    const app = await buildServer(ctx);
+
+    for (const parameters of ["oops", [], null, 42, true] as const) {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: AUTH,
+        payload: {
+          model: MODEL,
+          messages: [{ role: "user", content: "Hi" }],
+          tools: [{ type: "function", function: { name: "ping", parameters } }],
+        },
+      });
+
+      expect(response.statusCode, JSON.stringify(parameters)).toBe(400);
+      const error = (response.json() as { error: { type: string; code: string; param: string | null } }).error;
+      expect(error.type).toBe("invalid_request_error");
+      expect(error.code).toBe("invalid_request");
+      expect(error.param).toBe("tools.0.function.parameters");
+    }
+    expect(captured).toHaveLength(0);
+    await app.close();
+  });
+
+  it("names the offending tool index in a parameters error", async () => {
+    const app = await buildServer(createTestContext());
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Hi" }],
+        tools: [
+          { type: "function", function: { name: "ok", parameters: { type: "object" } } },
+          { type: "function", function: { name: "bad", parameters: ["not", "a", "schema"] } },
+        ],
+      },
+    });
+
+    expect(response.statusCode).toBe(400);
+    const error = (response.json() as { error: { code: string; param: string | null } }).error;
+    expect(error.code).toBe("invalid_request");
+    expect(error.param).toBe("tools.1.function.parameters");
+    await app.close();
+  });
+
+  it("constrains tool.type to function when present", async () => {
+    const app = await buildServer(createTestContext());
+
+    for (const type of ["computer", "custom", 7, null] as const) {
+      const response = await app.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: AUTH,
+        payload: {
+          model: MODEL,
+          messages: [{ role: "user", content: "Hi" }],
+          tools: [{ type, function: { name: "ping" } }],
+        },
+      });
+
+      expect(response.statusCode, JSON.stringify(type)).toBe(400);
+      const error = (response.json() as { error: { code: string; param: string | null } }).error;
+      expect(error.code).toBe("invalid_request");
+      expect(error.param).toBe("tools.0.type");
+    }
+
+    // `type` stays optional, and a record-valued `parameters` passes untouched.
+    const accepted = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: {
+        model: MODEL,
+        messages: [{ role: "user", content: "Hi" }],
+        tools: [{ function: { name: "ping", parameters: { type: "object", properties: { n: { type: "number" } } } } }],
+      },
+    });
+    expect(accepted.statusCode).toBe(200);
+    await app.close();
+  });
+
   it("resolves media content parts into attachments", async () => {
     const captured: InternalRequest[] = [];
     const ctx = createTestContext({ onRun: (request) => captured.push(request) });
@@ -1154,6 +1364,7 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
         temperature: 0.3,
         top_p: 0.9,
         max_completion_tokens: 128,
+        tools: [{ type: "function", function: { name: "lookup" } }],
         tool_choice: { type: "function", function: { name: "lookup" } },
         metadata: { trace: "t1" },
       },
@@ -1172,6 +1383,7 @@ describe("POST /v1/chat/completions (non-streaming)", () => {
     expect(request?.topP).toBe(0.9);
     expect(request?.maxTokens).toBe(128);
     expect(request?.stop).toEqual(["END"]);
+    expect(request?.tools).toEqual([{ name: "lookup", parameters: { type: "object", properties: {} } }]);
     expect(request?.toolChoice).toEqual({ name: "lookup" });
     expect(request?.metadata).toEqual({ trace: "t1" });
     expect(request?.messages).toHaveLength(5);
@@ -1733,6 +1945,254 @@ describe("POST /v1/chat/completions (streaming)", () => {
     expect(frames.some((frame) => frame.json.choices?.[0]?.finish_reason === "stop")).toBe(false);
     expect(parseSse(response.body).some((frame) => frame.data === "[DONE]")).toBe(false);
 
+    await app.close();
+  });
+
+  it("flushes stop-filter-held text through a content chunk before a mid-stream error frame", async () => {
+    // B-11: the filter withholds a trailing lookahead that may still grow into
+    // a delimiter. With `stop: " world"` the deltas release "Hello" and hold
+    // " wor" (a prefix of the delimiter); that held tail must be flushed as a
+    // normal content chunk before the error frame instead of being dropped.
+    const ctx = createTestContext({
+      script: (request: InternalRequest): CompletionEvent[] => [
+        {
+          kind: "start",
+          sessionId: "ses_stop_error",
+          messageId: "msg_stop_error",
+          model: request.model,
+          agent: "build",
+          reusedSession: false,
+          reasoningEnabled: false,
+        },
+        { kind: "text_delta", text: "Hello", ordinal: 0 },
+        { kind: "text_delta", text: " wor", ordinal: 0 },
+        { kind: "error", error: ApiError.unavailable("upstream exploded") },
+      ],
+    });
+    const app = await buildServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], stream: true, stop: " world" },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const frames = parseSseJson<Chunk & ErrorFrame>(response.body);
+    const contentFrames = frames.filter((frame) => frame.json.error === undefined);
+    const text = contentFrames.map((frame) => frame.json.choices[0]?.delta?.["content"] ?? "").join("");
+    expect(text).toBe("Hello wor");
+    expect(contentFrames.at(-1)?.json.choices[0]?.delta).toEqual({ content: " wor" });
+    // Every flushed chunk is an ordinary content chunk, not a finish chunk.
+    expect(contentFrames.every((frame) => frame.json.choices[0]?.finish_reason === null)).toBe(true);
+    expect(frames.at(-1)?.json.error?.message).toBe("upstream exploded");
+    expect(frames.at(-1)?.json.choices).toBeUndefined();
+    expect(parseSse(response.body).some((frame) => frame.data === "[DONE]")).toBe(false);
+    await app.close();
+  });
+
+  it("still suppresses a completed stop delimiter when the stream then fails", async () => {
+    const ctx = createTestContext({
+      script: (request: InternalRequest): CompletionEvent[] => [
+        {
+          kind: "start",
+          sessionId: "ses_stop_error_match",
+          messageId: "msg_stop_error_match",
+          model: request.model,
+          agent: "build",
+          reusedSession: false,
+          reasoningEnabled: false,
+        },
+        { kind: "text_delta", text: "Hello", ordinal: 0 },
+        { kind: "text_delta", text: " world", ordinal: 0 },
+        { kind: "error", error: ApiError.unavailable("upstream exploded") },
+      ],
+    });
+    const app = await buildServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], stream: true, stop: " world" },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const frames = parseSseJson<Chunk & ErrorFrame>(response.body);
+    const text = frames
+      .filter((frame) => frame.json.error === undefined)
+      .map((frame) => frame.json.choices[0]?.delta?.["content"] ?? "")
+      .join("");
+    expect(text).toBe("Hello");
+    expect(frames.at(-1)?.json.error?.message).toBe("upstream exploded");
+    await app.close();
+  });
+
+  it("carries usage and cost in x_opencode on a mid-stream error frame without changing the OpenAI error object", async () => {
+    // F-12: tokens and spend consumed before a mid-stream failure are reported
+    // through the gateway extension, beside the untouched OpenAI error object.
+    const failureUsage: Usage = { ...EMPTY_USAGE, inputTokens: 10, outputTokens: 3, totalTokens: 13 };
+    const ctx = createTestContext({
+      script: (request: InternalRequest): CompletionEvent[] => [
+        {
+          kind: "start",
+          sessionId: "ses_error_usage",
+          messageId: "msg_error_usage",
+          model: request.model,
+          agent: "build",
+          reusedSession: false,
+          reasoningEnabled: false,
+        },
+        { kind: "text_delta", text: "partial", ordinal: 0 },
+        { kind: "usage", usage: failureUsage },
+        { kind: "error", error: ApiError.unavailable("upstream exploded"), usage: failureUsage, cost: 0.125 },
+      ],
+    });
+    const app = await buildServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const frames = parseSseJson<Chunk & ErrorFrame>(response.body);
+    const last = frames.at(-1)?.json;
+    expect(last?.error).toEqual({
+      message: "upstream exploded",
+      type: "api_error",
+      code: "overloaded_error",
+      param: null,
+    });
+    expect(last?.x_opencode).toEqual({
+      usage: {
+        prompt_tokens: 10,
+        completion_tokens: 3,
+        total_tokens: 13,
+        completion_tokens_details: { reasoning_tokens: 0 },
+        prompt_tokens_details: { cached_tokens: 0 },
+      },
+      cost: 0.125,
+    });
+    // The extension sits beside the error object; no standard frame fields leak in.
+    expect(last?.usage).toBeUndefined();
+    expect(last?.choices).toBeUndefined();
+    expect(parseSse(response.body).some((frame) => frame.data === "[DONE]")).toBe(false);
+    await app.close();
+  });
+
+  it("carries usage and cost on the error frame of an errored turn", async () => {
+    const failureUsage: Usage = { ...EMPTY_USAGE, inputTokens: 12, outputTokens: 4, totalTokens: 16 };
+    const ctx = createTestContext({
+      script: (request: InternalRequest): CompletionEvent[] => [
+        {
+          kind: "start",
+          sessionId: "ses_error_end",
+          messageId: "msg_error_end",
+          model: request.model,
+          agent: "build",
+          reusedSession: false,
+          reasoningEnabled: false,
+        },
+        { kind: "text_delta", text: "partial", ordinal: 0 },
+        { kind: "end", finishReason: "error", usage: failureUsage, messageId: "msg_error_end", cost: 0.25 },
+      ],
+    });
+    const app = await buildServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const last = parseSseJson<Chunk & ErrorFrame>(response.body).at(-1)?.json;
+    expect(last?.error?.code).toBe("upstream_error");
+    expect(last?.x_opencode).toEqual({
+      usage: {
+        prompt_tokens: 12,
+        completion_tokens: 4,
+        total_tokens: 16,
+        completion_tokens_details: { reasoning_tokens: 0 },
+        prompt_tokens_details: { cached_tokens: 0 },
+      },
+      cost: 0.25,
+    });
+    await app.close();
+  });
+
+  it("falls back to usage reported before a failure when the error event omits it", async () => {
+    const failureUsage: Usage = { ...EMPTY_USAGE, inputTokens: 7, outputTokens: 2, totalTokens: 9 };
+    const ctx = createTestContext({
+      script: (request: InternalRequest): CompletionEvent[] => [
+        {
+          kind: "start",
+          sessionId: "ses_error_prior_usage",
+          messageId: "msg_error_prior_usage",
+          model: request.model,
+          agent: "build",
+          reusedSession: false,
+          reasoningEnabled: false,
+        },
+        { kind: "text_delta", text: "partial", ordinal: 0 },
+        { kind: "usage", usage: failureUsage },
+        { kind: "error", error: ApiError.unavailable("upstream exploded") },
+      ],
+    });
+    const app = await buildServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const last = parseSseJson<Chunk & ErrorFrame>(response.body).at(-1)?.json;
+    expect(last?.x_opencode).toEqual({
+      usage: {
+        prompt_tokens: 7,
+        completion_tokens: 2,
+        total_tokens: 9,
+        completion_tokens_details: { reasoning_tokens: 0 },
+        prompt_tokens_details: { cached_tokens: 0 },
+      },
+    });
+    await app.close();
+  });
+
+  it("keeps the bare error frame when a failure reports no usage or cost", async () => {
+    const ctx = createTestContext({
+      script: (request: InternalRequest): CompletionEvent[] => [
+        {
+          kind: "start",
+          sessionId: "ses_error_bare",
+          messageId: "msg_error_bare",
+          model: request.model,
+          agent: "build",
+          reusedSession: false,
+          reasoningEnabled: false,
+        },
+        { kind: "text_delta", text: "partial", ordinal: 0 },
+        { kind: "error", error: ApiError.unavailable("upstream exploded"), cost: 0 },
+      ],
+    });
+    const app = await buildServer(ctx);
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: AUTH,
+      payload: { model: MODEL, messages: [{ role: "user", content: "Hi" }], stream: true },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const last = parseSseJson<Chunk & ErrorFrame>(response.body).at(-1)?.json;
+    expect(last?.error?.message).toBe("upstream exploded");
+    // A zero cost is not spend, and no usage was reported: the frame keeps
+    // exactly its previous `{ error }` shape.
+    expect(last?.x_opencode).toBeUndefined();
+    expect(Object.keys(last ?? {})).toEqual(["error"]);
     await app.close();
   });
 

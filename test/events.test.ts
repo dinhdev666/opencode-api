@@ -638,6 +638,128 @@ describe("EventHub", () => {
     expect(maxLive).toBe(1);
     expect(item.connectionCount()).toBe(2);
   });
+
+  it("accepts a BOM-prefixed lone-CR framed stream (I-07)", async () => {
+    const item = await fixture((response) => {
+      // A BOM prefixes the very first field name and every line ends in a lone
+      // CR. Literal `data:` matching and an `\n\n`-only frame split missed both.
+      response.write(`\uFEFFdata: ${JSON.stringify({ id: "e0", type: "server.connected", data: {} })}\r\r`);
+      response.write(
+        `data: ${JSON.stringify({
+          id: "e1",
+          type: "session.text.delta",
+          data: { sessionID: "ses_1", delta: "cr" },
+        })}\r\r`,
+      );
+      return () => undefined;
+    });
+    active.push(item);
+
+    const received: unknown[] = [];
+    item.hub.subscribe("ses_1", (event) => received.push((event.data as { delta?: unknown }).delta));
+
+    expect(await item.hub.ensureConnected(2_000)).toBe(true);
+    await waitFor(() => received.length >= 1);
+    expect(received).toEqual(["cr"]);
+    expect(item.hub.connected).toBe(true);
+  });
+
+  it("splits frames that mix CRLF and lone-CR terminators (I-07)", async () => {
+    const item = await fixture((response) => {
+      response.write(`data: ${JSON.stringify({ id: "e0", type: "server.connected", data: {} })}\r\n\r\n`);
+      response.write(
+        `data: ${JSON.stringify({
+          id: "e1",
+          type: "session.text.delta",
+          data: { sessionID: "ses_1", delta: "mixed" },
+        })}\r\r`,
+      );
+      return () => undefined;
+    });
+    active.push(item);
+
+    const received: unknown[] = [];
+    item.hub.subscribe("ses_1", (event) => received.push((event.data as { delta?: unknown }).delta));
+
+    expect(await item.hub.ensureConnected(2_000)).toBe(true);
+    await waitFor(() => received.length >= 1);
+    expect(received).toEqual(["mixed"]);
+  });
+});
+
+describe("EventHub diagnostics (F-05)", () => {
+  it("exposes read-only frame/reconnect counters and timestamps", async () => {
+    const item = await fixture((response, connection) => {
+      response.write(frame({ id: `e${connection}_connected`, type: "server.connected", data: {} }));
+      response.write(
+        frame({
+          id: `e${connection}_delta`,
+          type: "session.text.delta",
+          data: { sessionID: "ses_1", delta: `conn${connection}` },
+        }),
+      );
+      if (connection === 1) {
+        const timer = setTimeout(() => response.end(), 30);
+        return () => clearTimeout(timer);
+      }
+      return () => undefined;
+    });
+    active.push(item);
+
+    expect(item.hub.frameCount).toBe(0);
+    expect(item.hub.reconnectCount).toBe(0);
+    expect(item.hub.lastConnectedAt).toBeUndefined();
+    expect(item.hub.lastFrameAt).toBeUndefined();
+    expect(item.hub.lastReconnectAt).toBeUndefined();
+    const initial = item.hub.snapshot();
+    expect(initial).toMatchObject({
+      started: false,
+      connected: false,
+      reconnectCount: 0,
+      frameCount: 0,
+      lastConnectedAt: null,
+      lastFrameAt: null,
+      lastReconnectAt: null,
+      droppedFrames: { malformed: 0, no_session: 0, no_subscriber: 0 },
+    });
+
+    item.hub.start();
+    await waitForAsync(
+      async () => item.hub.reconnectCount >= 1 && item.hub.frameCount >= 4 && item.hub.lastReconnectAt !== undefined,
+      5_000,
+    );
+
+    const lastConnectedAt = item.hub.lastConnectedAt;
+    const lastFrameAt = item.hub.lastFrameAt;
+    const lastReconnectAt = item.hub.lastReconnectAt;
+    expect(lastConnectedAt).toEqual(expect.any(Number));
+    expect(lastFrameAt).toEqual(expect.any(Number));
+    expect(lastReconnectAt).toEqual(expect.any(Number));
+    expect(lastFrameAt as number).toBeGreaterThanOrEqual(lastConnectedAt as number);
+    expect(item.hub.reconnectCount).toBeGreaterThanOrEqual(1);
+    expect(item.hub.frameCount).toBeGreaterThanOrEqual(4);
+
+    const snapshot = item.hub.snapshot();
+    expect(snapshot).toMatchObject({
+      started: true,
+      connected: true,
+      generation: item.hub.generation,
+      reconnectDelayMs: item.hub.reconnectDelayMs,
+      reconnectCount: item.hub.reconnectCount,
+      frameCount: item.hub.frameCount,
+      lastConnectedAt,
+      lastFrameAt,
+      lastReconnectAt,
+    });
+
+    // Stopping the hub keeps the last diagnostics readable for an operator.
+    await item.hub.stop();
+    expect(item.hub.lastConnectedAt).toBe(lastConnectedAt);
+    expect(item.hub.lastFrameAt).toBe(lastFrameAt);
+    expect(item.hub.lastReconnectAt).toBe(lastReconnectAt);
+    expect(item.hub.reconnectCount).toBe(snapshot.reconnectCount);
+    expect(item.hub.frameCount).toBe(snapshot.frameCount);
+  });
 });
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
