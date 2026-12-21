@@ -62,7 +62,7 @@
     "verify:ci": "pnpm typecheck && pnpm build && pnpm test && pnpm smoke:dist"
   },
   "dependencies": {
-    "dotenv": "^17.2.3",
+    "dotenv": "^18.0.10",
     "fastify": "^5.6.2",
     "pino": "^10.1.0",
     "prom-client": "^15.1.3",
