@@ -21,10 +21,10 @@ pub use discovery::{
     DiscoveryContext, Platform, ServiceDescriptor,
 };
 pub use events::{
-    EventEnvelope, EventFrameDropCounts, EventFrameDropReason, EventHub, EventHubOptions,
-    EventListener, EventStreamSnapshot, EventSubscription, ReconnectGuard, ReconnectListener,
-    ReconnectReason, SubscriptionGuard, DEFAULT_ENSURE_CONNECTED_MS, HEALTHY_CONNECTION_MS,
-    HEARTBEAT_INTERVAL_MS, IDLE_READ_TIMEOUT_MS, INITIAL_RECONNECT_DELAY_MS,
+    EventEnvelope, EventFrameDropCounts, EventFrameDropReason, EventHub, EventHubHook,
+    EventHubOptions, EventListener, EventStreamSnapshot, EventSubscription, ReconnectGuard,
+    ReconnectListener, ReconnectReason, SubscriptionGuard, DEFAULT_ENSURE_CONNECTED_MS,
+    HEALTHY_CONNECTION_MS, HEARTBEAT_INTERVAL_MS, IDLE_READ_TIMEOUT_MS, INITIAL_RECONNECT_DELAY_MS,
     MAX_FRAME_BUFFER_BYTES, MAX_RECONNECT_DELAY_MS,
 };
 pub use health::{

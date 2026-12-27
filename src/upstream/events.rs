@@ -17,6 +17,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::fmt;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -143,12 +144,44 @@ pub struct EventStreamSnapshot {
     pub dropped_frames: EventFrameDropCounts,
 }
 
+/// Test seam invoked synchronously at a hub transition. Production leaves
+/// every hook unset; concurrency tests use them to hold a transition open and
+/// force a deterministic interleaving.
+pub type EventHubHook = Arc<dyn Fn() + Send + Sync + 'static>;
+
 /// Overrides for [`EventHub`]. Production leaves these unset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Default)]
 pub struct EventHubOptions {
     /// Override the idle-read watchdog; tests use a small value instead of
     /// waiting 45 s.
     pub idle_timeout_ms: Option<u64>,
+    /// Test seam invoked before a `server.connected` frame acquires the state
+    /// lock, so a concurrent `stop()` can deterministically win.
+    pub before_connected_commit: Option<EventHubHook>,
+    /// Test seam invoked after a `server.connected` frame has committed and
+    /// published connectivity, with the state lock released.
+    pub after_connected_commit: Option<EventHubHook>,
+    /// Test seam invoked after `ensure_connected()` starts the loop and before
+    /// it registers its waiter, so a concurrent `stop()` can interleave there.
+    pub after_ensure_start: Option<EventHubHook>,
+}
+
+impl fmt::Debug for EventHubOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EventHubOptions")
+            .field("idle_timeout_ms", &self.idle_timeout_ms)
+            .field(
+                "before_connected_commit",
+                &self.before_connected_commit.is_some(),
+            )
+            .field(
+                "after_connected_commit",
+                &self.after_connected_commit.is_some(),
+            )
+            .field("after_ensure_start", &self.after_ensure_start.is_some())
+            .finish()
+    }
 }
 
 /// Callback registered for one session's events.
@@ -192,6 +225,9 @@ struct HubInner {
     log: Logger,
     idle_timeout_ms: u64,
     queue_max_events: u64,
+    before_connected_commit: Option<EventHubHook>,
+    after_connected_commit: Option<EventHubHook>,
+    after_ensure_start: Option<EventHubHook>,
     state: Mutex<HubState>,
 }
 
@@ -573,59 +609,75 @@ impl HubInner {
             data: object.get("data").cloned().unwrap_or(Value::Null),
         };
 
+        if kind == "server.connected" {
+            if let Some(hook) = &self.before_connected_commit {
+                hook();
+            }
+            {
+                let mut state = lock_state(&self.state);
+                if !is_current_locked(&state, generation) {
+                    return;
+                }
+                state.frame_count = state.frame_count.saturating_add(1);
+                let now = now_ms();
+                state.last_frame_at = Some(now);
+                state.connected = true;
+                state.connected_at = Some(now);
+                state.last_connected_at = Some(now);
+                // Publish the gauge and wake every waiter under the same lock
+                // that commits `connected`: `stop()` zeroes the gauge and drains
+                // the waiters under this lock as well, so the two transitions
+                // are totally ordered and a stale frame handler can never
+                // republish the gauge as 1 after `stop()` returned. Oneshot
+                // sends only wake tasks; no user callback runs under the lock.
+                self.metrics.event_stream.set(&[], 1.0);
+                let waiters = std::mem::take(&mut state.waiters);
+                for (_, waiter) in waiters {
+                    let _ = waiter.send(true);
+                }
+            }
+            if let Some(hook) = &self.after_connected_commit {
+                hook();
+            }
+            return;
+        }
+
         let action = {
             let mut state = lock_state(&self.state);
             if !is_current_locked(&state, generation) {
                 return;
             }
             state.frame_count = state.frame_count.saturating_add(1);
-            let now = now_ms();
-            state.last_frame_at = Some(now);
-            if kind == "server.connected" {
-                state.connected = true;
-                state.connected_at = Some(now);
-                state.last_connected_at = Some(now);
-                let waiters = std::mem::take(&mut state.waiters);
-                FrameAction::Connected(waiters)
-            } else {
-                let session_id = envelope
-                    .data
-                    .get("sessionID")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                match session_id {
-                    None => {
-                        state.dropped_frames.no_session =
-                            state.dropped_frames.no_session.saturating_add(1);
-                        FrameAction::Drop(EventFrameDropReason::NoSession)
-                    }
-                    Some(session_id) => {
-                        let listeners: Vec<EventListener> = state
-                            .listeners
-                            .get(&session_id)
-                            .map(|entries| {
-                                entries.iter().map(|entry| entry.listener.clone()).collect()
-                            })
-                            .unwrap_or_default();
-                        if listeners.is_empty() {
-                            state.dropped_frames.no_subscriber =
-                                state.dropped_frames.no_subscriber.saturating_add(1);
-                            FrameAction::Drop(EventFrameDropReason::NoSubscriber)
-                        } else {
-                            FrameAction::Dispatch(listeners)
-                        }
+            state.last_frame_at = Some(now_ms());
+            let session_id = envelope
+                .data
+                .get("sessionID")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            match session_id {
+                None => {
+                    state.dropped_frames.no_session =
+                        state.dropped_frames.no_session.saturating_add(1);
+                    FrameAction::Drop(EventFrameDropReason::NoSession)
+                }
+                Some(session_id) => {
+                    let listeners: Vec<EventListener> = state
+                        .listeners
+                        .get(&session_id)
+                        .map(|entries| entries.iter().map(|entry| entry.listener.clone()).collect())
+                        .unwrap_or_default();
+                    if listeners.is_empty() {
+                        state.dropped_frames.no_subscriber =
+                            state.dropped_frames.no_subscriber.saturating_add(1);
+                        FrameAction::Drop(EventFrameDropReason::NoSubscriber)
+                    } else {
+                        FrameAction::Dispatch(listeners)
                     }
                 }
             }
         };
 
         match action {
-            FrameAction::Connected(waiters) => {
-                self.metrics.event_stream.set(&[], 1.0);
-                for (_, waiter) in waiters {
-                    let _ = waiter.send(true);
-                }
-            }
             FrameAction::Drop(reason) => {
                 self.metrics
                     .event_frames_dropped
@@ -652,7 +704,6 @@ impl HubInner {
 }
 
 enum FrameAction {
-    Connected(Vec<(u64, oneshot::Sender<bool>)>),
     Drop(EventFrameDropReason),
     Dispatch(Vec<EventListener>),
 }
@@ -691,13 +742,22 @@ impl EventHub {
         logger: Logger,
         options: EventHubOptions,
     ) -> Self {
+        let EventHubOptions {
+            idle_timeout_ms,
+            before_connected_commit,
+            after_connected_commit,
+            after_ensure_start,
+        } = options;
         Self {
             inner: Arc::new(HubInner {
                 client,
                 metrics,
                 log: logger,
-                idle_timeout_ms: options.idle_timeout_ms.unwrap_or(IDLE_READ_TIMEOUT_MS),
+                idle_timeout_ms: idle_timeout_ms.unwrap_or(IDLE_READ_TIMEOUT_MS),
                 queue_max_events: config.queue_max_events,
+                before_connected_commit,
+                after_connected_commit,
+                after_ensure_start,
                 state: Mutex::new(HubState {
                     running: false,
                     generation: 0,
@@ -807,7 +867,7 @@ impl EventHub {
 
     /// Stop the background subscription.
     pub async fn stop(&self) {
-        let (controller, waiters) = {
+        let controller = {
             let mut state = self.state();
             state.running = false;
             // Invalidate the current loop *before* aborting: a loop parked in the
@@ -822,28 +882,39 @@ impl EventHub {
             // The gauge is zeroed here as well: the loop's own cleanup only
             // observes the transition while `connected` is still true, and
             // `stop()` clears it first, so the exposition would otherwise keep
-            // reporting 1. Held under the state lock so a racing start cannot
-            // publish a fresh 1 before this 0 lands.
+            // reporting 1. Held under the state lock (the same lock a
+            // `server.connected` frame takes to publish 1) so the two
+            // transitions are totally ordered.
             self.inner.metrics.event_stream.set(&[], 0.0);
+            // Nobody is going to be connected any more: release every waiter
+            // while still under the lock, so a concurrent `ensure_connected()`
+            // either sees `running == false` or is drained here with `false`.
             let waiters = std::mem::take(&mut state.waiters);
-            (controller, waiters)
+            for (_, waiter) in waiters {
+                let _ = waiter.send(false);
+            }
+            controller
         };
         if let Some(token) = controller {
             token.cancel();
-        }
-        // Nobody is going to be connected any more: release every waiter.
-        for (_, waiter) in waiters {
-            let _ = waiter.send(false);
         }
     }
 
     /// Resolve once the stream is established, or after `timeout`.
     pub async fn ensure_connected(&self, timeout: Duration) -> bool {
         self.start();
+        if let Some(hook) = &self.inner.after_ensure_start {
+            hook();
+        }
         let (id, receiver) = {
             let mut state = self.state();
             if state.connected {
                 return true;
+            }
+            // A concurrent stop() may have retired the loop between `start()`
+            // and this registration; never park a waiter on a stopped hub.
+            if !state.running {
+                return false;
             }
             state.next_waiter_id = state.next_waiter_id.saturating_add(1);
             let id = state.next_waiter_id;

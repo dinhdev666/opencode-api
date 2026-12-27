@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -30,8 +30,8 @@ use opencode_api::logger::Logger;
 use opencode_api::metrics::{create_metrics, Metrics};
 use opencode_api::upstream::client::{OpencodeClient, OpencodeClientOptions};
 use opencode_api::upstream::events::{
-    EventEnvelope, EventFrameDropCounts, EventHub, EventHubOptions, EventSubscription,
-    MAX_FRAME_BUFFER_BYTES,
+    EventEnvelope, EventFrameDropCounts, EventHub, EventHubHook, EventHubOptions,
+    EventSubscription, MAX_FRAME_BUFFER_BYTES,
 };
 use opencode_api::upstream::process::{
     basic_auth_header, EndpointSource, UpstreamControl, UpstreamEndpoint, UpstreamStatus,
@@ -260,6 +260,48 @@ struct FixtureOptions {
     idle_timeout_ms: Option<u64>,
     queue_max_events: Option<u64>,
     password: Option<String>,
+    before_connected_commit: Option<EventHubHook>,
+    after_connected_commit: Option<EventHubHook>,
+    after_ensure_start: Option<EventHubHook>,
+}
+
+/// Deterministic thread gate for the concurrency regressions below.
+struct Gate {
+    state: Mutex<bool>,
+    condvar: Condvar,
+}
+
+impl Gate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(false),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let mut released = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        while !*released {
+            released = self
+                .condvar
+                .wait(released)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+    }
+
+    fn release(&self) {
+        let mut released = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        *released = true;
+        self.condvar.notify_all();
+    }
+}
+
+/// A hook that records that it was reached and parks until the gate opens.
+fn blocking_hook(entered: Arc<AtomicBool>, gate: Arc<Gate>) -> EventHubHook {
+    Arc::new(move || {
+        entered.store(true, Ordering::SeqCst);
+        gate.wait();
+    })
 }
 
 struct BuiltHub {
@@ -308,6 +350,9 @@ fn build_hub(url: &str, options: FixtureOptions) -> BuiltHub {
     if let Some(idle_timeout_ms) = options.idle_timeout_ms {
         hub_options.idle_timeout_ms = Some(idle_timeout_ms);
     }
+    hub_options.before_connected_commit = options.before_connected_commit.clone();
+    hub_options.after_connected_commit = options.after_connected_commit.clone();
+    hub_options.after_ensure_start = options.after_ensure_start.clone();
     let hub = EventHub::with_options(client, config, metrics.clone(), logger, hub_options);
     BuiltHub {
         hub,
@@ -381,6 +426,24 @@ async fn wait_until(mut predicate: impl FnMut() -> bool, timeout_ms: u64) -> boo
             return false;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Poll while a test hook is deliberately blocking a Tokio worker thread.
+///
+/// `tokio::time::sleep` needs the runtime's timer driver, which may be owned by
+/// the very worker parked in the hook; blocking the test future on the
+/// `block_on` thread instead keeps the regression deterministic.
+async fn wait_until_worker_blocked(mut predicate: impl FnMut() -> bool, timeout_ms: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if predicate() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -1664,6 +1727,138 @@ async fn does_not_reconnect_after_stop_even_once_the_watchdog_period_passes() {
     tokio::time::sleep(Duration::from_millis(idle_timeout_ms * 2 + 400)).await;
     assert_eq!(fixture.server.connections(), connections_after_stop);
     assert_eq!(fixture.reconnects("idle"), 0.0);
+    assert_eq!(fixture.gauge(), 0.0);
+    fixture.close().await;
+}
+
+// ------------------------------------------- multi-thread concurrency --------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_wins_over_connected_before_commit_leaving_gauge_zero_connected_false_and_waiter_false(
+) {
+    let entered = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(Gate::new());
+    let hook = blocking_hook(entered.clone(), gate.clone());
+    let fixture = Fixture::start(
+        |mut socket, _connection| async move {
+            if write_sse_head(&mut socket).await && write_str(&mut socket, &connected_frame()).await
+            {
+                hold_until_closed(&mut socket).await;
+            }
+        },
+        FixtureOptions {
+            before_connected_commit: Some(hook),
+            ..FixtureOptions::default()
+        },
+    )
+    .await;
+
+    let hub = fixture.hub.clone();
+    let waiter = tokio::spawn(async move { hub.ensure_connected(Duration::from_secs(5)).await });
+    assert!(
+        wait_until_worker_blocked(|| entered.load(Ordering::SeqCst), 2_000).await,
+        "server.connected must reach the pre-commit seam"
+    );
+    // The frame thread is parked before the state lock: stop() owns the hub.
+    fixture.hub.stop().await;
+    assert!(!fixture.hub.connected());
+    assert_eq!(fixture.gauge(), 0.0);
+
+    gate.release();
+    // The resumed frame thread must observe the retired generation: it may not
+    // flip `connected` back on, republish gauge 1, or wake the waiter true.
+    assert!(
+        wait_until(|| fixture.server.closed() >= 1, 2_000).await,
+        "the stopped stream must close"
+    );
+    let result = tokio::time::timeout(Duration::from_millis(500), waiter)
+        .await
+        .expect("the waiter must resolve promptly after stop")
+        .expect("join waiter task");
+    assert!(!result, "a stopped hub must release its waiter with false");
+    assert!(!fixture.hub.connected());
+    assert_eq!(fixture.gauge(), 0.0);
+    assert_eq!(fixture.hub.snapshot().frame_count, 0);
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_after_connected_commit_never_leaves_the_gauge_stuck_at_one() {
+    let entered = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(Gate::new());
+    let hook = blocking_hook(entered.clone(), gate.clone());
+    let fixture = Fixture::start(
+        |mut socket, _connection| async move {
+            if write_sse_head(&mut socket).await && write_str(&mut socket, &connected_frame()).await
+            {
+                hold_until_closed(&mut socket).await;
+            }
+        },
+        FixtureOptions {
+            after_connected_commit: Some(hook),
+            ..FixtureOptions::default()
+        },
+    )
+    .await;
+
+    fixture.hub.start();
+    assert!(
+        wait_until_worker_blocked(|| entered.load(Ordering::SeqCst), 2_000).await,
+        "server.connected must reach the post-commit seam"
+    );
+    // The frame thread committed connectivity, published gauge 1 and is parked
+    // after releasing the state lock. A concurrent stop must zero it.
+    assert!(fixture.hub.connected());
+    assert_eq!(fixture.gauge(), 1.0);
+    fixture.hub.stop().await;
+    assert!(!fixture.hub.connected());
+    assert_eq!(fixture.gauge(), 0.0);
+
+    gate.release();
+    assert!(
+        wait_until(|| fixture.server.closed() >= 1, 2_000).await,
+        "the stopped stream must close"
+    );
+    // The resumed frame thread must not publish gauge 1 after stop zeroed it.
+    assert_eq!(fixture.gauge(), 0.0);
+    assert!(!fixture.hub.connected());
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ensure_connected_concurrent_with_stop_returns_false_promptly() {
+    let entered = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(Gate::new());
+    let hook = blocking_hook(entered.clone(), gate.clone());
+    let fixture = Fixture::start(
+        |mut socket, _connection| async move {
+            hold_until_closed(&mut socket).await;
+        },
+        FixtureOptions {
+            after_ensure_start: Some(hook),
+            ..FixtureOptions::default()
+        },
+    )
+    .await;
+
+    let hub = fixture.hub.clone();
+    let pending = tokio::spawn(async move { hub.ensure_connected(Duration::from_secs(5)).await });
+    assert!(
+        wait_until_worker_blocked(|| entered.load(Ordering::SeqCst), 2_000).await,
+        "ensure_connected must reach the post-start seam"
+    );
+    // ensure_connected has started the loop and is parked before registering
+    // its waiter. Stop retires the hub in that window.
+    fixture.hub.stop().await;
+    let stopped_at = Instant::now();
+    gate.release();
+    let result = tokio::time::timeout(Duration::from_millis(500), pending)
+        .await
+        .expect("ensure_connected must not sit out its timeout after stop")
+        .expect("join ensure_connected task");
+    assert!(!result);
+    assert!(stopped_at.elapsed() < Duration::from_millis(500));
+    assert!(!fixture.hub.connected());
     assert_eq!(fixture.gauge(), 0.0);
     fixture.close().await;
 }
