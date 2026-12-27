@@ -8,11 +8,12 @@
 #![allow(clippy::result_large_err)]
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::Stream;
 use serde_json::{Map, Value};
@@ -42,6 +43,10 @@ use crate::upstream::client::{GetMessagesOptions, OpencodeClient};
 use crate::upstream::events::{EventEnvelope, EventHub, EventSubscription};
 use crate::upstream::models::{ModelRegistry, ResolvedModel};
 use crate::upstream::sessions::{hash_tools, AcquireInput, SessionStore};
+use crate::upstream::turns::{
+    operator_cancellation_error, RegisterTurnInput, TurnPatch, TurnPhase, TurnRegistry,
+};
+use crate::usage::{LedgerOutcome, UsageLedger, UsageLedgerEntry};
 use crate::util::number_or_zero;
 use crate::CancelToken;
 
@@ -95,6 +100,9 @@ pub struct CompletionOptions {
     /// otherwise an aborted caller is reported as `499 timeout_error`
     /// `Client disconnected.` exactly like the oracle.
     pub abort_error: Option<ApiError>,
+    /// Optional dynamic cancellation-reason lookup used by the operational
+    /// wrapper when either the caller or an operator can cancel the turn.
+    pub abort_error_resolver: Option<Arc<dyn Fn() -> Option<ApiError> + Send + Sync>>,
 }
 
 impl std::fmt::Debug for CompletionOptions {
@@ -105,6 +113,10 @@ impl std::fmt::Debug for CompletionOptions {
             .field("request_id", &self.request_id)
             .field("key_fingerprint", &self.key_fingerprint)
             .field("abort_error", &self.abort_error)
+            .field(
+                "has_abort_error_resolver",
+                &self.abort_error_resolver.is_some(),
+            )
             .finish()
     }
 }
@@ -363,6 +375,671 @@ pub fn aggregate_completion_events(
         aggregator.apply(event)?;
     }
     Ok(aggregator.result())
+}
+
+// ------------------------------------------------------ operational wrapper ---
+
+/// Streaming and buffered completion entry points consumed by every surface.
+///
+/// Both methods are object-safe so the server can hold a scripted runner in
+/// tests and the production orchestrator in the same slot.
+pub trait CompletionRunner: Send + Sync {
+    /// Run one completion and return the normalised event stream.
+    fn run(&self, request: InternalRequest, options: CompletionOptions) -> EventStream;
+
+    /// Run one completion and aggregate its events into one response.
+    fn collect(
+        &self,
+        request: InternalRequest,
+        options: CompletionOptions,
+    ) -> Pin<Box<dyn Future<Output = Result<CollectedCompletion, ApiError>> + Send>>;
+}
+
+/// Production [`CompletionRunner`] wiring the core orchestrator to the process
+/// usage ledger and the active-turn registry.
+#[derive(Clone)]
+pub struct Orchestrator {
+    deps: CompletionDeps,
+    usage: Option<UsageLedger>,
+    turns: Option<TurnRegistry>,
+}
+
+impl Orchestrator {
+    /// Build an orchestrator from the core dependencies only.
+    pub fn new(deps: CompletionDeps) -> Self {
+        Self {
+            deps,
+            usage: None,
+            turns: None,
+        }
+    }
+
+    /// Attach the process usage ledger that settles each admitted turn.
+    pub fn with_usage(mut self, usage: UsageLedger) -> Self {
+        self.usage = Some(usage);
+        self
+    }
+
+    /// Attach the active-turn registry used for inventory and cancellation.
+    pub fn with_turns(mut self, turns: TurnRegistry) -> Self {
+        self.turns = Some(turns);
+        self
+    }
+
+    /// The core dependencies behind this orchestrator.
+    pub fn deps(&self) -> &CompletionDeps {
+        &self.deps
+    }
+}
+
+impl From<CompletionDeps> for Orchestrator {
+    fn from(deps: CompletionDeps) -> Self {
+        Self::new(deps)
+    }
+}
+
+impl CompletionRunner for Orchestrator {
+    fn run(&self, request: InternalRequest, options: CompletionOptions) -> EventStream {
+        Box::pin(CompletionStream::new(request, self.clone(), options))
+    }
+
+    fn collect(
+        &self,
+        request: InternalRequest,
+        options: CompletionOptions,
+    ) -> Pin<Box<dyn Future<Output = Result<CollectedCompletion, ApiError>> + Send>> {
+        let orchestrator = self.clone();
+        Box::pin(async move {
+            let mut aggregator =
+                CompletionAggregator::new(&request, orchestrator.deps.config.agent.clone());
+            let mut stream = orchestrator.run(request, options);
+            while let Some(event) = futures_util::StreamExt::next(&mut stream).await {
+                aggregator.apply(event)?;
+            }
+            Ok(aggregator.result())
+        })
+    }
+}
+
+impl<T: CompletionRunner + ?Sized> CompletionRunner for Arc<T> {
+    fn run(&self, request: InternalRequest, options: CompletionOptions) -> EventStream {
+        self.as_ref().run(request, options)
+    }
+
+    fn collect(
+        &self,
+        request: InternalRequest,
+        options: CompletionOptions,
+    ) -> Pin<Box<dyn Future<Output = Result<CollectedCompletion, ApiError>> + Send>> {
+        self.as_ref().collect(request, options)
+    }
+}
+
+/// Run one completion through the operational wrapper.
+///
+/// Accepts either an [`Orchestrator`] or plain [`CompletionDeps`]. The stream is
+/// lazy like the oracle's async generator: metrics, turn registration and the
+/// ledger settle begin on the first poll, and dropping it after that settles the
+/// turn as `cancelled`.
+pub fn run_completion(
+    request: InternalRequest,
+    deps: impl Into<Orchestrator>,
+    options: CompletionOptions,
+) -> EventStream {
+    deps.into().run(request, options)
+}
+
+/// Run one completion through the wrapper and aggregate its events.
+pub fn collect_completion(
+    request: InternalRequest,
+    deps: impl Into<Orchestrator>,
+    options: CompletionOptions,
+) -> Pin<Box<dyn Future<Output = Result<CollectedCompletion, ApiError>> + Send>> {
+    deps.into().collect(request, options)
+}
+
+struct CompletionStream {
+    request: InternalRequest,
+    orchestrator: Orchestrator,
+    options: CompletionOptions,
+    started: bool,
+    cleaned: bool,
+    started_at: Option<Instant>,
+    active_inc: bool,
+    turn_id: Option<String>,
+    watcher: Option<tokio::task::JoinHandle<()>>,
+    core_options: CompletionOptions,
+    candidates: Vec<String>,
+    index: usize,
+    current: Option<EventStream>,
+    attempt_emitted: bool,
+    attempts: u32,
+    model: String,
+    session_id: String,
+    reused_session: bool,
+    latest_usage: Usage,
+    latest_cost: Option<f64>,
+    finish_reason: Option<FinishReason>,
+    first_token_seconds: Option<f64>,
+    observed_first_token: bool,
+    used_fallback: bool,
+    settled: bool,
+    terminating: bool,
+}
+
+impl CompletionStream {
+    fn new(
+        request: InternalRequest,
+        orchestrator: Orchestrator,
+        options: CompletionOptions,
+    ) -> Self {
+        let model = request.model.clone();
+        Self {
+            request,
+            orchestrator,
+            options,
+            started: false,
+            cleaned: false,
+            started_at: None,
+            active_inc: false,
+            turn_id: None,
+            watcher: None,
+            core_options: CompletionOptions::default(),
+            candidates: Vec::new(),
+            index: 0,
+            current: None,
+            attempt_emitted: false,
+            attempts: 0,
+            model,
+            session_id: String::new(),
+            reused_session: false,
+            latest_usage: EMPTY_USAGE,
+            latest_cost: None,
+            finish_reason: None,
+            first_token_seconds: None,
+            observed_first_token: false,
+            used_fallback: false,
+            settled: false,
+            terminating: false,
+        }
+    }
+
+    fn start(&mut self) {
+        self.started = true;
+        self.started_at = Some(Instant::now());
+        let surface = self.request.surface.as_str().to_string();
+        let stream_label = if self.request.stream { "true" } else { "false" };
+        self.orchestrator
+            .deps
+            .metrics
+            .active_completions
+            .inc_one(&[("surface", surface.as_str()), ("stream", stream_label)]);
+        self.active_inc = true;
+
+        let mut signal = self.options.signal.clone();
+        let mut abort_error = self.options.abort_error.clone();
+        let mut abort_error_resolver: Option<Arc<dyn Fn() -> Option<ApiError> + Send + Sync>> =
+            None;
+        if let Some(turns) = self.orchestrator.turns.clone() {
+            let registered = turns.register(RegisterTurnInput {
+                request_id: self.options.request_id.clone(),
+                surface: self.request.surface.as_str().to_string(),
+                model: self.request.model.clone(),
+                stream: self.request.stream,
+            });
+            let turn_signal = registered.signal.clone();
+            let turn_id = registered.turn_id.clone();
+            let turns_for_reason = turns.clone();
+            let caller_for_reason = self.options.signal.clone();
+            abort_error_resolver = Some(Arc::new(move || {
+                if caller_for_reason
+                    .as_ref()
+                    .is_some_and(CancelToken::is_cancelled)
+                {
+                    return None;
+                }
+                if turns_for_reason.was_cancelled_by_operator(&turn_id) {
+                    Some(operator_cancellation_error())
+                } else {
+                    None
+                }
+            }));
+            self.turn_id = Some(registered.turn_id);
+            match &self.options.signal {
+                None => {
+                    // Every cancellation of this signal belongs to the turn, so
+                    // the core may preserve the operator reason directly.
+                    if abort_error.is_none() {
+                        abort_error = Some(operator_cancellation_error());
+                    }
+                    signal = Some(turn_signal);
+                }
+                Some(caller) => {
+                    let combined = CancelToken::new();
+                    let forward = combined.clone();
+                    let caller = caller.clone();
+                    if caller.is_cancelled() || turn_signal.is_cancelled() {
+                        forward.cancel();
+                    } else {
+                        self.watcher = Some(tokio::spawn(async move {
+                            tokio::select! {
+                                _ = caller.cancelled() => forward.cancel(),
+                                _ = turn_signal.cancelled() => forward.cancel(),
+                            }
+                        }));
+                    }
+                    signal = Some(combined);
+                }
+            }
+        }
+        let mut core_options = self.options.clone();
+        core_options.signal = signal;
+        core_options.abort_error = abort_error;
+        core_options.abort_error_resolver = abort_error_resolver;
+        self.core_options = core_options;
+
+        let configured = self
+            .orchestrator
+            .deps
+            .config
+            .model_fallbacks
+            .as_ref()
+            .and_then(|map| map.get(&self.request.model))
+            .cloned()
+            .unwrap_or_default();
+        let mut candidates = vec![self.request.model.clone()];
+        for fallback in configured {
+            if !candidates.contains(&fallback) {
+                candidates.push(fallback);
+            }
+        }
+        self.candidates = self
+            .orchestrator
+            .deps
+            .models
+            .order_candidates_by_health(&candidates);
+    }
+
+    fn begin_attempt(&mut self) {
+        let candidate = self.candidates[self.index].clone();
+        if candidate != self.request.model {
+            self.used_fallback = true;
+        }
+        let attempt_request = if candidate == self.request.model {
+            self.request.clone()
+        } else {
+            let mut request = self.request.clone();
+            request.model = candidate;
+            request
+        };
+        self.attempts = (self.index + 1) as u32;
+        self.attempt_emitted = false;
+        self.current = Some(run_completion_core(
+            attempt_request,
+            self.orchestrator.deps.clone(),
+            self.core_options.clone(),
+        ));
+    }
+
+    fn operator_cancelled(&self) -> bool {
+        match (&self.turn_id, &self.orchestrator.turns) {
+            (Some(turn_id), Some(turns)) => turns.was_cancelled_by_operator(turn_id),
+            _ => false,
+        }
+    }
+
+    /// Fold one core event into wrapper state and return the event to yield, or
+    /// `None` when the attempt was a pre-output fallback retry.
+    fn handle_event(&mut self, event: CompletionEvent) -> Option<CompletionEvent> {
+        let candidate = self.candidates[self.index].clone();
+        if let CompletionEvent::Error { error, .. } = &event {
+            self.orchestrator
+                .deps
+                .models
+                .record_model_failure(&candidate, error);
+            if !self.attempt_emitted
+                && is_fallback_eligible(error)
+                && self.index + 1 < self.candidates.len()
+                && !self.operator_cancelled()
+            {
+                self.current = None;
+                self.index += 1;
+                self.attempt_emitted = false;
+                return None;
+            }
+        }
+
+        let mut outgoing = event;
+        if !self.attempt_emitted {
+            self.attempt_emitted = true;
+            if candidate != self.request.model {
+                if let CompletionEvent::Start {
+                    fallback_from,
+                    fallback_attempts,
+                    ..
+                } = &mut outgoing
+                {
+                    *fallback_from = Some(self.request.model.clone());
+                    *fallback_attempts = Some(self.attempts);
+                }
+            }
+        }
+
+        match &outgoing {
+            CompletionEvent::Start {
+                model,
+                session_id,
+                reused_session,
+                ..
+            } => {
+                self.model = model.clone();
+                self.session_id = session_id.clone();
+                self.reused_session = *reused_session;
+                if let (Some(turns), Some(turn_id)) =
+                    (self.orchestrator.turns.clone(), self.turn_id.clone())
+                {
+                    turns.update(
+                        &turn_id,
+                        TurnPatch {
+                            model: Some(model.clone()),
+                            session_id: Some(session_id.clone()),
+                            phase: Some(TurnPhase::Running),
+                        },
+                    );
+                }
+            }
+            CompletionEvent::Usage { usage } => {
+                self.latest_usage = *usage;
+            }
+            CompletionEvent::End {
+                finish_reason,
+                usage,
+                cost,
+                ..
+            } => {
+                if *finish_reason != FinishReason::Error
+                    && *finish_reason != FinishReason::Cancelled
+                {
+                    self.orchestrator
+                        .deps
+                        .models
+                        .record_model_success(&candidate);
+                }
+                self.latest_usage = *usage;
+                if let Some(cost) = cost {
+                    self.latest_cost = Some(*cost);
+                }
+                self.finish_reason = Some(*finish_reason);
+            }
+            CompletionEvent::Error { usage, cost, .. } => {
+                self.finish_reason = Some(FinishReason::Error);
+                if let Some(usage) = usage {
+                    self.latest_usage = *usage;
+                }
+                if let Some(cost) = cost {
+                    self.latest_cost = Some(*cost);
+                }
+            }
+            _ => {}
+        }
+
+        if !self.observed_first_token && is_visible_content_event(&outgoing) {
+            self.observed_first_token = true;
+            let seconds = self
+                .started_at
+                .map(|started| started.elapsed().as_secs_f64())
+                .unwrap_or(0.0);
+            self.first_token_seconds = Some(seconds);
+            let surface = self.request.surface.as_str().to_string();
+            let stream_label = if self.request.stream { "true" } else { "false" };
+            self.orchestrator.deps.metrics.time_to_first_token.observe(
+                &[
+                    ("surface", surface.as_str()),
+                    ("model", self.model.as_str()),
+                    ("stream", stream_label),
+                ],
+                seconds,
+            );
+        }
+
+        let operator_cancelled = self.operator_cancelled();
+        if operator_cancelled {
+            if let CompletionEvent::Error { .. } = &outgoing {
+                let cancelled = operator_cancellation_error();
+                self.finish_reason = Some(FinishReason::Error);
+                self.settle(
+                    LedgerOutcome::Cancelled,
+                    FinishReason::Cancelled,
+                    Some(&cancelled),
+                );
+                self.terminating = true;
+                return Some(CompletionEvent::Error {
+                    error: cancelled,
+                    usage: None,
+                    cost: None,
+                });
+            }
+        }
+
+        match &outgoing {
+            CompletionEvent::End { finish_reason, .. } => {
+                let outcome = outcome_for_finish(*finish_reason);
+                self.settle(outcome, *finish_reason, None);
+            }
+            CompletionEvent::Error { error, .. } => {
+                let outcome = if operator_cancelled
+                    || error.code == "request_cancelled"
+                    || error.status == 499
+                {
+                    LedgerOutcome::Cancelled
+                } else {
+                    LedgerOutcome::Failed
+                };
+                self.settle(outcome, FinishReason::Error, Some(error));
+            }
+            _ => {}
+        }
+        Some(outgoing)
+    }
+
+    fn settle(&mut self, outcome: LedgerOutcome, reason: FinishReason, error: Option<&ApiError>) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        let elapsed_ms = self
+            .started_at
+            .map(|started| started.elapsed().as_secs_f64() * 1_000.0)
+            .unwrap_or(0.0);
+
+        if let Some(usage) = &self.orchestrator.usage {
+            let mut entry = UsageLedgerEntry::new(
+                outcome,
+                self.options
+                    .key_fingerprint
+                    .clone()
+                    .unwrap_or_else(|| "anonymous".to_string()),
+                self.request.surface.as_str(),
+                self.model.clone(),
+            );
+            entry.usage = Some(self.latest_usage);
+            entry.cost = self.latest_cost;
+            usage.record(entry);
+        }
+
+        let log = &self.orchestrator.deps.log;
+        let error_code = match error {
+            Some(error) => metric_error_code_with_logger(&error.code, log),
+            None => String::new(),
+        };
+        let duration_ms = elapsed_ms.round() as i64;
+        let first_token_ms = self
+            .first_token_seconds
+            .map(|seconds| (seconds * 1_000.0).round() as i64);
+        let mut fields = LogFields::new()
+            .field(
+                "requestId",
+                self.options
+                    .request_id
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            )
+            .string("surface", self.request.surface.as_str())
+            .string("model", self.model.clone())
+            .boolean("stream", self.request.stream)
+            .string("outcome", outcome.as_str())
+            .string("finishReason", reason.as_str())
+            .string("errorCode", error_code)
+            .field(
+                "sessionId",
+                if self.session_id.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(self.session_id.clone())
+                },
+            )
+            .boolean("reusedSession", self.reused_session)
+            .unsigned("attempts", u64::from(self.attempts));
+        if self.used_fallback {
+            fields = fields.string("fallbackFrom", self.request.model.clone());
+        }
+        fields = fields.integer("durationMs", duration_ms);
+        if let Some(first_token_ms) = first_token_ms {
+            fields = fields.integer("firstTokenMs", first_token_ms);
+        }
+        fields = fields
+            .unsigned("inputTokens", self.latest_usage.input_tokens)
+            .unsigned("outputTokens", self.latest_usage.output_tokens)
+            .unsigned("reasoningTokens", self.latest_usage.reasoning_tokens)
+            .unsigned("cacheReadTokens", self.latest_usage.cache_read_tokens)
+            .unsigned("cacheWriteTokens", self.latest_usage.cache_write_tokens);
+        if let Some(cost) = self.latest_cost {
+            fields = fields.float("cost", cost);
+        }
+        log.info(fields, "completion finished");
+    }
+
+    fn cleanup(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        if !self.started {
+            return;
+        }
+        self.settle(
+            LedgerOutcome::Cancelled,
+            self.finish_reason.unwrap_or(FinishReason::Cancelled),
+            None,
+        );
+        if self.active_inc {
+            let surface = self.request.surface.as_str().to_string();
+            let stream_label = if self.request.stream { "true" } else { "false" };
+            self.orchestrator
+                .deps
+                .metrics
+                .active_completions
+                .dec_one(&[("surface", surface.as_str()), ("stream", stream_label)]);
+            self.active_inc = false;
+        }
+        if let (Some(turns), Some(turn_id)) =
+            (self.orchestrator.turns.clone(), self.turn_id.clone())
+        {
+            turns.remove(&turn_id);
+        }
+        if let Some(watcher) = self.watcher.take() {
+            watcher.abort();
+        }
+        self.current = None;
+    }
+}
+
+impl Stream for CompletionStream {
+    type Item = CompletionEvent;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if !this.started {
+            this.start();
+        }
+        if this.terminating {
+            this.cleanup();
+            return Poll::Ready(None);
+        }
+        loop {
+            if this.cleaned {
+                return Poll::Ready(None);
+            }
+            if this.current.is_none() {
+                if this.index >= this.candidates.len() {
+                    this.cleanup();
+                    return Poll::Ready(None);
+                }
+                this.begin_attempt();
+            }
+            let polled = {
+                let current = this.current.as_mut().expect("active completion attempt");
+                Pin::new(current).poll_next(cx)
+            };
+            match polled {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(event)) => {
+                    if let Some(outgoing) = this.handle_event(event) {
+                        return Poll::Ready(Some(outgoing));
+                    }
+                }
+                Poll::Ready(None) => {
+                    this.current = None;
+                    this.cleanup();
+                    return Poll::Ready(None);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for CompletionStream {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+fn is_visible_content_event(event: &CompletionEvent) -> bool {
+    match event {
+        CompletionEvent::TextDelta { text, .. }
+        | CompletionEvent::ReasoningDelta { text, .. }
+        | CompletionEvent::TextEnd { text, .. }
+        | CompletionEvent::ReasoningEnd { text, .. } => !text.is_empty(),
+        CompletionEvent::ToolCalls { calls } => !calls.is_empty(),
+        _ => false,
+    }
+}
+
+fn is_fallback_eligible(error: &ApiError) -> bool {
+    if error.code == "request_cancelled" || error.code == "upstream_unauthorized" {
+        return false;
+    }
+    if matches!(error.status, 429 | 502 | 503) {
+        return true;
+    }
+    matches!(
+        error.code.as_str(),
+        "provider.free-limit"
+            | "provider.rate-limit"
+            | "provider.unavailable"
+            | "overloaded_error"
+            | "upstream_unavailable"
+            | "upstream_unreachable"
+    )
+}
+
+fn outcome_for_finish(reason: FinishReason) -> LedgerOutcome {
+    match reason {
+        FinishReason::Error => LedgerOutcome::Failed,
+        FinishReason::Cancelled => LedgerOutcome::Cancelled,
+        _ => LedgerOutcome::Success,
+    }
 }
 
 /// Convert a resolved attachment into the OpenCode prompt attachment shape.
@@ -664,10 +1341,19 @@ fn is_stale_session(error: &ApiError) -> bool {
     error.status == 404 || error.upstream_status == Some(404)
 }
 
+fn abort_reason(options: &CompletionOptions) -> Option<ApiError> {
+    if let Some(resolver) = &options.abort_error_resolver {
+        if let Some(reason) = resolver() {
+            return Some(reason);
+        }
+    }
+    options.abort_error.clone()
+}
+
 fn abort_error(options: &CompletionOptions) -> ApiError {
-    if let Some(reason) = &options.abort_error {
+    if let Some(reason) = abort_reason(options) {
         if reason.code == "request_cancelled" {
-            return reason.clone();
+            return reason;
         }
     }
     ApiError::new(
@@ -1471,9 +2157,10 @@ impl Execute {
             result = &mut prompt_future => result,
         };
         if let Err(error) = prompt_result {
+            let resolved_abort_error = abort_reason(&self.options);
             let error = normalize_cancellation(
                 self.options.signal.as_ref(),
-                self.options.abort_error.as_ref(),
+                resolved_abort_error.as_ref(),
                 error,
             );
             self.cleanup.mark_threw();
@@ -2198,8 +2885,8 @@ impl Execute {
                         .as_ref()
                         .is_some_and(CancelToken::is_cancelled)
                     {
-                        if let Some(reason) = &self.options.abort_error {
-                            return Err(reason.clone());
+                        if let Some(reason) = abort_reason(&self.options) {
+                            return Err(reason);
                         }
                     }
                     self.deps.log.debug(
@@ -2541,6 +3228,7 @@ async fn run_core(
             return;
         }
     };
+    let resolved_abort_error = abort_reason(&options);
     let prepared = match prepare(
         &resolved,
         &request,
@@ -2548,7 +3236,7 @@ async fn run_core(
         &agent,
         false,
         options.signal.as_ref(),
-        options.abort_error.as_ref(),
+        resolved_abort_error.as_ref(),
     )
     .await
     {
@@ -2592,7 +3280,7 @@ async fn run_core(
                     &agent,
                     true,
                     options.signal.as_ref(),
-                    options.abort_error.as_ref(),
+                    resolved_abort_error.as_ref(),
                 )
                 .await
                 {
