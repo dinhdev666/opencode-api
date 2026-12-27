@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use opencode_api::auth::{
     canonical_path, classify_path, constant_time_eq, credential_digest, extract_api_key,
-    is_admin_authorized, is_anthropic_surface, is_anthropic_target, is_authorized,
-    is_metrics_token, is_model_executing_path, is_public_path, percent_decoded_path,
+    is_admin_authorized, is_anthropic_framework_target, is_anthropic_surface, is_anthropic_target,
+    is_authorized, is_metrics_token, is_model_executing_path, is_public_path, percent_decoded_path,
     request_key_fingerprint, require_api_key, resolve_client_ip, AuthOutcome,
 };
 use opencode_api::config::{
@@ -256,18 +256,79 @@ fn classification_prefers_the_matched_or_percent_decoded_route_over_the_raw_url(
     assert!(is_anthropic_target("/v1/messages/count_tokens/%FF"));
     assert!(!is_anthropic_target("/v1/messagesfoo"));
     assert!(!is_anthropic_target("/v1/messagesfoo/%FF"));
+    assert_eq!(percent_decoded_path("/%FF"), None);
+    assert_eq!(percent_decoded_path("/%6"), None);
+    assert_eq!(percent_decoded_path("/%GG"), None);
+
+    // An encoded question mark is literal path data, never a query delimiter.
+    // `/%68ealth%3Fprobe` decodes to `/health?probe`, not `/health`: the latter
+    // would fail open as a public path under the raw fallback.
+    assert_eq!(
+        percent_decoded_path("/%68ealth%3Fprobe"),
+        Some("/health?probe".to_string())
+    );
+    assert_eq!(
+        percent_decoded_path("/%68ealth%3Fprobe?real=query"),
+        Some("/health?probe".to_string())
+    );
+    let encoded_question = classify_path(None, "/%68ealth%3Fprobe");
+    assert_eq!(encoded_question.path, "/health?probe");
+    assert!(
+        !encoded_question.public,
+        "encoded ? must not turn the path into public /health"
+    );
+    assert!(!encoded_question.admin && !encoded_question.metrics);
+    assert!(!classify_path(None, "/%68ealth%3Fprobe?real=query").public);
+    let config = base_config();
+    let limiters = create_rate_limiters(&config, None);
+    let rejected = require_api_key(
+        &config,
+        &limiters,
+        "GET",
+        None,
+        "/%68ealth%3Fprobe",
+        &headers(&[]),
+        "203.0.113.20",
+    )
+    .expect_err("encoded ? target requires authentication");
+    assert_eq!(rejected.status, 401);
+    // An original query string is still dropped before decoding.
+    assert!(classify_path(None, "/%61dmin/config?next=/health").admin);
+
+    // Normal errors use the exact Anthropic surface only. The broader raw-target
+    // prefix rule is reserved for framework errors (malformed targets).
+    let exact = classify_path(None, "/v1/messages");
+    assert!(exact.anthropic && exact.anthropic_envelope);
+    assert!(is_anthropic_framework_target(None, "/v1/messages"));
+    let extra = classify_path(None, "/v1/messages/extra");
+    assert_eq!(extra.path, "/v1/messages/extra");
+    assert!(!extra.anthropic, "normal surface is exact");
+    assert!(
+        !extra.anthropic_envelope,
+        "/v1/messages/extra uses the OpenAI envelope on ordinary errors/not-found"
+    );
+    assert!(
+        is_anthropic_target("/v1/messages/extra"),
+        "framework prefix rule still covers the raw segment"
+    );
+    assert!(
+        is_anthropic_framework_target(None, "/v1/messages/extra"),
+        "only framework errors use the broader prefix rule"
+    );
     let bad = classify_path(None, "/v1/messages/%FF");
     assert_eq!(bad.path, "/v1/messages/%FF");
     assert!(!bad.anthropic, "an exact surface match is required");
     assert!(
-        bad.anthropic_envelope,
-        "bad target keeps Anthropic envelope"
+        !bad.anthropic_envelope,
+        "normal envelope flag stays exact for malformed targets"
     );
-    let openai_bad = classify_path(None, "/v1/models/%FF");
-    assert!(!openai_bad.anthropic_envelope);
-    assert_eq!(percent_decoded_path("/%FF"), None);
-    assert_eq!(percent_decoded_path("/%6"), None);
-    assert_eq!(percent_decoded_path("/%GG"), None);
+    assert!(is_anthropic_target("/v1/messages/%FF"));
+    assert!(is_anthropic_framework_target(None, "/v1/messages/%FF"));
+    let openai_extra = classify_path(None, "/v1/models/extra");
+    assert!(
+        !openai_extra.anthropic_envelope
+            && !is_anthropic_framework_target(None, "/v1/models/extra")
+    );
 }
 
 #[test]
@@ -2930,6 +2991,196 @@ async fn idempotency_deduplicates_pending_requests_and_releases_on_abandon_or_dr
         .await,
         IdempotencyDecision::Replay(_)
     ));
+}
+
+async fn race_for_owner(
+    store: IdempotencyStore,
+    key: &'static str,
+    body: Value,
+    barrier: Arc<tokio::sync::Barrier>,
+) -> bool {
+    barrier.wait().await;
+    match handle_decision(
+        &store,
+        "POST",
+        "/v1/chat/completions",
+        key,
+        &body,
+        "anonymous",
+    )
+    .await
+    {
+        IdempotencyDecision::Capture(capture) => {
+            assert!(capture.record_head_ordered(
+                200,
+                &IdempotencyHeaders::from_pairs([("content-type", "application/json")])
+            ));
+            assert!(capture.record_chunk(b"owner-body"));
+            assert!(capture.finish());
+            true
+        }
+        IdempotencyDecision::Replay(replay) => {
+            assert_eq!(replay.body, b"owner-body");
+            false
+        }
+        other => panic!("unexpected idempotency race outcome: {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn idempotency_concurrent_first_owners_allow_exactly_one_execution() {
+    const TASKS: usize = 16;
+    const ROUNDS: usize = 64;
+    let body = json_body();
+    for round in 0..ROUNDS {
+        let store = IdempotencyStore::new(IdempotencyStoreOptions::default());
+        let barrier = Arc::new(tokio::sync::Barrier::new(TASKS));
+        let mut tasks = Vec::with_capacity(TASKS);
+        for _ in 0..TASKS {
+            tasks.push(tokio::spawn(race_for_owner(
+                store.clone(),
+                "concurrent-first",
+                body.clone(),
+                Arc::clone(&barrier),
+            )));
+        }
+        let mut owners = 0usize;
+        for task in tasks {
+            if task.await.expect("race task") {
+                owners += 1;
+            }
+        }
+        assert_eq!(owners, 1, "round {round}: exactly one owner may execute");
+        assert_eq!(
+            store.size(),
+            1,
+            "round {round}: duplicate entries must not be inserted"
+        );
+        match handle_decision(
+            &store,
+            "POST",
+            "/v1/chat/completions",
+            "concurrent-first",
+            &body,
+            "anonymous",
+        )
+        .await
+        {
+            IdempotencyDecision::Replay(replay) => assert_eq!(replay.body, b"owner-body"),
+            other => panic!("round {round}: expected replay after race, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn idempotency_abandon_wake_race_allows_exactly_one_new_owner() {
+    const WAITERS: usize = 16;
+    const ROUNDS: usize = 32;
+    let body = json_body();
+    for round in 0..ROUNDS {
+        let store = IdempotencyStore::new(IdempotencyStoreOptions::default());
+        let owner = handle_capture(
+            &store,
+            "POST",
+            "/v1/chat/completions",
+            "abandon-wake",
+            &body,
+            "anonymous",
+        )
+        .await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(WAITERS));
+        let mut tasks = Vec::with_capacity(WAITERS);
+        for _ in 0..WAITERS {
+            tasks.push(tokio::spawn(race_for_owner(
+                store.clone(),
+                "abandon-wake",
+                body.clone(),
+                Arc::clone(&barrier),
+            )));
+        }
+        // Let every waiter observe the pending owner and block on its signal.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        owner.abort();
+        let mut owners = 0usize;
+        for task in tasks {
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: waiter did not finish"))
+                .expect("race task");
+            if result {
+                owners += 1;
+            }
+        }
+        assert_eq!(
+            owners, 1,
+            "round {round}: exactly one waiter may become the new owner"
+        );
+        assert_eq!(
+            store.size(),
+            1,
+            "round {round}: the wake race must not duplicate entries"
+        );
+        match handle_decision(
+            &store,
+            "POST",
+            "/v1/chat/completions",
+            "abandon-wake",
+            &body,
+            "anonymous",
+        )
+        .await
+        {
+            IdempotencyDecision::Replay(replay) => assert_eq!(replay.body, b"owner-body"),
+            other => panic!("round {round}: expected replay after wake, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn idempotency_debug_output_redacts_bodies_headers_and_scopes() {
+    let store = IdempotencyStore::new(IdempotencyStoreOptions::default());
+    let body = json_body();
+    let capture = handle_capture(
+        &store,
+        "POST",
+        "/v1/chat/completions",
+        "secret-key",
+        &body,
+        "anonymous",
+    )
+    .await;
+    let capture_debug = format!("{capture:?}");
+    assert!(!capture_debug.contains("secret-key"));
+    assert!(!capture_debug.contains("anonymous"));
+    assert!(!capture_debug.contains("SECRET_BODY"));
+    assert!(!capture_debug.contains("application/secret-type"));
+    assert!(capture.record_head(
+        200,
+        &headers(&[("content-type", "application/secret-type")])
+    ));
+    assert!(capture.record_chunk(b"SECRET_BODY"));
+    assert!(capture.finish());
+    let decision = handle_decision(
+        &store,
+        "POST",
+        "/v1/chat/completions",
+        "secret-key",
+        &body,
+        "anonymous",
+    )
+    .await;
+    let IdempotencyDecision::Replay(replay) = &decision else {
+        panic!("expected replay, got {decision:?}");
+    };
+    assert_eq!(replay.body, b"SECRET_BODY");
+    let replay_debug = format!("{replay:?}");
+    assert!(!replay_debug.contains("SECRET_BODY"));
+    assert!(!replay_debug.contains("application/secret-type"));
+    assert!(!replay_debug.contains("secret-key"));
+    assert!(replay_debug.contains("status_code: 200"));
+    let decision_debug = format!("{decision:?}");
+    assert!(!decision_debug.contains("SECRET_BODY"));
+    assert!(!decision_debug.contains("application/secret-type"));
 }
 
 #[tokio::test]

@@ -249,11 +249,23 @@ impl Serialize for IdempotencyHeaders {
 /// `idempotency-replayed: true`. It never contains `x-request-id`, CORS
 /// headers, `vary`, `retry-after` or hop-by-hop headers: the server attaches the
 /// current request id and request-specific headers on replay.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IdempotencyReplay {
     pub status_code: u16,
     pub headers: IdempotencyHeaders,
     pub body: Vec<u8>,
+}
+
+impl std::fmt::Debug for IdempotencyReplay {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never render the cached body or header values through Debug.
+        formatter
+            .debug_struct("IdempotencyReplay")
+            .field("status_code", &self.status_code)
+            .field("body_len", &self.body.len())
+            .field("header_count", &self.headers.entries.len())
+            .finish()
+    }
 }
 
 impl IdempotencyReplay {
@@ -852,94 +864,95 @@ impl IdempotencyStore {
         let hash = body_hash(body);
 
         loop {
-            let waiting: Option<Arc<Entry>> = 'resolve: {
-                enum Action {
-                    Conflict,
-                    Replay(IdempotencyReplay),
-                    Wait(Arc<Entry>),
-                    Create,
+            enum Action {
+                Conflict,
+                Replay(IdempotencyReplay),
+                Wait(Arc<Entry>),
+                Uncached,
+                Capture(Arc<Entry>),
+            }
+            // The same-scope lookup, capacity check/eviction, persistence and
+            // pending-entry insertion all happen under this one state lock.
+            // Two concurrent first owners (or waiters waking together after an
+            // abandon/disconnect) therefore cannot both observe "no entry" and
+            // both become owners: the second task either sees the first pending
+            // entry and waits, or replays the completed one.
+            let action = {
+                let mut state = self.inner.lock();
+                let now = (self.inner.now)();
+                if self.inner.prune_locked(&mut state, now) {
+                    self.inner.persist_locked(&mut state);
                 }
-                let action = {
-                    let mut state = self.inner.lock();
-                    let now = (self.inner.now)();
-                    if self.inner.prune_locked(&mut state, now) {
-                        self.inner.persist_locked(&mut state);
-                    }
-                    if let Some(position) = state
-                        .entries
-                        .iter()
-                        .position(|(entry_scope, _)| *entry_scope == scope)
-                    {
-                        let entry = Arc::clone(&state.entries[position].1);
-                        if entry.body_hash != hash {
-                            Action::Conflict
-                        } else {
-                            let replay = {
-                                let inner = entry.lock();
-                                if inner.state == EntryState::Pending {
-                                    None
-                                } else {
-                                    let body = build_body(&inner);
-                                    let mut replay_headers = inner.headers.clone();
-                                    replay_headers
-                                        .insert_raw_single("idempotency-replayed", "true");
-                                    Some(IdempotencyReplay {
-                                        status_code: inner.status_code,
-                                        headers: replay_headers,
-                                        body,
-                                    })
-                                }
-                            };
-                            match replay {
-                                Some(replay) => Action::Replay(replay),
-                                None => Action::Wait(entry),
-                            }
-                        }
+                if let Some(position) = state
+                    .entries
+                    .iter()
+                    .position(|(entry_scope, _)| *entry_scope == scope)
+                {
+                    let entry = Arc::clone(&state.entries[position].1);
+                    if entry.body_hash != hash {
+                        Action::Conflict
                     } else {
-                        Action::Create
+                        let replay = {
+                            let inner = entry.lock();
+                            if inner.state == EntryState::Pending {
+                                None
+                            } else {
+                                let body = build_body(&inner);
+                                let mut replay_headers = inner.headers.clone();
+                                replay_headers.insert_raw_single("idempotency-replayed", "true");
+                                Some(IdempotencyReplay {
+                                    status_code: inner.status_code,
+                                    headers: replay_headers,
+                                    body,
+                                })
+                            }
+                        };
+                        match replay {
+                            Some(replay) => Action::Replay(replay),
+                            None => Action::Wait(entry),
+                        }
                     }
-                };
-                match action {
-                    Action::Conflict => return Err(conflict_error()),
-                    Action::Replay(replay) => return Ok(IdempotencyDecision::Replay(replay)),
-                    Action::Wait(entry) => break 'resolve Some(entry),
-                    Action::Create => break 'resolve None,
+                } else {
+                    let had_capacity = self.inner.has_capacity_locked(&mut state);
+                    // Capacity eviction can remove completed entries from disk
+                    // even though this new request is still pending and not
+                    // itself persisted.
+                    self.inner.persist_locked(&mut state);
+                    if !had_capacity {
+                        Action::Uncached
+                    } else {
+                        let entry = Arc::new(Entry::new_pending(hash.clone()));
+                        state.entries.push((scope.clone(), Arc::clone(&entry)));
+                        Action::Capture(entry)
+                    }
                 }
             };
-            let Some(entry) = waiting else {
-                break;
-            };
-            let mut receiver = entry.settled.subscribe();
-            loop {
-                if *receiver.borrow() {
-                    break;
+            match action {
+                Action::Conflict => return Err(conflict_error()),
+                Action::Replay(replay) => return Ok(IdempotencyDecision::Replay(replay)),
+                Action::Uncached => return Ok(IdempotencyDecision::Uncached),
+                Action::Capture(entry) => {
+                    return Ok(IdempotencyDecision::Capture(IdempotencyCapture {
+                        store: self.clone(),
+                        scope,
+                        entry,
+                    }))
                 }
-                if receiver.changed().await.is_err() {
-                    break;
+                Action::Wait(entry) => {
+                    let mut receiver = entry.settled.subscribe();
+                    loop {
+                        if *receiver.borrow() {
+                            break;
+                        }
+                        if receiver.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    // The owner finished, failed or was abandoned: re-evaluate
+                    // and race for ownership atomically on the next iteration.
                 }
             }
-            // The owner finished, failed or was abandoned: re-evaluate.
         }
-
-        let mut state = self.inner.lock();
-        let now = (self.inner.now)();
-        if self.inner.prune_locked(&mut state, now) {
-            self.inner.persist_locked(&mut state);
-        }
-        let had_capacity = self.inner.has_capacity_locked(&mut state);
-        // Capacity eviction can remove completed entries from disk even though
-        // this new request is still pending and not persisted.
-        self.inner.persist_locked(&mut state);
-        if !had_capacity {
-            return Ok(IdempotencyDecision::Uncached);
-        }
-        let entry = Arc::new(Entry::new_pending(hash));
-        state.entries.push((scope.clone(), Arc::clone(&entry)));
-        Ok(IdempotencyDecision::Capture(IdempotencyCapture {
-            store: self.clone(),
-            scope,
-            entry,
-        }))
     }
 
     /// Drop a pending capture for a request rejected by admission control.
@@ -1068,9 +1081,10 @@ pub struct IdempotencyCapture {
 
 impl std::fmt::Debug for IdempotencyCapture {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The scope contains the caller fingerprint, route and raw key; never
+        // expose it (or any captured bytes) through Debug.
         formatter
             .debug_struct("IdempotencyCapture")
-            .field("scope", &self.scope)
             .field("recording", &self.is_recording())
             .finish()
     }

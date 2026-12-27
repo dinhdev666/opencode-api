@@ -37,7 +37,14 @@ const ADMIN_UNAUTHORIZED: &str =
 /// Canonical spelling of a request target: query dropped, repeated separators
 /// collapsed and trailing slashes removed; `/` stays `/`.
 pub fn canonical_path(url: &str) -> String {
-    let raw = url.split('?').next().unwrap_or("");
+    canonical_path_only(url.split('?').next().unwrap_or(""))
+}
+
+/// Canonicalise a bare path without treating `?` as a query delimiter.
+///
+/// Used for percent-decoded output: an encoded `%3F` is literal path data, not
+/// the start of the caller's query string.
+fn canonical_path_only(raw: &str) -> String {
     let mut collapsed = String::with_capacity(raw.len());
     let mut previous_slash = false;
     for character in raw.chars() {
@@ -63,8 +70,11 @@ pub fn canonical_path(url: &str) -> String {
 ///
 /// Returns `None` when an escape is malformed or the decoded bytes are not
 /// valid UTF-8 (the malformed-target case the router rejects before dispatch).
+/// The original query is dropped before decoding, and decoded `?` bytes are
+/// literal path data: canonicalisation of the decoded text never re-splits on
+/// `?`. Thus `/%68ealth%3Fprobe` decodes to `/health?probe`, not `/health`.
 pub fn percent_decoded_path(raw_url: &str) -> Option<String> {
-    let raw = raw_url.split('?').next().unwrap_or("");
+    let raw = canonical_path_only(raw_url.split('?').next().unwrap_or(""));
     let bytes = raw.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0usize;
@@ -83,7 +93,7 @@ pub fn percent_decoded_path(raw_url: &str) -> Option<String> {
         }
     }
     let text = String::from_utf8(decoded).ok()?;
-    Some(canonical_path(&text))
+    Some(canonical_path_only(&text))
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {
@@ -98,10 +108,13 @@ fn hex_digit(byte: u8) -> Option<u8> {
 /// Logical classification of one request path.
 ///
 /// Flags overlap by design: `/v1/messages` is both the Anthropic surface and a
-/// model-executing route, and `/metrics` is its own public-read bucket. The
-/// `anthropic_envelope` flag additionally covers malformed targets under the
-/// Anthropic path segments, which never match a route but must still be rendered
-/// with the Anthropic error shape.
+/// model-executing route, and `/metrics` is its own public-read bucket.
+///
+/// `anthropic_envelope` is the **normal** error/not-found rule: it is true only
+/// for an exact Anthropic surface match, matching `isAnthropicSurface(request)`
+/// in `server.ts`. Framework-level errors (a target the router rejected before
+/// dispatch) use the broader raw-target prefix rule through
+/// [`is_anthropic_framework_target`] / [`is_anthropic_target`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathClass {
     /// The matched route (or decoded/canonical fallback) all checks used.
@@ -111,19 +124,19 @@ pub struct PathClass {
     pub metrics: bool,
     /// Exact Anthropic surface (`/v1/messages` or `/v1/messages/count_tokens`).
     pub anthropic: bool,
-    /// Whether errors for this target use the Anthropic envelope.
+    /// Normal error/not-found envelope: exact Anthropic surface only.
     pub anthropic_envelope: bool,
     /// One of the four model-executing POST routes.
     pub model_executing: bool,
 }
 
 impl PathClass {
-    fn new(path: String, raw_url: &str) -> Self {
+    fn new(path: String) -> Self {
         let public = is_public_path(&path);
         let admin = is_admin_path(&path);
         let metrics = path == "/metrics";
         let anthropic = is_anthropic_surface(&path);
-        let anthropic_envelope = anthropic || is_anthropic_target(raw_url);
+        let anthropic_envelope = anthropic;
         let model_executing = is_model_executing_path(&path);
         Self {
             path,
@@ -143,13 +156,14 @@ impl PathClass {
 /// `request.routeOptions.url`, axum's `MatchedPath`). It always wins. Without a
 /// match, the percent-decoded target is preferred when it decodes cleanly, then
 /// the canonical raw target; malformed targets such as `/%FF` therefore fall back
-/// to the raw spelling while still carrying the Anthropic-envelope prefix rule.
+/// to the raw spelling. Normal error envelopes use the exact `anthropic_envelope`
+/// flag; malformed/framework targets use [`is_anthropic_framework_target`].
 pub fn classify_path(matched_route: Option<&str>, raw_url: &str) -> PathClass {
     let path = match matched_route {
         Some(route) if !route.is_empty() => route.to_string(),
         _ => percent_decoded_path(raw_url).unwrap_or_else(|| canonical_path(raw_url)),
     };
-    PathClass::new(path, raw_url)
+    PathClass::new(path)
 }
 
 /// True for the four credential-less probe/root paths.
@@ -179,6 +193,20 @@ pub fn is_anthropic_target(raw_url: &str) -> bool {
                 .strip_prefix(surface)
                 .is_some_and(|rest| rest.starts_with('/'))
     })
+}
+
+/// The framework-error envelope rule: exact Anthropic surface, or a malformed
+/// raw target under the Anthropic path segments.
+///
+/// This is the combined `isAnthropicSurface(request) || isAnthropicTarget(
+/// request.raw.url)` check used only by the `frameworkErrors` renderer in
+/// `server.ts`. Ordinary route errors and the not-found handler must use
+/// [`PathClass::anthropic_envelope`] (exact surface) instead; for example
+/// `/v1/messages/extra` is an unmatched ordinary path with the OpenAI envelope
+/// on not-found, even though `is_anthropic_target` is true for a malformed
+/// framework rejection on that prefix.
+pub fn is_anthropic_framework_target(matched_route: Option<&str>, raw_url: &str) -> bool {
+    classify_path(matched_route, raw_url).anthropic || is_anthropic_target(raw_url)
 }
 
 /// True for the four POST routes that execute a model turn.
