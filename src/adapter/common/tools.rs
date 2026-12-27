@@ -1073,6 +1073,13 @@ fn stringify_ordered(value: &OrderedValue) -> String {
     }
 }
 
+/// Render a JSON value with compact JavaScript `JSON.stringify(value)`
+/// semantics: integer-index object keys first, JS number spelling and raw
+/// UTF-8 strings.
+pub(crate) fn stringify_js(value: &Value) -> String {
+    stringify_ordered(&ordered_from_serde(value))
+}
+
 /// Render a JSON value with JavaScript `JSON.stringify(value, null, 2)`
 /// semantics: integer-index object keys first, JS number spelling and raw
 /// UTF-8 strings. Used for prompt sections that embed a caller schema.
