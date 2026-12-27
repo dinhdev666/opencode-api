@@ -5,8 +5,10 @@
 //! and the domain contracts every later module builds on.
 
 pub mod adapter;
+pub mod auth;
 pub mod config;
 pub mod errors;
+pub mod http;
 pub mod logger;
 pub mod media;
 pub mod metrics;
