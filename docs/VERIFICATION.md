@@ -123,8 +123,12 @@ Kept and made Node-free:
   grandfather list or exemption is used. The gate resolves CI push/PR range
   floors the same way (`--pushed`), and has **no** default-ignore exemptions for
   merge or revert subjects. CI job "Commit messages" builds and runs it. The
-  footer heuristic treats only the final blank-line-separated footer block as
-  footer (body prose such as `Note: ...` stays body), with regression tests.
+  footer classifier treats the trailing run of blank-line-separated paragraphs
+  whose first line is `BREAKING CHANGE:`, `BREAKING-CHANGE:`, or a
+  `Token: ...`/`Token #...` footer token as footer. A trailing `Note: ...`
+  paragraph therefore uses the 100-character footer limit; the same prose
+  stays body when a later paragraph does not start with a footer token.
+  Regression tests pin both classifications.
 * `opencode-api setup` replaces `scripts/init-env.mjs` (the subcommand already
   existed; its user-facing messages now name `opencode-api setup`).
 * `opencode-api healthcheck` (new small subcommand) replaces
@@ -177,7 +181,7 @@ with the missing path and build command.
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked                                   # clean-state: 771 passed, 1 ignored (smoke)
+cargo test --locked                                   # clean-state: 780 passed, 1 ignored (smoke)
 cargo build --release --locked
 cargo test --test smoke_release --locked -- --ignored # explicit release smoke: 1 passed
 cargo audit
@@ -190,7 +194,7 @@ Results on the final tree (macOS aarch64, rustc 1.100.1):
 | --- | --- |
 | `cargo fmt --all -- --check` | clean (no output) |
 | `cargo clippy --all-targets --locked -- -D warnings` | clean (`Finished` with no warnings) |
-| `cargo test --locked` with `target/release/opencode-api` removed | **771 passed, 0 failed, 1 ignored** across all test targets (24 result blocks, including a 0-test doctest run); the ignored test is the explicit release smoke |
+| `cargo test --locked` with `target/release/opencode-api` removed | **780 passed, 0 failed, 1 ignored** across all test targets (24 result blocks, including a 0-test doctest run); the ignored test is the explicit release smoke |
 | `cargo build --release --locked` | succeeded; `target/release/opencode-api` produced |
 | `cargo test --test golden_fixtures --locked` | **76 passed, 0 failed** (74 fixtures + architecture guard + ID/signature regression) |
 | `cargo test --test smoke_release --locked -- --ignored` | **1 passed** — release binary answered `/health` `200` with `status: "ok"`, then exited 0 after SIGTERM |
@@ -199,11 +203,11 @@ Results on the final tree (macOS aarch64, rustc 1.100.1):
 | `cargo +1.85.0 check --all-targets --locked --offline` | passed (MSRV toolchain 1.85.0; CI repeats this on Ubuntu) |
 | `cargo audit` (cargo-audit 0.23.0) | exit 0, **no vulnerabilities** (advisory DB 1695 advisories, 209 locked crates scanned) |
 | `git ls-files` scan | no `.ts`/`.mjs`, `package.json`, `pnpm-*`, `tsconfig*`, `vitest*`, `commitlint*`, `test/` or `scripts/` entries remain |
-| `lint-commits` | unit tests 10 passed; accepts the Task 20 commit and the review-fix commit; accepts all 45 branch-history commits (range `main HEAD` / `--pushed`); rejects `Merge branch …`, `Merge pull request …` and `Revert …` default subjects |
+| `lint-commits` | unit tests 11 passed; accepts the Task 20 commit and the review-fix commits; accepts all 48 branch-history commits (range `main HEAD` / `--pushed`); rejects `Merge branch …`, `Merge pull request …` and `Revert …` default subjects |
 
-The 771 default tests comprise the ported Rust unit/component/integration suite
+The 780 default tests comprise the ported Rust unit/component/integration suite
 (including the two deterministic reconnect-during-prompt regression tests), the
-76 golden/guard tests, the 10 `lint-commits` rule tests, and the `healthcheck`
+76 golden/guard tests, the 11 `lint-commits` rule tests, and the `healthcheck`
 port-normalisation test. The default suite needs no Node, no network, no
 OpenCode CLI and no prior release build.
 
@@ -245,7 +249,54 @@ exit 1
 
 `--head HEAD` accepts the Task 20 switchover commit
 (`chore(rust): switch runtime and packaging to Rust`) and this review-fix commit;
-`--range main HEAD` / `--pushed main HEAD` accept all 45 branch-history commits.
+`--range main HEAD` / `--pushed main HEAD` accept all 48 branch-history commits.
+
+## 3. Final whole-branch review fix wave
+
+The final review's C1/I1/I2/M3 findings were fixed on the same branch:
+
+* **C1 HTTP header-read and idle keep-alive timeouts.** `serve_with_options`
+  installs `TokioTimer`, a 60 s `header_read_timeout`, a 5 s between-response
+  idle keep-alive timer and Node-compatible header limits; `serve()` keeps the
+  production defaults. An incomplete request head receives Fastify's raw 408
+  JSON response and the socket closes; an idle keep-alive socket is closed
+  without a response after 5 s, and the timer is disarmed while a request or
+  streaming body is active (SSE heartbeat gaps survive). `ServerOptions` is the
+  internal test seam — no environment variable was added and production limits
+  were not widened. Raw-TCP regressions cover partial headers, idle reuse,
+  silent idle close and active buffered/streaming responses exceeding the idle
+  timeout.
+* **I1 Header limits.** Request heads over 16 KiB or carrying more than 1 000
+  header lines receive Fastify's raw 431 JSON response and a close. 101
+  ordinary headers are accepted; 1 000 header lines are accepted and 1 001 are
+  rejected, matching Node 22.24's parser boundary (`maxHeaderSize` 16 KiB and
+  its 2 000 header-pair/1 000-line `HPE_HEADER_OVERFLOW` default). Boundary
+  tests cover both total header bytes and header count.
+* **I2 Fail-closed persisted-state preservation.** A corrupt, wrongly shaped,
+  unsupported-version or unreadable `sessions.json`, and a usage or idempotency
+  JSONL with unreadable/invalid/unknown records (excluding a first line
+  deliberately cut by the bounded tail read), log a warning, keep memory
+  working and skip all later writes/resets so the original bytes stay verbatim
+  for rollback or repair. Valid v1 records persist as before and a valid v1
+  foreign-fingerprint `sessions.json` keeps its replacement behavior. This
+  intentionally supersedes Node's silent overwrite per spec §7.6; tests assert
+  unchanged bytes after mutation/stop/reset plus the warning.
+* **M3 Commit-gate footer classification.** The docs now match the classifier:
+  the trailing run of footer-token paragraphs (including a trailing `Note: ...`)
+  uses the 100-character footer limit, while colon-prefixed prose earlier in
+  the body stays body. Classification tests pin both directions.
+
+Release-binary probe (production defaults, isolated temp data dir,
+`OPENCODE_AUTOSTART=false`): a 20 000-byte header returned the 431 Fastify
+JSON; 101 headers returned `200`; 1 001 header lines returned 431; a partial
+header block returned the 408 Fastify JSON at ~60.0 s; an idle keep-alive
+socket closed silently at ~5.0 s with no extra bytes and reuse returned EOF.
+Final gates: `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked
+-- -D warnings`, `cargo test --locked` (**780 passed, 0 failed, 1 ignored**),
+`cargo build --release --locked`, `cargo test --test golden_fixtures --locked`
+(**76 passed**), `cargo test --test smoke_release --locked -- --ignored`
+(**1 passed**), `cargo audit` (no vulnerabilities), and `lint-commits --head
+HEAD` plus range checks all pass.
 
 ## 4. Reproducing a fixture change (maintainers only)
 

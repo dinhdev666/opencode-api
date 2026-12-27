@@ -114,6 +114,17 @@ POSIX (Windows ignores the mode). Build the binary first with `cargo build
 | `OPENCODE_MODEL_FALLBACKS` | JSON object of string arrays | *(unset)* | Opt-in ordered fallback models per requested model reference, e.g. `{"opencode/deepseek-v4.1-flash-free":["opencode/big-pickle"]}`; each list holds at most 8 entries. Fallback is attempted only for retryable 429/502/503 provider failures before any output or prompt acceptance, and never for invalid requests, caller cancellation, or after partial output. The answer reports the model that actually answered plus `x_opencode.fallback_from` / `fallback_attempts`. | A fallback may be a different model than the caller named; leave unset if model selection must be exact. Invalid JSON, non-string entries or more than 8 entries per key fail startup. |
 | `OPENCODE_ALLOWED_MODELS` | CSV list of model ids and/or aliases | *(empty)* | Model ids and/or aliases this deployment is allowed to serve; empty/unset allows every model. An entry matches the canonical `provider/model` id, the bare model id, or an alias name from `OPENCODE_MODEL_ALIASES` — and naming an alias also permits the model it resolves to, so the listing and `resolve()` agree. Any other model is refused by `ModelRegistry.resolve()` before a session is created, with the same `400 model_disabled` (`param: "model"`) a model disabled in the OpenCode installation uses; `GET /v1/models` and `GET /v1/models/{id}` list only the allowed set, so a model the listing offers always resolves. A variant suffix (`#high`) is not part of an entry: every variant of an allowed model is allowed. | Not a per-key control: every accepted key sees the same list, so a key handed to an untrusted caller still reaches every allowed model. Shrinking the list and restarting is the only way to revoke one; it narrows no other security control. |
 
+Persisted state is fail-closed. If an existing `sessions.json` is corrupt JSON,
+has an unexpected shape, an unsupported version or cannot be read, or if an
+existing usage-ledger/idempotency JSONL contains unreadable, invalid or unknown
+records (a first line deliberately cut by the bounded tail read is exempt), the
+gateway logs a warning, keeps that store working in memory and disables its
+persistence writes/resets for the rest of the process lifetime so the original
+bytes stay intact for rollback or repair. This intentionally supersedes Node's
+silent overwrite of corrupt/unknown files (spec §7.6); a valid v1
+`sessions.json` written by another instance still follows the existing
+replacement behaviour described above.
+
 ## Media and vision input
 
 | Variable | Type | Default | Description | Security implication |

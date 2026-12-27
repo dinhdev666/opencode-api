@@ -151,6 +151,10 @@ commit before pushing.
   with a blank line.
 * **Footer** — optional, separated from the body by a blank line; `BREAKING
   CHANGE:`, issue references, co-authors. Footer lines at most 100 characters.
+  Classification is structural: the trailing run of paragraphs whose first line
+  is `BREAKING CHANGE:`, `BREAKING-CHANGE:`, or a `Token: ...` footer token is
+  footer (so a trailing `Note: ...` paragraph gets the 100-character footer
+  limit); colon-prefixed prose elsewhere in the body stays body.
 
 ### Types
 

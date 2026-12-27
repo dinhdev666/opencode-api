@@ -232,8 +232,10 @@ fn lint_message(message: &str) -> Outcome {
     }
 
     // Only the final footer block is a footer: walk backwards over the
-    // trailing paragraphs whose first line is a footer token. Prose in the
-    // body that happens to start with `Note: ` (or any `Word: `) stays body.
+    // trailing paragraphs whose first line is a footer token. A trailing
+    // `Note: ...` paragraph therefore counts as footer (100-char limit);
+    // prose in the body stays body when a later paragraph does not start with
+    // a footer token.
     let mut footer_start = paragraphs.len();
     for index in (0..paragraphs.len()).rev() {
         if is_footer_line(paragraphs[index][0]) {
@@ -660,6 +662,44 @@ mod tests {
                 outcome.errors
             );
         }
+    }
+
+    #[test]
+    fn footer_token_classification_covers_trailing_note_and_earlier_body_prose() {
+        // A trailing paragraph whose first line is `Token: ...` is footer:
+        // 73 characters is valid for footer (100) but would fail body (72).
+        let trailing_note = format!("feat(server): add a route\n\nNote: {}", "a".repeat(67));
+        let outcome = lint_message(&trailing_note);
+        assert!(
+            outcome.is_valid(),
+            "trailing Note paragraph uses the footer limit: {:?}",
+            outcome.errors
+        );
+        let long_trailing_note = format!("feat(server): add a route\n\nNote: {}", "a".repeat(95));
+        let outcome = lint_message(&long_trailing_note);
+        assert!(
+            outcome
+                .errors
+                .iter()
+                .any(|error| error.starts_with("footer line is 101 characters")),
+            "trailing Note paragraph over the footer limit fails as footer: {:?}",
+            outcome.errors
+        );
+
+        // The same prose stays body when a later paragraph is not footer.
+        let body_note = format!(
+            "feat(server): add a route\n\nNote: {}\n\nMore body prose.",
+            "a".repeat(67)
+        );
+        let outcome = lint_message(&body_note);
+        assert!(
+            outcome
+                .errors
+                .iter()
+                .any(|error| error.starts_with("body line is 73 characters")),
+            "non-trailing Note prose uses the body limit: {:?}",
+            outcome.errors
+        );
     }
 
     #[test]

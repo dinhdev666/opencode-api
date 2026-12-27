@@ -521,6 +521,14 @@ basis of the golden-fixture harness.
   through request-id/CORS/error-envelope/failed-auth-limit/metrics semantics.
   Only transport artifacts listed here are normalized; any unexplained mismatch
   fails the gate.
+* **HTTP transport limits and timeouts.** The HTTP/1 listener mirrors the Node
+  22 defaults Fastify runs with: `headersTimeout` 60 s (an incomplete request
+  head receives Fastify's raw 408 JSON response and the connection closes), a
+  5 s idle keep-alive timeout between responses (silent socket close; the timer
+  is not armed while a request or streaming/SSE response is active),
+  `maxHeaderSize` 16 KiB and 1 000 request-header lines (overflow receives
+  Fastify's raw 431 JSON response). These parser-level failures bypass the
+  gateway middleware exactly as they bypass Fastify hooks in Node.
 * **Logs.** Preserve Pino-compatible JSON line fields for the gateway's own
   events (`level`, ISO `time`, `service`, `instance`, `msg`, request/error
   serializers, custom fields), message/level vocabulary, `[redacted]` treatment
@@ -540,9 +548,19 @@ basis of the golden-fixture harness.
   formats — `sessions.json`, usage-ledger JSONL, idempotency JSONL — and the same
   upstream log naming/rotation paths. Format compatibility is permanent, not
   migration-only, so rolling back to the last Node release after cutover does not
-  corrupt or strand state. Unknown/newer versions fail closed with documented
-  error behaviour rather than being silently overwritten. The same applies to
-  Prometheus metric names/types/labels, which are public monitoring contracts.
+  corrupt or strand state. Unknown/newer versions and corrupt/unreadable state
+  fail closed: an existing `sessions.json` that is not a valid v1 envelope
+  (corrupt JSON, unexpected shape, unsupported version, read error), or an
+  existing usage/idempotency JSONL containing unreadable, invalid or unknown
+  records (other than a first line deliberately cut by the bounded tail read),
+  logs a warning, keeps the store working in memory and disables all later
+  persistence writes/resets for that store's lifetime, leaving the original
+  bytes verbatim for rollback or repair. This intentionally supersedes Node's
+  silent-overwrite behaviour for corrupt/unknown files per spec §7.6. A valid
+  v1 `sessions.json` with a foreign fingerprint keeps the existing replacement
+  behaviour for the pid-scoped default instance. The same fail-closed rule
+  applies to Prometheus metric names/types/labels, which are public monitoring
+  contracts.
 * **Verification.** `docs/VERIFICATION.md` records the Rust rewrite's parity
   evidence (74 Node-oracle fixtures, golden replay, process scenarios, unit
   suite), the final verification commands and the accepted residual coverage
