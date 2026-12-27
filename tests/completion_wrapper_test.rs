@@ -2107,6 +2107,174 @@ async fn operator_cancel_by_request_id_buffered_settles_cancelled_once() {
 }
 
 #[tokio::test]
+async fn operator_cancel_during_delayed_create_with_combined_signals_records_request_cancelled() {
+    let harness = Harness::start(HarnessOptions {
+        model_fallbacks: fallbacks(&[FALLBACK]),
+        log_level: LogLevel::Info,
+        capture_logs: true,
+        ..Default::default()
+    })
+    .await;
+    harness.state.create_delay_ms.store(300, Ordering::SeqCst);
+    harness.set_scripts(vec![rich_turn("fallback should not run", 0.25)]);
+    let caller = CancelToken::new();
+    let caller_signal = caller.clone();
+    let runner = harness.orchestrator();
+    let task = tokio::spawn(async move {
+        collect_completion(
+            request_with_secret(),
+            runner,
+            CompletionOptions {
+                signal: Some(caller_signal),
+                request_id: Some("req-create-cancel".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+    harness.wait_for_create(1).await;
+    let turn = harness
+        .turns
+        .list(TurnListFilter::new())
+        .into_iter()
+        .next()
+        .expect("registered turn");
+    assert_eq!(turn.phase, TurnPhase::Preparing);
+    assert!(harness.turns.cancel(&turn.turn_id));
+    let error = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("cancel timeout")
+        .expect("join")
+        .expect_err("cancelled");
+    assert_eq!(error.status, 503);
+    assert_eq!(error.code, "request_cancelled");
+    assert_eq!(error.message, "The request was cancelled by an operator.");
+    assert!(!caller.is_cancelled());
+    assert_eq!(created_models(&harness), vec!["seaglass-alpha-free"]);
+    assert!(harness.prompt_calls().is_empty());
+    assert_eq!(
+        harness.metrics.completions.get(&[
+            ("surface", "openai.chat"),
+            ("model", PRIMARY),
+            ("stream", "false"),
+            ("finish_reason", "error"),
+            ("error_code", "request_cancelled"),
+        ]),
+        1.0
+    );
+    assert_eq!(
+        harness.metrics.completions.get(&[
+            ("surface", "openai.chat"),
+            ("model", PRIMARY),
+            ("stream", "false"),
+            ("finish_reason", "error"),
+            ("error_code", "timeout_error"),
+        ]),
+        0.0
+    );
+    let totals = harness.usage.snapshot().totals;
+    assert_eq!(totals.turns, 1);
+    assert_eq!(totals.cancelled, 1);
+    assert_eq!(totals.failed, 0);
+    assert_eq!(totals.succeeded, 0);
+    let finished = finished_lines(&harness);
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0]["requestId"], "req-create-cancel");
+    assert_eq!(finished[0]["outcome"], "cancelled");
+    assert_eq!(finished[0]["finishReason"], "error");
+    assert_eq!(finished[0]["errorCode"], "request_cancelled");
+    assert_eq!(finished[0]["attempts"], 1);
+    assert_eq!(finished[0]["sessionId"], Value::Null);
+    assert!(finished[0].get("fallbackFrom").is_none());
+    assert_eq!(harness.turns.size(), 0);
+    assert_eq!(
+        harness
+            .metrics
+            .active_completions
+            .get(&[("surface", "openai.chat"), ("stream", "false"),]),
+        0.0
+    );
+    wait_for_sessions_empty(&harness).await;
+}
+
+#[tokio::test]
+async fn operator_cancel_during_create_audits_error_finish_reason() {
+    let harness = Harness::start(HarnessOptions {
+        model_fallbacks: fallbacks(&[FALLBACK]),
+        log_level: LogLevel::Info,
+        capture_logs: true,
+        ..Default::default()
+    })
+    .await;
+    harness.state.create_delay_ms.store(300, Ordering::SeqCst);
+    harness.set_scripts(vec![rich_turn("fallback should not run", 0.25)]);
+    let runner = harness.orchestrator();
+    let task = tokio::spawn(async move {
+        collect_completion(
+            request_with_secret(),
+            runner,
+            CompletionOptions {
+                request_id: Some("req-create-turn-cancel".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+    harness.wait_for_create(1).await;
+    let turn = harness
+        .turns
+        .list(TurnListFilter::new())
+        .into_iter()
+        .next()
+        .expect("registered turn");
+    assert_eq!(turn.phase, TurnPhase::Preparing);
+    assert!(harness.turns.cancel(&turn.turn_id));
+    let error = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("cancel timeout")
+        .expect("join")
+        .expect_err("cancelled");
+    assert_eq!(error.status, 503);
+    assert_eq!(error.code, "request_cancelled");
+    assert_eq!(error.message, "The request was cancelled by an operator.");
+    assert_eq!(created_models(&harness), vec!["seaglass-alpha-free"]);
+    assert!(harness.prompt_calls().is_empty());
+    assert_eq!(
+        harness.metrics.completions.get(&[
+            ("surface", "openai.chat"),
+            ("model", PRIMARY),
+            ("stream", "false"),
+            ("finish_reason", "error"),
+            ("error_code", "request_cancelled"),
+        ]),
+        1.0
+    );
+    assert_eq!(
+        harness.metrics.completions.get(&[
+            ("surface", "openai.chat"),
+            ("model", PRIMARY),
+            ("stream", "false"),
+            ("finish_reason", "error"),
+            ("error_code", "timeout_error"),
+        ]),
+        0.0
+    );
+    let totals = harness.usage.snapshot().totals;
+    assert_eq!(totals.turns, 1);
+    assert_eq!(totals.cancelled, 1);
+    let finished = finished_lines(&harness);
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0]["requestId"], "req-create-turn-cancel");
+    assert_eq!(finished[0]["outcome"], "cancelled");
+    assert_eq!(finished[0]["finishReason"], "error");
+    assert_eq!(finished[0]["errorCode"], "request_cancelled");
+    assert_eq!(finished[0]["attempts"], 1);
+    assert!(finished[0].get("fallbackFrom").is_none());
+    assert_eq!(harness.turns.size(), 0);
+    wait_for_sessions_empty(&harness).await;
+}
+
+#[tokio::test]
 async fn completion_runner_trait_is_object_safe_and_free_functions_delegate() {
     let harness = Harness::start(HarnessOptions::default()).await;
     harness.set_scripts(vec![

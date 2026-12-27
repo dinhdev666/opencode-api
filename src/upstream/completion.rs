@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -103,6 +103,11 @@ pub struct CompletionOptions {
     /// Optional dynamic cancellation-reason lookup used by the operational
     /// wrapper when either the caller or an operator can cancel the turn.
     pub abort_error_resolver: Option<Arc<dyn Fn() -> Option<ApiError> + Send + Sync>>,
+    /// Internal seam set by the core immediately before emitting a pre-flight
+    /// error event (model resolution or initial session preparation). The
+    /// wrapper uses it to apply catch semantics without changing the public
+    /// `CompletionEvent` wire shape.
+    pub preflight_error_marker: Option<Arc<AtomicBool>>,
 }
 
 impl std::fmt::Debug for CompletionOptions {
@@ -116,6 +121,10 @@ impl std::fmt::Debug for CompletionOptions {
             .field(
                 "has_abort_error_resolver",
                 &self.abort_error_resolver.is_some(),
+            )
+            .field(
+                "has_preflight_error_marker",
+                &self.preflight_error_marker.is_some(),
             )
             .finish()
     }
@@ -509,6 +518,7 @@ struct CompletionStream {
     turn_id: Option<String>,
     watcher: Option<tokio::task::JoinHandle<()>>,
     core_options: CompletionOptions,
+    preflight_marker: Option<Arc<AtomicBool>>,
     candidates: Vec<String>,
     index: usize,
     current: Option<EventStream>,
@@ -545,6 +555,7 @@ impl CompletionStream {
             turn_id: None,
             watcher: None,
             core_options: CompletionOptions::default(),
+            preflight_marker: None,
             candidates: Vec::new(),
             index: 0,
             current: None,
@@ -588,23 +599,8 @@ impl CompletionStream {
                 stream: self.request.stream,
             });
             let turn_signal = registered.signal.clone();
-            let turn_id = registered.turn_id.clone();
-            let turns_for_reason = turns.clone();
-            let caller_for_reason = self.options.signal.clone();
-            abort_error_resolver = Some(Arc::new(move || {
-                if caller_for_reason
-                    .as_ref()
-                    .is_some_and(CancelToken::is_cancelled)
-                {
-                    return None;
-                }
-                if turns_for_reason.was_cancelled_by_operator(&turn_id) {
-                    Some(operator_cancellation_error())
-                } else {
-                    None
-                }
-            }));
             self.turn_id = Some(registered.turn_id);
+            let first_cancel = Arc::new(AtomicU8::new(0));
             match &self.options.signal {
                 None => {
                     // Every cancellation of this signal belongs to the turn, so
@@ -612,25 +608,56 @@ impl CompletionStream {
                     if abort_error.is_none() {
                         abort_error = Some(operator_cancellation_error());
                     }
+                    first_cancel.store(2, Ordering::SeqCst);
                     signal = Some(turn_signal);
                 }
                 Some(caller) => {
                     let combined = CancelToken::new();
                     let forward = combined.clone();
                     let caller = caller.clone();
-                    if caller.is_cancelled() || turn_signal.is_cancelled() {
+                    let first = first_cancel.clone();
+                    if caller.is_cancelled() {
+                        first.store(1, Ordering::SeqCst);
+                        forward.cancel();
+                    } else if turn_signal.is_cancelled() {
+                        first.store(2, Ordering::SeqCst);
                         forward.cancel();
                     } else {
                         self.watcher = Some(tokio::spawn(async move {
                             tokio::select! {
-                                _ = caller.cancelled() => forward.cancel(),
-                                _ = turn_signal.cancelled() => forward.cancel(),
+                                biased;
+                                _ = caller.cancelled() => {
+                                    let _ = first.compare_exchange(
+                                        0,
+                                        1,
+                                        Ordering::SeqCst,
+                                        Ordering::SeqCst,
+                                    );
+                                    forward.cancel();
+                                }
+                                _ = turn_signal.cancelled() => {
+                                    let _ = first.compare_exchange(
+                                        0,
+                                        2,
+                                        Ordering::SeqCst,
+                                        Ordering::SeqCst,
+                                    );
+                                    forward.cancel();
+                                }
                             }
                         }));
                     }
                     signal = Some(combined);
                 }
             }
+            let first_for_reason = first_cancel.clone();
+            abort_error_resolver = Some(Arc::new(move || {
+                if first_for_reason.load(Ordering::SeqCst) == 2 {
+                    Some(operator_cancellation_error())
+                } else {
+                    None
+                }
+            }));
         }
         let mut core_options = self.options.clone();
         core_options.signal = signal;
@@ -674,10 +701,14 @@ impl CompletionStream {
         };
         self.attempts = (self.index + 1) as u32;
         self.attempt_emitted = false;
+        let preflight_marker = Arc::new(AtomicBool::new(false));
+        let mut attempt_options = self.core_options.clone();
+        attempt_options.preflight_error_marker = Some(preflight_marker.clone());
+        self.preflight_marker = Some(preflight_marker);
         self.current = Some(run_completion_core(
             attempt_request,
             self.orchestrator.deps.clone(),
-            self.core_options.clone(),
+            attempt_options,
         ));
     }
 
@@ -803,8 +834,20 @@ impl CompletionStream {
         }
 
         let operator_cancelled = self.operator_cancelled();
+        let preflight = self
+            .preflight_marker
+            .as_ref()
+            .is_some_and(|marker| marker.load(Ordering::SeqCst));
         if operator_cancelled {
-            if let CompletionEvent::Error { .. } = &outgoing {
+            if let CompletionEvent::Error { error, .. } = &outgoing {
+                if preflight {
+                    // Pre-flight failures mirror a thrown core error caught by
+                    // the oracle wrapper: preserve the error and settle with
+                    // finish reason `error`, not the yielded-event `cancelled`.
+                    self.settle(LedgerOutcome::Cancelled, FinishReason::Error, Some(error));
+                    self.terminating = true;
+                    return Some(outgoing);
+                }
                 let cancelled = operator_cancellation_error();
                 self.finish_reason = Some(FinishReason::Error);
                 self.settle(
@@ -1509,9 +1552,9 @@ async fn prepare(
     deps: &CompletionDeps,
     agent: &str,
     force_fresh: bool,
-    signal: Option<&CancelToken>,
-    abort_reason: Option<&ApiError>,
+    options: &CompletionOptions,
 ) -> Result<Prepared, ApiError> {
+    let signal = options.signal.as_ref();
     let config = &deps.config;
     let model_info = resolved.info.as_ref();
     let variants = deps.models.variants_of(model_info);
@@ -1624,7 +1667,12 @@ async fn prepare(
             {
                 Ok(created) => created,
                 Err(error) => {
-                    return Err(normalize_cancellation(signal, abort_reason, error));
+                    let live_abort_reason = abort_reason(options);
+                    return Err(normalize_cancellation(
+                        signal,
+                        live_abort_reason.as_ref(),
+                        error,
+                    ));
                 }
             };
             session_id = Some(created.id);
@@ -3217,6 +3265,9 @@ async fn run_core(
     let resolved = match deps.models.resolve(&request.model).await {
         Ok(resolved) => resolved,
         Err(error) => {
+            if let Some(marker) = &options.preflight_error_marker {
+                marker.store(true, Ordering::SeqCst);
+            }
             record_completion_failure(&deps, &request, "unknown", &error);
             let _ = sink
                 .send(CompletionEvent::Error {
@@ -3228,20 +3279,12 @@ async fn run_core(
             return;
         }
     };
-    let resolved_abort_error = abort_reason(&options);
-    let prepared = match prepare(
-        &resolved,
-        &request,
-        &deps,
-        &agent,
-        false,
-        options.signal.as_ref(),
-        resolved_abort_error.as_ref(),
-    )
-    .await
-    {
+    let prepared = match prepare(&resolved, &request, &deps, &agent, false, &options).await {
         Ok(prepared) => prepared,
         Err(error) => {
+            if let Some(marker) = &options.preflight_error_marker {
+                marker.store(true, Ordering::SeqCst);
+            }
             record_completion_failure(&deps, &request, &resolved.canonical, &error);
             let _ = sink
                 .send(CompletionEvent::Error {
@@ -3273,16 +3316,7 @@ async fn run_core(
                 deps.sessions
                     .invalidate(&prepared.key, "stale-session", Some(&prepared.session_id))
                     .await;
-                let fresh = match prepare(
-                    &resolved,
-                    &request,
-                    &deps,
-                    &agent,
-                    true,
-                    options.signal.as_ref(),
-                    resolved_abort_error.as_ref(),
-                )
-                .await
+                let fresh = match prepare(&resolved, &request, &deps, &agent, true, &options).await
                 {
                     Ok(fresh) => fresh,
                     Err(replay_error) => {
