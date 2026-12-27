@@ -66,16 +66,51 @@ fn canonical_path_only(raw: &str) -> String {
     }
 }
 
-/// Decode percent escapes in the target path and canonicalise it.
+/// Bytes ECMAScript `decodeURI` refuses to decode (the reserved URI set).
 ///
-/// Returns `None` when an escape is malformed or the decoded bytes are not
-/// valid UTF-8 (the malformed-target case the router rejects before dispatch).
-/// The original query is dropped before decoding, and decoded `?` bytes are
-/// literal path data: canonicalisation of the decoded text never re-splits on
-/// `?`. Thus `/%68ealth%3Fprobe` decodes to `/health?probe`, not `/health`.
-pub fn percent_decoded_path(raw_url: &str) -> Option<String> {
-    let raw = canonical_path_only(raw_url.split('?').next().unwrap_or(""));
-    let bytes = raw.as_bytes();
+/// `find-my-way` matches routes on `decodeURI(path)`, so `%2F`, `%3F`, `%23`
+/// and the other reserved escapes stay encoded during matching; they only
+/// become literal data when a matched parameter is decoded. Decoding them here
+/// would let `/admin%2Fconfig` match `/admin/config`, and would split
+/// `/admin/sessions/a%2Fb` into an extra path segment.
+fn is_decode_uri_reserved(byte: u8) -> bool {
+    matches!(
+        byte,
+        b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
+    )
+}
+
+fn is_uri_path_safe(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b':'
+                | b'@'
+        )
+}
+
+/// `decodeURI` for a raw request path, without canonicalising it.
+///
+/// Escapes for reserved characters stay in their original `%XX` spelling;
+/// every other escape is decoded and the final bytes must be valid UTF-8.
+/// Returns `None` for malformed escapes or invalid UTF-8, matching the
+/// router's bad-URL rejection.
+pub fn decode_uri_path(raw_path: &str) -> Option<String> {
+    let bytes = raw_path.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0usize;
     while index < bytes.len() {
@@ -85,15 +120,63 @@ pub fn percent_decoded_path(raw_url: &str) -> Option<String> {
             }
             let high = hex_digit(bytes[index + 1])?;
             let low = hex_digit(bytes[index + 2])?;
-            decoded.push((high << 4) | low);
+            let byte = (high << 4) | low;
+            if is_decode_uri_reserved(byte) {
+                // decodeURI keeps reserved escapes verbatim for the router.
+                decoded.extend_from_slice(&bytes[index..index + 3]);
+            } else {
+                decoded.push(byte);
+            }
             index += 3;
         } else {
             decoded.push(bytes[index]);
             index += 1;
         }
     }
-    let text = String::from_utf8(decoded).ok()?;
-    Some(canonical_path_only(&text))
+    String::from_utf8(decoded).ok()
+}
+
+/// Path sent to the axum router after Fastify-compatible decoding.
+///
+/// Unreserved escapes decode so encoded static routes dispatch (for example
+/// `/%61dmin/config`), while reserved escapes and bytes a URI cannot carry stay
+/// percent-encoded; axum's `Path` extractor decodes parameter values itself.
+pub fn dispatch_uri_path(raw_path: &str) -> Option<String> {
+    let bytes = raw_path.as_bytes();
+    let mut path = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let high = hex_digit(bytes[index + 1])?;
+            let low = hex_digit(bytes[index + 2])?;
+            let byte = (high << 4) | low;
+            if is_decode_uri_reserved(byte) || !is_uri_path_safe(byte) {
+                path.extend_from_slice(&bytes[index..index + 3]);
+            } else {
+                path.push(byte);
+            }
+            index += 3;
+        } else {
+            path.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(path).ok()
+}
+
+/// Decode percent escapes in the target path and canonicalise it.
+///
+/// Uses `decodeURI` semantics: reserved escapes stay encoded, so an encoded
+/// slash never becomes a separator and an encoded `?`/`#` never changes the
+/// path's public/admin classification. The original query is dropped before
+/// decoding. `/%68ealth%3Fprobe` becomes `/health%3Fprobe`, not `/health`.
+pub fn percent_decoded_path(raw_url: &str) -> Option<String> {
+    let raw = raw_url.split('?').next().unwrap_or("");
+    let decoded = decode_uri_path(raw)?;
+    Some(canonical_path_only(&decoded))
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {

@@ -2490,3 +2490,319 @@ async fn idempotency_releases_the_key_when_the_original_client_disconnects() {
     assert_eq!(app.runs.load(Ordering::SeqCst), 2);
     app.shutdown().await;
 }
+
+// ---------------------------------------------------- review regressions ---
+
+#[tokio::test]
+async fn encoded_slash_spellings_do_not_match_routes_and_params_decode_after_match() {
+    let app = TestApp::boot(&[
+        ("OPENCODE_API_KEYS", "general-key,admin-key"),
+        ("OPENCODE_ADMIN_API_KEYS", "admin-key"),
+        ("OPENCODE_METRICS_ENABLED", "true"),
+    ])
+    .await;
+    let general = [("authorization", "Bearer general-key")];
+    let admin = [("authorization", "Bearer admin-key")];
+
+    // Reserved %2F stays encoded for matching/classification: no admin route,
+    // no admin classification, and no Anthropic dispatch.
+    for headers in [&general, &admin] {
+        let response = app.get("/admin%2Fconfig", headers).await;
+        assert_eq!(response.status, 404, "{}", response.text);
+        assert_eq!(response.json()["error"]["code"], "not_found_error");
+    }
+    assert_eq!(app.get("/admin%2Fconfig", &[]).await.status, 401);
+    let encoded_messages = app
+        .post_json(
+            "/v1%2Fmessages",
+            &general,
+            json!({"model": CHAT_MODEL, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+    assert_eq!(encoded_messages.status, 404, "{}", encoded_messages.text);
+    assert!(encoded_messages.json().get("type").is_none());
+    assert_eq!(encoded_messages.json()["error"]["code"], "not_found_error");
+
+    // Unreserved escapes still decode for matching and admin classification.
+    assert_eq!(app.get("/%61dmin/config", &admin).await.status, 200);
+    assert_eq!(app.get("/admin/%63onfig", &admin).await.status, 200);
+    assert_eq!(app.get("/admin/%63onfig", &general).await.status, 401);
+
+    // A matched parameter decodes its own reserved escapes only after matching.
+    let session = app.delete("/admin/sessions/a%2Fb", &admin).await;
+    assert_eq!(session.status, 200, "{}", session.text);
+    assert_eq!(session.json(), json!({"key": "a/b", "cleared": 0}));
+    let by_request = app.delete("/admin/turns/by-request/a%2Fb", &admin).await;
+    assert_eq!(by_request.status, 200, "{}", by_request.text);
+    assert_eq!(
+        by_request.json(),
+        json!({"requestId": "a/b", "cancelled": 0})
+    );
+    let turn = app.delete("/admin/turns/a%2Fb", &admin).await;
+    assert_eq!(turn.status, 200, "{}", turn.text);
+    assert_eq!(turn.json(), json!({"turnId": "a/b", "cancelled": false}));
+
+    // Canonical ids encoded into one segment still resolve, but the metrics
+    // route label is the single-parameter route, not the wildcard.
+    let single = app.get("/v1/models/opencode%2Fbig-pickle", &general).await;
+    assert_eq!(single.status, 200, "{}", single.text);
+    assert!(single.json()["id"].is_string());
+    let wildcard = app.get("/v1/models/opencode/big-pickle", &general).await;
+    assert_eq!(wildcard.status, 200, "{}", wildcard.text);
+    let metrics = app.get("/metrics", &admin).await.text;
+    assert!(
+        metrics.contains("route=\"/v1/models/:id\",status=\"200\""),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("route=\"/v1/models/*\",status=\"200\""),
+        "{metrics}"
+    );
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn bodyless_methods_and_unmatched_routes_bypass_the_body_parser() {
+    let app = TestApp::boot(&[("OPENCODE_MAX_BODY_BYTES", "1024")]).await;
+    app.ctx.models.catalog(false).await.expect("catalog");
+    let json_type = [("content-type", "application/json")];
+    let auth_json = [
+        ("authorization", "Bearer test-key"),
+        ("content-type", "application/json"),
+    ];
+
+    // GET/HEAD are bodyless: content-type is not enforced and no JSON body is
+    // required or parsed.
+    for path in ["/health", "/healthz", "/ready"] {
+        let response = app.get(path, &json_type).await;
+        assert_eq!(response.status, 200, "GET {path}: {}", response.text);
+        let head = app.send("HEAD", path, &json_type, None).await;
+        assert_eq!(head.status, 200, "HEAD {path}");
+    }
+    let unsupported_get = app
+        .get(
+            "/health",
+            &[("content-type", "application/x-www-form-urlencoded")],
+        )
+        .await;
+    assert_eq!(unsupported_get.status, 200);
+    assert_eq!(app.get("/v1/models", &auth_json).await.status, 200);
+    assert_eq!(
+        app.get(
+            "/v1/models",
+            &[
+                ("authorization", "Bearer test-key"),
+                ("content-type", "application/octet-stream"),
+            ],
+        )
+        .await
+        .status,
+        200
+    );
+
+    // Oversized GET bodies are ignored by the parser.
+    let oversized = format!(
+        "{{\"model\":\"{CHAT_MODEL}\",\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}]}}",
+        "x".repeat(4096)
+    );
+    let ignored = app
+        .send("GET", "/v1/models", &auth_json, Some(&oversized))
+        .await;
+    assert_eq!(ignored.status, 200, "{}", ignored.text);
+
+    // Unmatched routes never run a content-type parser: urlencoded bodies,
+    // absent content types and malformed JSON all answer 404.
+    let extra = "/v1/chat/completions/extra";
+    let urlencoded = app
+        .send(
+            "POST",
+            extra,
+            &[
+                ("authorization", "Bearer test-key"),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            Some("x=1"),
+        )
+        .await;
+    assert_eq!(urlencoded.status, 404, "{}", urlencoded.text);
+    assert_eq!(urlencoded.json()["error"]["code"], "not_found_error");
+    let no_type = app
+        .send(
+            "POST",
+            extra,
+            &[("authorization", "Bearer test-key")],
+            Some("{\"model\":\"x\"}"),
+        )
+        .await;
+    assert_eq!(no_type.status, 404, "{}", no_type.text);
+    let malformed = app
+        .send("POST", extra, &auth_json, Some("{\"model\":"))
+        .await;
+    assert_eq!(malformed.status, 404, "{}", malformed.text);
+
+    // Matched routes still parse and enforce the content type/JSON syntax.
+    let empty = app
+        .send("POST", "/v1/chat/completions", &auth_json, Some(""))
+        .await;
+    assert_eq!(empty.status, 400);
+    assert_eq!(empty.json()["error"]["code"], "FST_ERR_CTP_EMPTY_JSON_BODY");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn json_parser_rejects_prototype_poisoning_at_any_depth() {
+    let app = TestApp::boot(&[]).await;
+    let cases = [
+        json!({"__proto__": {"polluted": true}}),
+        json!({"a": {"b": {"__proto__": {"polluted": true}}}}),
+        json!([{"ok": 1}, {"nested": [{"__proto__": {}}]}]),
+        json!({"constructor": {"prototype": {"polluted": true}}}),
+        json!({"a": [{"constructor": {"prototype": {}}}]}),
+    ];
+    for payload in cases {
+        let response = app
+            .post_json("/admin/models/refresh", AUTH, payload.clone())
+            .await;
+        assert_eq!(response.status, 400, "{payload}: {}", response.text);
+        assert_eq!(
+            response.json()["error"]["code"],
+            "FST_ERR_CTP_INVALID_JSON_BODY",
+            "{payload}"
+        );
+        assert_eq!(
+            response.json()["error"]["message"],
+            "The request could not be processed."
+        );
+    }
+    // Ordinary prototype/constructor-shaped data remains valid JSON.
+    for payload in [
+        json!({"prototype": {"x": 1}}),
+        json!({"constructor": "x"}),
+        json!({"constructor": {"x": 1}}),
+    ] {
+        let response = app
+            .post_json("/admin/models/refresh", AUTH, payload.clone())
+            .await;
+        assert_eq!(response.status, 200, "{payload}: {}", response.text);
+    }
+    // Bodyless GET requests skip the JSON parser entirely.
+    let get = app
+        .send(
+            "GET",
+            "/v1/models",
+            &[
+                ("authorization", "Bearer test-key"),
+                ("content-type", "application/json"),
+            ],
+            Some("{\"__proto__\":{\"polluted\":true}}"),
+        )
+        .await;
+    assert_eq!(get.status, 200, "{}", get.text);
+    app.shutdown().await;
+}
+
+async fn read_http_response(stream: &mut tokio::net::TcpStream) -> (u16, String) {
+    use tokio::io::AsyncReadExt;
+    let mut buffer = Vec::new();
+    let header_end = loop {
+        let mut chunk = [0u8; 4096];
+        let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk))
+            .await
+            .expect("response read timed out")
+            .expect("response read");
+        assert!(read > 0, "connection closed before a response was complete");
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+    };
+    let headers = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let status = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse::<u16>().ok())
+        .expect("status line");
+    let content_length = headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.eq_ignore_ascii_case("content-length") {
+            value.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    });
+    let length = content_length.expect("early rejection carries content-length");
+    let mut body = buffer[header_end..].to_vec();
+    while body.len() < length {
+        let mut chunk = [0u8; 4096];
+        let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk))
+            .await
+            .expect("body read timed out")
+            .expect("body read");
+        assert!(read > 0, "connection closed mid-body");
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(length);
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[tokio::test]
+async fn early_rejections_clear_the_body_deadline_for_keepalive_reuse() {
+    use tokio::io::AsyncWriteExt;
+    let app = TestApp::boot(&[("OPENCODE_BODY_TIMEOUT_MS", "1000")]).await;
+    let public_body = "{\"ping\":1}";
+    let auth_body = "{\"model\":\"opencode/big-pickle\",\"messages\":[]}";
+    let parser_body = "x=1";
+    let scenarios = [
+        (
+            "public guard",
+            format!(
+                "POST /health HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                public_body.len(),
+                public_body
+            ),
+            400,
+        ),
+        (
+            "auth rejection",
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                auth_body.len(),
+                auth_body
+            ),
+            401,
+        ),
+        (
+            "parser 415",
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer test-key\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+                parser_body.len(),
+                parser_body
+            ),
+            415,
+        ),
+    ];
+    for (name, request, expected) in scenarios {
+        let mut stream = tokio::net::TcpStream::connect(app.addr)
+            .await
+            .expect("connect");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write rejected request");
+        let (status, _) = read_http_response(&mut stream).await;
+        assert_eq!(status, expected, "{name}");
+
+        // Wait past OPENCODE_BODY_TIMEOUT_MS: a stale body deadline would have
+        // cancelled the connection and closed this healthy keep-alive socket.
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: test\r\n\r\n")
+            .await
+            .unwrap_or_else(|error| panic!("{name}: keep-alive write failed: {error}"));
+        let (status, body) = read_http_response(&mut stream).await;
+        assert_eq!(status, 200, "{name}: {body}");
+        assert!(body.contains("\"status\":\"ok\""), "{name}: {body}");
+    }
+    app.shutdown().await;
+}

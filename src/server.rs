@@ -386,67 +386,6 @@ fn match_route(method: &str, path: &str) -> Option<&'static str> {
     }
 }
 
-// ------------------------------------------------------------ path decoding ---
-
-/// Percent-decode a request path without canonicalising separators. Returns
-/// `None` for a malformed escape or non-UTF-8 bytes — the router's bad-URL case.
-fn decode_path(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            if index + 2 >= bytes.len() {
-                return None;
-            }
-            let high = (bytes[index + 1] as char).to_digit(16)?;
-            let low = (bytes[index + 2] as char).to_digit(16)?;
-            decoded.push(((high << 4) | low) as u8);
-            index += 3;
-        } else {
-            decoded.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8(decoded).ok()
-}
-
-/// Re-encode a decoded path for URI dispatch, keeping path separators and
-/// unreserved/path characters verbatim while escaping bytes a URI cannot carry.
-fn encode_uri_path(decoded: &str) -> String {
-    let mut out = String::with_capacity(decoded.len());
-    for byte in decoded.as_bytes() {
-        let byte = *byte;
-        let allowed = byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'-' | b'.'
-                    | b'_'
-                    | b'~'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b','
-                    | b';'
-                    | b'='
-                    | b':'
-                    | b'@'
-                    | b'/'
-            );
-        if allowed {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
-}
-
 // ------------------------------------------------------------ metrics guard ---
 
 struct MetricsInner {
@@ -730,11 +669,60 @@ fn declared_body(headers: &HeaderMap) -> bool {
         .is_some_and(|value| value.is_finite() && value > 0.0)
 }
 
+/// True for JSON objects secure-json-parse rejects by default: any own
+/// `__proto__` key, or a `constructor` object with its own `prototype`.
+fn has_prototype_poisoning(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            if map.contains_key("__proto__") {
+                return true;
+            }
+            if let Some(Value::Object(constructor)) = map.get("constructor") {
+                if constructor.contains_key("prototype") {
+                    return true;
+                }
+            }
+            map.values().any(has_prototype_poisoning)
+        }
+        Value::Array(items) => items.iter().any(has_prototype_poisoning),
+        _ => false,
+    }
+}
+
+/// Discard an unread request body in the background so hyper can keep the
+/// connection alive, then mark it complete and disarm the body deadline.
+///
+/// Node dumps the unread remainder after an early rejection; without this the
+/// wall-clock deadline would later destroy a healthy keep-alive connection
+/// whose body actually arrived. A body that never finishes still trips the
+/// deadline and closes the socket.
+fn discard_request_body(
+    body: Body,
+    body_complete: Arc<AtomicBool>,
+    timeout_state: RequestTimeoutState,
+) {
+    if body_complete.load(Ordering::SeqCst) {
+        timeout_state.clear_body_deadline();
+        return;
+    }
+    tokio::spawn(async move {
+        let mut stream = body.into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            if chunk.is_err() {
+                break;
+            }
+        }
+        body_complete.store(true, Ordering::SeqCst);
+        timeout_state.clear_body_deadline();
+    });
+}
+
 async fn read_body(
     body: Body,
     parser: BodyParser,
     limit: u64,
-    body_complete: &AtomicBool,
+    body_complete: &Arc<AtomicBool>,
+    timeout_state: &RequestTimeoutState,
 ) -> Result<(Vec<u8>, Option<Value>), ApiError> {
     let mut stream = body.into_data_stream();
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
@@ -752,9 +740,31 @@ async fn read_body(
             continue;
         }
         if matches!(parser, BodyParser::None) {
+            let complete = body_complete.clone();
+            let timeout = timeout_state.clone();
+            tokio::spawn(async move {
+                while let Some(chunk) = stream.next().await {
+                    if chunk.is_err() {
+                        break;
+                    }
+                }
+                complete.store(true, Ordering::SeqCst);
+                timeout.clear_body_deadline();
+            });
             return Err(framework_error(INVALID_MEDIA_TYPE_CODE, 415));
         }
         if buffer.len().saturating_add(bytes.len()) > limit {
+            let complete = body_complete.clone();
+            let timeout = timeout_state.clone();
+            tokio::spawn(async move {
+                while let Some(chunk) = stream.next().await {
+                    if chunk.is_err() {
+                        break;
+                    }
+                }
+                complete.store(true, Ordering::SeqCst);
+                timeout.clear_body_deadline();
+            });
             return Err(framework_error(BODY_TOO_LARGE_CODE, 413));
         }
         buffer.extend_from_slice(&bytes);
@@ -772,11 +782,31 @@ async fn read_body(
             }
             let slice = buffer.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buffer);
             match serde_json::from_slice::<Value>(slice) {
-                Ok(value) => Ok((buffer, Some(value))),
-                Err(_) => Err(framework_error(INVALID_JSON_CODE, 400)),
+                Ok(value) if !has_prototype_poisoning(&value) => Ok((buffer, Some(value))),
+                _ => Err(framework_error(INVALID_JSON_CODE, 400)),
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_early_error(
+    runtime: &ServerRuntime,
+    guard: &Arc<MetricsGuard>,
+    meta: &ErrorMeta<'_>,
+    error: &ApiError,
+    lifecycle_guard: &mut Option<LifecycleFinishGuard>,
+    lifecycle: &ConnectionLifecycle,
+    request: Request,
+    body_complete: Arc<AtomicBool>,
+    timeout_state: RequestTimeoutState,
+) -> Response {
+    if let Some(guard_holder) = lifecycle_guard.as_mut() {
+        guard_holder.disarm(lifecycle);
+    }
+    let (_parts, body) = request.into_parts();
+    discard_request_body(body, body_complete, timeout_state);
+    respond_api_error(runtime, guard, meta, error)
 }
 
 // -------------------------------------------------------------- middleware ---
@@ -814,7 +844,7 @@ async fn pipeline(
     let client_ip = resolve_client_ip(&ctx.config.trust_proxy, &peer_ip, &headers);
 
     // ---- malformed request target: framework rejection before any hook ----
-    let Some(decoded_path) = decode_path(&raw_path) else {
+    let Some(decoded_path) = crate::auth::decode_uri_path(&raw_path) else {
         let guard = MetricsGuard::new(&ctx.metrics, method.clone(), None);
         let body_complete = Arc::new(AtomicBool::new(!declared_body(&headers)));
         let connection: Arc<dyn ConnectionControl> =
@@ -915,10 +945,17 @@ async fn pipeline(
     if class.public && declared_body(&headers) {
         let error = ApiError::bad_request("This endpoint does not accept a request body.")
             .with_code("invalid_request");
-        if let Some(guard_holder) = lifecycle_guard.as_mut() {
-            guard_holder.disarm(&lifecycle);
-        }
-        return respond_api_error(&runtime, &guard, &meta, &error);
+        return finish_early_error(
+            &runtime,
+            &guard,
+            &meta,
+            &error,
+            &mut lifecycle_guard,
+            &lifecycle,
+            request,
+            body_complete,
+            timeout_state,
+        );
     }
 
     // ---- CORS preflight ----
@@ -939,9 +976,8 @@ async fn pipeline(
         if let Some(guard_holder) = lifecycle_guard.as_mut() {
             guard_holder.disarm(&lifecycle);
         }
-        if body_complete.load(Ordering::SeqCst) {
-            timeout_state.clear_body_deadline();
-        }
+        let (_parts, body) = request.into_parts();
+        discard_request_body(body, body_complete, timeout_state);
         return response;
     }
 
@@ -957,13 +993,17 @@ async fn pipeline(
     ) {
         Ok(auth) => auth,
         Err(error) => {
-            if let Some(guard_holder) = lifecycle_guard.as_mut() {
-                guard_holder.disarm(&lifecycle);
-            }
-            if body_complete.load(Ordering::SeqCst) {
-                timeout_state.clear_body_deadline();
-            }
-            return respond_api_error(&runtime, &guard, &meta, &error);
+            return finish_early_error(
+                &runtime,
+                &guard,
+                &meta,
+                &error,
+                &mut lifecycle_guard,
+                &lifecycle,
+                request,
+                body_complete,
+                timeout_state,
+            );
         }
     };
 
@@ -978,13 +1018,17 @@ async fn pipeline(
         &client_ip,
         &auth,
     ) {
-        if let Some(guard_holder) = lifecycle_guard.as_mut() {
-            guard_holder.disarm(&lifecycle);
-        }
-        if body_complete.load(Ordering::SeqCst) {
-            timeout_state.clear_body_deadline();
-        }
-        return respond_api_error(&runtime, &guard, &meta, &error);
+        return finish_early_error(
+            &runtime,
+            &guard,
+            &meta,
+            &error,
+            &mut lifecycle_guard,
+            &lifecycle,
+            request,
+            body_complete,
+            timeout_state,
+        );
     }
 
     // ---- drain guard ----
@@ -992,33 +1036,50 @@ async fn pipeline(
         .drain
         .reject_if_draining(&method, matched_route, &raw_url)
     {
-        if let Some(guard_holder) = lifecycle_guard.as_mut() {
-            guard_holder.disarm(&lifecycle);
-        }
-        if body_complete.load(Ordering::SeqCst) {
-            timeout_state.clear_body_deadline();
-        }
-        return respond_api_error(&runtime, &guard, &meta, &error);
+        return finish_early_error(
+            &runtime,
+            &guard,
+            &meta,
+            &error,
+            &mut lifecycle_guard,
+            &lifecycle,
+            request,
+            body_complete,
+            timeout_state,
+        );
     }
 
     request.extensions_mut().insert(auth.clone());
 
     // ---- body limit / parse ----
+    // Fastify only parses a body for a matched, non-bodyless route. GET/HEAD/
+    // TRACE are bodyless, and an unmatched (404) route never runs a content-type
+    // parser; hyper still drains any unread body so the connection stays usable.
     let (mut parts, body) = request.into_parts();
-    let parser = match parser_for(&headers) {
-        Ok(parser) => parser,
-        Err(error) => {
-            if let Some(guard_holder) = lifecycle_guard.as_mut() {
-                guard_holder.disarm(&lifecycle);
+    let mut body_slot = Some(body);
+    let bodyless_method = matches!(method.as_str(), "GET" | "HEAD" | "TRACE");
+    let should_parse = !bodyless_method && matched_route.is_some();
+    let (body_bytes, parsed): (Vec<u8>, Option<Value>) = if should_parse {
+        let body = body_slot.take().expect("request body present");
+        let parser = match parser_for(&headers) {
+            Ok(parser) => parser,
+            Err(error) => {
+                if let Some(guard_holder) = lifecycle_guard.as_mut() {
+                    guard_holder.disarm(&lifecycle);
+                }
+                discard_request_body(body, body_complete.clone(), timeout_state.clone());
+                return respond_api_error(&runtime, &guard, &meta, &error);
             }
-            if body_complete.load(Ordering::SeqCst) {
-                timeout_state.clear_body_deadline();
-            }
-            return respond_api_error(&runtime, &guard, &meta, &error);
-        }
-    };
-    let (body_bytes, parsed) =
-        match read_body(body, parser, ctx.config.body_limit_bytes, &body_complete).await {
+        };
+        match read_body(
+            body,
+            parser,
+            ctx.config.body_limit_bytes,
+            &body_complete,
+            &timeout_state,
+        )
+        .await
+        {
             Ok(result) => result,
             Err(error) => {
                 if let Some(guard_holder) = lifecycle_guard.as_mut() {
@@ -1029,8 +1090,13 @@ async fn pipeline(
                 }
                 return respond_api_error(&runtime, &guard, &meta, &error);
             }
-        };
-    timeout_state.clear_body_deadline();
+        }
+    } else {
+        (Vec::new(), None)
+    };
+    if body_complete.load(Ordering::SeqCst) {
+        timeout_state.clear_body_deadline();
+    }
 
     // ---- buffered request timeout (streaming responses stay unbounded) ----
     timeout_state.apply_request_timeout(connection, &ctx.config, parsed.as_ref());
@@ -1130,22 +1196,37 @@ async fn pipeline(
         if let Some(guard_holder) = lifecycle_guard.as_mut() {
             guard_holder.disarm(&lifecycle);
         }
+        if let Some(body) = body_slot.take() {
+            discard_request_body(body, body_complete.clone(), timeout_state.clone());
+        }
         timeout_state.clear_request_timeout();
         return rendered_response(rendered);
     }
 
     // ---- dispatch ----
-    if decoded_path != raw_path {
-        let encoded = encode_uri_path(&decoded_path);
-        let path_and_query = match raw_uri.query() {
-            Some(query) => format!("{encoded}?{query}"),
-            None => encoded,
-        };
-        if let Ok(uri) = path_and_query.parse::<Uri>() {
-            parts.uri = uri;
+    // `decodeURI` keeps reserved escapes encoded; the dispatch form decodes the
+    // unreserved escapes so encoded static routes match axum while `%2F` etc.
+    // stay inside their parameter segment for axum's Path extractor to decode.
+    if let Some(dispatch_path) = crate::auth::dispatch_uri_path(&raw_path) {
+        if dispatch_path != raw_path {
+            let path_and_query = match raw_uri.query() {
+                Some(query) => format!("{dispatch_path}?{query}"),
+                None => dispatch_path,
+            };
+            if let Ok(uri) = path_and_query.parse::<Uri>() {
+                parts.uri = uri;
+            }
         }
     }
-    let request = Request::from_parts(parts, Body::from(body_bytes));
+    let request_body = if should_parse {
+        Body::from(body_bytes)
+    } else {
+        if let Some(body) = body_slot.take() {
+            discard_request_body(body, body_complete.clone(), timeout_state.clone());
+        }
+        Body::empty()
+    };
+    let request = Request::from_parts(parts, request_body);
     let mut response = next.run(request).await;
     timeout_state.clear_request_timeout();
 

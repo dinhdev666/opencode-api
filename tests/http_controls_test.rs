@@ -260,25 +260,45 @@ fn classification_prefers_the_matched_or_percent_decoded_route_over_the_raw_url(
     assert_eq!(percent_decoded_path("/%6"), None);
     assert_eq!(percent_decoded_path("/%GG"), None);
 
-    // An encoded question mark is literal path data, never a query delimiter.
-    // `/%68ealth%3Fprobe` decodes to `/health?probe`, not `/health`: the latter
-    // would fail open as a public path under the raw fallback.
+    // An encoded question mark is reserved for decodeURI: it stays encoded and
+    // is literal path data, never a query delimiter or a public-path match.
     assert_eq!(
         percent_decoded_path("/%68ealth%3Fprobe"),
-        Some("/health?probe".to_string())
+        Some("/health%3Fprobe".to_string())
     );
     assert_eq!(
         percent_decoded_path("/%68ealth%3Fprobe?real=query"),
-        Some("/health?probe".to_string())
+        Some("/health%3Fprobe".to_string())
     );
     let encoded_question = classify_path(None, "/%68ealth%3Fprobe");
-    assert_eq!(encoded_question.path, "/health?probe");
+    assert_eq!(encoded_question.path, "/health%3Fprobe");
     assert!(
         !encoded_question.public,
         "encoded ? must not turn the path into public /health"
     );
     assert!(!encoded_question.admin && !encoded_question.metrics);
     assert!(!classify_path(None, "/%68ealth%3Fprobe?real=query").public);
+
+    // Reserved escapes stay encoded during matching/classification: an encoded
+    // slash is not a path separator (find-my-way uses decodeURI, not a full
+    // percent decode). It is decoded only inside an extracted route parameter.
+    assert_eq!(
+        percent_decoded_path("/admin%2Fconfig"),
+        Some("/admin%2Fconfig".to_string())
+    );
+    let encoded_slash = classify_path(None, "/admin%2Fconfig");
+    assert_eq!(encoded_slash.path, "/admin%2Fconfig");
+    assert!(!encoded_slash.admin);
+    assert!(!encoded_slash.public);
+    assert_eq!(
+        percent_decoded_path("/admin/sessions/a%2Fb"),
+        Some("/admin/sessions/a%2Fb".to_string())
+    );
+    assert_eq!(
+        percent_decoded_path("/v1/models/opencode%2Fbig-pickle"),
+        Some("/v1/models/opencode%2Fbig-pickle".to_string())
+    );
+    assert!(!classify_path(None, "/v1%2Fmessages").anthropic);
     let config = base_config();
     let limiters = create_rate_limiters(&config, None);
     let rejected = require_api_key(
