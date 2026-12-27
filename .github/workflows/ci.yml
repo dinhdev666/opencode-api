@@ -247,7 +247,7 @@ jobs:
       # completion answered `503 upstream_unavailable`, which is exactly how the
       # published image shipped unusable to a VPS or Railway.
       #
-      # `-p 127.0.0.1:0:20123` lets Docker choose a free host port, which is then
+      # `-p 127.0.0.1::20123` lets Docker choose a free host port, which is then
       # read back with `docker port`, so this never conflicts with a gateway
       # already listening on the runner.
       - name: Run the image and probe readiness
@@ -265,7 +265,7 @@ jobs:
 
           container_id="$(docker run --detach --rm \
             --name opencode-api-ci \
-            -p 127.0.0.1:0:20123 \
+            -p 127.0.0.1::20123 \
             --env OPENCODE_API_KEYS=ci-docker-smoke-key \
             opencode-api:ci)"
 
@@ -329,7 +329,7 @@ jobs:
 
           container_id="$(docker run --detach --rm \
             --name opencode-api-ci-default-key \
-            -p 127.0.0.1:0:20123 \
+            -p 127.0.0.1::20123 \
             opencode-api:ci)"
 
           cleanup() {

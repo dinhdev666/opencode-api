@@ -2042,9 +2042,14 @@ async fn operator_cancel_by_request_id_buffered_settles_cancelled_once() {
                 .list(TurnListFilter::new())
                 .iter()
                 .any(|turn| turn.phase == TurnPhase::Running)
+                && harness.metrics.time_to_first_token.count(&[
+                    ("surface", "openai.chat"),
+                    ("model", PRIMARY),
+                    ("stream", "false"),
+                ]) > 0
         },
         Duration::from_secs(3),
-        "running turn",
+        "running turn with first visible token",
     )
     .await;
     assert_eq!(harness.turns.cancel_by_request_id("req-cancel"), 1);

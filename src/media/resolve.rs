@@ -2176,6 +2176,53 @@ fn local_not_readable_error(requested: &str, field: &str) -> ApiError {
     )
 }
 
+#[cfg(windows)]
+fn windows_handle_identity<H: std::os::windows::io::AsRawHandle>(
+    handle: &H,
+) -> std::io::Result<(u32, u64)> {
+    #[allow(dead_code)]
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            handle: std::os::windows::io::RawHandle,
+            information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    let mut information = ByHandleFileInformation::default();
+    // SAFETY: `handle` is a live Windows handle borrowed for this call and
+    // `information` is a valid writable BY_HANDLE_FILE_INFORMATION buffer.
+    let ok = unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut information) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let index = ((information.file_index_high as u64) << 32) | information.file_index_low as u64;
+    Ok((information.volume_serial_number, index))
+}
+
 fn local_io_error(
     error: std::io::Error,
     requested: &str,
@@ -2303,10 +2350,7 @@ async fn resolve_local_file(
     }
 
     #[cfg(windows)]
-    let mut opened_identity: Option<(Option<u32>, Option<u64>)> = None;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
+    let opened_identity = {
         let link_stats = tokio::fs::symlink_metadata(&real_path)
             .await
             .map_err(|error| local_io_error(error, &requested, field, config))?;
@@ -2317,8 +2361,11 @@ async fn resolve_local_file(
                 field,
             ));
         }
-        opened_identity = Some((link_stats.volume_serial_number(), link_stats.file_index()));
-    }
+        let preopen = std::fs::File::open(&real_path)
+            .map_err(|error| local_io_error(error, &requested, field, config))?;
+        windows_handle_identity(&preopen)
+            .map_err(|error| local_io_error(error, &requested, field, config))?
+    };
 
     let resolved_stats = tokio::fs::metadata(&real_path)
         .await
@@ -2358,10 +2405,10 @@ async fn resolve_local_file(
         .await
         .map_err(|error| local_io_error(error, &requested, field, config))?;
     #[cfg(windows)]
-    if let Some(identity) = opened_identity {
-        use std::os::windows::fs::MetadataExt;
-        let actual = (stats.volume_serial_number(), stats.file_index());
-        if actual != identity {
+    {
+        let actual = windows_handle_identity(&handle)
+            .map_err(|error| local_io_error(error, &requested, field, config))?;
+        if actual != opened_identity {
             return Err(api_error(
                 format!("Attachment path changed while it was being opened: {requested}"),
                 "invalid_attachment",
