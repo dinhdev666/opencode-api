@@ -13,6 +13,8 @@ pub mod http;
 pub mod logger;
 pub mod media;
 pub mod metrics;
+pub mod routes;
+pub mod server;
 pub mod startup;
 pub mod types;
 pub mod upstream;

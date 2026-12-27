@@ -1,0 +1,1431 @@
+//! Gateway server assembly: router, ordered middleware pipeline, axum/hyper
+//! serving with per-connection shutdown control.
+//!
+//! Port of `src/server.ts` plus the serving half of `src/index.ts`. The Node
+//! Fastify hooks map to one ordered middleware function; every response —
+//! adapters' JSON/SSE, operational routes and middleware rejections — passes
+//! through the same request-id, CORS, quota and metrics accounting.
+
+#![allow(clippy::result_large_err)]
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
+use std::time::Instant;
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+use async_trait::async_trait;
+use axum::body::{Body, Bytes};
+use axum::extract::Request;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::routing::get;
+use axum::Router;
+use futures_util::{Stream, StreamExt};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+use tower::Service;
+
+use crate::adapter::anthropic::{
+    register_anthropic_count_token_routes, register_anthropic_message_routes,
+};
+use crate::adapter::common::http::header_value;
+use crate::adapter::openai::{
+    register_openai_chat_routes, register_openai_completion_routes,
+    register_openai_embedding_routes, register_openai_input_token_routes,
+    register_openai_model_routes, register_openai_responses_routes,
+};
+use crate::auth::{classify_path, require_api_key};
+use crate::context::{AppContext, RequestId};
+use crate::errors::{ApiError, ApiErrorOptions, ErrorKind};
+use crate::http::disconnect::{ConnectionLifecycle, DisconnectEvents};
+use crate::http::idempotency::{IdempotencyCapture, IdempotencyDecision, IdempotencyStore};
+use crate::http::rate_limit::{
+    charge_failed_auth, create_rate_limiters, require_rate_limit, was_auth_rate_limited,
+    KeyPolicyLease, KeyPolicyTracker, RateLimiters,
+};
+use crate::http::timeout::{ConnectionControl, ConnectionGuard, RequestTimeoutState};
+use crate::http::{
+    apply_cors_headers, resolve_client_ip, resolve_request_id, AppErrorRenderer,
+    ErrorRenderContext, FrameworkError, HttpMetricsRecorder, UNMATCHED_ROUTE,
+};
+use crate::logger::LogFields;
+use crate::routes::admin::{register_admin_routes, AdminState};
+use crate::routes::health::register_health_routes;
+use crate::routes::metrics::register_metrics_routes;
+use crate::routes::{json_response, log_request_error, rendered_response};
+use crate::version::{SERVICE_NAME, VERSION};
+use crate::CancelToken;
+
+/// Active request lifecycles attached to one HTTP connection.
+///
+/// The connection's socket wrapper notifies these lifecycles when the peer
+/// closes, so a buffered completion (which has no response body yet) can cancel
+/// its upstream turn even while hyper still owns the request future.
+pub(crate) struct ConnectionState {
+    transport_closed: AtomicBool,
+    lifecycles: Mutex<HashMap<u64, ConnectionLifecycle>>,
+    next_id: AtomicU64,
+}
+
+impl ConnectionState {
+    fn new() -> Self {
+        Self {
+            transport_closed: AtomicBool::new(false),
+            lifecycles: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    fn register(&self, lifecycle: &ConnectionLifecycle) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let mut map = self
+            .lifecycles
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        map.insert(id, lifecycle.clone());
+        let closed = self.transport_closed.load(Ordering::SeqCst);
+        drop(map);
+        if closed {
+            lifecycle.emit_transport_close();
+        }
+        id
+    }
+
+    fn remove(&self, id: u64) {
+        self.lifecycles
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&id);
+    }
+
+    fn notify_transport_closed(&self) {
+        self.transport_closed.store(true, Ordering::SeqCst);
+        let lifecycles: Vec<ConnectionLifecycle> = {
+            let mut map = self
+                .lifecycles
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            map.drain().map(|(_, lifecycle)| lifecycle).collect()
+        };
+        for lifecycle in lifecycles {
+            lifecycle.emit_transport_close();
+        }
+    }
+}
+
+/// Per-connection context installed by [`serve`] before the request reaches the
+/// router. Absent when a test calls the router directly; the middleware then
+/// treats the peer as loopback and never destroys a socket.
+#[derive(Clone)]
+pub struct ConnectionContext {
+    /// Cancels the whole HTTP connection task (force-close / body deadline).
+    pub token: CancelToken,
+    /// Immediate TCP peer address.
+    pub peer: SocketAddr,
+    /// Peer-close detection shared by every request on this connection.
+    state: Arc<ConnectionState>,
+}
+
+impl Default for ConnectionContext {
+    fn default() -> Self {
+        Self {
+            token: CancelToken::new(),
+            peer: SocketAddr::from(([127, 0, 0, 1], 0)),
+            state: Arc::new(ConnectionState::new()),
+        }
+    }
+}
+
+/// TCP stream wrapper that reports peer EOF/errors to the connection's active
+/// request lifecycles while hyper is still driving the request.
+struct ObservedStream {
+    inner: tokio::net::TcpStream,
+    state: Arc<ConnectionState>,
+}
+
+impl AsyncRead for ObservedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        match &result {
+            Poll::Ready(Ok(())) if buf.filled().len() == before => {
+                self.state.notify_transport_closed();
+            }
+            Poll::Ready(Err(_)) => {
+                self.state.notify_transport_closed();
+            }
+            _ => {}
+        }
+        result
+    }
+}
+
+impl AsyncWrite for ObservedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(result, Poll::Ready(Err(_))) {
+            self.state.notify_transport_closed();
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        let result = Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(result, Poll::Ready(Err(_))) {
+            self.state.notify_transport_closed();
+        }
+        result
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Shared route/middleware state built once per `build_server()`.
+struct ServerRuntime {
+    ctx: Arc<AppContext>,
+    renderer: AppErrorRenderer,
+    idempotency: IdempotencyStore,
+    limiters: RateLimiters,
+    key_policies: KeyPolicyTracker,
+    admin: Arc<AdminState>,
+}
+
+/// Build the complete gateway router.
+///
+/// The middleware layer is applied after all routes and the state are attached;
+/// it enforces the same order as the Fastify hooks in `src/server.ts`.
+pub fn build_server(ctx: Arc<AppContext>) -> Router {
+    let renderer = AppErrorRenderer::from_config(&ctx.config);
+    let record_rejection = {
+        let metrics = ctx.metrics.clone();
+        Some(
+            Arc::new(move |scope: crate::http::rate_limit::RateLimitScope| {
+                metrics
+                    .rate_limit_rejections
+                    .inc(&[("scope", scope.as_str())], 1.0);
+            }) as crate::http::rate_limit::RateLimitObserver,
+        )
+    };
+    let runtime = Arc::new(ServerRuntime {
+        idempotency: IdempotencyStore::from_config(&ctx.config),
+        limiters: create_rate_limiters(&ctx.config, record_rejection),
+        key_policies: KeyPolicyTracker::new(),
+        admin: Arc::new(AdminState::new()),
+        renderer,
+        ctx: ctx.clone(),
+    });
+
+    let router = Router::new();
+    let router = register_health_routes(router);
+    let router = register_metrics_routes(router);
+    let router = register_admin_routes(router);
+    let router = register_openai_model_routes(router);
+    let router = register_openai_chat_routes(router);
+    let router = register_openai_responses_routes(router);
+    let router = register_openai_input_token_routes(router);
+    let router = register_openai_completion_routes(router);
+    let router = register_openai_embedding_routes(router);
+    let router = register_anthropic_message_routes(router);
+    let router = register_anthropic_count_token_routes(router);
+    let router = router.route("/", get(root_handler));
+
+    // Apply the pipeline outside the routing router so the request target can be
+    // decoded and classified before axum's matcher selects a handler (Fastify
+    // matches on the percent-decoded path and populates `routeOptions.url` before
+    // any `onRequest` hook runs).
+    let inner = router.with_state(ctx);
+    Router::new()
+        .fallback_service(inner)
+        .layer(middleware::from_fn_with_state(runtime, pipeline))
+}
+
+async fn root_handler() -> Response {
+    json_response(
+        200,
+        &json!({
+            "service": SERVICE_NAME,
+            "version": VERSION,
+            "endpoints": [
+                "POST /v1/chat/completions",
+                "POST /v1/responses",
+                "POST /v1/responses/input_tokens",
+                "POST /v1/completions",
+                "POST /v1/messages",
+                "POST /v1/messages/count_tokens",
+                "GET  /v1/models",
+                "GET  /v1/models/{id}",
+                "GET  /v1/models/*",
+                "POST /v1/embeddings",
+                "GET  /health",
+                "GET  /ready",
+                "GET  /healthz",
+                "GET  /metrics",
+                "GET  /admin/status",
+                "GET  /admin/config",
+                "GET  /admin/models",
+                "GET  /admin/events",
+                "POST /admin/models/refresh",
+                "DELETE /admin/turns",
+                "DELETE /admin/turns/by-request/{requestId}",
+                "GET  /admin/sessions",
+                "DELETE /admin/sessions",
+                "DELETE /admin/sessions/{key}",
+                "POST /admin/upstream/restart",
+                "POST /admin/events/reconnect",
+                "POST /admin/drain",
+                "POST /admin/resume",
+                "GET  /admin/usage",
+                "DELETE /admin/usage",
+                "GET  /admin/turns",
+                "DELETE /admin/turns/{turnId}",
+            ],
+        }),
+    )
+}
+
+// --------------------------------------------------------------- route table ---
+
+/// The route pattern Fastify's `request.routeOptions.url` would report for this
+/// method/path, or `None` when no route matches. The middleware uses it for
+/// classification, metrics labels and idempotency scope *before* axum dispatches.
+fn match_route(method: &str, path: &str) -> Option<&'static str> {
+    let is_get = method == "GET" || method == "HEAD";
+    if is_get {
+        match path {
+            "/" => return Some("/"),
+            "/health" => return Some("/health"),
+            "/ready" => return Some("/ready"),
+            "/healthz" => return Some("/healthz"),
+            "/metrics" => return Some("/metrics"),
+            "/admin/status" => return Some("/admin/status"),
+            "/admin/config" => return Some("/admin/config"),
+            "/admin/models" => return Some("/admin/models"),
+            "/admin/events" => return Some("/admin/events"),
+            "/admin/sessions" => return Some("/admin/sessions"),
+            "/admin/usage" => return Some("/admin/usage"),
+            "/admin/turns" => return Some("/admin/turns"),
+            "/v1/models" => return Some("/v1/models"),
+            _ => {}
+        }
+        if let Some(rest) = path.strip_prefix("/v1/models/") {
+            if !rest.is_empty() {
+                if rest.contains('/') {
+                    return Some("/v1/models/*");
+                }
+                return Some("/v1/models/:id");
+            }
+        }
+        return None;
+    }
+    match method {
+        "POST" => match path {
+            "/v1/chat/completions" => Some("/v1/chat/completions"),
+            "/v1/responses" => Some("/v1/responses"),
+            "/v1/responses/input_tokens" => Some("/v1/responses/input_tokens"),
+            "/v1/completions" => Some("/v1/completions"),
+            "/v1/messages" => Some("/v1/messages"),
+            "/v1/messages/count_tokens" => Some("/v1/messages/count_tokens"),
+            "/v1/embeddings" => Some("/v1/embeddings"),
+            "/admin/models/refresh" => Some("/admin/models/refresh"),
+            "/admin/upstream/restart" => Some("/admin/upstream/restart"),
+            "/admin/events/reconnect" => Some("/admin/events/reconnect"),
+            "/admin/drain" => Some("/admin/drain"),
+            "/admin/resume" => Some("/admin/resume"),
+            _ => None,
+        },
+        "DELETE" => {
+            match path {
+                "/admin/sessions" => return Some("/admin/sessions"),
+                "/admin/usage" => return Some("/admin/usage"),
+                "/admin/turns" => return Some("/admin/turns"),
+                _ => {}
+            }
+            if let Some(rest) = path.strip_prefix("/admin/turns/by-request/") {
+                if !rest.is_empty() && !rest.contains('/') {
+                    return Some("/admin/turns/by-request/:requestId");
+                }
+            }
+            if let Some(rest) = path.strip_prefix("/admin/sessions/") {
+                if !rest.is_empty() && !rest.contains('/') {
+                    return Some("/admin/sessions/:key");
+                }
+            }
+            if let Some(rest) = path.strip_prefix("/admin/turns/") {
+                if !rest.is_empty() && !rest.contains('/') {
+                    return Some("/admin/turns/:turnId");
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+// ------------------------------------------------------------ path decoding ---
+
+/// Percent-decode a request path without canonicalising separators. Returns
+/// `None` for a malformed escape or non-UTF-8 bytes — the router's bad-URL case.
+fn decode_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let high = (bytes[index + 1] as char).to_digit(16)?;
+            let low = (bytes[index + 2] as char).to_digit(16)?;
+            decoded.push(((high << 4) | low) as u8);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// Re-encode a decoded path for URI dispatch, keeping path separators and
+/// unreserved/path characters verbatim while escaping bytes a URI cannot carry.
+fn encode_uri_path(decoded: &str) -> String {
+    let mut out = String::with_capacity(decoded.len());
+    for byte in decoded.as_bytes() {
+        let byte = *byte;
+        let allowed = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+                    | b'/'
+            );
+        if allowed {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------ metrics guard ---
+
+struct MetricsInner {
+    recorder: HttpMetricsRecorder,
+    metrics: crate::metrics::Metrics,
+    method: String,
+    route: Option<&'static str>,
+    started: Instant,
+    response_status: Option<u16>,
+    recorded: bool,
+}
+
+/// Request metrics accounted exactly once: the response body's EOF or the
+/// request/connection drop, whichever comes first.
+struct MetricsGuard {
+    inner: Mutex<MetricsInner>,
+}
+
+impl MetricsGuard {
+    fn new(
+        metrics: &crate::metrics::Metrics,
+        method: String,
+        route: Option<&'static str>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(MetricsInner {
+                recorder: HttpMetricsRecorder::new(metrics),
+                metrics: metrics.clone(),
+                method,
+                route,
+                started: Instant::now(),
+                response_status: None,
+                recorded: false,
+            }),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, MetricsInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn set_status(&self, status: u16) {
+        self.lock().response_status = Some(status);
+    }
+
+    fn record_status(&self, status: u16) {
+        let mut inner = self.lock();
+        inner.response_status = Some(status);
+        if inner.recorded {
+            return;
+        }
+        inner.recorded = true;
+        let elapsed = inner.started.elapsed().as_secs_f64();
+        let route = inner.route.unwrap_or(UNMATCHED_ROUTE);
+        let method = inner.method.clone();
+        let recorder = inner.recorder.clone();
+        let metrics = inner.metrics.clone();
+        drop(inner);
+        let _ = &metrics;
+        recorder.record(&method, route, status, elapsed);
+    }
+}
+
+impl Drop for MetricsGuard {
+    fn drop(&mut self) {
+        let mut inner = self.lock();
+        if inner.recorded {
+            return;
+        }
+        inner.recorded = true;
+        let elapsed = inner.started.elapsed().as_secs_f64();
+        let method = inner.method.clone();
+        let route = inner.route;
+        let status = inner.response_status;
+        let recorder = inner.recorder.clone();
+        drop(inner);
+        recorder.record_close_fallback(
+            &method,
+            route,
+            status.is_some(),
+            status.unwrap_or(0),
+            elapsed,
+        );
+    }
+}
+
+// --------------------------------------------------------- response body guard ---
+
+type BodyErrorStream = Pin<Box<dyn Stream<Item = Result<Bytes, axum::Error>> + Send>>;
+
+/// Response body wrapper that keeps the per-key admission lease until the
+/// response closes, mirrors every byte into the idempotency capture (raw SSE
+/// included), signals the adapter's disconnect lifecycle and records metrics on
+/// the first of EOF, error or drop.
+struct GuardBodyStream {
+    inner: BodyErrorStream,
+    capture: Option<IdempotencyCapture>,
+    lease: Option<KeyPolicyLease>,
+    lifecycle: ConnectionLifecycle,
+    metrics: Arc<MetricsGuard>,
+    status: u16,
+    expected_len: Option<u64>,
+    written: u64,
+    finished: bool,
+    registration: Option<(Arc<ConnectionState>, u64)>,
+}
+
+impl GuardBodyStream {
+    fn complete(&mut self, completed: bool) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if let Some(capture) = self.capture.take() {
+            if completed {
+                let _ = capture.finish();
+            } else {
+                let _ = capture.abort();
+            }
+        }
+        if let Some((state, id)) = self.registration.take() {
+            state.remove(id);
+        }
+        if completed {
+            self.lifecycle.mark_response_finished();
+            self.lifecycle.emit_response_close();
+            self.metrics.record_status(self.status);
+        } else {
+            self.lifecycle.emit_transport_close();
+            self.metrics.record_status(self.status);
+        }
+        self.lease.take();
+    }
+}
+
+impl Stream for GuardBodyStream {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        match this.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(bytes))) => {
+                if let Some(capture) = &this.capture {
+                    let _ = capture.record_chunk(&bytes);
+                }
+                this.written = this.written.saturating_add(bytes.len() as u64);
+                // Hyper stops polling once a declared `content-length` body is
+                // complete, so finalize here instead of waiting for EOF that
+                // never arrives (dropping the wrapper would otherwise abort the
+                // idempotency capture and release the admission lease).
+                if this.expected_len == Some(this.written) {
+                    let completed = !this.lifecycle.is_destroyed();
+                    this.complete(completed);
+                }
+                Poll::Ready(Some(Ok(bytes)))
+            }
+            Poll::Ready(Some(Err(error))) => {
+                this.complete(false);
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => {
+                let completed = !this.lifecycle.is_destroyed();
+                this.complete(completed);
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for GuardBodyStream {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if let Some(capture) = self.capture.take() {
+            let _ = capture.abort();
+        }
+        if let Some((state, id)) = self.registration.take() {
+            state.remove(id);
+        }
+        self.lifecycle.emit_transport_close();
+        self.lease.take();
+    }
+}
+
+// --------------------------------------------------------------- error helpers ---
+
+struct ErrorMeta<'a> {
+    method: &'a str,
+    raw_url: &'a str,
+    request_id: &'a str,
+    matched_route: Option<&'static str>,
+    headers: &'a HeaderMap,
+}
+
+fn render_context_for(meta: &ErrorMeta<'_>) -> ErrorRenderContext {
+    let mut context = ErrorRenderContext::new(meta.method, meta.raw_url, meta.request_id)
+        .with_request_headers(meta.headers.clone());
+    if let Some(route) = meta.matched_route {
+        context = context.with_matched_route(route);
+    }
+    context
+}
+
+fn framework_error(code: &'static str, status: u16) -> ApiError {
+    ApiError::new(
+        status,
+        ErrorKind::InvalidRequestError,
+        "The request could not be processed.",
+        ApiErrorOptions {
+            code: Some(code.to_string()),
+            ..Default::default()
+        },
+    )
+}
+
+const INVALID_JSON_CODE: &str = "FST_ERR_CTP_INVALID_JSON_BODY";
+const BODY_TOO_LARGE_CODE: &str = "FST_ERR_CTP_BODY_TOO_LARGE";
+const INVALID_MEDIA_TYPE_CODE: &str = "FST_ERR_CTP_INVALID_MEDIA_TYPE";
+const EMPTY_JSON_BODY_CODE: &str = "FST_ERR_CTP_EMPTY_JSON_BODY";
+const BAD_URL_CODE: &str = "FST_ERR_BAD_URL";
+
+fn respond_api_error(
+    runtime: &ServerRuntime,
+    guard: &Arc<MetricsGuard>,
+    meta: &ErrorMeta<'_>,
+    error: &ApiError,
+) -> Response {
+    let route = meta.matched_route.unwrap_or(UNMATCHED_ROUTE);
+    log_request_error(&runtime.ctx.log, meta.request_id, meta.method, route, error);
+    let rendered = runtime
+        .renderer
+        .render_api_error(error, &render_context_for(meta));
+    guard.record_status(rendered.status);
+    rendered_response(rendered)
+}
+
+// ------------------------------------------------------------- request body ---
+
+#[derive(Clone, Copy)]
+enum BodyParser {
+    None,
+    Json,
+    Text,
+}
+
+fn parser_for(headers: &HeaderMap) -> Result<BodyParser, ApiError> {
+    let has_content_type = headers.get_all("content-type").iter().next().is_some();
+    let content_type = header_value(headers, "content-type");
+    let media_type = content_type
+        .as_deref()
+        .map(|value| value.split(';').next().unwrap_or("").trim().to_lowercase())
+        .unwrap_or_default();
+    if !has_content_type {
+        return Ok(BodyParser::None);
+    }
+    match media_type.as_str() {
+        "application/json" => Ok(BodyParser::Json),
+        "text/plain" => Ok(BodyParser::Text),
+        _ => Err(framework_error(INVALID_MEDIA_TYPE_CODE, 415)),
+    }
+}
+
+fn declared_body(headers: &HeaderMap) -> bool {
+    if headers.contains_key("transfer-encoding") {
+        return true;
+    }
+    let Some(length) = crate::auth::node_header_value(headers, "content-length") else {
+        return false;
+    };
+    let trimmed = length.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .is_some_and(|value| value.is_finite() && value > 0.0)
+}
+
+async fn read_body(
+    body: Body,
+    parser: BodyParser,
+    limit: u64,
+    body_complete: &AtomicBool,
+) -> Result<(Vec<u8>, Option<Value>), ApiError> {
+    let mut stream = body.into_data_stream();
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut buffer: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let bytes = match chunk {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return Err(ApiError::internal(
+                    "Internal server error while handling the request.",
+                ));
+            }
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        if matches!(parser, BodyParser::None) {
+            return Err(framework_error(INVALID_MEDIA_TYPE_CODE, 415));
+        }
+        if buffer.len().saturating_add(bytes.len()) > limit {
+            return Err(framework_error(BODY_TOO_LARGE_CODE, 413));
+        }
+        buffer.extend_from_slice(&bytes);
+    }
+    body_complete.store(true, Ordering::SeqCst);
+    match parser {
+        BodyParser::None => Ok((buffer, None)),
+        BodyParser::Text => {
+            let text = String::from_utf8_lossy(&buffer).into_owned();
+            Ok((buffer, Some(Value::String(text))))
+        }
+        BodyParser::Json => {
+            if buffer.is_empty() {
+                return Err(framework_error(EMPTY_JSON_BODY_CODE, 400));
+            }
+            let slice = buffer.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buffer);
+            match serde_json::from_slice::<Value>(slice) {
+                Ok(value) => Ok((buffer, Some(value))),
+                Err(_) => Err(framework_error(INVALID_JSON_CODE, 400)),
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------------- middleware ---
+
+async fn pipeline(
+    axum::extract::State(runtime): axum::extract::State<Arc<ServerRuntime>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let ctx = runtime.ctx.clone();
+    let method = request.method().as_str().to_string();
+    let raw_uri = request.uri().clone();
+    let raw_path = raw_uri.path().to_string();
+    let raw_url = raw_uri
+        .path_and_query()
+        .map(|value| value.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    let headers = request.headers().clone();
+    let origin = header_value(&headers, "origin").filter(|origin| !origin.is_empty());
+    let request_id = resolve_request_id(&headers);
+    let connection_context = request
+        .extensions()
+        .get::<ConnectionContext>()
+        .cloned()
+        .unwrap_or_default();
+    let peer_ip = if connection_context.peer.port() == 0 {
+        request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<SocketAddr>>()
+            .map(|info| info.0.ip().to_string())
+            .unwrap_or_else(|| connection_context.peer.ip().to_string())
+    } else {
+        connection_context.peer.ip().to_string()
+    };
+    let client_ip = resolve_client_ip(&ctx.config.trust_proxy, &peer_ip, &headers);
+
+    // ---- malformed request target: framework rejection before any hook ----
+    let Some(decoded_path) = decode_path(&raw_path) else {
+        let guard = MetricsGuard::new(&ctx.metrics, method.clone(), None);
+        let body_complete = Arc::new(AtomicBool::new(!declared_body(&headers)));
+        let connection: Arc<dyn ConnectionControl> =
+            Arc::new(ConnectionGuard::new(body_complete.clone(), {
+                let token = connection_context.token.clone();
+                move || token.cancel()
+            }));
+        let timeout_state = RequestTimeoutState::new();
+        timeout_state.arm_body_deadline(connection, ctx.config.body_timeout_ms);
+
+        let mut charge: Option<ApiError> = None;
+        if let Err(error) = charge_failed_auth(&runtime.limiters, &client_ip) {
+            charge = Some(error);
+        }
+        let throttled = charge.as_ref().is_some_and(was_auth_rate_limited);
+        let render_ctx = ErrorRenderContext::new(&method, &raw_url, &request_id)
+            .with_request_headers(headers.clone());
+        let rendered = runtime.renderer.render_framework_error(
+            FrameworkError::new(Some(400), Some(BAD_URL_CODE)),
+            &render_ctx,
+            || {
+                if let Some(error) = charge.clone() {
+                    Err(error)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        if body_complete.load(Ordering::SeqCst) {
+            timeout_state.clear_body_deadline();
+        }
+        let code = if let Some(error) = &charge {
+            error.code.clone()
+        } else {
+            BAD_URL_CODE.to_string()
+        };
+        if rendered.status == 401 || throttled {
+            ctx.log.warn(
+                LogFields::new()
+                    .string("reqId", request_id.clone())
+                    .string("requestId", request_id.clone())
+                    .string("method", method.clone())
+                    .string("route", UNMATCHED_ROUTE),
+                if rendered.status == 401 {
+                    "request rejected: authentication failed"
+                } else {
+                    "request rejected: authentication throttled"
+                },
+            );
+        } else {
+            ctx.log.debug(
+                LogFields::new()
+                    .string("reqId", request_id.clone())
+                    .string("code", code),
+                "request rejected before routing",
+            );
+        }
+        guard.record_status(rendered.status);
+        return rendered_response(rendered);
+    };
+
+    let matched_route = match_route(&method, &decoded_path);
+    let class = classify_path(matched_route, &raw_url);
+    let guard = MetricsGuard::new(&ctx.metrics, method.clone(), matched_route);
+
+    // ---- request/connection timeout state ----
+    let body_complete = Arc::new(AtomicBool::new(!declared_body(&headers)));
+    let connection: Arc<dyn ConnectionControl> =
+        Arc::new(ConnectionGuard::new(body_complete.clone(), {
+            let token = connection_context.token.clone();
+            move || token.cancel()
+        }));
+    let timeout_state = RequestTimeoutState::new();
+    timeout_state.arm_body_deadline(connection.clone(), ctx.config.body_timeout_ms);
+
+    let lifecycle = ConnectionLifecycle::new();
+    let lifecycle_registration = connection_context.state.register(&lifecycle);
+    let mut lifecycle_guard = Some(LifecycleFinishGuard {
+        lifecycle: lifecycle.clone(),
+        armed: true,
+        registration: Some((connection_context.state.clone(), lifecycle_registration)),
+    });
+    request
+        .extensions_mut()
+        .insert(RequestId(request_id.clone()));
+    request.extensions_mut().insert(lifecycle.clone());
+    request.extensions_mut().insert(runtime.admin.clone());
+
+    let meta = ErrorMeta {
+        method: &method,
+        raw_url: &raw_url,
+        request_id: &request_id,
+        matched_route,
+        headers: &headers,
+    };
+
+    // ---- public probes reject a declared body before parsing ----
+    if class.public && declared_body(&headers) {
+        let error = ApiError::bad_request("This endpoint does not accept a request body.")
+            .with_code("invalid_request");
+        if let Some(guard_holder) = lifecycle_guard.as_mut() {
+            guard_holder.disarm(&lifecycle);
+        }
+        return respond_api_error(&runtime, &guard, &meta, &error);
+    }
+
+    // ---- CORS preflight ----
+    if method == "OPTIONS" && origin.is_some() {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::NO_CONTENT;
+        if let Ok(value) = HeaderValue::from_str(&request_id) {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static("x-request-id"), value);
+        }
+        apply_cors_headers(
+            response.headers_mut(),
+            origin.as_deref(),
+            &ctx.config.cors_origins,
+        );
+        guard.record_status(204);
+        if let Some(guard_holder) = lifecycle_guard.as_mut() {
+            guard_holder.disarm(&lifecycle);
+        }
+        if body_complete.load(Ordering::SeqCst) {
+            timeout_state.clear_body_deadline();
+        }
+        return response;
+    }
+
+    // ---- auth ----
+    let auth = match require_api_key(
+        &ctx.config,
+        &runtime.limiters,
+        &method,
+        matched_route,
+        &raw_url,
+        &headers,
+        &client_ip,
+    ) {
+        Ok(auth) => auth,
+        Err(error) => {
+            if let Some(guard_holder) = lifecycle_guard.as_mut() {
+                guard_holder.disarm(&lifecycle);
+            }
+            if body_complete.load(Ordering::SeqCst) {
+                timeout_state.clear_body_deadline();
+            }
+            return respond_api_error(&runtime, &guard, &meta, &error);
+        }
+    };
+
+    // ---- rate limit ----
+    if let Err(error) = require_rate_limit(
+        &ctx.config,
+        &runtime.limiters,
+        &method,
+        matched_route,
+        &raw_url,
+        &headers,
+        &client_ip,
+        &auth,
+    ) {
+        if let Some(guard_holder) = lifecycle_guard.as_mut() {
+            guard_holder.disarm(&lifecycle);
+        }
+        if body_complete.load(Ordering::SeqCst) {
+            timeout_state.clear_body_deadline();
+        }
+        return respond_api_error(&runtime, &guard, &meta, &error);
+    }
+
+    // ---- drain guard ----
+    if let Err(error) = ctx
+        .drain
+        .reject_if_draining(&method, matched_route, &raw_url)
+    {
+        if let Some(guard_holder) = lifecycle_guard.as_mut() {
+            guard_holder.disarm(&lifecycle);
+        }
+        if body_complete.load(Ordering::SeqCst) {
+            timeout_state.clear_body_deadline();
+        }
+        return respond_api_error(&runtime, &guard, &meta, &error);
+    }
+
+    request.extensions_mut().insert(auth.clone());
+
+    // ---- body limit / parse ----
+    let (mut parts, body) = request.into_parts();
+    let parser = match parser_for(&headers) {
+        Ok(parser) => parser,
+        Err(error) => {
+            if let Some(guard_holder) = lifecycle_guard.as_mut() {
+                guard_holder.disarm(&lifecycle);
+            }
+            if body_complete.load(Ordering::SeqCst) {
+                timeout_state.clear_body_deadline();
+            }
+            return respond_api_error(&runtime, &guard, &meta, &error);
+        }
+    };
+    let (body_bytes, parsed) =
+        match read_body(body, parser, ctx.config.body_limit_bytes, &body_complete).await {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(guard_holder) = lifecycle_guard.as_mut() {
+                    guard_holder.disarm(&lifecycle);
+                }
+                if body_complete.load(Ordering::SeqCst) {
+                    timeout_state.clear_body_deadline();
+                }
+                return respond_api_error(&runtime, &guard, &meta, &error);
+            }
+        };
+    timeout_state.clear_body_deadline();
+
+    // ---- buffered request timeout (streaming responses stay unbounded) ----
+    timeout_state.apply_request_timeout(connection, &ctx.config, parsed.as_ref());
+
+    // ---- idempotency capture/replay ----
+    let mut capture: Option<IdempotencyCapture> = None;
+    let body_value = parsed.clone().unwrap_or(Value::Null);
+    let idempotency_decision = runtime
+        .idempotency
+        .handle(
+            &method,
+            matched_route,
+            &headers,
+            &body_value,
+            auth.key_fingerprint(),
+        )
+        .await;
+    match idempotency_decision {
+        Ok(IdempotencyDecision::Bypass) => {}
+        Ok(IdempotencyDecision::Uncached) => {}
+        Ok(IdempotencyDecision::Capture(handle)) => {
+            capture = Some(handle);
+        }
+        Ok(IdempotencyDecision::Replay(replay)) => {
+            let status = replay.status_code;
+            let mut response = Response::builder()
+                .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
+                .body(Body::from(replay.body.clone()))
+                .unwrap_or_else(|_| Response::new(Body::empty()));
+            *response.headers_mut() = replay.to_header_map();
+            if let Ok(value) = HeaderValue::from_str(&request_id) {
+                response
+                    .headers_mut()
+                    .insert(HeaderName::from_static("x-request-id"), value);
+            }
+            apply_cors_headers(
+                response.headers_mut(),
+                origin.as_deref(),
+                &ctx.config.cors_origins,
+            );
+            guard.set_status(status);
+            timeout_state.clear_request_timeout();
+            let registration = lifecycle_guard.take().and_then(|mut guard_holder| {
+                guard_holder.armed = false;
+                guard_holder.registration.take()
+            });
+            return wrap_response(response, None, None, lifecycle, guard, registration);
+        }
+        Err(error) => {
+            if let Some(guard_holder) = lifecycle_guard.as_mut() {
+                guard_holder.disarm(&lifecycle);
+            }
+            timeout_state.clear_request_timeout();
+            return respond_api_error(&runtime, &guard, &meta, &error);
+        }
+    }
+
+    // ---- per-key admission (after replay, so a replay is never charged) ----
+    let lease: Option<KeyPolicyLease> = if class.model_executing {
+        let model = parsed
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|object| object.get("model"))
+            .and_then(Value::as_str);
+        match runtime
+            .key_policies
+            .admit(&ctx.config, &ctx.usage, auth.key_fingerprint(), model)
+        {
+            Ok(lease) => Some(lease),
+            Err(error) => {
+                if capture.is_some() {
+                    runtime.idempotency.abandon(
+                        &method,
+                        matched_route,
+                        &headers,
+                        auth.key_fingerprint(),
+                    );
+                    drop(capture.take());
+                }
+                if let Some(guard_holder) = lifecycle_guard.as_mut() {
+                    guard_holder.disarm(&lifecycle);
+                }
+                timeout_state.clear_request_timeout();
+                return respond_api_error(&runtime, &guard, &meta, &error);
+            }
+        }
+    } else {
+        None
+    };
+
+    // ---- not found (after the same onRequest/preHandler validation) ----
+    if matched_route.is_none() {
+        let rendered = runtime
+            .renderer
+            .render_not_found(&render_context_for(&meta));
+        guard.record_status(rendered.status);
+        if let Some(guard_holder) = lifecycle_guard.as_mut() {
+            guard_holder.disarm(&lifecycle);
+        }
+        timeout_state.clear_request_timeout();
+        return rendered_response(rendered);
+    }
+
+    // ---- dispatch ----
+    if decoded_path != raw_path {
+        let encoded = encode_uri_path(&decoded_path);
+        let path_and_query = match raw_uri.query() {
+            Some(query) => format!("{encoded}?{query}"),
+            None => encoded,
+        };
+        if let Ok(uri) = path_and_query.parse::<Uri>() {
+            parts.uri = uri;
+        }
+    }
+    let request = Request::from_parts(parts, Body::from(body_bytes));
+    let mut response = next.run(request).await;
+    timeout_state.clear_request_timeout();
+
+    // ---- response headers: request id + CORS on every response ----
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("x-request-id"), value);
+    }
+    apply_cors_headers(
+        response.headers_mut(),
+        origin.as_deref(),
+        &ctx.config.cors_origins,
+    );
+
+    let status = response.status().as_u16();
+    guard.set_status(status);
+    if let Some(handle) = &capture {
+        let _ = handle.record_head(status, response.headers());
+    }
+    let registration = lifecycle_guard.take().and_then(|mut guard_holder| {
+        guard_holder.armed = false;
+        guard_holder.registration.take()
+    });
+    wrap_response(response, capture, lease, lifecycle, guard, registration)
+}
+
+struct LifecycleFinishGuard {
+    lifecycle: ConnectionLifecycle,
+    armed: bool,
+    registration: Option<(Arc<ConnectionState>, u64)>,
+}
+
+impl LifecycleFinishGuard {
+    fn disarm(&mut self, lifecycle: &ConnectionLifecycle) {
+        if self.armed {
+            self.armed = false;
+            if let Some((state, id)) = self.registration.take() {
+                state.remove(id);
+            }
+            lifecycle.mark_response_finished();
+            lifecycle.emit_response_close();
+        }
+    }
+}
+
+impl Drop for LifecycleFinishGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.lifecycle.emit_transport_close();
+        }
+    }
+}
+
+fn wrap_response(
+    response: Response,
+    capture: Option<IdempotencyCapture>,
+    lease: Option<KeyPolicyLease>,
+    lifecycle: ConnectionLifecycle,
+    metrics: Arc<MetricsGuard>,
+    registration: Option<(Arc<ConnectionState>, u64)>,
+) -> Response {
+    let status = response.status().as_u16();
+    let (parts, body) = response.into_parts();
+    let expected_len = parts
+        .headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    let mut stream = GuardBodyStream {
+        inner: Box::pin(body.into_data_stream()),
+        capture,
+        lease,
+        lifecycle,
+        metrics,
+        status,
+        expected_len,
+        written: 0,
+        finished: false,
+        registration,
+    };
+    if expected_len == Some(0) {
+        stream.complete(true);
+    }
+    Response::from_parts(parts, Body::from_stream(stream))
+}
+
+// ------------------------------------------------------------ serving/shutdown ---
+
+struct ConnectionRegistry {
+    connections: Mutex<HashMap<u64, CancelToken>>,
+    next_id: AtomicU64,
+    active: AtomicUsize,
+    idle: Notify,
+}
+
+impl ConnectionRegistry {
+    fn new() -> Self {
+        Self {
+            connections: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            active: AtomicUsize::new(0),
+            idle: Notify::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, CancelToken>> {
+        self.connections
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn register(&self) -> (u64, CancelToken) {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let token = CancelToken::new();
+        self.lock().insert(id, token.clone());
+        self.active.fetch_add(1, Ordering::SeqCst);
+        (id, token)
+    }
+
+    fn remove(&self, id: u64) {
+        self.lock().remove(&id);
+        if self.active.fetch_sub(1, Ordering::SeqCst) <= 1 {
+            self.idle.notify_waiters();
+        }
+    }
+
+    fn close_all(&self) {
+        let tokens: Vec<CancelToken> = self.lock().values().cloned().collect();
+        for token in tokens {
+            token.cancel();
+        }
+    }
+
+    async fn wait_empty(&self) {
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Handle to a running gateway listener and its active connections.
+///
+/// `close()` performs the graceful half (stop accepting, let in-flight requests
+/// finish) and `close_all_connections()` force-closes every connection,
+/// including in-flight SSE streams, matching the Node shutdown contract.
+pub struct ServerHandle {
+    graceful: CancelToken,
+    registry: Arc<ConnectionRegistry>,
+    accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+#[async_trait]
+impl crate::http::ShutdownServer for ServerHandle {
+    async fn close(&self) -> Result<(), String> {
+        self.graceful.cancel();
+        let handle = self
+            .accept_task
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
+        self.registry.wait_empty().await;
+        Ok(())
+    }
+
+    fn close_all_connections(&self) {
+        self.registry.close_all();
+    }
+}
+
+impl ServerHandle {
+    /// Stop accepting new connections (no-op for an already-stopped server).
+    pub fn stop_accepting(&self) {
+        self.graceful.cancel();
+    }
+
+    /// Abort the accept loop and force-close every active connection.
+    pub fn abort(&self) {
+        self.graceful.cancel();
+        self.registry.close_all();
+        if let Some(handle) = self
+            .accept_task
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
+
+    /// True once the accept loop has been stopped.
+    pub fn is_stopping(&self) -> bool {
+        self.graceful.is_cancelled()
+    }
+}
+
+/// Serve `router` on an already-bound listener, returning the shutdown handle.
+///
+/// Connections are tracked individually so the shutdown helper can gracefully
+/// drain in-flight requests and then force-close the remainder (including SSE
+/// streams) without waiting for a stuck response.
+pub async fn serve(listener: TcpListener, router: Router) -> ServerHandle {
+    let registry = Arc::new(ConnectionRegistry::new());
+    let graceful = CancelToken::new();
+    let accept_graceful = graceful.clone();
+    let accept_registry = registry.clone();
+    let accept_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = accept_graceful.cancelled() => break,
+                accepted = listener.accept() => {
+                    let (stream, peer) = match accepted {
+                        Ok(accepted) => accepted,
+                        Err(_) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            continue;
+                        }
+                    };
+                    let (id, connection_token) = accept_registry.register();
+                    let router = router.clone();
+                    let graceful_for_connection = accept_graceful.clone();
+                    let registry_for_connection = accept_registry.clone();
+                    tokio::spawn(async move {
+                        let _ = stream.set_nodelay(true);
+                        let connection_state = Arc::new(ConnectionState::new());
+                        let io = TokioIo::new(ObservedStream {
+                            inner: stream,
+                            state: connection_state.clone(),
+                        });
+                        let service = {
+                            let router = router.clone();
+                            let token = connection_token.clone();
+                            let connection_state = connection_state.clone();
+                            service_fn(move |mut request: Request<Incoming>| {
+                                request.extensions_mut().insert(ConnectionContext {
+                                    token: token.clone(),
+                                    peer,
+                                    state: connection_state.clone(),
+                                });
+                                let mut app = router.clone();
+                                async move {
+                                    let response = app.call(request).await.unwrap_or_else(|never| match never {});
+                                    Ok::<_, Infallible>(response)
+                                }
+                            })
+                        };
+                        let mut connection =
+                            Box::pin(http1::Builder::new().serve_connection(io, service));
+                        let _ = tokio::select! {
+                            result = connection.as_mut() => result,
+                            _ = graceful_for_connection.cancelled() => {
+                                connection.as_mut().graceful_shutdown();
+                                tokio::select! {
+                                    result = connection.as_mut() => result,
+                                    _ = connection_token.cancelled() => Ok(()),
+                                }
+                            }
+                            _ = connection_token.cancelled() => Ok(()),
+                        };
+                        drop(connection);
+                        connection_state.notify_transport_closed();
+                        registry_for_connection.remove(id);
+                    });
+                }
+            }
+        }
+    });
+    ServerHandle {
+        graceful,
+        registry,
+        accept_task: Mutex::new(Some(accept_task)),
+    }
+}

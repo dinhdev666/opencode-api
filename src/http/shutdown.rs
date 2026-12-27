@@ -86,6 +86,18 @@ impl ShutdownDeps {
         self.drain = Some(drain);
         self
     }
+
+    /// Build the production stop hooks from the shared application context:
+    /// event hub, session store, terminal upstream shutdown and drain mode.
+    pub fn from_context(ctx: &crate::context::AppContext) -> Self {
+        Self::new(
+            ctx.log.clone(),
+            Arc::new(ctx.events.clone()),
+            Arc::new(ctx.sessions.clone()),
+            Arc::new(ctx.upstream.clone()),
+        )
+        .with_drain(Arc::new(ctx.drain.clone()))
+    }
 }
 
 /// Stop the gateway within `drain_ms`, then stop events, sessions and the
