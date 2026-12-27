@@ -16,7 +16,9 @@ use crate::adapter::openai::responses::{
     estimate_responses_input_tokens, estimate_responses_media_tokens, parse_responses_request,
     plan_responses_input, ResponsesInput,
 };
-use crate::adapter::openai::shared::{error_response, json_response, read_json_body};
+use crate::adapter::openai::shared::{
+    error_response_with_log, json_response, read_json_body, RequestMeta,
+};
 use crate::context::AppContext;
 use crate::errors::ApiError;
 use crate::media::resolve::{create_media_budget, MediaBudgetLimits};
@@ -74,9 +76,10 @@ async fn handle_input_tokens(ctx: Arc<AppContext>, request: Request) -> Result<R
 }
 
 async fn input_tokens_handler(State(ctx): State<Arc<AppContext>>, request: Request) -> Response {
-    match handle_input_tokens(ctx, request).await {
+    let meta = RequestMeta::from_request(&request);
+    match handle_input_tokens(ctx.clone(), request).await {
         Ok(response) => response,
-        Err(error) => error_response(&error),
+        Err(error) => error_response_with_log(&ctx, &meta, "/v1/responses/input_tokens", &error),
     }
 }
 

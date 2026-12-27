@@ -192,6 +192,7 @@ struct ScriptedRunner {
     script: ScriptFn,
     runs: Arc<Mutex<Vec<InternalRequest>>>,
     signals: Arc<Mutex<Vec<CancelToken>>>,
+    request_ids: Arc<Mutex<Vec<Option<String>>>>,
     produced: Arc<AtomicUsize>,
     slow: bool,
 }
@@ -199,6 +200,10 @@ struct ScriptedRunner {
 impl CompletionRunner for ScriptedRunner {
     fn run(&self, request: InternalRequest, options: CompletionOptions) -> EventStream {
         self.runs.lock().unwrap().push(request.clone());
+        self.request_ids
+            .lock()
+            .unwrap()
+            .push(options.request_id.clone());
         if let Some(signal) = &options.signal {
             self.signals.lock().unwrap().push(signal.clone());
         }
@@ -230,6 +235,10 @@ impl CompletionRunner for ScriptedRunner {
         Box<dyn std::future::Future<Output = Result<CollectedCompletion, ApiError>> + Send>,
     > {
         self.runs.lock().unwrap().push(request.clone());
+        self.request_ids
+            .lock()
+            .unwrap()
+            .push(options.request_id.clone());
         if let Some(signal) = &options.signal {
             self.signals.lock().unwrap().push(signal.clone());
         }
@@ -243,8 +252,10 @@ struct Harness {
     addr: SocketAddr,
     runs: Arc<Mutex<Vec<InternalRequest>>>,
     signals: Arc<Mutex<Vec<CancelToken>>>,
+    request_ids: Arc<Mutex<Vec<Option<String>>>>,
     produced: Arc<AtomicUsize>,
     source: Arc<FakeSource>,
+    logs: Arc<Mutex<Vec<String>>>,
     client: reqwest::Client,
 }
 
@@ -268,7 +279,13 @@ async fn boot_with(
     slow: bool,
 ) -> Harness {
     let config = test_config(env);
-    let log = Logger::new(&config);
+    let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let log = {
+        let logs = logs.clone();
+        Logger::with_sink(&config, move |line| {
+            logs.lock().unwrap().push(line.to_string());
+        })
+    };
     let metrics: Metrics = create_metrics(false);
     let source = Arc::new(FakeSource::new(models));
     let registry = ModelRegistry::from_source(
@@ -291,11 +308,13 @@ async fn boot_with(
     let usage = UsageLedger::new(&config, log.clone());
     let runs = Arc::new(Mutex::new(Vec::new()));
     let signals = Arc::new(Mutex::new(Vec::new()));
+    let request_ids = Arc::new(Mutex::new(Vec::new()));
     let produced = Arc::new(AtomicUsize::new(0));
     let runner: Arc<dyn CompletionRunner> = Arc::new(ScriptedRunner {
         script,
         runs: runs.clone(),
         signals: signals.clone(),
+        request_ids: request_ids.clone(),
         produced: produced.clone(),
         slow,
     });
@@ -331,8 +350,10 @@ async fn boot_with(
         addr,
         runs,
         signals,
+        request_ids,
         produced,
         source,
+        logs,
         client: reqwest::Client::new(),
     }
 }
@@ -3311,4 +3332,828 @@ async fn responses_empty_file_data_falls_back_to_file_url() {
     let request = h.runs.lock().unwrap()[0].clone();
     let attachment = &request.messages[0].attachments.as_ref().unwrap()[0];
     assert_eq!(attachment.mime, "image/png");
+}
+
+async fn post_raw(
+    h: &Harness,
+    path: &str,
+    body: &[u8],
+    content_type: Option<&str>,
+) -> (u16, Value, String) {
+    let mut request = h
+        .client
+        .post(format!("http://{}{path}", h.addr))
+        .body(body.to_vec());
+    if let Some(content_type) = content_type {
+        request = request.header("content-type", content_type);
+    }
+    let response = request.send().await.expect("request");
+    let status = response.status().as_u16();
+    let text = response.text().await.expect("body");
+    let json = serde_json::from_str(&text).unwrap_or(Value::Null);
+    (status, json, text)
+}
+
+fn log_records(h: &Harness) -> Vec<Value> {
+    h.logs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+fn find_log<'a>(records: &'a [Value], msg: &str) -> Option<&'a Value> {
+    records.iter().find(|record| record["msg"] == msg)
+}
+
+#[tokio::test]
+async fn nested_nulls_are_rejected_like_zod() {
+    let h = boot(Arc::new(default_script)).await;
+    let cases: Vec<(&str, Value, &str, &str)> = vec![
+        (
+            "/v1/chat/completions",
+            json!({ "model": MODEL, "messages": [{ "role": "user", "content": "Hi" }], "reasoning": { "effort": null } }),
+            "reasoning.effort",
+            "Invalid input: expected string, received null (at reasoning.effort)",
+        ),
+        (
+            "/v1/chat/completions",
+            json!({ "model": MODEL, "messages": [{ "role": "user", "content": "Hi" }], "stream_options": { "include_usage": null } }),
+            "stream_options.include_usage",
+            "Invalid input: expected boolean, received null (at stream_options.include_usage)",
+        ),
+        (
+            "/v1/completions",
+            json!({ "model": MODEL, "prompt": "hi", "stream_options": { "include_usage": null } }),
+            "stream_options.include_usage",
+            "Invalid input: expected boolean, received null (at stream_options.include_usage)",
+        ),
+        (
+            "/v1/responses",
+            json!({ "model": MODEL, "input": "hi", "reasoning": { "effort": null } }),
+            "reasoning.effort",
+            "Invalid input: expected string, received null",
+        ),
+    ];
+    for (path, payload, param, message) in cases {
+        let (status, body, _) = post(&h, path, &payload).await;
+        assert_eq!(status, 400, "{path} {payload}");
+        assert_eq!(
+            error_of(&body)["code"],
+            "invalid_request",
+            "{path} {payload}"
+        );
+        assert_eq!(error_of(&body)["param"], param, "{path} {payload}");
+        assert_eq!(error_of(&body)["message"], message, "{path} {payload}");
+    }
+    assert!(h.runs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn validation_messages_and_params_match_zod_exactly() {
+    let h = boot(Arc::new(default_script)).await;
+    let chat = |extra: Value| {
+        let mut payload =
+            json!({ "model": MODEL, "messages": [{ "role": "user", "content": "Hi" }] });
+        for (key, value) in extra.as_object().unwrap() {
+            payload[key] = value.clone();
+        }
+        payload
+    };
+    let comp = |extra: Value| {
+        let mut payload = json!({ "model": MODEL, "prompt": "hi" });
+        for (key, value) in extra.as_object().unwrap() {
+            payload[key] = value.clone();
+        }
+        payload
+    };
+    let resp = |extra: Value| {
+        let mut payload = json!({ "model": MODEL, "input": "hi" });
+        for (key, value) in extra.as_object().unwrap() {
+            payload[key] = value.clone();
+        }
+        payload
+    };
+    let cases: Vec<(&str, Value, &str, &str)> = vec![
+        // Chat
+        ("/v1/chat/completions", chat(json!({ "response_format": { "type": "xml" } })), "response_format", "Invalid input (at response_format)"),
+        ("/v1/chat/completions", json!({ "model": MODEL, "messages": [{ "role": "user", "content": [{ "type": "text", "text": 5 }] }] }), "messages.0.content", "Invalid input (at messages.0.content)"),
+        ("/v1/chat/completions", json!({ "model": MODEL, "messages": [{ "role": "user", "content": 5 }] }), "messages.0.content", "Invalid input (at messages.0.content)"),
+        ("/v1/chat/completions", json!({ "model": MODEL, "messages": [{ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA", "detail": 5 } }] }] }), "messages.0.content", "Invalid input (at messages.0.content)"),
+        ("/v1/chat/completions", chat(json!({ "function_call": { "name": "" } })), "function_call.name", "Too small: expected string to have >=1 characters (at function_call.name)"),
+        ("/v1/chat/completions", chat(json!({ "function_call": {} })), "function_call", "Invalid input (at function_call)"),
+        ("/v1/chat/completions", chat(json!({ "tool_choice": { "type": "function", "function": { "name": "" } } })), "tool_choice.function.name", "Too small: expected string to have >=1 characters (at tool_choice.function.name)"),
+        ("/v1/chat/completions", chat(json!({ "tool_choice": "bogus" })), "tool_choice", "Invalid input (at tool_choice)"),
+        ("/v1/chat/completions", chat(json!({ "stop": [5] })), "stop", "Invalid input (at stop)"),
+        ("/v1/chat/completions", chat(json!({ "stop": 5 })), "stop", "Invalid input (at stop)"),
+        ("/v1/chat/completions", json!({ "messages": [{ "role": "user", "content": "Hi" }] }), "model", "Invalid input: expected string, received undefined (at model)"),
+        ("/v1/chat/completions", json!({ "model": MODEL }), "messages", "Invalid input: expected array, received undefined (at messages)"),
+        ("/v1/chat/completions", json!({ "model": MODEL, "messages": [] }), "messages", "Too small: expected array to have >=1 items (at messages)"),
+        ("/v1/chat/completions", json!({ "model": MODEL, "messages": [{ "role": "bogus", "content": "hi" }] }), "messages.0.role", "Invalid option: expected one of \"system\"|\"developer\"|\"user\"|\"assistant\"|\"tool\" (at messages.0.role)"),
+        ("/v1/chat/completions", chat(json!({ "tools": [{ "type": "function", "function": { "name": "ping", "parameters": "oops" } }] })), "tools.0.function.parameters", "Invalid input: expected record, received string (at tools.0.function.parameters)"),
+        ("/v1/chat/completions", chat(json!({ "tools": [{ "type": "computer", "function": { "name": "ping" } }] })), "tools.0.type", "Invalid input: expected \"function\" (at tools.0.type)"),
+        ("/v1/chat/completions", chat(json!({ "tools": [{ "type": "function" }] })), "tools.0.function", "Invalid input: expected object, received undefined (at tools.0.function)"),
+        ("/v1/chat/completions", chat(json!({ "n": "1" })), "n", "Invalid input: expected number, received string (at n)"),
+        ("/v1/chat/completions", json!({ "model": MODEL, "messages": [{ "role": "assistant", "tool_calls": [{ "type": "function", "function": { "name": "" } }] }] }), "messages.0.tool_calls.0.function.name", "Too small: expected string to have >=1 characters (at messages.0.tool_calls.0.function.name)"),
+        // Legacy completions
+        ("/v1/completions", comp(json!({ "prompt": [5] })), "prompt", "Invalid input (at prompt)"),
+        ("/v1/completions", comp(json!({ "stop": [5] })), "stop", "Invalid input (at stop)"),
+        ("/v1/completions", comp(json!({ "function_call": { "name": "" } })), "function_call.name", "Too small: expected string to have >=1 characters (at function_call.name)"),
+        ("/v1/completions", comp(json!({ "logprobs": "yes" })), "logprobs", "Invalid input (at logprobs)"),
+        ("/v1/completions", json!({ "prompt": "hi" }), "model", "Invalid input: expected string, received undefined (at model)"),
+        ("/v1/completions", json!({ "model": MODEL }), "prompt", "Invalid input (at prompt)"),
+        // Responses
+        ("/v1/responses", resp(json!({ "model": "" })), "model", "Too small: expected string to have >=1 characters"),
+        ("/v1/responses", resp(json!({ "input": [] })), "input", "Too small: expected array to have >=1 items"),
+        ("/v1/responses", resp(json!({ "input": "" })), "input", "`input` must contain non-whitespace text."),
+        ("/v1/responses", resp(json!({ "input": "   " })), "input", "`input` must contain non-whitespace text."),
+        ("/v1/responses", json!({ "model": MODEL }), "input", "Invalid input: expected string, received undefined"),
+        ("/v1/responses", json!({ "input": "hi" }), "model", "Invalid input: expected string, received undefined"),
+        ("/v1/responses", resp(json!({ "input": [{ "role": "user", "content": [{ "type": "input_text", "text": 5 }] }] })), "input.0.content", "Invalid input: expected string, received array (at input.0.content)"),
+        ("/v1/responses", resp(json!({ "input": [{ "role": "user", "content": 5 }] })), "input.0.content", "Invalid input: expected string, received number (at input.0.content)"),
+        ("/v1/responses", resp(json!({ "input": [null] })), "input.0", "Invalid input: expected object, received null (at input.0)"),
+        ("/v1/responses", resp(json!({ "function_call": { "name": "" } })), "function_call.name", "Too small: expected string to have >=1 characters"),
+        ("/v1/responses", resp(json!({ "tools": [{ "type": "function", "name": "x", "strict": null }] })), "tools.0.strict", "Invalid input: expected boolean, received null"),
+        ("/v1/responses", resp(json!({ "tools": [{ "name": "x" }] })), "tools.0.type", "Invalid input: expected \"function\""),
+        ("/v1/responses", resp(json!({ "tools": [{ "type": "function", "name": "x", "parameters": [] }] })), "tools.0.parameters", "Invalid input: expected record, received array"),
+        ("/v1/responses", resp(json!({ "metadata": [] })), "metadata", "Invalid input: expected record, received array"),
+        ("/v1/responses", resp(json!({ "text": { "format": { "type": "xml" } } })), "text.format.type", "Invalid option: expected one of \"text\"|\"json_object\"|\"json_schema\""),
+        ("/v1/responses", resp(json!({ "truncation": "sometimes" })), "truncation", "Invalid option: expected one of \"auto\"|\"disabled\""),
+        ("/v1/responses", resp(json!({ "text": { "verbosity": "loud" } })), "text.verbosity", "Invalid option: expected one of \"low\"|\"medium\"|\"high\""),
+        ("/v1/responses", resp(json!({ "reasoning": { "summary": "loud" } })), "reasoning.summary", "Invalid option: expected one of \"auto\"|\"concise\"|\"detailed\""),
+        ("/v1/responses", resp(json!({ "input": [{ "content": "hi" }] })), "input.0.role", "Invalid option: expected one of \"user\"|\"assistant\"|\"system\"|\"developer\" (at input.0.role)"),
+        ("/v1/responses", resp(json!({ "input": [{ "type": "function_call", "name": "x" }] })), "input.0.call_id", "Invalid input: expected string, received undefined (at input.0.call_id)"),
+        ("/v1/responses", resp(json!({ "input": [{ "type": "function_call_output", "call_id": "c", "output": 5 }] })), "input.0.output", "Invalid input: expected string, received number (at input.0.output)"),
+        ("/v1/responses", resp(json!({ "input": [{ "type": "item_reference" }] })), "input.0.id", "Invalid input: expected string, received undefined (at input.0.id)"),
+        ("/v1/responses", resp(json!({ "input": [{ "type": "reasoning", "summary": [{ "type": 5 }] }] })), "input.0.summary.0.type", "Invalid input: expected string, received number (at input.0.summary.0.type)"),
+        ("/v1/responses", resp(json!({ "input": [{ "type": "reasoning", "encrypted_content": 5 }] })), "input.0.encrypted_content", "Invalid input: expected string, received number (at input.0.encrypted_content)"),
+        ("/v1/responses", resp(json!({ "input": [{ "type": 5, "role": "user", "content": "hi" }] })), "input.0.type", "Invalid input: expected \"message\" (at input.0.type)"),
+        ("/v1/responses", resp(json!({ "input": [5] })), "input.0", "Invalid input: expected object, received number (at input.0)"),
+    ];
+    for (path, payload, param, message) in cases {
+        let (status, body, _) = post(&h, path, &payload).await;
+        assert_eq!(status, 400, "{path} {payload}");
+        assert_eq!(
+            error_of(&body)["code"],
+            "invalid_request",
+            "{path} {payload}"
+        );
+        assert_eq!(error_of(&body)["param"], param, "{path} {payload}");
+        assert_eq!(error_of(&body)["message"], message, "{path} {payload}");
+    }
+    assert!(h.runs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn fastify_body_framing_matches_oracle() {
+    let h = boot_with(
+        Arc::new(default_script),
+        &[("OPENCODE_MAX_BODY_BYTES", "1024")],
+        default_models(),
+        false,
+    )
+    .await;
+    let valid_chat = serde_json::to_vec(&chat_payload(MODEL)).unwrap();
+    let valid_responses = serde_json::to_vec(&responses_payload()).unwrap();
+
+    // Missing content-type with a body is an unsupported media type.
+    let (status, body, _) = post_raw(&h, "/v1/chat/completions", &valid_chat, None).await;
+    assert_eq!(status, 415);
+    assert_eq!(error_of(&body)["code"], "FST_ERR_CTP_INVALID_MEDIA_TYPE");
+    assert_eq!(
+        error_of(&body)["message"],
+        "The request could not be processed."
+    );
+    let (status, body, _) = post_raw(&h, "/v1/embeddings", &valid_chat, None).await;
+    assert_eq!(status, 415);
+    assert_eq!(error_of(&body)["code"], "FST_ERR_CTP_INVALID_MEDIA_TYPE");
+
+    // text/plain is parsed as a string: JSON-shaped bodies are not objects.
+    for path in [
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/responses",
+        "/v1/responses/input_tokens",
+    ] {
+        let (status, body, _) = post_raw(&h, path, &valid_chat, Some("text/plain")).await;
+        assert_eq!(status, 400, "{path}");
+        assert_eq!(error_of(&body)["code"], "invalid_request", "{path}");
+        assert_eq!(
+            error_of(&body)["message"],
+            "Invalid input: expected object, received string",
+            "{path}"
+        );
+        assert_eq!(error_of(&body)["param"], Value::Null, "{path}");
+    }
+    let (status, _, _) = post_raw(&h, "/v1/embeddings", &valid_chat, Some("text/plain")).await;
+    assert_eq!(status, 501);
+    let (status, _, _) = post_raw(&h, "/v1/chat/completions", b"", Some("text/plain")).await;
+    assert_eq!(status, 400);
+    let (status, body, _) =
+        post_raw(&h, "/v1/responses", b"", Some("text/plain; charset=utf-8")).await;
+    assert_eq!(status, 400);
+    assert_eq!(error_of(&body)["code"], "invalid_request");
+
+    // application/json with an empty body.
+    for path in [
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/responses",
+        "/v1/responses/input_tokens",
+        "/v1/embeddings",
+    ] {
+        let (status, body, _) = post_raw(&h, path, b"", Some("application/json")).await;
+        assert_eq!(status, 400, "{path}");
+        assert_eq!(
+            error_of(&body)["code"],
+            "FST_ERR_CTP_EMPTY_JSON_BODY",
+            "{path}"
+        );
+        assert_eq!(
+            error_of(&body)["message"],
+            "The request could not be processed."
+        );
+    }
+
+    // Malformed JSON on every body-reading OpenAI handler, including embeddings.
+    for path in [
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/responses",
+        "/v1/responses/input_tokens",
+        "/v1/embeddings",
+    ] {
+        let (status, body, _) = post_raw(&h, path, b"{", Some("application/json")).await;
+        assert_eq!(status, 400, "{path}");
+        assert_eq!(
+            error_of(&body)["code"],
+            "FST_ERR_CTP_INVALID_JSON_BODY",
+            "{path}"
+        );
+    }
+
+    // Unsupported content types are 415 regardless of the body.
+    let (status, body, _) = post_raw(&h, "/v1/chat/completions", b"", Some("text/html")).await;
+    assert_eq!(status, 415);
+    assert_eq!(error_of(&body)["code"], "FST_ERR_CTP_INVALID_MEDIA_TYPE");
+    let (status, body, _) = post_raw(
+        &h,
+        "/v1/chat/completions",
+        b"{\"a\":1}",
+        Some("application/vnd.test+json"),
+    )
+    .await;
+    assert_eq!(status, 415);
+    assert_eq!(error_of(&body)["code"], "FST_ERR_CTP_INVALID_MEDIA_TYPE");
+
+    // Oversized JSON is 413; a missing content type is still 415.
+    let oversized = serde_json::to_vec(&json!({
+        "model": MODEL,
+        "messages": [{ "role": "user", "content": "x".repeat(2_000) }]
+    }))
+    .unwrap();
+    let (status, body, _) = post_raw(
+        &h,
+        "/v1/chat/completions",
+        &oversized,
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(status, 413);
+    assert_eq!(error_of(&body)["code"], "FST_ERR_CTP_BODY_TOO_LARGE");
+    assert_eq!(
+        error_of(&body)["message"],
+        "The request could not be processed."
+    );
+    let (status, body, _) =
+        post_raw(&h, "/v1/embeddings", &oversized, Some("application/json")).await;
+    assert_eq!(status, 413);
+    assert_eq!(error_of(&body)["code"], "FST_ERR_CTP_BODY_TOO_LARGE");
+    let (status, body, _) = post_raw(&h, "/v1/chat/completions", &oversized, None).await;
+    assert_eq!(status, 415);
+    assert_eq!(error_of(&body)["code"], "FST_ERR_CTP_INVALID_MEDIA_TYPE");
+
+    // Missing content type with no body stays an absent body for every handler.
+    let (status, body, _) = post_raw(&h, "/v1/chat/completions", b"", None).await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        error_of(&body)["message"],
+        "Invalid input: expected object, received undefined"
+    );
+    let (status, body, _) = post_raw(&h, "/v1/responses", b"", None).await;
+    assert_eq!(status, 400);
+    assert_eq!(error_of(&body)["param"], "model");
+    let (status, _, _) = post_raw(&h, "/v1/embeddings", b"", None).await;
+    assert_eq!(status, 501);
+
+    // Content-type matching is case-insensitive, parameterised and accepts a BOM.
+    let (status, _, _) = post_raw(
+        &h,
+        "/v1/chat/completions",
+        &valid_chat,
+        Some("Application/JSON; charset=utf-8"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let mut bom = vec![0xEF, 0xBB, 0xBF];
+    bom.extend_from_slice(&valid_chat);
+    let (status, _, _) = post_raw(&h, "/v1/chat/completions", &bom, Some("application/json")).await;
+    assert_eq!(status, 200);
+    let (status, _, _) = post_raw(
+        &h,
+        "/v1/responses",
+        &valid_responses,
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn body_stream_errors_are_not_reported_as_oversize() {
+    let stream = futures_util::stream::iter(vec![Err::<axum::body::Bytes, std::io::Error>(
+        std::io::Error::new(std::io::ErrorKind::ConnectionReset, "peer went away"),
+    )]);
+    let body = axum::body::Body::from_stream(stream);
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(body)
+        .unwrap();
+    let error = opencode_api::adapter::openai::shared::read_json_body(request, 1024)
+        .await
+        .expect_err("stream error");
+    assert_eq!(error.status, 500);
+    assert_eq!(error.code, "internal_error");
+    assert_ne!(error.code, "FST_ERR_CTP_BODY_TOO_LARGE");
+}
+
+#[tokio::test]
+async fn chat_lazy_head_matches_oracle_open_conditions() {
+    let error_event = CompletionEvent::Error {
+        error: ApiError::unavailable("not connected").with_code("event_stream_unavailable"),
+        usage: None,
+        cost: None,
+    };
+    let native = CompletionEvent::NativeTool {
+        activity: opencode_api::types::NativeToolActivity {
+            id: "tool_1".to_string(),
+            name: "bash".to_string(),
+            status: opencode_api::types::NativeToolStatus::Called,
+            input: None,
+            error: None,
+        },
+    };
+    let payload = |stop: Option<&str>| {
+        let mut payload = json!({
+            "model": MODEL,
+            "messages": [{ "role": "user", "content": "Hi" }],
+            "stream": true
+        });
+        if let Some(stop) = stop {
+            payload["stop"] = json!(stop);
+        }
+        payload
+    };
+
+    // Native tools with exposure disabled never open the writer.
+    let first_error = error_event.clone();
+    let h = boot(Arc::new(move |_| vec![native.clone(), first_error.clone()])).await;
+    let (status, headers, text) = post_json(&h, "/v1/chat/completions", &payload(None), &[]).await;
+    assert_eq!(status, 503);
+    assert!(headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .contains("application/json"));
+    assert!(!text.contains("data:"));
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(error_of(&body)["code"], "event_stream_unavailable");
+
+    // Empty tool-call arrays do not open the writer either.
+    let empty_calls = CompletionEvent::ToolCalls { calls: Vec::new() };
+    let err = error_event.clone();
+    let h = boot(Arc::new(move |_| vec![empty_calls.clone(), err.clone()])).await;
+    let (status, _, text) = post_json(&h, "/v1/chat/completions", &payload(None), &[]).await;
+    assert_eq!(status, 503);
+    assert!(!text.contains("data:"));
+
+    // A TextDelta entirely withheld by the stop filter does not open the writer.
+    let withheld = CompletionEvent::TextDelta {
+        text: " wor".to_string(),
+        ordinal: 0,
+    };
+    let err = error_event.clone();
+    let h = boot(Arc::new(move |_| vec![withheld.clone(), err.clone()])).await;
+    let (status, _, text) =
+        post_json(&h, "/v1/chat/completions", &payload(Some(" world")), &[]).await;
+    assert_eq!(status, 503);
+    assert!(!text.contains("data:"));
+
+    // A leading usage event does not open the writer; the following error is HTTP.
+    let err = error_event.clone();
+    let h = boot(Arc::new(move |_| {
+        vec![
+            CompletionEvent::Usage {
+                usage: usage(1, 1, 0, 0, 0),
+            },
+            err.clone(),
+        ]
+    }))
+    .await;
+    let (status, _, text) = post_json(&h, "/v1/chat/completions", &payload(None), &[]).await;
+    assert_eq!(status, 503);
+    assert!(!text.contains("data:"));
+
+    // End(error) without a prior open event keeps the real HTTP 502 status.
+    let h = boot(Arc::new(|_| {
+        vec![CompletionEvent::End {
+            finish_reason: FinishReason::Error,
+            usage: usage(1, 1, 0, 0, 0),
+            message_id: "msg_test".to_string(),
+            raw_finish: None,
+            cost: None,
+        }]
+    }))
+    .await;
+    let (status, headers, text) = post_json(&h, "/v1/chat/completions", &payload(None), &[]).await;
+    assert_eq!(status, 502);
+    assert!(headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .contains("application/json"));
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(error_of(&body)["code"], "upstream_error");
+
+    // With exposure enabled the native event opens the writer and the error is
+    // reported in-band.
+    let native = CompletionEvent::NativeTool {
+        activity: opencode_api::types::NativeToolActivity {
+            id: "tool_1".to_string(),
+            name: "bash".to_string(),
+            status: opencode_api::types::NativeToolStatus::Called,
+            input: None,
+            error: None,
+        },
+    };
+    let err = error_event;
+    let h = boot_with(
+        Arc::new(move |_| vec![native.clone(), err.clone()]),
+        &[("OPENCODE_EXPOSE_NATIVE_TOOLS", "true")],
+        default_models(),
+        false,
+    )
+    .await;
+    let (status, headers, text) = post_json(&h, "/v1/chat/completions", &payload(None), &[]).await;
+    assert_eq!(status, 200);
+    assert!(headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .contains("text/event-stream"));
+    let frames = sse_frames(&text);
+    assert!(frames
+        .iter()
+        .any(|(event, _)| event.as_deref() == Some("opencode.tool_call")));
+    assert_eq!(
+        sse_json(&text).last().unwrap().1["error"]["code"],
+        "event_stream_unavailable"
+    );
+}
+
+#[tokio::test]
+async fn completions_lazy_head_matches_oracle_open_conditions() {
+    let error_event = CompletionEvent::Error {
+        error: ApiError::unavailable("not connected").with_code("event_stream_unavailable"),
+        usage: None,
+        cost: None,
+    };
+    let payload = |stop: Option<&str>| {
+        let mut payload = json!({ "model": MODEL, "prompt": "hi", "stream": true });
+        if let Some(stop) = stop {
+            payload["stop"] = json!(stop);
+        }
+        payload
+    };
+
+    let cases: Vec<Vec<CompletionEvent>> = vec![
+        // Ignored reasoning deltas never open the legacy writer.
+        vec![
+            CompletionEvent::ReasoningDelta {
+                text: "think".to_string(),
+                ordinal: 0,
+            },
+            error_event.clone(),
+        ],
+        // Empty tool-call arrays do not open it.
+        vec![
+            CompletionEvent::ToolCalls { calls: Vec::new() },
+            error_event.clone(),
+        ],
+        // Native tools are ignored by the legacy surface.
+        vec![
+            CompletionEvent::NativeTool {
+                activity: opencode_api::types::NativeToolActivity {
+                    id: "tool_1".to_string(),
+                    name: "bash".to_string(),
+                    status: opencode_api::types::NativeToolStatus::Called,
+                    input: None,
+                    error: None,
+                },
+            },
+            error_event.clone(),
+        ],
+    ];
+    for events in cases {
+        let label = format!("{events:?}");
+        let h = boot(Arc::new(move |_| events.clone())).await;
+        let (status, headers, text) = post_json(&h, "/v1/completions", &payload(None), &[]).await;
+        assert_eq!(status, 503, "{label}");
+        assert!(headers
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .contains("application/json"));
+        assert!(!text.contains("data:"));
+    }
+
+    // Withheld text keeps the error as a real HTTP status.
+    let withheld = CompletionEvent::TextDelta {
+        text: " wor".to_string(),
+        ordinal: 0,
+    };
+    let err = error_event.clone();
+    let h = boot(Arc::new(move |_| vec![withheld.clone(), err.clone()])).await;
+    let (status, _, text) = post_json(&h, "/v1/completions", &payload(Some(" world")), &[]).await;
+    assert_eq!(status, 503);
+    assert!(!text.contains("data:"));
+
+    // End(error) without a prior open event is a real HTTP 502.
+    let h = boot(Arc::new(|_| {
+        vec![CompletionEvent::End {
+            finish_reason: FinishReason::Error,
+            usage: usage(1, 1, 0, 0, 0),
+            message_id: "msg_test".to_string(),
+            raw_finish: None,
+            cost: None,
+        }]
+    }))
+    .await;
+    let (status, _, text) = post_json(&h, "/v1/completions", &payload(None), &[]).await;
+    assert_eq!(status, 502);
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(error_of(&body)["code"], "upstream_error");
+
+    // A start event opens the writer, so a following error is in-band.
+    let err = error_event;
+    let h = boot(Arc::new(move |request| {
+        vec![start_event(request), err.clone()]
+    }))
+    .await;
+    let (status, _, text) = post_json(&h, "/v1/completions", &payload(None), &[]).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        sse_json(&text).last().unwrap().1["error"]["code"],
+        "event_stream_unavailable"
+    );
+}
+
+#[tokio::test]
+async fn adapter_errors_emit_central_log_events() {
+    // 4xx: debug "request rejected" with code, message and the reqId child field.
+    let h = boot_with(
+        Arc::new(default_script),
+        &[("OPENCODE_LOG_LEVEL", "debug")],
+        default_models(),
+        false,
+    )
+    .await;
+    let payload = json!({
+        "model": MODEL,
+        "messages": [{ "role": "user", "content": "Hi" }],
+        "n": 2
+    });
+    let (status, _, _) = post(&h, "/v1/chat/completions", &payload).await;
+    assert_eq!(status, 400);
+    let records = log_records(&h);
+    let rejected = find_log(&records, "request rejected").expect("request rejected log");
+    assert_eq!(rejected["level"], 20);
+    assert_eq!(rejected["code"], "invalid_request");
+    assert_eq!(
+        rejected["message"],
+        "Only `n: 1` is supported by this gateway."
+    );
+    let req_id = rejected["reqId"].as_str().expect("reqId").to_string();
+    assert!(!req_id.is_empty());
+    assert!(find_log(&records, "request failed").is_none());
+
+    // Framework body error also uses the central debug event.
+    let h = boot_with(
+        Arc::new(default_script),
+        &[("OPENCODE_LOG_LEVEL", "debug")],
+        default_models(),
+        false,
+    )
+    .await;
+    let response = h
+        .client
+        .post(format!("http://{}/v1/chat/completions", h.addr))
+        .header("content-type", "application/json")
+        .body("{")
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status().as_u16(), 400);
+    let records = log_records(&h);
+    let rejected = find_log(&records, "request rejected").expect("framework rejected log");
+    assert_eq!(rejected["level"], 20);
+    assert_eq!(rejected["code"], "FST_ERR_CTP_INVALID_JSON_BODY");
+    assert_eq!(rejected["message"], "The request could not be processed.");
+    assert!(!rejected["reqId"].as_str().unwrap().is_empty());
+
+    // 5xx: error "request failed" with the safe ApiError serializer and code.
+    let h = boot_with(
+        Arc::new(|request| {
+            vec![
+                start_event(request),
+                CompletionEvent::End {
+                    finish_reason: FinishReason::Error,
+                    usage: usage(1, 1, 0, 0, 0),
+                    message_id: "msg_test".to_string(),
+                    raw_finish: None,
+                    cost: None,
+                },
+            ]
+        }),
+        &[("OPENCODE_LOG_LEVEL", "debug")],
+        default_models(),
+        false,
+    )
+    .await;
+    let (status, _, _) = post(&h, "/v1/chat/completions", &chat_payload(MODEL)).await;
+    assert_eq!(status, 502);
+    let records = log_records(&h);
+    let failed = find_log(&records, "request failed").expect("request failed log");
+    assert_eq!(failed["level"], 50);
+    assert_eq!(failed["code"], "upstream_error");
+    assert_eq!(failed["err"]["type"], "ApiError");
+    assert_eq!(
+        failed["err"]["message"],
+        "The upstream completion ended with an error."
+    );
+    assert_eq!(failed["err"]["code"], "upstream_error");
+    assert_eq!(failed["err"]["status"], 502);
+    assert_eq!(failed["err"]["kind"], "upstream_error");
+    assert!(failed["err"].get("upstreamBody").is_none());
+    assert!(failed["err"].get("details").is_none());
+    assert!(!failed["reqId"].as_str().unwrap().is_empty());
+    assert!(find_log(&records, "request rejected").is_none());
+
+    // Embeddings logs its own debug event plus the central 501 error event.
+    let h = boot_with(
+        Arc::new(default_script),
+        &[("OPENCODE_LOG_LEVEL", "debug")],
+        default_models(),
+        false,
+    )
+    .await;
+    let (status, body, _) = post(
+        &h,
+        "/v1/embeddings",
+        &json!({ "model": "text-embedding-3-small", "input": "hello" }),
+    )
+    .await;
+    assert_eq!(status, 501);
+    assert_eq!(error_of(&body)["code"], "not_implemented_error");
+    let records = log_records(&h);
+    let own = find_log(
+        &records,
+        "embeddings request rejected: unsupported by OpenCode",
+    )
+    .expect("embeddings debug log");
+    assert_eq!(own["surface"], "openai.embeddings");
+    let failed = find_log(&records, "request failed").expect("embeddings error log");
+    assert_eq!(failed["level"], 50);
+    assert_eq!(failed["code"], "not_implemented_error");
+    assert!(!failed["reqId"].as_str().unwrap().is_empty());
+
+    // Malformed embeddings JSON fails before the handler logs its own event.
+    let h = boot_with(
+        Arc::new(default_script),
+        &[("OPENCODE_LOG_LEVEL", "debug")],
+        default_models(),
+        false,
+    )
+    .await;
+    let response = h
+        .client
+        .post(format!("http://{}/v1/embeddings", h.addr))
+        .header("content-type", "application/json")
+        .body("{")
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status().as_u16(), 400);
+    let records = log_records(&h);
+    assert!(find_log(
+        &records,
+        "embeddings request rejected: unsupported by OpenCode"
+    )
+    .is_none());
+    let rejected = find_log(&records, "request rejected").expect("embeddings framework log");
+    assert_eq!(rejected["code"], "FST_ERR_CTP_INVALID_JSON_BODY");
+}
+
+#[tokio::test]
+async fn request_id_extension_is_shared_with_runner_and_logs() {
+    let h = boot_with(
+        Arc::new(default_script),
+        &[("OPENCODE_LOG_LEVEL", "debug")],
+        default_models(),
+        false,
+    )
+    .await;
+    async fn inject_request_id(
+        mut request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        request
+            .extensions_mut()
+            .insert(opencode_api::context::RequestId("req-ext-123".to_string()));
+        next.run(request).await
+    }
+    let app = register_openai_chat_routes(Router::new())
+        .layer(axum::middleware::from_fn(inject_request_id))
+        .with_state(h.ctx.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = reqwest::Client::new();
+    let valid = chat_payload(MODEL);
+    let response = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&valid).unwrap())
+        .send()
+        .await
+        .expect("valid request");
+    assert_eq!(response.status().as_u16(), 200);
+    let ids = h.request_ids.lock().unwrap().clone();
+    assert_eq!(ids, vec![Some("req-ext-123".to_string())]);
+
+    let invalid = json!({
+        "model": MODEL,
+        "messages": [{ "role": "user", "content": "Hi" }],
+        "n": 2
+    });
+    let response = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&invalid).unwrap())
+        .send()
+        .await
+        .expect("invalid request");
+    assert_eq!(response.status().as_u16(), 400);
+    let records = log_records(&h);
+    let rejected = find_log(&records, "request rejected").expect("rejected log");
+    assert_eq!(rejected["reqId"], "req-ext-123");
+    assert_eq!(
+        h.runs.lock().unwrap().len(),
+        1,
+        "validation must not run the model"
+    );
+
+    // Without the extension the safe x-request-id header is the fallback id.
+    let (status, _headers, _) = post_json(
+        &h,
+        "/v1/chat/completions",
+        &valid,
+        &[("x-request-id", "req-header-1")],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        h.request_ids.lock().unwrap().last().cloned(),
+        Some(Some("req-header-1".to_string()))
+    );
+    let (status, _headers, _) = post_json(
+        &h,
+        "/v1/chat/completions",
+        &invalid,
+        &[("x-request-id", "req-header-2")],
+    )
+    .await;
+    assert_eq!(status, 400);
+    let records = log_records(&h);
+    let rejected = records
+        .iter()
+        .rev()
+        .find(|record| record["msg"] == "request rejected")
+        .expect("header rejected log");
+    assert_eq!(rejected["reqId"], "req-header-2");
 }

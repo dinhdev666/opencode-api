@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use axum::extract::{Path, RawQuery, State};
+use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
@@ -17,7 +17,9 @@ use serde_json::{json, Value};
 use crate::adapter::common::reasoning::{
     nearest_by_effort, normalise_effort, DEFAULT_VARIANT, EFFORT_ORDER,
 };
-use crate::adapter::openai::shared::{error_response, json_response, unix_seconds};
+use crate::adapter::openai::shared::{
+    error_response_with_log, json_response, unix_seconds, RequestMeta,
+};
 use crate::context::AppContext;
 use crate::errors::ApiError;
 use crate::types::opencode::ModelInfo;
@@ -140,10 +142,12 @@ fn refresh_flag(query: Option<&str>) -> bool {
     result
 }
 
-async fn list_handler(State(ctx): State<Arc<AppContext>>, RawQuery(query): RawQuery) -> Response {
-    match list_models(ctx, query.as_deref()).await {
+async fn list_handler(State(ctx): State<Arc<AppContext>>, request: Request) -> Response {
+    let meta = RequestMeta::from_request(&request);
+    let query = request.uri().query().map(str::to_string);
+    match list_models(ctx.clone(), query.as_deref()).await {
         Ok(response) => response,
-        Err(error) => error_response(&error),
+        Err(error) => error_response_with_log(&ctx, &meta, "/v1/models", &error),
     }
 }
 
@@ -165,10 +169,15 @@ async fn list_models(ctx: Arc<AppContext>, query: Option<&str>) -> Result<Respon
     Ok(json_response(200, &payload))
 }
 
-async fn single_handler(State(ctx): State<Arc<AppContext>>, Path(id): Path<String>) -> Response {
+async fn single_handler(
+    State(ctx): State<Arc<AppContext>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    let meta = RequestMeta::from_request(&request);
     match lookup_model(&ctx, &id).await {
         Ok(entry) => json_response(200, &entry),
-        Err(error) => error_response(&error),
+        Err(error) => error_response_with_log(&ctx, &meta, "/v1/models/:id", &error),
     }
 }
 

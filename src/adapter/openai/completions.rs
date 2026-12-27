@@ -20,7 +20,7 @@ use crate::adapter::common::stop::{
 };
 use crate::adapter::openai::shared::{
     assert_honoured_parameters, assert_single_completion, commit_sse, completion_cost, create_sse,
-    error_response, failed_turn_error, invalid_request, json_response, map_finish_reason,
+    error_response_with_log, failed_turn_error, invalid_request, json_response, map_finish_reason,
     open_code_extension, openai_error_frame, openai_usage, retain_declared,
     stream_open_code_extension, unapplied_parameters, unix_seconds, utf16_len, utf16_suffix,
     OpenAiErrorMetadata, RequestMeta,
@@ -65,19 +65,43 @@ const NULLABLE_TOP_LEVEL_FIELDS: &[&str] = &[
     "function_call",
 ];
 
-fn invalid_at(param: &str, expected: &str, value: &Value) -> ApiError {
-    let actual = match value {
+fn actual_type(value: &Value) -> &'static str {
+    match value {
         Value::Null => "null",
         Value::Bool(_) => "boolean",
         Value::Number(_) => "number",
         Value::String(_) => "string",
         Value::Array(_) => "array",
         Value::Object(_) => "object",
-    };
+    }
+}
+
+fn invalid_at(param: &str, expected: &str, value: &Value) -> ApiError {
     invalid_request(
-        format!("Invalid input: expected {expected}, received {actual} (at {param})"),
+        format!(
+            "Invalid input: expected {expected}, received {} (at {param})",
+            actual_type(value)
+        ),
         Some(param),
     )
+}
+
+fn invalid_missing(param: &str, expected: &str) -> ApiError {
+    invalid_request(
+        format!("Invalid input: expected {expected}, received undefined (at {param})"),
+        Some(param),
+    )
+}
+
+fn invalid_min_str(param: &str) -> ApiError {
+    invalid_request(
+        format!("Too small: expected string to have >=1 characters (at {param})"),
+        Some(param),
+    )
+}
+
+fn invalid_root(param: &str) -> ApiError {
+    invalid_request(format!("Invalid input (at {param})"), Some(param))
 }
 
 fn opt_string(
@@ -86,7 +110,7 @@ fn opt_string(
     param: &str,
 ) -> Result<Option<String>, ApiError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
         Some(value) => Err(invalid_at(param, "string", value)),
     }
@@ -94,7 +118,7 @@ fn opt_string(
 
 fn opt_bool(object: &Map<String, Value>, key: &str, param: &str) -> Result<Option<bool>, ApiError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::Bool(value)) => Ok(Some(*value)),
         Some(value) => Err(invalid_at(param, "boolean", value)),
     }
@@ -106,7 +130,7 @@ fn opt_number(
     param: &str,
 ) -> Result<Option<f64>, ApiError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::Number(number)) => Ok(number.as_f64()),
         Some(value) => Err(invalid_at(param, "number", value)),
     }
@@ -116,7 +140,17 @@ fn parse_completion_request(raw: Value) -> Result<Map<String, Value>, ApiError> 
     let stripped = strip_null_fields(raw, NULLABLE_TOP_LEVEL_FIELDS);
     let mut object = match stripped {
         Value::Object(object) => object,
-        _ => return Err(invalid_request("Invalid request body.", None)),
+        other => {
+            let actual = if other.is_null() {
+                "undefined"
+            } else {
+                actual_type(&other)
+            };
+            return Err(invalid_request(
+                format!("Invalid input: expected object, received {actual}"),
+                None,
+            ));
+        }
     };
     retain_declared(
         &mut object,
@@ -151,21 +185,15 @@ fn parse_completion_request(raw: Value) -> Result<Map<String, Value>, ApiError> 
         ],
     );
     match object.get("model") {
-        Some(Value::String(model)) if !model.is_empty() => {}
-        Some(other) => return Err(invalid_at("model", "nonempty string", other)),
-        None => return Err(invalid_request("Invalid input (at model)", Some("model"))),
+        Some(Value::String(model)) if model.is_empty() => return Err(invalid_min_str("model")),
+        Some(Value::String(_)) => {}
+        Some(other) => return Err(invalid_at("model", "string", other)),
+        None => return Err(invalid_missing("model", "string")),
     }
     match object.get("prompt") {
         Some(Value::String(_)) => {}
-        Some(Value::Array(items)) => {
-            for (index, item) in items.iter().enumerate() {
-                if !item.is_string() {
-                    return Err(invalid_at(&format!("prompt.{index}"), "string", item));
-                }
-            }
-        }
-        Some(other) => return Err(invalid_at("prompt", "string or array", other)),
-        None => return Err(invalid_request("Invalid input (at prompt)", Some("prompt"))),
+        Some(Value::Array(items)) if items.iter().all(Value::is_string) => {}
+        _ => return Err(invalid_root("prompt")),
     }
     for key in [
         "n",
@@ -188,22 +216,19 @@ fn parse_completion_request(raw: Value) -> Result<Map<String, Value>, ApiError> 
         opt_string(&object, key, key)?;
     }
     if let Some(stop) = object.get("stop") {
-        match stop {
-            Value::String(_) => {}
-            Value::Array(items) => {
-                for (index, item) in items.iter().enumerate() {
-                    if !item.is_string() {
-                        return Err(invalid_at(&format!("stop.{index}"), "string", item));
-                    }
-                }
-            }
-            other => return Err(invalid_at("stop", "string or array", other)),
+        let valid = match stop {
+            Value::String(_) => true,
+            Value::Array(items) => items.iter().all(Value::is_string),
+            _ => false,
+        };
+        if !valid {
+            return Err(invalid_root("stop"));
         }
     }
     opt_bool(&object, "echo", "echo")?;
     if let Some(logprobs) = object.get("logprobs") {
         if !(logprobs.is_boolean() || logprobs.is_number()) {
-            return Err(invalid_at("logprobs", "boolean or number", logprobs));
+            return Err(invalid_root("logprobs"));
         }
     }
     if let Some(modalities) = object.get("modalities") {
@@ -230,15 +255,13 @@ fn parse_completion_request(raw: Value) -> Result<Map<String, Value>, ApiError> 
         match function_call {
             Value::String(_) => {}
             Value::Object(object) => match object.get("name") {
-                Some(Value::String(name)) if !name.is_empty() => {}
-                _ => {
-                    return Err(invalid_request(
-                        "Invalid input (at function_call.name)",
-                        Some("function_call"),
-                    ))
+                Some(Value::String(name)) if name.is_empty() => {
+                    return Err(invalid_min_str("function_call.name"));
                 }
+                Some(Value::String(_)) => {}
+                _ => return Err(invalid_root("function_call")),
             },
-            other => return Err(invalid_at("function_call", "string or object", other)),
+            _ => return Err(invalid_root("function_call")),
         }
     }
     Ok(object)
@@ -323,8 +346,11 @@ fn build_request(
 
 // --------------------------------------------------------------- route handler ---
 
-async fn handle_completions(ctx: Arc<AppContext>, request: Request) -> Result<Response, ApiError> {
-    let meta = RequestMeta::from_request(&request);
+async fn handle_completions(
+    ctx: Arc<AppContext>,
+    request: Request,
+    meta: RequestMeta,
+) -> Result<Response, ApiError> {
     let disconnect = meta
         .disconnect
         .as_ref()
@@ -405,9 +431,10 @@ async fn handle_completions(ctx: Arc<AppContext>, request: Request) -> Result<Re
 }
 
 async fn completions_handler(State(ctx): State<Arc<AppContext>>, request: Request) -> Response {
-    match handle_completions(ctx, request).await {
+    let meta = RequestMeta::from_request(&request);
+    match handle_completions(ctx.clone(), request, meta.clone()).await {
         Ok(response) => response,
-        Err(error) => error_response(&error),
+        Err(error) => error_response_with_log(&ctx, &meta, "/v1/completions", &error),
     }
 }
 
@@ -525,18 +552,56 @@ async fn stream_completion(
     };
     let mut stream = ctx.completion.run(internal.clone(), completion_options);
     let mut prefix: Vec<CompletionEvent> = Vec::new();
+    let mut pre_filter = StopFilter::new(options.stop.iter().cloned());
+    let mut pre_text_length = 0usize;
+    let mut pre_failure: Option<ApiError> = None;
     loop {
-        match stream.next().await {
-            Some(CompletionEvent::Error { error, .. }) => {
-                drop(stream);
-                return Err(error);
-            }
-            Some(event @ CompletionEvent::Usage { .. }) => prefix.push(event),
-            Some(event) => {
-                prefix.push(event);
+        let event = match stream.next().await {
+            Some(event) => event,
+            None => {
+                let tail = pre_filter.finish();
+                if !tail.is_empty() {
+                    break;
+                }
+                if let Some(error) = pre_failure {
+                    drop(stream);
+                    return Err(error);
+                }
                 break;
             }
-            None => break,
+        };
+        if let CompletionEvent::Error { error, .. } = &event {
+            let error = error.clone();
+            drop(stream);
+            return Err(error);
+        }
+        let mut trigger = false;
+        match &event {
+            CompletionEvent::Start { .. } => trigger = true,
+            CompletionEvent::TextDelta { text, .. } => {
+                let released = pre_filter.push(text);
+                pre_text_length += utf16_len(text);
+                trigger = !released.is_empty();
+            }
+            CompletionEvent::TextEnd { text, .. } => {
+                if utf16_len(text) > pre_text_length {
+                    let delta = utf16_suffix(text, pre_text_length);
+                    pre_text_length = utf16_len(text);
+                    let released = pre_filter.push(&delta);
+                    trigger = !released.is_empty();
+                }
+            }
+            CompletionEvent::End {
+                finish_reason: FinishReason::Error,
+                ..
+            } if pre_failure.is_none() => {
+                pre_failure = Some(failed_turn_error());
+            }
+            _ => {}
+        }
+        prefix.push(event);
+        if trigger {
+            break;
         }
     }
     let response = commit_sse(&writer, &transport, body);

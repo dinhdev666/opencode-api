@@ -26,7 +26,7 @@ use crate::adapter::common::stop::{
 };
 use crate::adapter::openai::shared::{
     assert_honoured_parameters, assert_media_role, assert_single_completion, audio_mime,
-    commit_sse, completion_cost, create_sse, error_response, failed_turn_error,
+    commit_sse, completion_cost, create_sse, error_response_with_log, failed_turn_error,
     has_renderable_content, invalid_request, json_response, map_finish_reason, open_code_extension,
     openai_error_frame, openai_usage, reject_unsupported, retain_declared,
     stream_open_code_extension, unapplied_parameters, unix_seconds, utf16_len, utf16_suffix,
@@ -81,20 +81,67 @@ const NULLABLE_TOP_LEVEL_FIELDS: &[&str] = &[
     "suffix",
 ];
 
-fn invalid_at(param: &str, expected: &str, value: &Value) -> ApiError {
-    let actual = match value {
+fn actual_type(value: &Value) -> &'static str {
+    match value {
         Value::Null => "null",
         Value::Bool(_) => "boolean",
         Value::Number(_) => "number",
         Value::String(_) => "string",
         Value::Array(_) => "array",
         Value::Object(_) => "object",
-    };
+    }
+}
+
+fn invalid_at(param: &str, expected: &str, value: &Value) -> ApiError {
     invalid_request(
-        format!("Invalid input: expected {expected}, received {actual} (at {param})"),
+        format!(
+            "Invalid input: expected {expected}, received {} (at {param})",
+            actual_type(value)
+        ),
         Some(param),
     )
 }
+
+fn invalid_missing(param: &str, expected: &str) -> ApiError {
+    invalid_request(
+        format!("Invalid input: expected {expected}, received undefined (at {param})"),
+        Some(param),
+    )
+}
+
+fn invalid_min_str(param: &str) -> ApiError {
+    invalid_request(
+        format!("Too small: expected string to have >=1 characters (at {param})"),
+        Some(param),
+    )
+}
+
+fn invalid_min_array(param: &str) -> ApiError {
+    invalid_request(
+        format!("Too small: expected array to have >=1 items (at {param})"),
+        Some(param),
+    )
+}
+
+fn invalid_enum(param: &str, options: &str) -> ApiError {
+    invalid_request(
+        format!("Invalid option: expected one of {options} (at {param})"),
+        Some(param),
+    )
+}
+
+fn invalid_literal(param: &str, literal: &str) -> ApiError {
+    invalid_request(
+        format!("Invalid input: expected {literal} (at {param})"),
+        Some(param),
+    )
+}
+
+fn invalid_root(param: &str) -> ApiError {
+    invalid_request(format!("Invalid input (at {param})"), Some(param))
+}
+
+const ROLE_OPTIONS: &str = "\"system\"|\"developer\"|\"user\"|\"assistant\"|\"tool\"";
 
 fn require_object<'a>(value: &'a Value, param: &str) -> Result<&'a Map<String, Value>, ApiError> {
     value
@@ -108,7 +155,7 @@ fn opt_string(
     param: &str,
 ) -> Result<Option<String>, ApiError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
         Some(value) => Err(invalid_at(param, "string", value)),
     }
@@ -116,7 +163,7 @@ fn opt_string(
 
 fn opt_bool(object: &Map<String, Value>, key: &str, param: &str) -> Result<Option<bool>, ApiError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::Bool(value)) => Ok(Some(*value)),
         Some(value) => Err(invalid_at(param, "boolean", value)),
     }
@@ -128,7 +175,7 @@ fn opt_number(
     param: &str,
 ) -> Result<Option<f64>, ApiError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::Number(number)) => Ok(number.as_f64()),
         Some(value) => Err(invalid_at(param, "number", value)),
     }
@@ -147,168 +194,76 @@ fn role_of(value: &str) -> Option<MessageRole> {
 
 // --------------------------------------------------------------- validation ---
 
-fn validate_content_parts(content: &Value, base: &str) -> Result<(), ApiError> {
-    let items = match content {
-        Value::Array(items) => items,
-        other => return Err(invalid_at(base, "array", other)),
+fn validate_content_part(part: &Value) -> bool {
+    let Some(object) = part.as_object() else {
+        return false;
     };
-    for (index, part) in items.iter().enumerate() {
-        let path = format!("{base}.{index}");
-        let object = require_object(part, &path)?;
-        let kind = match object.get("type") {
-            Some(Value::String(kind)) => kind.as_str(),
-            Some(other) => return Err(invalid_at(&format!("{path}.type"), "string", other)),
-            None => {
-                return Err(invalid_request(
-                    format!("Invalid input (at {path})"),
-                    Some(&path),
-                ))
+    let Some(kind) = object.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    match kind {
+        "text" => object.get("text").is_some_and(Value::is_string),
+        "image_url" => {
+            let Some(image) = object.get("image_url").and_then(Value::as_object) else {
+                return false;
+            };
+            if !image
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|url| !url.is_empty())
+            {
+                return false;
             }
-        };
-        match kind {
-            "text" => match object.get("text") {
-                Some(Value::String(_)) => {}
-                Some(other) => return Err(invalid_at(&format!("{path}.text"), "string", other)),
-                None => {
-                    return Err(invalid_request(
-                        format!("Invalid input (at {path}.text)"),
-                        Some(&format!("{path}.text")),
-                    ))
-                }
-            },
-            "image_url" => {
-                let image = object.get("image_url").ok_or_else(|| {
-                    invalid_request(
-                        format!("Invalid input (at {path}.image_url)"),
-                        Some(&format!("{path}.image_url")),
-                    )
-                })?;
-                let image = require_object(image, &format!("{path}.image_url"))?;
-                match image.get("url") {
-                    Some(Value::String(url)) if !url.is_empty() => {}
-                    Some(other) => {
-                        return Err(invalid_at(
-                            &format!("{path}.image_url.url"),
-                            "nonempty string",
-                            other,
-                        ))
-                    }
-                    None => {
-                        return Err(invalid_request(
-                            format!("Invalid input (at {path}.image_url.url)"),
-                            Some(&format!("{path}.image_url.url")),
-                        ))
-                    }
-                }
-                if let Some(detail) = image.get("detail") {
-                    if !detail.is_string() {
-                        return Err(invalid_at(
-                            &format!("{path}.image_url.detail"),
-                            "string",
-                            detail,
-                        ));
-                    }
-                }
-            }
-            "input_audio" => {
-                let audio = object.get("input_audio").ok_or_else(|| {
-                    invalid_request(
-                        format!("Invalid input (at {path}.input_audio)"),
-                        Some(&format!("{path}.input_audio")),
-                    )
-                })?;
-                let audio = require_object(audio, &format!("{path}.input_audio"))?;
-                match audio.get("data") {
-                    Some(Value::String(data)) if !data.is_empty() => {}
-                    Some(other) => {
-                        return Err(invalid_at(
-                            &format!("{path}.input_audio.data"),
-                            "nonempty string",
-                            other,
-                        ))
-                    }
-                    None => {
-                        return Err(invalid_request(
-                            format!("Invalid input (at {path}.input_audio.data)"),
-                            Some(&format!("{path}.input_audio.data")),
-                        ))
-                    }
-                }
-                if let Some(format) = audio.get("format") {
-                    if !format.is_string() {
-                        return Err(invalid_at(
-                            &format!("{path}.input_audio.format"),
-                            "string",
-                            format,
-                        ));
-                    }
-                }
-            }
-            "video_url" => {
-                let video = object.get("video_url").ok_or_else(|| {
-                    invalid_request(
-                        format!("Invalid input (at {path}.video_url)"),
-                        Some(&format!("{path}.video_url")),
-                    )
-                })?;
-                let video = require_object(video, &format!("{path}.video_url"))?;
-                match video.get("url") {
-                    Some(Value::String(url)) if !url.is_empty() => {}
-                    Some(other) => {
-                        return Err(invalid_at(
-                            &format!("{path}.video_url.url"),
-                            "nonempty string",
-                            other,
-                        ))
-                    }
-                    None => {
-                        return Err(invalid_request(
-                            format!("Invalid input (at {path}.video_url.url)"),
-                            Some(&format!("{path}.video_url.url")),
-                        ))
-                    }
-                }
-            }
-            "file" => {
-                let file = object.get("file").ok_or_else(|| {
-                    invalid_request(
-                        format!("Invalid input (at {path}.file)"),
-                        Some(&format!("{path}.file")),
-                    )
-                })?;
-                let file = require_object(file, &format!("{path}.file"))?;
-                for field in ["filename", "file_data", "file_id", "url", "mime_type"] {
-                    if let Some(value) = file.get(field) {
-                        if !value.is_string() {
-                            return Err(invalid_at(
-                                &format!("{path}.file.{field}"),
-                                "string",
-                                value,
-                            ));
-                        }
-                    }
-                }
-            }
-            "document" => {
-                let document = object.get("document").ok_or_else(|| {
-                    invalid_request(
-                        format!("Invalid input (at {path}.document)"),
-                        Some(&format!("{path}.document")),
-                    )
-                })?;
-                if !document.is_object() {
-                    return Err(invalid_at(&format!("{path}.document"), "object", document));
-                }
-            }
-            _ => {
-                return Err(invalid_request(
-                    format!("Invalid input (at {path}.type)"),
-                    Some(&format!("{path}.type")),
-                ));
+            match image.get("detail") {
+                None => true,
+                Some(Value::String(_)) => true,
+                Some(_) => false,
             }
         }
+        "input_audio" => {
+            let Some(audio) = object.get("input_audio").and_then(Value::as_object) else {
+                return false;
+            };
+            if !audio
+                .get("data")
+                .and_then(Value::as_str)
+                .is_some_and(|data| !data.is_empty())
+            {
+                return false;
+            }
+            match audio.get("format") {
+                None => true,
+                Some(Value::String(_)) => true,
+                Some(_) => false,
+            }
+        }
+        "video_url" => object
+            .get("video_url")
+            .and_then(Value::as_object)
+            .and_then(|video| video.get("url"))
+            .and_then(Value::as_str)
+            .is_some_and(|url| !url.is_empty()),
+        "file" => {
+            let Some(file) = object.get("file").and_then(Value::as_object) else {
+                return false;
+            };
+            ["filename", "file_data", "file_id", "url", "mime_type"]
+                .iter()
+                .all(|field| match file.get(*field) {
+                    None => true,
+                    Some(Value::String(_)) => true,
+                    Some(_) => false,
+                })
+        }
+        "document" => object.get("document").is_some_and(Value::is_object),
+        _ => false,
     }
-    Ok(())
+}
+
+fn validate_content_parts(content: &Value) -> bool {
+    content
+        .as_array()
+        .is_some_and(|items| items.iter().all(validate_content_part))
 }
 
 fn validate_tools(tools: &Value) -> Result<(), ApiError> {
@@ -318,37 +273,33 @@ fn validate_tools(tools: &Value) -> Result<(), ApiError> {
     };
     for (index, tool) in items.iter().enumerate() {
         let path = format!("tools.{index}");
-        let object = require_object(tool, &path)?;
+        let object = tool
+            .as_object()
+            .ok_or_else(|| invalid_at(&path, "object", tool))?;
         if let Some(kind) = object.get("type") {
             if kind.as_str() != Some("function") {
-                return Err(invalid_request(
-                    format!("Invalid input: expected \"function\" (at {path}.type)"),
-                    Some(&format!("{path}.type")),
-                ));
+                return Err(invalid_literal(&format!("{path}.type"), "\"function\""));
             }
         }
-        let function = object.get("function").ok_or_else(|| {
-            invalid_request(
-                format!("Invalid input (at {path}.function)"),
-                Some(&format!("{path}.function")),
-            )
-        })?;
-        let function = require_object(function, &format!("{path}.function"))?;
+        let function = match object.get("function") {
+            Some(function) => function
+                .as_object()
+                .ok_or_else(|| invalid_at(&format!("{path}.function"), "object", function))?,
+            None => return Err(invalid_missing(&format!("{path}.function"), "object")),
+        };
         match function.get("name") {
-            Some(Value::String(name)) if !name.is_empty() => {}
+            Some(Value::String(name)) if name.is_empty() => {
+                return Err(invalid_min_str(&format!("{path}.function.name")));
+            }
+            Some(Value::String(_)) => {}
             Some(other) => {
                 return Err(invalid_at(
                     &format!("{path}.function.name"),
-                    "nonempty string",
+                    "string",
                     other,
                 ))
             }
-            None => {
-                return Err(invalid_request(
-                    format!("Invalid input (at {path}.function.name)"),
-                    Some(&format!("{path}.function.name")),
-                ))
-            }
+            None => return Err(invalid_missing(&format!("{path}.function.name"), "string")),
         }
         if let Some(description) = function.get("description") {
             if !description.is_string() {
@@ -363,7 +314,7 @@ fn validate_tools(tools: &Value) -> Result<(), ApiError> {
             if !parameters.is_object() {
                 return Err(invalid_at(
                     &format!("{path}.function.parameters"),
-                    "object",
+                    "record",
                     parameters,
                 ));
             }
@@ -387,90 +338,62 @@ fn validate_tool_choice(choice: &Value) -> Result<(), ApiError> {
         Value::Object(object) => {
             if let Some(kind) = object.get("type") {
                 if !kind.is_string() {
-                    return Err(invalid_at("tool_choice.type", "string", kind));
+                    return Err(invalid_root("tool_choice"));
                 }
             }
-            let function = object.get("function").ok_or_else(|| {
-                invalid_request("Invalid input (at tool_choice.function)", Some("tool_choice"))
-            })?;
-            let function = function.as_object().ok_or_else(|| {
-                invalid_request("Invalid input (at tool_choice.function)", Some("tool_choice"))
-            })?;
+            let Some(function) = object.get("function").and_then(Value::as_object) else {
+                return Err(invalid_root("tool_choice"));
+            };
             match function.get("name") {
-                Some(Value::String(name)) if !name.is_empty() => Ok(()),
-                _ => Err(invalid_request(
-                    "Invalid input (at tool_choice.function.name)",
-                    Some("tool_choice"),
-                )),
+                Some(Value::String(name)) if name.is_empty() => {
+                    Err(invalid_min_str("tool_choice.function.name"))
+                }
+                Some(Value::String(_)) => Ok(()),
+                _ => Err(invalid_root("tool_choice")),
             }
         }
-        other => Err(invalid_request(
-            format!("Invalid input (at tool_choice): expected auto, none, required or a named function, received {other}"),
-            Some("tool_choice"),
-        )),
+        _ => Err(invalid_root("tool_choice")),
     }
 }
 
-fn validate_response_format(format: &Value) -> Result<(), ApiError> {
-    let object = require_object(format, "response_format")?;
-    let kind = match object.get("type") {
-        Some(Value::String(kind)) => kind.as_str(),
-        Some(other) => return Err(invalid_at("response_format.type", "string", other)),
-        None => {
-            return Err(invalid_request(
-                "Invalid input (at response_format.type)",
-                Some("response_format.type"),
-            ))
-        }
+fn validate_response_format(format: &Value) -> bool {
+    let Some(object) = format.as_object() else {
+        return false;
+    };
+    let Some(kind) = object.get("type").and_then(Value::as_str) else {
+        return false;
     };
     if !matches!(kind, "text" | "json_object" | "json_schema") {
-        return Err(invalid_request(
-            format!("Invalid input (at response_format.type): unsupported response_format type `{kind}`"),
-            Some("response_format.type"),
-        ));
+        return false;
     }
     if kind == "json_schema" {
         if let Some(spec) = object.get("json_schema") {
-            let spec = require_object(spec, "response_format.json_schema")?;
+            let Some(spec) = spec.as_object() else {
+                return false;
+            };
             if let Some(name) = spec.get("name") {
                 if !name.is_string() {
-                    return Err(invalid_at(
-                        "response_format.json_schema.name",
-                        "string",
-                        name,
-                    ));
+                    return false;
                 }
             }
             if let Some(description) = spec.get("description") {
                 if !description.is_string() {
-                    return Err(invalid_at(
-                        "response_format.json_schema.description",
-                        "string",
-                        description,
-                    ));
+                    return false;
                 }
             }
             if let Some(schema) = spec.get("schema") {
                 if !schema.is_object() {
-                    return Err(invalid_at(
-                        "response_format.json_schema.schema",
-                        "object",
-                        schema,
-                    ));
+                    return false;
                 }
             }
             if let Some(strict) = spec.get("strict") {
                 if !strict.is_boolean() {
-                    return Err(invalid_at(
-                        "response_format.json_schema.strict",
-                        "boolean",
-                        strict,
-                    ));
+                    return false;
                 }
             }
         }
     }
-    Ok(())
+    true
 }
 
 fn validate_messages(messages: &Value) -> Result<(), ApiError> {
@@ -479,35 +402,26 @@ fn validate_messages(messages: &Value) -> Result<(), ApiError> {
         other => return Err(invalid_at("messages", "array", other)),
     };
     if items.is_empty() {
-        return Err(invalid_request(
-            "Too small: expected array to have >=1 items (at messages)",
-            Some("messages"),
-        ));
+        return Err(invalid_min_array("messages"));
     }
     for (index, message) in items.iter().enumerate() {
         let path = format!("messages.{index}");
-        let object = require_object(message, &path)?;
-        match object.get("role") {
-            Some(Value::String(role)) if role_of(role).is_some() => {}
-            Some(other) => return Err(invalid_at(&format!("{path}.role"), "enum", other)),
-            None => {
-                return Err(invalid_request(
-                    format!("Invalid input (at {path}.role)"),
-                    Some(&format!("{path}.role")),
-                ))
-            }
+        let object = message
+            .as_object()
+            .ok_or_else(|| invalid_at(&path, "object", message))?;
+        match object.get("role").and_then(Value::as_str) {
+            Some(role) if role_of(role).is_some() => {}
+            _ => return Err(invalid_enum(&format!("{path}.role"), ROLE_OPTIONS)),
         }
         if let Some(content) = object.get("content") {
             match content {
                 Value::Null | Value::String(_) => {}
-                Value::Array(_) => validate_content_parts(content, &format!("{path}.content"))?,
-                other => {
-                    return Err(invalid_at(
-                        &format!("{path}.content"),
-                        "string or array",
-                        other,
-                    ))
+                Value::Array(_) => {
+                    if !validate_content_parts(content) {
+                        return Err(invalid_root(&format!("{path}.content")));
+                    }
                 }
+                _ => return Err(invalid_root(&format!("{path}.content"))),
             }
         }
         if let Some(calls) = object.get("tool_calls") {
@@ -517,7 +431,9 @@ fn validate_messages(messages: &Value) -> Result<(), ApiError> {
             };
             for (call_index, call) in calls.iter().enumerate() {
                 let call_path = format!("{path}.tool_calls.{call_index}");
-                let call_object = require_object(call, &call_path)?;
+                let call_object = call
+                    .as_object()
+                    .ok_or_else(|| invalid_at(&call_path, "object", call))?;
                 if let Some(id) = call_object.get("id") {
                     if !id.is_string() {
                         return Err(invalid_at(&format!("{call_path}.id"), "string", id));
@@ -528,26 +444,30 @@ fn validate_messages(messages: &Value) -> Result<(), ApiError> {
                         return Err(invalid_at(&format!("{call_path}.type"), "string", kind));
                     }
                 }
-                let function = call_object.get("function").ok_or_else(|| {
-                    invalid_request(
-                        format!("Invalid input (at {call_path}.function)"),
-                        Some(&format!("{call_path}.function")),
-                    )
-                })?;
-                let function = require_object(function, &format!("{call_path}.function"))?;
+                let function = match call_object.get("function") {
+                    Some(function) => function.as_object().ok_or_else(|| {
+                        invalid_at(&format!("{call_path}.function"), "object", function)
+                    })?,
+                    None => {
+                        return Err(invalid_missing(&format!("{call_path}.function"), "object"))
+                    }
+                };
                 match function.get("name") {
-                    Some(Value::String(name)) if !name.is_empty() => {}
+                    Some(Value::String(name)) if name.is_empty() => {
+                        return Err(invalid_min_str(&format!("{call_path}.function.name")));
+                    }
+                    Some(Value::String(_)) => {}
                     Some(other) => {
                         return Err(invalid_at(
                             &format!("{call_path}.function.name"),
-                            "nonempty string",
+                            "string",
                             other,
                         ))
                     }
                     None => {
-                        return Err(invalid_request(
-                            format!("Invalid input (at {call_path}.function.name)"),
-                            Some(&format!("{call_path}.function.name")),
+                        return Err(invalid_missing(
+                            &format!("{call_path}.function.name"),
+                            "string",
                         ))
                     }
                 }
@@ -577,7 +497,17 @@ fn parse_chat_request(raw: Value) -> Result<Map<String, Value>, ApiError> {
     let stripped = strip_null_fields(raw, NULLABLE_TOP_LEVEL_FIELDS);
     let mut object = match stripped {
         Value::Object(object) => object,
-        _ => return Err(invalid_request("Invalid request body.", None)),
+        other => {
+            let actual = if other.is_null() {
+                "undefined"
+            } else {
+                actual_type(&other)
+            };
+            return Err(invalid_request(
+                format!("Invalid input: expected object, received {actual}"),
+                None,
+            ));
+        }
     };
     retain_declared(
         &mut object,
@@ -620,18 +550,14 @@ fn parse_chat_request(raw: Value) -> Result<Map<String, Value>, ApiError> {
         ],
     );
     match object.get("model") {
-        Some(Value::String(model)) if !model.is_empty() => {}
-        Some(other) => return Err(invalid_at("model", "nonempty string", other)),
-        None => return Err(invalid_request("Invalid input (at model)", Some("model"))),
+        Some(Value::String(model)) if model.is_empty() => return Err(invalid_min_str("model")),
+        Some(Value::String(_)) => {}
+        Some(other) => return Err(invalid_at("model", "string", other)),
+        None => return Err(invalid_missing("model", "string")),
     }
     match object.get("messages") {
         Some(messages) => validate_messages(messages)?,
-        None => {
-            return Err(invalid_request(
-                "Invalid input (at messages)",
-                Some("messages"),
-            ))
-        }
+        None => return Err(invalid_missing("messages", "array")),
     }
     opt_bool(&object, "stream", "stream")?;
     if let Some(options) = object.get("stream_options") {
@@ -651,16 +577,13 @@ fn parse_chat_request(raw: Value) -> Result<Map<String, Value>, ApiError> {
         opt_number(&object, key, key)?;
     }
     if let Some(stop) = object.get("stop") {
-        match stop {
-            Value::String(_) => {}
-            Value::Array(items) => {
-                for (index, item) in items.iter().enumerate() {
-                    if !item.is_string() {
-                        return Err(invalid_at(&format!("stop.{index}"), "string", item));
-                    }
-                }
-            }
-            other => return Err(invalid_at("stop", "string or array", other)),
+        let valid = match stop {
+            Value::String(_) => true,
+            Value::Array(items) => items.iter().all(Value::is_string),
+            _ => false,
+        };
+        if !valid {
+            return Err(invalid_root("stop"));
         }
     }
     opt_string(&object, "reasoning_effort", "reasoning_effort")?;
@@ -703,19 +626,19 @@ fn parse_chat_request(raw: Value) -> Result<Map<String, Value>, ApiError> {
         match function_call {
             Value::String(_) => {}
             Value::Object(object) => match object.get("name") {
-                Some(Value::String(name)) if !name.is_empty() => {}
-                _ => {
-                    return Err(invalid_request(
-                        "Invalid input (at function_call.name)",
-                        Some("function_call"),
-                    ))
+                Some(Value::String(name)) if name.is_empty() => {
+                    return Err(invalid_min_str("function_call.name"));
                 }
+                Some(Value::String(_)) => {}
+                _ => return Err(invalid_root("function_call")),
             },
-            other => return Err(invalid_at("function_call", "string or object", other)),
+            _ => return Err(invalid_root("function_call")),
         }
     }
     if let Some(format) = object.get("response_format") {
-        validate_response_format(format)?;
+        if !validate_response_format(format) {
+            return Err(invalid_root("response_format"));
+        }
     }
     Ok(object)
 }
@@ -1324,8 +1247,11 @@ async fn build_request(
 
 // ------------------------------------------------------------- route handler ---
 
-async fn handle_chat(ctx: Arc<AppContext>, request: Request) -> Result<Response, ApiError> {
-    let meta = RequestMeta::from_request(&request);
+async fn handle_chat(
+    ctx: Arc<AppContext>,
+    request: Request,
+    meta: RequestMeta,
+) -> Result<Response, ApiError> {
     let disconnect = meta
         .disconnect
         .as_ref()
@@ -1395,9 +1321,10 @@ async fn handle_chat(ctx: Arc<AppContext>, request: Request) -> Result<Response,
 }
 
 async fn chat_handler(State(ctx): State<Arc<AppContext>>, request: Request) -> Response {
-    match handle_chat(ctx, request).await {
+    let meta = RequestMeta::from_request(&request);
+    match handle_chat(ctx.clone(), request, meta.clone()).await {
         Ok(response) => response,
-        Err(error) => error_response(&error),
+        Err(error) => error_response_with_log(&ctx, &meta, "/v1/chat/completions", &error),
     }
 }
 
@@ -1570,21 +1497,73 @@ async fn stream_chat(
     };
     let mut stream = ctx.completion.run(internal.clone(), completion_options);
 
-    // Pull events until the stream is committed or fails before any head. A
-    // leading `usage` event does not open the writer, mirroring the oracle.
+    // Mirror the oracle's lazy writer: the head is committed only when the
+    // event would have called `ensure()` (start, visible text/reasoning, tool
+    // calls, exposed native tools, a flushed stop tail, or terminal success).
+    // Events that never open the writer are buffered for the task, and a
+    // pre-head error or errored end still answers with a real HTTP status.
+    let expose_native_tools = ctx.config.expose_native_tools;
     let mut prefix: Vec<CompletionEvent> = Vec::new();
+    let mut pre_filter = StopFilter::new(options.stop.iter().cloned());
+    let mut pre_text_length = 0usize;
+    let mut pre_reasoning_length = 0usize;
+    let mut pre_failure: Option<ApiError> = None;
     loop {
-        match stream.next().await {
-            Some(CompletionEvent::Error { error, .. }) => {
-                drop(stream);
-                return Err(error);
-            }
-            Some(event @ CompletionEvent::Usage { .. }) => prefix.push(event),
-            Some(event) => {
-                prefix.push(event);
+        let event = match stream.next().await {
+            Some(event) => event,
+            None => {
+                let tail = pre_filter.finish();
+                if !tail.is_empty() {
+                    break;
+                }
+                if let Some(error) = pre_failure {
+                    drop(stream);
+                    return Err(error);
+                }
                 break;
             }
-            None => break,
+        };
+        if let CompletionEvent::Error { error, .. } = &event {
+            let error = error.clone();
+            drop(stream);
+            return Err(error);
+        }
+        let mut trigger = false;
+        match &event {
+            CompletionEvent::Start { .. } => trigger = true,
+            CompletionEvent::TextDelta { text, .. } => {
+                let released = pre_filter.push(text);
+                pre_text_length += utf16_len(text);
+                trigger = !released.is_empty();
+            }
+            CompletionEvent::TextEnd { text, .. } => {
+                if utf16_len(text) > pre_text_length {
+                    let delta = utf16_suffix(text, pre_text_length);
+                    pre_text_length = utf16_len(text);
+                    let released = pre_filter.push(&delta);
+                    trigger = !released.is_empty();
+                }
+            }
+            CompletionEvent::ReasoningDelta { .. } => trigger = true,
+            CompletionEvent::ReasoningEnd { text, .. } => {
+                if utf16_len(text) > pre_reasoning_length {
+                    pre_reasoning_length = utf16_len(text);
+                    trigger = true;
+                }
+            }
+            CompletionEvent::ToolCalls { calls } => trigger = !calls.is_empty(),
+            CompletionEvent::NativeTool { .. } => trigger = expose_native_tools,
+            CompletionEvent::End { finish_reason, .. } => {
+                if *finish_reason == FinishReason::Error && pre_failure.is_none() {
+                    pre_failure = Some(failed_turn_error());
+                }
+            }
+            CompletionEvent::Usage { .. } => {}
+            CompletionEvent::Error { .. } => {}
+        }
+        prefix.push(event);
+        if trigger {
+            break;
         }
     }
 

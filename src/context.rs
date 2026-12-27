@@ -19,6 +19,14 @@ use crate::upstream::sessions::SessionStore;
 use crate::upstream::turns::TurnRegistry;
 use crate::usage::UsageLedger;
 
+/// Correlation id for one inbound request.
+///
+/// Server middleware may insert this extension into the request before routing;
+/// adapters read it for completion options, request logs and the shared id. When
+/// absent they derive one from `x-request-id` (or generate a UUID).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestId(pub String);
+
 /// Shared application context handed to every route module.
 #[derive(Clone)]
 pub struct AppContext {

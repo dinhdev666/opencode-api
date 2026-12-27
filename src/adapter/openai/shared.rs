@@ -8,11 +8,12 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::Request;
 use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
+use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 
 use crate::adapter::common::http::header_value;
@@ -21,12 +22,14 @@ use crate::adapter::openai::sse_support::open_sse_response;
 use crate::auth::{request_key_fingerprint, AuthOutcome};
 use crate::config::Config;
 use crate::context::AppContext;
+use crate::context::RequestId;
 use crate::errors::{to_openai_error, ApiError, ApiErrorOptions, ErrorKind};
 use crate::http::disconnect::{ConnectionLifecycle, DisconnectEvents};
 use crate::http::resolve_request_id;
 use crate::http::sse::{
     sse_writer_options, ChannelSseTransport, ChannelSseTransportOptions, SseWriter,
 };
+use crate::logger::LogFields;
 use crate::types::{CollectedCompletion, FinishReason, InternalMessage, MessageRole, Usage};
 
 /// Generation knobs the gateway records but cannot apply, in stable order.
@@ -471,6 +474,55 @@ pub fn error_response(error: &ApiError) -> Response {
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
+/// Emit the central error log events for an adapter-returned [`ApiError`].
+///
+/// Mirrors `src/server.ts`'s `setErrorHandler`:
+/// - status >= 500: error `{ err, code }` logged as `request failed`;
+/// - status 401: warn `{ requestId, method, route }` as an authentication
+///   rejection (the auth middleware normally owns the 401 path);
+/// - every other 4xx: debug `{ code, message }` logged as `request rejected`.
+///
+/// Every event carries `reqId`, the child binding Fastify's `request.log` adds.
+pub fn log_error(ctx: &AppContext, meta: &RequestMeta, route: &str, error: &ApiError) {
+    if error.status >= 500 {
+        ctx.log.error(
+            LogFields::new()
+                .string("reqId", meta.request_id.clone())
+                .err(error)
+                .string("code", error.code.clone()),
+            "request failed",
+        );
+    } else if error.status == 401 {
+        ctx.log.warn(
+            LogFields::new()
+                .string("reqId", meta.request_id.clone())
+                .string("requestId", meta.request_id.clone())
+                .string("method", meta.method.clone())
+                .string("route", route.to_string()),
+            "request rejected: authentication failed",
+        );
+    } else {
+        ctx.log.debug(
+            LogFields::new()
+                .string("reqId", meta.request_id.clone())
+                .string("code", error.code.clone())
+                .string("message", error.message.clone()),
+            "request rejected",
+        );
+    }
+}
+
+/// Log an adapter error through the central vocabulary and render its envelope.
+pub fn error_response_with_log(
+    ctx: &AppContext,
+    meta: &RequestMeta,
+    route: &str,
+    error: &ApiError,
+) -> Response {
+    log_error(ctx, meta, route, error);
+    error_response(error)
+}
+
 /// Render a JSON body with the documented content type.
 pub fn json_response(status: u16, body: &Value) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
@@ -485,6 +537,10 @@ pub fn json_response(status: u16, body: &Value) -> Response {
 const INVALID_JSON_CODE: &str = "FST_ERR_CTP_INVALID_JSON_BODY";
 /// Error code Fastify uses for a body over the configured limit.
 const BODY_TOO_LARGE_CODE: &str = "FST_ERR_CTP_BODY_TOO_LARGE";
+/// Error code Fastify uses for an unsupported or missing content type with a body.
+const INVALID_MEDIA_TYPE_CODE: &str = "FST_ERR_CTP_INVALID_MEDIA_TYPE";
+/// Error code Fastify uses for an empty application/json body.
+const EMPTY_JSON_BODY_CODE: &str = "FST_ERR_CTP_EMPTY_JSON_BODY";
 
 fn framework_error(code: &str, status: u16) -> ApiError {
     ApiError::new(
@@ -498,21 +554,83 @@ fn framework_error(code: &str, status: u16) -> ApiError {
     )
 }
 
-/// Read and parse a JSON request body with the configured size limit.
+/// Read and parse a JSON request body with Fastify-compatible framing.
+///
+/// Reproduces the content-type parsers and body reader the oracle gets from
+/// Fastify:
+/// - `application/json` (parameters ignored, case-insensitive) parses JSON; an
+///   empty body is `400 FST_ERR_CTP_EMPTY_JSON_BODY`, malformed JSON is
+///   `400 FST_ERR_CTP_INVALID_JSON_BODY`, and a body over `limit` bytes is
+///   `413 FST_ERR_CTP_BODY_TOO_LARGE`;
+/// - `text/plain` yields a string (possibly empty);
+/// - any other content type, or a body sent without one, is
+///   `415 FST_ERR_CTP_INVALID_MEDIA_TYPE`;
+/// - no content type and no bytes is an absent body (`Value::Null`);
+/// - a body-stream/connection error becomes an internal error instead of being
+///   misreported as an oversized body.
+///
+/// Task 18 can reuse this helper for any route that parses a JSON body, so the
+/// framework error codes and messages stay identical across the binary.
 pub async fn read_json_body(request: Request, limit: u64) -> Result<Value, ApiError> {
-    let bytes: Bytes = axum::body::to_bytes(request.into_body(), limit.max(1) as usize)
-        .await
-        .map_err(|_| framework_error(BODY_TOO_LARGE_CODE, 413))?;
-    if bytes.is_empty() {
-        return Ok(Value::Null);
+    let content_type = header_value(request.headers(), "content-type");
+    let media_type = content_type
+        .as_deref()
+        .map(|value| value.split(';').next().unwrap_or("").trim().to_lowercase())
+        .unwrap_or_default();
+    enum Parser {
+        None,
+        Json,
+        Text,
     }
-    serde_json::from_slice(&bytes).map_err(|_| framework_error(INVALID_JSON_CODE, 400))
+    let parser = match media_type.as_str() {
+        "" => Parser::None,
+        "application/json" => Parser::Json,
+        "text/plain" => Parser::Text,
+        _ => return Err(framework_error(INVALID_MEDIA_TYPE_CODE, 415)),
+    };
+
+    let mut stream = request.into_body().into_data_stream();
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut buffer: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let bytes = match chunk {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return Err(ApiError::internal(
+                    "Internal server error while handling the request.",
+                )
+                .with_details(json!({ "reason": error.to_string() })));
+            }
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        if matches!(parser, Parser::None) {
+            return Err(framework_error(INVALID_MEDIA_TYPE_CODE, 415));
+        }
+        if buffer.len().saturating_add(bytes.len()) > limit {
+            return Err(framework_error(BODY_TOO_LARGE_CODE, 413));
+        }
+        buffer.extend_from_slice(&bytes);
+    }
+    match parser {
+        Parser::None => Ok(Value::Null),
+        Parser::Text => Ok(Value::String(String::from_utf8_lossy(&buffer).into_owned())),
+        Parser::Json => {
+            if buffer.is_empty() {
+                return Err(framework_error(EMPTY_JSON_BODY_CODE, 400));
+            }
+            let slice = buffer.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buffer);
+            serde_json::from_slice(slice).map_err(|_| framework_error(INVALID_JSON_CODE, 400))
+        }
+    }
 }
 
 /// Headers, request id, key fingerprint and auth identity for one request.
 #[derive(Clone)]
 pub struct RequestMeta {
     pub headers: axum::http::HeaderMap,
+    pub method: String,
     pub request_id: String,
     pub key_fingerprint: String,
     /// Optional per-request connection lifecycle installed by the server
@@ -534,10 +652,17 @@ impl RequestMeta {
             } else {
                 None
             };
-        let request_id = resolve_request_id(&headers);
+        let request_id = request
+            .extensions()
+            .get::<RequestId>()
+            .filter(|id| !id.0.is_empty())
+            .map(|id| id.0.clone())
+            .unwrap_or_else(|| resolve_request_id(&headers));
+        let method = request.method().as_str().to_string();
         let key_fingerprint = request_key_fingerprint(auth).to_string();
         Self {
             headers,
+            method,
             request_id,
             key_fingerprint,
             disconnect,

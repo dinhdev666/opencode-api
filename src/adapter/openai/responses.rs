@@ -25,7 +25,7 @@ use crate::adapter::common::tools::normalise_arguments;
 use crate::adapter::common::usage::{estimate_conversation_tokens, openai_token_totals};
 use crate::adapter::openai::shared::{
     assert_honoured_parameters, assert_media_role, audio_mime, commit_sse, completion_cost,
-    create_sse, error_response, has_renderable_content, invalid_request, json_response,
+    create_sse, error_response_with_log, has_renderable_content, invalid_request, json_response,
     reject_unsupported, retain_declared, unapplied_parameters, unix_seconds, utf16_len,
     utf16_suffix, RequestMeta,
 };
@@ -49,20 +49,92 @@ const FAILED_TURN_MESSAGE: &str = "The upstream completion ended with an error."
 
 // --------------------------------------------------------------- validation ---
 
-fn invalid_at(param: &str, expected: &str, value: &Value) -> ApiError {
-    let actual = match value {
+fn actual_type(value: &Value) -> &'static str {
+    match value {
         Value::Null => "null",
         Value::Bool(_) => "boolean",
         Value::Number(_) => "number",
         Value::String(_) => "string",
         Value::Array(_) => "array",
         Value::Object(_) => "object",
-    };
+    }
+}
+
+fn top_type(param: &str, expected: &str, value: &Value) -> ApiError {
     invalid_request(
-        format!("Invalid input: expected {expected}, received {actual} (at {param})"),
+        format!(
+            "Invalid input: expected {expected}, received {}",
+            actual_type(value)
+        ),
         Some(param),
     )
 }
+
+fn top_missing(param: &str, expected: &str) -> ApiError {
+    invalid_request(
+        format!("Invalid input: expected {expected}, received undefined"),
+        Some(param),
+    )
+}
+
+fn top_min_str(param: &str) -> ApiError {
+    invalid_request(
+        "Too small: expected string to have >=1 characters",
+        Some(param),
+    )
+}
+
+fn top_min_array(param: &str) -> ApiError {
+    invalid_request("Too small: expected array to have >=1 items", Some(param))
+}
+
+fn top_enum(param: &str, options: &str) -> ApiError {
+    invalid_request(
+        format!("Invalid option: expected one of {options}"),
+        Some(param),
+    )
+}
+
+fn top_literal(param: &str, literal: &str) -> ApiError {
+    invalid_request(format!("Invalid input: expected {literal}"), Some(param))
+}
+
+fn item_type(param: &str, expected: &str, value: &Value) -> ApiError {
+    invalid_request(
+        format!(
+            "Invalid input: expected {expected}, received {} (at {param})",
+            actual_type(value)
+        ),
+        Some(param),
+    )
+}
+
+fn item_missing(param: &str, expected: &str) -> ApiError {
+    invalid_request(
+        format!("Invalid input: expected {expected}, received undefined (at {param})"),
+        Some(param),
+    )
+}
+
+fn item_enum(param: &str, options: &str) -> ApiError {
+    invalid_request(
+        format!("Invalid option: expected one of {options} (at {param})"),
+        Some(param),
+    )
+}
+
+fn item_literal(param: &str, literal: &str) -> ApiError {
+    invalid_request(
+        format!("Invalid input: expected {literal} (at {param})"),
+        Some(param),
+    )
+}
+
+const RESPONSE_ROLE_OPTIONS: &str = "\"user\"|\"assistant\"|\"system\"|\"developer\"";
+const RESPONSE_SUMMARY_OPTIONS: &str = "\"auto\"|\"concise\"|\"detailed\"";
+const RESPONSE_TRUNCATION_OPTIONS: &str = "\"auto\"|\"disabled\"";
+const RESPONSE_VERBOSITY_OPTIONS: &str = "\"low\"|\"medium\"|\"high\"";
+const RESPONSE_TEXT_FORMAT_OPTIONS: &str = "\"text\"|\"json_object\"|\"json_schema\"";
 
 fn opt_string(
     object: &Map<String, Value>,
@@ -70,17 +142,17 @@ fn opt_string(
     param: &str,
 ) -> Result<Option<String>, ApiError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
-        Some(value) => Err(invalid_at(param, "string", value)),
+        Some(value) => Err(top_type(param, "string", value)),
     }
 }
 
 fn opt_bool(object: &Map<String, Value>, key: &str, param: &str) -> Result<Option<bool>, ApiError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::Bool(value)) => Ok(Some(*value)),
-        Some(value) => Err(invalid_at(param, "boolean", value)),
+        Some(value) => Err(top_type(param, "boolean", value)),
     }
 }
 
@@ -90,9 +162,9 @@ fn opt_number(
     param: &str,
 ) -> Result<Option<f64>, ApiError> {
     match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::Number(number)) => Ok(number.as_f64()),
-        Some(value) => Err(invalid_at(param, "number", value)),
+        Some(value) => Err(top_type(param, "number", value)),
     }
 }
 
@@ -103,207 +175,109 @@ fn is_media_part_type(kind: &str) -> bool {
     )
 }
 
-fn validate_media_url(value: &Value, param: &str) -> Result<(), ApiError> {
+fn valid_media_url(value: &Value) -> bool {
     match value {
-        Value::String(_) => Ok(()),
-        Value::Object(object) => match object.get("url") {
-            Some(Value::String(_)) => Ok(()),
-            Some(other) => Err(invalid_at(&format!("{param}.url"), "string", other)),
-            None => Err(invalid_request(
-                format!("Invalid input (at {param}.url)"),
-                Some(&format!("{param}.url")),
-            )),
-        },
-        other => Err(invalid_at(param, "string or object", other)),
+        Value::String(_) => true,
+        Value::Object(object) => object.get("url").is_some_and(Value::is_string),
+        _ => false,
     }
 }
 
-fn validate_content_part(part: &Value, param: &str) -> Result<(), ApiError> {
-    let object = part
-        .as_object()
-        .ok_or_else(|| invalid_at(param, "object", part))?;
-    let kind = match object.get("type") {
-        Some(Value::String(kind)) => kind.as_str(),
-        Some(other) => return Err(invalid_at(&format!("{param}.type"), "string", other)),
-        None => {
-            return Err(invalid_request(
-                format!("Invalid input (at {param}.type)"),
-                Some(&format!("{param}.type")),
-            ))
-        }
+fn valid_content_part(part: &Value) -> bool {
+    let Some(object) = part.as_object() else {
+        return false;
+    };
+    let Some(kind) = object.get("type").and_then(Value::as_str) else {
+        return false;
     };
     match kind {
-        "input_text" | "output_text" | "summary_text" => match object.get("text") {
-            Some(Value::String(_)) => {}
-            Some(other) => return Err(invalid_at(&format!("{param}.text"), "string", other)),
-            None => {
-                return Err(invalid_request(
-                    format!("Invalid input (at {param}.text)"),
-                    Some(&format!("{param}.text")),
-                ))
-            }
-        },
-        "refusal" => match object.get("refusal") {
-            Some(Value::String(_)) => {}
-            Some(other) => return Err(invalid_at(&format!("{param}.refusal"), "string", other)),
-            None => {
-                return Err(invalid_request(
-                    format!("Invalid input (at {param}.refusal)"),
-                    Some(&format!("{param}.refusal")),
-                ))
-            }
-        },
+        "input_text" | "output_text" | "summary_text" => {
+            object.get("text").is_some_and(Value::is_string)
+        }
+        "refusal" => object.get("refusal").is_some_and(Value::is_string),
         "input_image" => {
             if let Some(image) = object.get("image_url") {
-                validate_media_url(image, &format!("{param}.image_url"))?;
-            }
-            if let Some(file_id) = object.get("file_id") {
-                if !file_id.is_string() {
-                    return Err(invalid_at(&format!("{param}.file_id"), "string", file_id));
+                if !valid_media_url(image) {
+                    return false;
                 }
             }
-            if let Some(detail) = object.get("detail") {
-                if !detail.is_string() {
-                    return Err(invalid_at(&format!("{param}.detail"), "string", detail));
-                }
-            }
+            ["file_id", "detail"]
+                .iter()
+                .all(|field| match object.get(*field) {
+                    None => true,
+                    Some(Value::String(_)) => true,
+                    Some(_) => false,
+                })
         }
-        "input_file" => {
-            for field in ["filename", "file_data", "file_url", "file_id"] {
-                if let Some(value) = object.get(field) {
-                    if !value.is_string() {
-                        return Err(invalid_at(&format!("{param}.{field}"), "string", value));
-                    }
-                }
-            }
-        }
+        "input_file" => ["filename", "file_data", "file_url", "file_id"]
+            .iter()
+            .all(|field| match object.get(*field) {
+                None => true,
+                Some(Value::String(_)) => true,
+                Some(_) => false,
+            }),
         "input_audio" => {
-            let audio = object.get("input_audio").ok_or_else(|| {
-                invalid_request(
-                    format!("Invalid input (at {param}.input_audio)"),
-                    Some(&format!("{param}.input_audio")),
-                )
-            })?;
-            let audio = audio
-                .as_object()
-                .ok_or_else(|| invalid_at(&format!("{param}.input_audio"), "object", audio))?;
-            match audio.get("data") {
-                Some(Value::String(_)) => {}
-                Some(other) => {
-                    return Err(invalid_at(
-                        &format!("{param}.input_audio.data"),
-                        "string",
-                        other,
-                    ))
-                }
-                None => {
-                    return Err(invalid_request(
-                        format!("Invalid input (at {param}.input_audio.data)"),
-                        Some(&format!("{param}.input_audio.data")),
-                    ))
-                }
-            }
-            match audio.get("format") {
-                Some(Value::String(_)) => {}
-                Some(other) => {
-                    return Err(invalid_at(
-                        &format!("{param}.input_audio.format"),
-                        "string",
-                        other,
-                    ))
-                }
-                None => {
-                    return Err(invalid_request(
-                        format!("Invalid input (at {param}.input_audio.format)"),
-                        Some(&format!("{param}.input_audio.format")),
-                    ))
-                }
-            }
+            let Some(audio) = object.get("input_audio").and_then(Value::as_object) else {
+                return false;
+            };
+            audio.get("data").is_some_and(Value::is_string)
+                && audio.get("format").is_some_and(Value::is_string)
         }
-        "video_url" => {
-            let video = object.get("video_url").ok_or_else(|| {
-                invalid_request(
-                    format!("Invalid input (at {param}.video_url)"),
-                    Some(&format!("{param}.video_url")),
-                )
-            })?;
-            validate_media_url(video, &format!("{param}.video_url"))?;
-        }
-        _ => {
-            return Err(invalid_request(
-                format!("Invalid input (at {param}.type)"),
-                Some(&format!("{param}.type")),
-            ));
-        }
+        "video_url" => object.get("video_url").is_some_and(valid_media_url),
+        _ => false,
     }
-    Ok(())
 }
 
-fn validate_content(content: &Value, param: &str) -> Result<(), ApiError> {
-    match content {
-        Value::String(_) => Ok(()),
-        Value::Array(items) => {
-            for (index, part) in items.iter().enumerate() {
-                validate_content_part(part, &format!("{param}.{index}"))?;
-            }
-            Ok(())
-        }
-        other => Err(invalid_at(param, "string or array", other)),
-    }
+fn valid_content_parts(content: &Value) -> bool {
+    content
+        .as_array()
+        .is_some_and(|items| items.iter().all(valid_content_part))
 }
 
 fn validate_message_item(object: &Map<String, Value>, index: usize) -> Result<(), ApiError> {
     let base = format!("input.{index}");
     if let Some(kind) = object.get("type") {
         if kind.as_str() != Some("message") {
-            return Err(invalid_request(
-                format!("Invalid input: expected \"message\" (at {base}.type)"),
-                Some(&format!("{base}.type")),
-            ));
+            return Err(item_literal(&format!("{base}.type"), "\"message\""));
         }
     }
-    match object.get("role") {
-        Some(Value::String(role))
-            if matches!(role.as_str(), "user" | "assistant" | "system" | "developer") => {}
-        Some(other) => return Err(invalid_at(&format!("{base}.role"), "enum", other)),
-        None => {
-            return Err(invalid_request(
-                format!("Invalid input (at {base}.role)"),
-                Some(&format!("{base}.role")),
-            ))
-        }
+    match object.get("role").and_then(Value::as_str) {
+        Some("user" | "assistant" | "system" | "developer") => {}
+        _ => return Err(item_enum(&format!("{base}.role"), RESPONSE_ROLE_OPTIONS)),
     }
     match object.get("content") {
-        Some(content) => validate_content(content, &format!("{base}.content")),
-        None => Err(invalid_request(
-            format!("Invalid input (at {base}.content)"),
-            Some(&format!("{base}.content")),
-        )),
+        None => Err(item_missing(&format!("{base}.content"), "string")),
+        Some(Value::String(_)) => Ok(()),
+        Some(content @ Value::Array(_)) => {
+            if valid_content_parts(content) {
+                Ok(())
+            } else {
+                Err(item_type(&format!("{base}.content"), "string", content))
+            }
+        }
+        Some(other) => Err(item_type(&format!("{base}.content"), "string", other)),
     }
 }
 
 fn validate_reasoning_parts(value: &Value, param: &str) -> Result<(), ApiError> {
-    let items = value
-        .as_array()
-        .ok_or_else(|| invalid_at(param, "array", value))?;
+    let items = match value {
+        Value::Array(items) => items,
+        other => return Err(item_type(param, "array", other)),
+    };
     for (index, part) in items.iter().enumerate() {
         let path = format!("{param}.{index}");
-        let object = part
-            .as_object()
-            .ok_or_else(|| invalid_at(&path, "object", part))?;
+        let object = match part {
+            Value::Object(object) => object,
+            other => return Err(item_type(&path, "object", other)),
+        };
         match object.get("type") {
             Some(Value::String(_)) => {}
-            Some(other) => return Err(invalid_at(&format!("{path}.type"), "string", other)),
-            None => {
-                return Err(invalid_request(
-                    format!("Invalid input (at {path}.type)"),
-                    Some(&format!("{path}.type")),
-                ))
-            }
+            Some(other) => return Err(item_type(&format!("{path}.type"), "string", other)),
+            None => return Err(item_missing(&format!("{path}.type"), "string")),
         }
         if let Some(text) = object.get("text") {
             if !text.is_string() {
-                return Err(invalid_at(&format!("{path}.text"), "string", text));
+                return Err(item_type(&format!("{path}.text"), "string", text));
             }
         }
     }
@@ -313,87 +287,56 @@ fn validate_reasoning_parts(value: &Value, param: &str) -> Result<(), ApiError> 
 fn validate_input_item(index: usize, raw: &Value) -> Result<Value, ApiError> {
     let base = format!("input.{index}");
     let Some(object) = raw.as_object() else {
-        return Err(invalid_request(
-            format!("Invalid input (at {base})"),
-            Some(&base),
-        ));
+        return Err(item_type(&base, "object", raw));
     };
-    let kind = match object.get("type") {
-        Some(Value::String(kind)) => Some(kind.as_str()),
-        Some(_) => None,
-        None => None,
-    };
+    let kind = object.get("type").and_then(Value::as_str);
     match kind {
         Some("function_call") => {
             match object.get("call_id") {
                 Some(Value::String(_)) => {}
-                Some(other) => return Err(invalid_at(&format!("{base}.call_id"), "string", other)),
-                None => {
-                    return Err(invalid_request(
-                        format!("Invalid input (at {base}.call_id)"),
-                        Some(&format!("{base}.call_id")),
-                    ))
-                }
+                Some(other) => return Err(item_type(&format!("{base}.call_id"), "string", other)),
+                None => return Err(item_missing(&format!("{base}.call_id"), "string")),
             }
             match object.get("name") {
                 Some(Value::String(_)) => {}
-                Some(other) => return Err(invalid_at(&format!("{base}.name"), "string", other)),
-                None => {
-                    return Err(invalid_request(
-                        format!("Invalid input (at {base}.name)"),
-                        Some(&format!("{base}.name")),
-                    ))
-                }
+                Some(other) => return Err(item_type(&format!("{base}.name"), "string", other)),
+                None => return Err(item_missing(&format!("{base}.name"), "string")),
             }
             if let Some(arguments) = object.get("arguments") {
                 if !arguments.is_string() {
-                    return Err(invalid_at(
-                        &format!("{base}.arguments"),
-                        "string",
-                        arguments,
-                    ));
+                    return Err(item_type(&format!("{base}.arguments"), "string", arguments));
                 }
             }
         }
         Some("function_call_output") => {
             match object.get("call_id") {
                 Some(Value::String(_)) => {}
-                Some(other) => return Err(invalid_at(&format!("{base}.call_id"), "string", other)),
-                None => {
-                    return Err(invalid_request(
-                        format!("Invalid input (at {base}.call_id)"),
-                        Some(&format!("{base}.call_id")),
-                    ))
-                }
+                Some(other) => return Err(item_type(&format!("{base}.call_id"), "string", other)),
+                None => return Err(item_missing(&format!("{base}.call_id"), "string")),
             }
             if let Some(output) = object.get("output") {
                 match output {
                     Value::String(_) => {}
-                    Value::Array(_) => validate_content(output, &format!("{base}.output"))?,
+                    Value::Array(_) => {
+                        if !valid_content_parts(output) {
+                            return Err(item_type(&format!("{base}.output"), "string", output));
+                        }
+                    }
                     other => {
-                        return Err(invalid_at(
-                            &format!("{base}.output"),
-                            "string or array",
-                            other,
-                        ))
+                        return Err(item_type(&format!("{base}.output"), "string", other));
                     }
                 }
             }
         }
         Some("item_reference") => match object.get("id") {
             Some(Value::String(_)) => {}
-            Some(other) => return Err(invalid_at(&format!("{base}.id"), "string", other)),
-            None => {
-                return Err(invalid_request(
-                    format!("Invalid input (at {base}.id)"),
-                    Some(&format!("{base}.id")),
-                ))
-            }
+            Some(other) => return Err(item_type(&format!("{base}.id"), "string", other)),
+            None => return Err(item_missing(&format!("{base}.id"), "string")),
         },
         Some("reasoning") => {
             if let Some(id) = object.get("id") {
                 if !id.is_string() {
-                    return Err(invalid_at(&format!("{base}.id"), "string", id));
+                    return Err(item_type(&format!("{base}.id"), "string", id));
                 }
             }
             if let Some(summary) = object.get("summary") {
@@ -404,16 +347,16 @@ fn validate_input_item(index: usize, raw: &Value) -> Result<Value, ApiError> {
             }
             if let Some(encrypted) = object.get("encrypted_content") {
                 if !(encrypted.is_string() || encrypted.is_null()) {
-                    return Err(invalid_at(
+                    return Err(item_type(
                         &format!("{base}.encrypted_content"),
-                        "string or null",
+                        "string",
                         encrypted,
                     ));
                 }
             }
             if let Some(status) = object.get("status") {
                 if !status.is_string() {
-                    return Err(invalid_at(&format!("{base}.status"), "string", status));
+                    return Err(item_type(&format!("{base}.status"), "string", status));
                 }
             }
         }
@@ -459,37 +402,28 @@ fn validate_tool_choice(choice: &Value) -> Result<(), ApiError> {
 }
 
 fn validate_responses_tools(tools: &Value) -> Result<(), ApiError> {
-    let items = tools
-        .as_array()
-        .ok_or_else(|| invalid_at("tools", "array", tools))?;
+    let items = match tools {
+        Value::Array(items) => items,
+        other => return Err(top_type("tools", "array", other)),
+    };
     for (index, tool) in items.iter().enumerate() {
         let path = format!("tools.{index}");
-        let object = tool
-            .as_object()
-            .ok_or_else(|| invalid_at(&path, "object", tool))?;
+        let object = match tool {
+            Value::Object(object) => object,
+            other => return Err(top_type(&path, "object", other)),
+        };
         match object.get("type") {
             Some(Value::String(kind)) if kind == "function" => {}
-            Some(other) => return Err(invalid_at(&format!("{path}.type"), "\"function\"", other)),
-            None => {
-                return Err(invalid_request(
-                    format!("Invalid input (at {path}.type)"),
-                    Some(&format!("{path}.type")),
-                ))
-            }
+            _ => return Err(top_literal(&format!("{path}.type"), "\"function\"")),
         }
         match object.get("name") {
             Some(Value::String(_)) => {}
-            Some(other) => return Err(invalid_at(&format!("{path}.name"), "string", other)),
-            None => {
-                return Err(invalid_request(
-                    format!("Invalid input (at {path}.name)"),
-                    Some(&format!("{path}.name")),
-                ))
-            }
+            Some(other) => return Err(top_type(&format!("{path}.name"), "string", other)),
+            None => return Err(top_missing(&format!("{path}.name"), "string")),
         }
         if let Some(description) = object.get("description") {
             if !description.is_string() {
-                return Err(invalid_at(
+                return Err(top_type(
                     &format!("{path}.description"),
                     "string",
                     description,
@@ -498,16 +432,16 @@ fn validate_responses_tools(tools: &Value) -> Result<(), ApiError> {
         }
         if let Some(parameters) = object.get("parameters") {
             if !parameters.is_object() {
-                return Err(invalid_at(
+                return Err(top_type(
                     &format!("{path}.parameters"),
-                    "object",
+                    "record",
                     parameters,
                 ));
             }
         }
         if let Some(strict) = object.get("strict") {
             if !strict.is_boolean() {
-                return Err(invalid_at(&format!("{path}.strict"), "boolean", strict));
+                return Err(top_type(&format!("{path}.strict"), "boolean", strict));
             }
         }
     }
@@ -515,56 +449,40 @@ fn validate_responses_tools(tools: &Value) -> Result<(), ApiError> {
 }
 
 fn validate_text(text: &Value) -> Result<(), ApiError> {
-    let object = text
-        .as_object()
-        .ok_or_else(|| invalid_at("text", "object", text))?;
+    let object = match text {
+        Value::Object(object) => object,
+        other => return Err(top_type("text", "object", other)),
+    };
     if let Some(format) = object.get("format") {
-        let format = format
-            .as_object()
-            .ok_or_else(|| invalid_at("text.format", "object", format))?;
+        let format = match format {
+            Value::Object(format) => format,
+            other => return Err(top_type("text.format", "object", other)),
+        };
         match format.get("type") {
             Some(Value::String(kind))
                 if matches!(kind.as_str(), "text" | "json_object" | "json_schema") => {}
-            Some(Value::String(_)) => {
-                return Err(invalid_request(
-                    "Invalid option: expected one of \"text\", \"json_object\", \"json_schema\" (at text.format.type)",
-                    Some("text.format.type"),
-                ));
-            }
-            Some(other) => return Err(invalid_at("text.format.type", "string", other)),
-            None => {
-                return Err(invalid_request(
-                    "Invalid input (at text.format.type)",
-                    Some("text.format.type"),
-                ))
-            }
+            _ => return Err(top_enum("text.format.type", RESPONSE_TEXT_FORMAT_OPTIONS)),
         }
         if let Some(name) = format.get("name") {
             if !name.is_string() {
-                return Err(invalid_at("text.format.name", "string", name));
+                return Err(top_type("text.format.name", "string", name));
             }
         }
         if let Some(schema) = format.get("schema") {
             if !schema.is_object() {
-                return Err(invalid_at("text.format.schema", "object", schema));
+                return Err(top_type("text.format.schema", "record", schema));
             }
         }
         if let Some(strict) = format.get("strict") {
             if !strict.is_boolean() {
-                return Err(invalid_at("text.format.strict", "boolean", strict));
+                return Err(top_type("text.format.strict", "boolean", strict));
             }
         }
     }
     if let Some(verbosity) = object.get("verbosity") {
         match verbosity.as_str() {
             Some("low" | "medium" | "high") => {}
-            Some(_) => {
-                return Err(invalid_request(
-                    "Invalid option: expected one of \"low\", \"medium\", \"high\" (at text.verbosity)",
-                    Some("text.verbosity"),
-                ));
-            }
-            None => return Err(invalid_at("text.verbosity", "string", verbosity)),
+            _ => return Err(top_enum("text.verbosity", RESPONSE_VERBOSITY_OPTIONS)),
         }
     }
     Ok(())
@@ -642,7 +560,15 @@ pub fn parse_responses_request(raw: Value) -> Result<ResponsesRequest, ApiError>
     let stripped = strip_null_fields(raw, NULL_MEANS_UNSET_FIELDS);
     let mut body = match stripped {
         Value::Object(object) => object,
-        _ => return Err(invalid_request("Invalid request body.", None)),
+        other => {
+            return Err(invalid_request(
+                format!(
+                    "Invalid input: expected object, received {}",
+                    actual_type(&other)
+                ),
+                None,
+            ));
+        }
     };
     retain_declared(
         &mut body,
@@ -687,9 +613,10 @@ pub fn parse_responses_request(raw: Value) -> Result<ResponsesRequest, ApiError>
         ],
     );
     match body.get("model") {
-        Some(Value::String(model)) if !model.is_empty() => {}
-        Some(other) => return Err(invalid_at("model", "nonempty string", other)),
-        None => return Err(invalid_request("Invalid input (at model)", Some("model"))),
+        Some(Value::String(model)) if model.is_empty() => return Err(top_min_str("model")),
+        Some(Value::String(_)) => {}
+        Some(other) => return Err(top_type("model", "string", other)),
+        None => return Err(top_missing("model", "string")),
     }
     let input = match body.remove("input") {
         Some(Value::String(text)) => {
@@ -703,10 +630,7 @@ pub fn parse_responses_request(raw: Value) -> Result<ResponsesRequest, ApiError>
         }
         Some(Value::Array(items)) => {
             if items.is_empty() {
-                return Err(invalid_request(
-                    "Too small: expected array to have >=1 items (at input)",
-                    Some("input"),
-                ));
+                return Err(top_min_array("input"));
             }
             let mut validated = Vec::with_capacity(items.len());
             for (index, item) in items.iter().enumerate() {
@@ -714,8 +638,8 @@ pub fn parse_responses_request(raw: Value) -> Result<ResponsesRequest, ApiError>
             }
             ResponsesInput::Items(validated)
         }
-        Some(other) => return Err(invalid_at("input", "string or array", &other)),
-        None => return Err(invalid_request("Invalid input (at input)", Some("input"))),
+        Some(other) => return Err(top_type("input", "string", &other)),
+        None => return Err(top_missing("input", "string")),
     };
 
     opt_string(&body, "instructions", "instructions")?;
@@ -724,20 +648,15 @@ pub fn parse_responses_request(raw: Value) -> Result<ResponsesRequest, ApiError>
     opt_number(&body, "temperature", "temperature")?;
     opt_number(&body, "top_p", "top_p")?;
     if let Some(reasoning) = body.get("reasoning") {
-        let reasoning = reasoning
-            .as_object()
-            .ok_or_else(|| invalid_at("reasoning", "object", reasoning))?;
+        let reasoning = match reasoning {
+            Value::Object(reasoning) => reasoning,
+            other => return Err(top_type("reasoning", "object", other)),
+        };
         opt_string(reasoning, "effort", "reasoning.effort")?;
         if let Some(summary) = reasoning.get("summary") {
             match summary.as_str() {
                 Some("auto" | "concise" | "detailed") => {}
-                Some(_) => {
-                    return Err(invalid_request(
-                        "Invalid option: expected one of \"auto\", \"concise\", \"detailed\" (at reasoning.summary)",
-                        Some("reasoning.summary"),
-                    ));
-                }
-                None => return Err(invalid_at("reasoning.summary", "string", summary)),
+                _ => return Err(top_enum("reasoning.summary", RESPONSE_SUMMARY_OPTIONS)),
             }
         }
     }
@@ -752,40 +671,31 @@ pub fn parse_responses_request(raw: Value) -> Result<ResponsesRequest, ApiError>
     }
     if let Some(metadata) = body.get("metadata") {
         if !metadata.is_object() {
-            return Err(invalid_at("metadata", "object", metadata));
+            return Err(top_type("metadata", "record", metadata));
         }
     }
     opt_string(&body, "user", "user")?;
     if let Some(previous) = body.get("previous_response_id") {
         if !(previous.is_string() || previous.is_null()) {
-            return Err(invalid_at(
-                "previous_response_id",
-                "string or null",
-                previous,
-            ));
+            return Err(top_type("previous_response_id", "string", previous));
         }
     }
     opt_bool(&body, "store", "store")?;
     if let Some(truncation) = body.get("truncation") {
         match truncation.as_str() {
             Some("auto" | "disabled") => {}
-            Some(_) => {
-                return Err(invalid_request(
-                    "Invalid option: expected one of \"auto\", \"disabled\" (at truncation)",
-                    Some("truncation"),
-                ));
-            }
-            None => return Err(invalid_at("truncation", "string", truncation)),
+            _ => return Err(top_enum("truncation", RESPONSE_TRUNCATION_OPTIONS)),
         }
     }
     opt_bool(&body, "parallel_tool_calls", "parallel_tool_calls")?;
     if let Some(include) = body.get("include") {
-        let items = include
-            .as_array()
-            .ok_or_else(|| invalid_at("include", "array", include))?;
+        let items = match include {
+            Value::Array(items) => items,
+            other => return Err(top_type("include", "array", other)),
+        };
         for (index, item) in items.iter().enumerate() {
             if !item.is_string() {
-                return Err(invalid_at(&format!("include.{index}"), "string", item));
+                return Err(top_type(&format!("include.{index}"), "string", item));
             }
         }
     }
@@ -794,38 +704,37 @@ pub fn parse_responses_request(raw: Value) -> Result<ResponsesRequest, ApiError>
     opt_bool(&body, "background", "background")?;
     if let Some(conversation) = body.get("conversation") {
         if !(conversation.is_string() || conversation.is_object()) {
-            return Err(invalid_at("conversation", "string or object", conversation));
+            return Err(top_type("conversation", "string", conversation));
         }
     }
     opt_bool(&body, "logprobs", "logprobs")?;
     if let Some(modalities) = body.get("modalities") {
-        let items = modalities
-            .as_array()
-            .ok_or_else(|| invalid_at("modalities", "array", modalities))?;
+        let items = match modalities {
+            Value::Array(items) => items,
+            other => return Err(top_type("modalities", "array", other)),
+        };
         for (index, item) in items.iter().enumerate() {
             if !item.is_string() {
-                return Err(invalid_at(&format!("modalities.{index}"), "string", item));
+                return Err(top_type(&format!("modalities.{index}"), "string", item));
             }
         }
     }
     if let Some(functions) = body.get("functions") {
         if !functions.is_array() {
-            return Err(invalid_at("functions", "array", functions));
+            return Err(top_type("functions", "array", functions));
         }
     }
     if let Some(function_call) = body.get("function_call") {
         match function_call {
             Value::String(_) => {}
             Value::Object(object) => match object.get("name") {
-                Some(Value::String(name)) if !name.is_empty() => {}
-                _ => {
-                    return Err(invalid_request(
-                        "Invalid input (at function_call.name)",
-                        Some("function_call"),
-                    ))
+                Some(Value::String(name)) if name.is_empty() => {
+                    return Err(top_min_str("function_call.name"));
                 }
+                Some(Value::String(_)) => {}
+                _ => return Err(top_type("function_call", "string", function_call)),
             },
-            other => return Err(invalid_at("function_call", "string or object", other)),
+            other => return Err(top_type("function_call", "string", other)),
         }
     }
     opt_number(&body, "max_tool_calls", "max_tool_calls")?;
@@ -835,12 +744,13 @@ pub fn parse_responses_request(raw: Value) -> Result<ResponsesRequest, ApiError>
         opt_number(&body, key, key)?;
     }
     if let Some(logit_bias) = body.get("logit_bias") {
-        let map = logit_bias
-            .as_object()
-            .ok_or_else(|| invalid_at("logit_bias", "object", logit_bias))?;
+        let map = match logit_bias {
+            Value::Object(map) => map,
+            other => return Err(top_type("logit_bias", "record", other)),
+        };
         for (key, value) in map {
             if !value.is_number() {
-                return Err(invalid_at(&format!("logit_bias.{key}"), "number", value));
+                return Err(top_type(&format!("logit_bias.{key}"), "number", value));
             }
         }
     }
@@ -2269,8 +2179,11 @@ pub fn estimate_responses_media_tokens(
 
 // ------------------------------------------------------------- route handler ---
 
-async fn handle_responses(ctx: Arc<AppContext>, request: Request) -> Result<Response, ApiError> {
-    let meta = RequestMeta::from_request(&request);
+async fn handle_responses(
+    ctx: Arc<AppContext>,
+    request: Request,
+    meta: RequestMeta,
+) -> Result<Response, ApiError> {
     let disconnect = meta
         .disconnect
         .as_ref()
@@ -2351,9 +2264,10 @@ async fn handle_responses(ctx: Arc<AppContext>, request: Request) -> Result<Resp
 }
 
 async fn responses_handler(State(ctx): State<Arc<AppContext>>, request: Request) -> Response {
-    match handle_responses(ctx, request).await {
+    let meta = RequestMeta::from_request(&request);
+    match handle_responses(ctx.clone(), request, meta.clone()).await {
         Ok(response) => response,
-        Err(error) => error_response(&error),
+        Err(error) => error_response_with_log(&ctx, &meta, "/v1/responses", &error),
     }
 }
 
