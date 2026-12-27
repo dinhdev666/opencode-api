@@ -5,11 +5,16 @@
 //! and the domain contracts every later module builds on.
 
 pub mod adapter;
+pub mod config;
 pub mod errors;
+pub mod logger;
+pub mod metrics;
+pub mod startup;
 pub mod types;
+pub mod util;
+pub mod version;
 
-/// Package version reported by health responses.
-pub const VERSION: &str = "1.0.0";
+pub use version::VERSION;
 
 /// Cancellation token shared by every cancellation-aware API in this crate.
 pub type CancelToken = tokio_util::sync::CancellationToken;

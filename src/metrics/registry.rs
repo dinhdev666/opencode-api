@@ -1,0 +1,823 @@
+//! Bounded Prometheus metrics with prom-client-compatible text exposition.
+//!
+//! Port of `src/metrics/registry.ts`. The pinned `prometheus` crate's encoder
+//! orders labels differently (and does not expose the exact `prom-client`
+//! histogram/TYPE/HELP layout), so this module keeps a small internal registry
+//! whose exposition is byte-compatible with `prom-client` 15 for every
+//! application series.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use thiserror::Error;
+
+/// Content type returned by the `/metrics` route.
+pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// Default metric name prefix.
+pub const DEFAULT_PREFIX: &str = "opencode_api_";
+
+/// Closed set of `error_code` label values, so a chatty or compromised upstream
+/// cannot grow the registry without bound (`docs/ARCHITECTURE.md` §4.3).
+pub const COMPLETION_ERROR_CODES: &[&str] = &[
+    // Gateway error codes (`ApiError.code`).
+    "invalid_request",
+    "unsupported_parameter",
+    "unsupported_file_reference",
+    "unsupported_modality",
+    "invalid_attachment",
+    "attachment_omitted",
+    "attachment_download_failed",
+    "attachment_too_large",
+    "attachment_not_found",
+    "attachment_path_forbidden",
+    "remote_media_disabled",
+    "local_files_disabled",
+    "private_media_blocked",
+    "model_not_found",
+    "model_disabled",
+    "rate_limit_exceeded",
+    "request_cancelled",
+    "metrics_disabled",
+    "event_stream_unavailable",
+    "event_stream_lost",
+    "upstream_unauthorized",
+    "upstream_invalid_json",
+    "upstream_timeout",
+    "upstream_unreachable",
+    "upstream_unavailable",
+    // Provider codes documented in `docs/API.md` and `docs/ARCHITECTURE.md` §2.
+    "provider.free-limit",
+    "provider.rate-limit",
+    "provider.unavailable",
+    "provider.not-found",
+    "provider.error",
+    "overloaded_error",
+    // The `ApiError.kind` values, used whenever a caller did not set an explicit code.
+    "invalid_request_error",
+    "authentication_error",
+    "permission_error",
+    "not_found_error",
+    "rate_limit_error",
+    "upstream_error",
+    "timeout_error",
+    "internal_error",
+    "not_implemented_error",
+];
+
+/// Fallback label value for an unmapped upstream error code.
+pub const OTHER_ERROR_CODE: &str = "other";
+
+fn is_http_status_code(code: &str) -> bool {
+    let Some(rest) = code.strip_prefix("http_") else {
+        return false;
+    };
+    rest.len() == 3 && rest.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Map an `ApiError.code` onto the bounded `error_code` label vocabulary.
+///
+/// An empty code (a successful turn) passes through unchanged. Everything
+/// outside the allow-list and `http_<status>` becomes `"other"`.
+pub fn metric_error_code(code: &str) -> String {
+    if code.is_empty() || COMPLETION_ERROR_CODES.contains(&code) || is_http_status_code(code) {
+        return code.to_string();
+    }
+    OTHER_ERROR_CODE.to_string()
+}
+
+/// Validation error from a metric mutation.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum MetricsError {
+    #[error("metric {metric} has no label named \"{label}\"")]
+    UnknownLabel { metric: String, label: String },
+    #[error("metric {metric} received label \"{label}\" more than once")]
+    DuplicateLabel { metric: String, label: String },
+    #[error("metric {metric} is a counter and cannot decrease")]
+    CounterDecrease { metric: String },
+    #[error("metric {metric} received a non-finite value")]
+    NonFiniteValue { metric: String },
+}
+
+#[derive(Debug, Clone)]
+struct MetricMeta {
+    name: String,
+    help: &'static str,
+    label_names: Vec<&'static str>,
+    filter_error_code: bool,
+}
+
+impl MetricMeta {
+    fn new(
+        prefix: &str,
+        suffix: &str,
+        help: &'static str,
+        label_names: &[&'static str],
+        filter_error_code: bool,
+    ) -> Self {
+        Self {
+            name: format!("{prefix}{suffix}"),
+            help,
+            label_names: label_names.to_vec(),
+            filter_error_code,
+        }
+    }
+
+    fn normalize_labels(
+        &self,
+        labels: &[(&str, &str)],
+    ) -> Result<Vec<(String, String)>, MetricsError> {
+        let mut provided: HashMap<&str, &str> = HashMap::new();
+        for (key, value) in labels {
+            if !self.label_names.contains(key) {
+                return Err(MetricsError::UnknownLabel {
+                    metric: self.name.clone(),
+                    label: (*key).to_string(),
+                });
+            }
+            if provided.insert(key, value).is_some() {
+                return Err(MetricsError::DuplicateLabel {
+                    metric: self.name.clone(),
+                    label: (*key).to_string(),
+                });
+            }
+        }
+        let mut normalized = Vec::with_capacity(provided.len());
+        for name in &self.label_names {
+            if let Some(value) = provided.get(name) {
+                let value = if self.filter_error_code && *name == "error_code" {
+                    metric_error_code(value)
+                } else {
+                    (*value).to_string()
+                };
+                normalized.push(((*name).to_string(), value));
+            }
+        }
+        Ok(normalized)
+    }
+}
+
+type LabelSet = Vec<(String, String)>;
+
+struct SeriesSet<T> {
+    order: Vec<(LabelSet, T)>,
+    index: HashMap<LabelSet, usize>,
+}
+
+impl<T> SeriesSet<T> {
+    fn new() -> Self {
+        Self {
+            order: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
+    fn get(&self, key: &LabelSet) -> Option<&T> {
+        self.index
+            .get(key)
+            .and_then(|index| self.order.get(*index))
+            .map(|(_, value)| value)
+    }
+
+    fn get_or_insert_with(&mut self, key: LabelSet, default: impl FnOnce() -> T) -> &mut T {
+        if let Some(index) = self.index.get(&key).copied() {
+            return &mut self.order[index].1;
+        }
+        let index = self.order.len();
+        self.index.insert(key.clone(), index);
+        self.order.push((key, default()));
+        &mut self.order[index].1
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&LabelSet, &T)> {
+        self.order.iter().map(|(labels, value)| (labels, value))
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn escape_help(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+fn escape_label_value(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '"' => escaped.push_str("\\\""),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+fn format_number(value: f64) -> String {
+    if value.is_nan() {
+        return "NaN".to_string();
+    }
+    if value == f64::INFINITY {
+        return "+Inf".to_string();
+    }
+    if value == f64::NEG_INFINITY {
+        return "-Inf".to_string();
+    }
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let magnitude = value.abs();
+    if !(1e-6..1e21).contains(&magnitude) {
+        // JavaScript's Number#toString switches to exponential notation below
+        // 1e-6 and at/above 1e21; prom-client writes `String(number)`.
+        if let Some((mantissa, exponent)) = format!("{value:e}").split_once('e') {
+            if let Ok(exponent_number) = exponent.parse::<i32>() {
+                let sign = if exponent_number >= 0 { "+" } else { "-" };
+                return format!("{mantissa}e{sign}{}", exponent_number.abs());
+            }
+        }
+    }
+    value.to_string()
+}
+
+fn format_labels(labels: &LabelSet, extra: Option<(&str, &str)>) -> String {
+    let mut parts = Vec::new();
+    if let Some((name, value)) = extra {
+        parts.push(format!("{name}=\"{}\"", escape_label_value(value)));
+    }
+    for (name, value) in labels {
+        parts.push(format!("{name}=\"{}\"", escape_label_value(value)));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("{{{}}}", parts.join(","))
+    }
+}
+
+fn family_header(name: &str, help: &str, kind: &str) -> String {
+    format!("# HELP {name} {}\n# TYPE {name} {kind}", escape_help(help))
+}
+
+/// Monotonic counter.
+#[derive(Clone)]
+pub struct Counter {
+    inner: Arc<CounterInner>,
+}
+
+struct CounterInner {
+    meta: MetricMeta,
+    series: Mutex<SeriesSet<f64>>,
+}
+
+impl Counter {
+    fn new(meta: MetricMeta) -> Self {
+        Self {
+            inner: Arc::new(CounterInner {
+                meta,
+                series: Mutex::new(SeriesSet::new()),
+            }),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.inner.meta.name
+    }
+
+    pub fn help(&self) -> &'static str {
+        self.inner.meta.help
+    }
+
+    pub fn label_names(&self) -> &[&'static str] {
+        &self.inner.meta.label_names
+    }
+
+    pub fn try_inc(&self, labels: &[(&str, &str)], value: f64) -> Result<(), MetricsError> {
+        let name = self.name().to_string();
+        if !value.is_finite() {
+            return Err(MetricsError::NonFiniteValue { metric: name });
+        }
+        if value < 0.0 {
+            return Err(MetricsError::CounterDecrease { metric: name });
+        }
+        let key = self.inner.meta.normalize_labels(labels)?;
+        let mut series = lock(&self.inner.series);
+        let value_ref = series.get_or_insert_with(key, || 0.0);
+        *value_ref += value;
+        Ok(())
+    }
+
+    pub fn inc(&self, labels: &[(&str, &str)], value: f64) {
+        let _ = self.try_inc(labels, value);
+    }
+
+    pub fn inc_one(&self, labels: &[(&str, &str)]) {
+        self.inc(labels, 1.0);
+    }
+
+    pub fn get(&self, labels: &[(&str, &str)]) -> f64 {
+        let Ok(key) = self.inner.meta.normalize_labels(labels) else {
+            return 0.0;
+        };
+        let series = lock(&self.inner.series);
+        series.get(&key).copied().unwrap_or(0.0)
+    }
+
+    fn render_family(&self) -> String {
+        let name = self.name();
+        let mut out = family_header(name, self.help(), "counter");
+        let series = lock(&self.inner.series);
+        for (labels, value) in series.iter() {
+            out.push('\n');
+            out.push_str(name);
+            out.push_str(&format_labels(labels, None));
+            out.push(' ');
+            out.push_str(&format_number(*value));
+        }
+        out
+    }
+}
+
+/// Gauge that can be set, incremented and decremented.
+#[derive(Clone)]
+pub struct Gauge {
+    inner: Arc<GaugeInner>,
+}
+
+struct GaugeInner {
+    meta: MetricMeta,
+    series: Mutex<SeriesSet<f64>>,
+}
+
+impl Gauge {
+    fn new(meta: MetricMeta) -> Self {
+        let mut series = SeriesSet::new();
+        if meta.label_names.is_empty() {
+            series.get_or_insert_with(Vec::new(), || 0.0);
+        }
+        Self {
+            inner: Arc::new(GaugeInner {
+                meta,
+                series: Mutex::new(series),
+            }),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.inner.meta.name
+    }
+
+    pub fn help(&self) -> &'static str {
+        self.inner.meta.help
+    }
+
+    pub fn label_names(&self) -> &[&'static str] {
+        &self.inner.meta.label_names
+    }
+
+    pub fn try_set(&self, labels: &[(&str, &str)], value: f64) -> Result<(), MetricsError> {
+        if !value.is_finite() {
+            return Err(MetricsError::NonFiniteValue {
+                metric: self.name().to_string(),
+            });
+        }
+        let key = self.inner.meta.normalize_labels(labels)?;
+        let mut series = lock(&self.inner.series);
+        *series.get_or_insert_with(key, || 0.0) = value;
+        Ok(())
+    }
+
+    pub fn try_inc(&self, labels: &[(&str, &str)], value: f64) -> Result<(), MetricsError> {
+        if !value.is_finite() {
+            return Err(MetricsError::NonFiniteValue {
+                metric: self.name().to_string(),
+            });
+        }
+        let key = self.inner.meta.normalize_labels(labels)?;
+        let mut series = lock(&self.inner.series);
+        *series.get_or_insert_with(key, || 0.0) += value;
+        Ok(())
+    }
+
+    pub fn try_dec(&self, labels: &[(&str, &str)], value: f64) -> Result<(), MetricsError> {
+        self.try_inc(labels, -value)
+    }
+
+    pub fn set(&self, labels: &[(&str, &str)], value: f64) {
+        let _ = self.try_set(labels, value);
+    }
+
+    pub fn inc(&self, labels: &[(&str, &str)], value: f64) {
+        let _ = self.try_inc(labels, value);
+    }
+
+    pub fn inc_one(&self, labels: &[(&str, &str)]) {
+        self.inc(labels, 1.0);
+    }
+
+    pub fn dec(&self, labels: &[(&str, &str)], value: f64) {
+        let _ = self.try_dec(labels, value);
+    }
+
+    pub fn dec_one(&self, labels: &[(&str, &str)]) {
+        self.dec(labels, 1.0);
+    }
+
+    pub fn get(&self, labels: &[(&str, &str)]) -> f64 {
+        let Ok(key) = self.inner.meta.normalize_labels(labels) else {
+            return 0.0;
+        };
+        let series = lock(&self.inner.series);
+        series.get(&key).copied().unwrap_or(0.0)
+    }
+
+    fn render_family(&self) -> String {
+        let name = self.name();
+        let mut out = family_header(name, self.help(), "gauge");
+        let series = lock(&self.inner.series);
+        for (labels, value) in series.iter() {
+            out.push('\n');
+            out.push_str(name);
+            out.push_str(&format_labels(labels, None));
+            out.push(' ');
+            out.push_str(&format_number(*value));
+        }
+        out
+    }
+}
+
+/// Cumulative histogram with explicit bucket bounds.
+#[derive(Clone)]
+pub struct Histogram {
+    inner: Arc<HistogramInner>,
+}
+
+struct HistogramInner {
+    meta: MetricMeta,
+    bounds: Vec<f64>,
+    bound_strings: Vec<String>,
+    series: Mutex<SeriesSet<HistogramSeries>>,
+}
+
+struct HistogramSeries {
+    buckets: Vec<u64>,
+    sum: f64,
+    count: u64,
+}
+
+impl Histogram {
+    fn new(meta: MetricMeta, bounds: &[f64]) -> Self {
+        Self {
+            inner: Arc::new(HistogramInner {
+                meta,
+                bounds: bounds.to_vec(),
+                bound_strings: bounds.iter().map(|bound| format_number(*bound)).collect(),
+                series: Mutex::new(SeriesSet::new()),
+            }),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.inner.meta.name
+    }
+
+    pub fn help(&self) -> &'static str {
+        self.inner.meta.help
+    }
+
+    pub fn label_names(&self) -> &[&'static str] {
+        &self.inner.meta.label_names
+    }
+
+    pub fn buckets(&self) -> &[f64] {
+        &self.inner.bounds
+    }
+
+    pub fn try_observe(&self, labels: &[(&str, &str)], value: f64) -> Result<(), MetricsError> {
+        let name = self.name().to_string();
+        if !value.is_finite() {
+            return Err(MetricsError::NonFiniteValue { metric: name });
+        }
+        let key = self.inner.meta.normalize_labels(labels)?;
+        let mut series = lock(&self.inner.series);
+        let buckets_len = self.inner.bounds.len();
+        let entry = series.get_or_insert_with(key, || HistogramSeries {
+            buckets: vec![0; buckets_len],
+            sum: 0.0,
+            count: 0,
+        });
+        entry.count += 1;
+        entry.sum += value;
+        for (index, bound) in self.inner.bounds.iter().enumerate() {
+            if value <= *bound {
+                entry.buckets[index] += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn observe(&self, labels: &[(&str, &str)], value: f64) {
+        let _ = self.try_observe(labels, value);
+    }
+
+    pub fn count(&self, labels: &[(&str, &str)]) -> u64 {
+        let Ok(key) = self.inner.meta.normalize_labels(labels) else {
+            return 0;
+        };
+        let series = lock(&self.inner.series);
+        series.get(&key).map(|entry| entry.count).unwrap_or(0)
+    }
+
+    pub fn sum(&self, labels: &[(&str, &str)]) -> f64 {
+        let Ok(key) = self.inner.meta.normalize_labels(labels) else {
+            return 0.0;
+        };
+        let series = lock(&self.inner.series);
+        series.get(&key).map(|entry| entry.sum).unwrap_or(0.0)
+    }
+
+    fn render_family(&self) -> String {
+        let name = self.name();
+        let mut out = family_header(name, self.help(), "histogram");
+        let series = lock(&self.inner.series);
+        for (labels, entry) in series.iter() {
+            for (index, bound) in self.inner.bound_strings.iter().enumerate() {
+                out.push('\n');
+                out.push_str(name);
+                out.push_str("_bucket");
+                out.push_str(&format_labels(labels, Some(("le", bound))));
+                out.push(' ');
+                out.push_str(&format_number(entry.buckets[index] as f64));
+            }
+            out.push('\n');
+            out.push_str(name);
+            out.push_str("_bucket");
+            out.push_str(&format_labels(labels, Some(("le", "+Inf"))));
+            out.push(' ');
+            out.push_str(&format_number(entry.count as f64));
+
+            out.push('\n');
+            out.push_str(name);
+            out.push_str("_sum");
+            out.push_str(&format_labels(labels, None));
+            out.push(' ');
+            out.push_str(&format_number(entry.sum));
+
+            out.push('\n');
+            out.push_str(name);
+            out.push_str("_count");
+            out.push_str(&format_labels(labels, None));
+            out.push(' ');
+            out.push_str(&format_number(entry.count as f64));
+        }
+        out
+    }
+}
+
+/// The complete bounded metrics registry.
+#[derive(Clone)]
+pub struct Metrics {
+    prefix: String,
+    enabled: bool,
+    pub http_requests: Counter,
+    pub http_duration: Histogram,
+    pub upstream_requests: Counter,
+    pub upstream_duration: Histogram,
+    pub tokens: Counter,
+    pub cost: Counter,
+    pub completions: Counter,
+    pub active_streams: Gauge,
+    pub active_completions: Gauge,
+    pub time_to_first_token: Histogram,
+    pub upstream_restarts: Counter,
+    pub session_cache: Gauge,
+    pub event_stream: Gauge,
+    pub event_stream_reconnects: Counter,
+    pub event_frames_dropped: Counter,
+    pub rate_limit_rejections: Counter,
+    pub attachment_omissions: Counter,
+    pub session_cache_lookups: Counter,
+}
+
+fn counter(prefix: &str, suffix: &str, help: &'static str, labels: &[&'static str]) -> Counter {
+    Counter::new(MetricMeta::new(prefix, suffix, help, labels, false))
+}
+
+fn gauge(prefix: &str, suffix: &str, help: &'static str, labels: &[&'static str]) -> Gauge {
+    Gauge::new(MetricMeta::new(prefix, suffix, help, labels, false))
+}
+
+fn histogram(
+    prefix: &str,
+    suffix: &str,
+    help: &'static str,
+    labels: &[&'static str],
+    buckets: &[f64],
+) -> Histogram {
+    Histogram::new(
+        MetricMeta::new(prefix, suffix, help, labels, false),
+        buckets,
+    )
+}
+
+impl Metrics {
+    /// Create the registry with the default `opencode_api_` prefix.
+    pub fn new(enabled: bool) -> Self {
+        Self::with_prefix(enabled, DEFAULT_PREFIX)
+    }
+
+    /// Create the registry with a custom prefix.
+    pub fn with_prefix(enabled: bool, prefix: impl Into<String>) -> Self {
+        let prefix = prefix.into();
+        let prefix_for_names = prefix.clone();
+        let p = prefix_for_names.as_str();
+        Self {
+            prefix,
+            enabled,
+            http_requests: counter(
+                p,
+                "http_requests_total",
+                "Total HTTP requests handled by the gateway.",
+                &["method", "route", "status"],
+            ),
+            http_duration: histogram(
+                p,
+                "http_request_duration_seconds",
+                "HTTP request latency in seconds.",
+                &["method", "route", "status"],
+                &[
+                    0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+                    600.0,
+                ],
+            ),
+            upstream_requests: counter(
+                p,
+                "upstream_requests_total",
+                "Requests issued to the OpenCode upstream API.",
+                &["operation", "outcome"],
+            ),
+            upstream_duration: histogram(
+                p,
+                "upstream_request_duration_seconds",
+                "Latency of OpenCode upstream API calls.",
+                &["operation"],
+                &[
+                    0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+                ],
+            ),
+            tokens: counter(
+                p,
+                "tokens_total",
+                "Model tokens reported by the upstream provider.",
+                &["model", "direction"],
+            ),
+            cost: counter(
+                p,
+                "cost_total",
+                "Model spend reported by the upstream provider, summed by model.",
+                &["model"],
+            ),
+            completions: Counter::new(MetricMeta::new(
+                p,
+                "completions_total",
+                "Completed chat/completion requests per public surface.",
+                &[
+                    "surface",
+                    "model",
+                    "stream",
+                    "finish_reason",
+                    "error_code",
+                ],
+                true,
+            )),
+            active_streams: gauge(
+                p,
+                "active_streams",
+                "Number of in-flight streaming responses.",
+                &["surface"],
+            ),
+            active_completions: gauge(
+                p,
+                "active_completions",
+                "In-flight completion turns by surface and stream mode.",
+                &["surface", "stream"],
+            ),
+            time_to_first_token: histogram(
+                p,
+                "time_to_first_token_seconds",
+                "Seconds from completion admission to the first visible content event.",
+                &["surface", "model", "stream"],
+                &[
+                    0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+                ],
+            ),
+            upstream_restarts: counter(
+                p,
+                "upstream_restarts_total",
+                "Upstream server (re)starts by reason: initial, stale, invalidated or restart.",
+                &["reason"],
+            ),
+            session_cache: gauge(
+                p,
+                "session_cache_entries",
+                "Entries currently held in the sticky session cache.",
+                &["state"],
+            ),
+            event_stream: gauge(
+                p,
+                "event_stream_connected",
+                "1 while the upstream event stream is connected, 0 otherwise.",
+                &[],
+            ),
+            event_stream_reconnects: counter(
+                p,
+                "event_stream_reconnects_total",
+                "Upstream event-stream reconnects by trigger: idle, ended or rejected.",
+                &["reason"],
+            ),
+            event_frames_dropped: counter(
+                p,
+                "event_frames_dropped_total",
+                "Upstream event frames the hub could not deliver, by reason: no_session, no_subscriber, malformed or stale.",
+                &["reason"],
+            ),
+            rate_limit_rejections: counter(
+                p,
+                "rate_limit_rejections_total",
+                "Requests rejected by the in-process rate limiter, by bucket scope.",
+                &["scope"],
+            ),
+            attachment_omissions: counter(
+                p,
+                "attachment_omissions_total",
+                "Attachments omitted by the request media budget, by reason: count or bytes.",
+                &["reason"],
+            ),
+            session_cache_lookups: counter(
+                p,
+                "session_cache_lookups_total",
+                "Sticky-session acquire decisions, by the store's own reason.",
+                &["result"],
+            ),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// Prometheus text exposition content type.
+    pub fn content_type() -> &'static str {
+        CONTENT_TYPE
+    }
+
+    /// Render every metric family in prom-client-compatible text format.
+    ///
+    /// Node's default `process_*`/`nodejs_*` collectors are runtime
+    /// instrumentation with no Rust equivalent and are intentionally not part
+    /// of the application metric contract.
+    pub fn render(&self) -> String {
+        let families = [
+            self.http_requests.render_family(),
+            self.http_duration.render_family(),
+            self.upstream_requests.render_family(),
+            self.upstream_duration.render_family(),
+            self.tokens.render_family(),
+            self.cost.render_family(),
+            self.completions.render_family(),
+            self.active_streams.render_family(),
+            self.active_completions.render_family(),
+            self.time_to_first_token.render_family(),
+            self.upstream_restarts.render_family(),
+            self.session_cache.render_family(),
+            self.event_stream.render_family(),
+            self.event_stream_reconnects.render_family(),
+            self.event_frames_dropped.render_family(),
+            self.rate_limit_rejections.render_family(),
+            self.attachment_omissions.render_family(),
+            self.session_cache_lookups.render_family(),
+        ];
+        format!("{}\n", families.join("\n\n"))
+    }
+}
+
+/// Create the metrics registry.
+pub fn create_metrics(enabled: bool) -> Metrics {
+    Metrics::new(enabled)
+}
