@@ -10,8 +10,9 @@ mod support;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
@@ -32,10 +33,12 @@ use opencode_api::upstream::discovery::{
     find_opencode_binary, is_process_alive, DiscoveryContext, Platform, ServiceDescriptor,
 };
 use opencode_api::upstream::process::{
-    probe_endpoint, redact_upstream_secret, DiscoverFuture, EndpointSource, FindBinaryFn,
-    OutputTail, ProbeFuture, ProbeResult, StderrTail, UpstreamControl, UpstreamEndpoint,
-    UpstreamProcess, UpstreamProcessOptions, UpstreamStatus, PROBE_TIMEOUT_MS,
+    probe_endpoint, probe_endpoint_with_extra_ca, redact_upstream_secret, DiscoverFuture,
+    EndpointSource, FindBinaryFn, OutputTail, ProbeFuture, ProbeResult, StderrTail,
+    UpstreamControl, UpstreamEndpoint, UpstreamProcess, UpstreamProcessOptions, UpstreamStatus,
+    PROBE_TIMEOUT_MS,
 };
+use opencode_api::upstream::tls::{load_extra_ca_certs, TlsConfigError};
 use support::fake_cli::{FakeCli, FakeCliConfig, ReadyMode, DEFAULT_CLI_PASSWORD};
 
 fn require_posix_fake() -> bool {
@@ -654,6 +657,117 @@ async fn detects_unexpected_child_exit() {
     fixture.process.stop().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn crash_by_signal_records_node_style_names_in_log_and_status() {
+    if !require_posix_fake() {
+        return;
+    }
+    for (signal, name) in [(libc::SIGSEGV, "SIGSEGV"), (libc::SIGBUS, "SIGBUS")] {
+        let crash_dir = tempfile::tempdir().expect("crash dir");
+        let crash_file = crash_dir.path().join("crash");
+        let fake = FakeCli::with_config(FakeCliConfig {
+            crash_file: Some(crash_file.clone()),
+            crash_signal: Some(signal),
+            ..Default::default()
+        });
+        let fixture = fixture(Some(&fake), |_| {}, no_discovery());
+        let endpoint = fixture.process.resolve().await.expect("spawn");
+        let pid = endpoint.pid.expect("pid");
+        std::fs::write(&crash_file, "crash").expect("trigger signal crash");
+        wait_until(
+            || !fixture.process.status().ready,
+            Duration::from_secs(3),
+            "signal crash noticed",
+        )
+        .await;
+        let status = fixture.process.status();
+        let expected = format!("signal={name}");
+        assert!(
+            status
+                .last_error
+                .as_deref()
+                .is_some_and(|message| message.contains("exited") && message.contains(&expected)),
+            "unexpected lastError: {:?}",
+            status.last_error
+        );
+        assert_eq!(status.pid, None);
+        assert!(!is_process_alive(Some(pid)));
+
+        wait_until(
+            || {
+                log_lines(&fixture)
+                    .iter()
+                    .any(|line| line.contains("OpenCode server process exited"))
+            },
+            Duration::from_secs(2),
+            "exit error log",
+        )
+        .await;
+        let line = log_lines(&fixture)
+            .into_iter()
+            .find(|line| line.contains("OpenCode server process exited"))
+            .expect("error log line");
+        let value: serde_json::Value = serde_json::from_str(&line).expect("valid JSON log line");
+        assert_eq!(value["level"], json!(50));
+        assert!(value["code"].is_null());
+        assert_eq!(value["signal"], json!(name));
+        fixture.process.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn immediate_exit_after_readiness_is_not_published_as_healthy() {
+    if !require_posix_fake() {
+        return;
+    }
+    let fake = FakeCli::with_config(FakeCliConfig {
+        ready_mode: ReadyMode::ExitAfterReady,
+        ..Default::default()
+    });
+    let options = UpstreamProcessOptions {
+        after_child_adopted: Some(Arc::new(|pid: u32| {
+            // Hold publication open until the child has exited and the driver
+            // has observed it, deterministically reproducing the race.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline && is_process_alive(Some(pid)) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        })),
+        ..no_discovery()
+    };
+    let fixture = fixture(Some(&fake), |_| {}, options);
+    let error = expect_resolve_error(fixture.process.resolve().await);
+    assert_eq!(error.code, "upstream_unavailable");
+    assert!(
+        error.message.contains("OpenCode server exited"),
+        "unexpected error: {}",
+        error.message
+    );
+    wait_until(
+        || {
+            log_lines(&fixture)
+                .iter()
+                .any(|line| line.contains("OpenCode server process exited"))
+        },
+        Duration::from_secs(2),
+        "driver recording the exit",
+    )
+    .await;
+    let status = fixture.process.status();
+    assert!(!status.ready);
+    assert_eq!(status.pid, None);
+    assert_eq!(status.url, None);
+    assert!(status
+        .last_error
+        .as_deref()
+        .is_some_and(|message| message.contains("exited")));
+    let pid = fake.pids()[0];
+    assert!(!is_process_alive(Some(pid)));
+    assert_eq!(fake.invocations().len(), 1);
+}
+
 #[tokio::test]
 async fn notices_that_a_restart_after_stop_has_died() {
     if !require_posix_fake() {
@@ -797,6 +911,80 @@ async fn stop_during_pending_start_kills_the_unadopted_child() {
     assert_eq!(follow_up.code, "upstream_unavailable");
     assert!(!follow_up.message.contains("shutting down"));
     assert_eq!(fake.invocations().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_wins_over_a_spawn_that_has_not_registered_its_child() {
+    if !require_posix_fake() {
+        return;
+    }
+    let fake = FakeCli::with_config(FakeCliConfig {
+        ready_mode: ReadyMode::NeverReady,
+        ..Default::default()
+    });
+    let fake_path = fake.path().to_path_buf();
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let lookups_for_find = lookups.clone();
+    let entered_for_find = entered.clone();
+    let gate_for_find = gate.clone();
+    let find_binary: FindBinaryFn = Arc::new(move |_explicit| {
+        let lookup = lookups_for_find.fetch_add(1, Ordering::SeqCst) + 1;
+        if lookup == 1 {
+            // Construction-time lookup: pretend the CLI is not installed yet.
+            return None;
+        }
+        entered_for_find.store(true, Ordering::SeqCst);
+        let (lock, condvar) = &*gate_for_find;
+        let mut released = lock.lock().unwrap_or_else(|error| error.into_inner());
+        while !*released {
+            released = condvar
+                .wait(released)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+        Some(fake_path.clone())
+    });
+    let options = UpstreamProcessOptions {
+        find_binary: Some(find_binary),
+        ..no_discovery()
+    };
+    let fixture = fixture(None, |config| config.upstream_bin = None, options);
+    let process = fixture.process.clone();
+    let pending = tokio::spawn(async move { process.resolve().await });
+    wait_until(
+        || entered.load(Ordering::SeqCst),
+        Duration::from_secs(2),
+        "spawn entering binary lookup",
+    )
+    .await;
+    let stop_process = fixture.process.clone();
+    let stopping = tokio::spawn(async move { stop_process.stop().await });
+    // Let stop advance its generation and park on the in-flight start.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    {
+        let mut released = gate.0.lock().unwrap_or_else(|error| error.into_inner());
+        *released = true;
+        gate.1.notify_all();
+    }
+    tokio::time::timeout(Duration::from_millis(500), stopping)
+        .await
+        .expect("stop must not wait for the readiness timeout")
+        .expect("stop task joins");
+    let error = expect_resolve_error(pending.await.expect("resolve task joins"));
+    assert_eq!(error.code, "upstream_unavailable");
+    assert!(
+        error.message.contains("stopped while it was starting")
+            || error.message.contains("OpenCode server exited"),
+        "unexpected error: {}",
+        error.message
+    );
+    assert!(!fixture.process.status().ready);
+    assert!(
+        fake.invocations().is_empty(),
+        "no child may be spawned after stop"
+    );
+    assert!(fake.pids().is_empty(), "no child may survive the stop");
 }
 
 #[tokio::test]
@@ -1291,6 +1479,112 @@ async fn probe_timeout_and_connection_refused_are_absent() {
     );
 }
 
+struct OpenSslServer {
+    url: Url,
+    child: tokio::process::Child,
+}
+
+impl OpenSslServer {
+    async fn start(cert: &Path, key: &Path) -> Option<Self> {
+        let openssl_available = std::process::Command::new("openssl")
+            .arg("version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !openssl_available {
+            eprintln!("skipping TLS probe test: openssl CLI unavailable");
+            return None;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+        let port = listener.local_addr().ok()?.port();
+        drop(listener);
+        let mut command = tokio::process::Command::new("openssl");
+        command
+            .arg("s_server")
+            .arg("-accept")
+            .arg(format!("127.0.0.1:{port}"))
+            .arg("-cert")
+            .arg(cert)
+            .arg("-key")
+            .arg(key)
+            .arg("-www")
+            .arg("-quiet");
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = command.spawn().ok()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let address = format!("127.0.0.1:{port}")
+                .parse()
+                .expect("valid loopback socket address");
+            if std::net::TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill().await;
+                return None;
+            }
+            if let Ok(Some(_)) = child.try_wait() {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        Some(Self {
+            url: Url::parse(&format!("https://127.0.0.1:{port}")).ok()?,
+            child,
+        })
+    }
+
+    async fn stop(mut self) {
+        let _ = self.child.kill().await;
+    }
+}
+
+#[tokio::test]
+async fn probe_trusts_an_extra_ca_bundle_in_addition_to_native_roots() {
+    let Some(fixture) = create_tls_fixture() else {
+        return;
+    };
+    let Some(server) = OpenSslServer::start(&fixture.server_cert, &fixture.server_key).await else {
+        return;
+    };
+
+    // The test CA is not one of the native platform roots.
+    let without_extra = probe_endpoint_with_extra_ca(&server.url, None, 2_000, None).await;
+    assert_eq!(without_extra, ProbeResult::Absent);
+    // Merging the PEM bundle as an extra root makes the same endpoint reachable.
+    let with_extra =
+        probe_endpoint_with_extra_ca(&server.url, None, 2_000, Some(&fixture.ca)).await;
+    assert_eq!(with_extra, ProbeResult::Ok);
+    server.stop().await;
+}
+
+#[test]
+fn extra_ca_loader_reports_missing_and_unusable_bundles() {
+    let root = tempfile::tempdir().expect("tls loader dir");
+    let missing = root.path().join("missing.pem");
+    assert!(matches!(
+        load_extra_ca_certs(&missing),
+        Err(TlsConfigError::Read { .. })
+    ));
+    let empty = root.path().join("empty.pem");
+    std::fs::write(&empty, "").expect("write empty bundle");
+    assert!(load_extra_ca_certs(&empty).is_err());
+    let malformed = root.path().join("malformed.pem");
+    std::fs::write(&malformed, "not a certificate").expect("write malformed bundle");
+    assert!(load_extra_ca_certs(&malformed).is_err());
+    if let Some(fixture) = create_tls_fixture() {
+        let certificates = load_extra_ca_certs(&fixture.ca).expect("valid bundle loads");
+        assert_eq!(certificates.len(), 1);
+    }
+}
+
 #[tokio::test]
 async fn env_upstream_publishes_and_reuses_a_reachable_endpoint() {
     let server = start_probe_server(200, 0).await;
@@ -1606,31 +1900,60 @@ fn explicit_path_and_path_lookup_follow_the_documented_order() {
         None,
         "a directory is not an executable"
     );
+
+    // PATH wins over every well-known directory.
+    let path_dir = root.path().join("path-bin");
+    let path_binary = path_dir.join("opencode");
+    write_executable(&path_binary, true);
+    let well_known = root.path().join(".local/bin/opencode");
+    write_executable(&well_known, true);
+    let mut env = HashMap::new();
+    env.insert("PATH".to_string(), path_dir.to_string_lossy().into_owned());
+    let context = DiscoveryContext {
+        env,
+        home: root.path().to_path_buf(),
+        cwd: root.path().to_path_buf(),
+        platform: Platform::Unix,
+    };
+    assert_eq!(context.find_opencode_binary(None), Some(path_binary));
+}
+
+#[test]
+fn unix_discovery_requires_execute_permission() {
+    if !cfg!(unix) {
+        eprintln!(
+            "skipping Unix execute-permission discovery test: X_OK semantics unavailable on this platform"
+        );
+        return;
+    }
+    let root = tempfile::tempdir().expect("root");
+    let context = DiscoveryContext {
+        env: HashMap::new(),
+        home: root.path().to_path_buf(),
+        cwd: root.path().to_path_buf(),
+        platform: Platform::Unix,
+    };
     let plain = root.path().join("plain-opencode");
     write_executable(&plain, false);
     assert_eq!(
         context.find_opencode_binary(Some(&plain.to_string_lossy())),
-        None
+        None,
+        "a non-executable explicit path must be rejected"
     );
+    write_executable(&plain, true);
     #[cfg(unix)]
-    {
-        write_executable(&plain, true);
-        assert_eq!(
-            context.find_opencode_binary(Some(&plain.to_string_lossy())),
-            Some(plain.clone())
-        );
-    }
+    assert_eq!(
+        context.find_opencode_binary(Some(&plain.to_string_lossy())),
+        Some(plain.clone())
+    );
 
-    // PATH wins over every well-known directory, and a non-executable earlier
-    // candidate must not shadow the real CLI.
+    // A non-executable earlier PATH candidate must not shadow the real CLI.
     let first = root.path().join("first");
     let second = root.path().join("second");
     let shadowed = first.join("opencode");
     let real = second.join("opencode");
     write_executable(&shadowed, false);
     write_executable(&real, true);
-    let well_known = root.path().join(".local/bin/opencode");
-    write_executable(&well_known, true);
     let mut env = HashMap::new();
     env.insert(
         "PATH".to_string(),
@@ -1642,10 +1965,7 @@ fn explicit_path_and_path_lookup_follow_the_documented_order() {
         cwd: root.path().to_path_buf(),
         platform: Platform::Unix,
     };
-    #[cfg(unix)]
-    assert_eq!(context.find_opencode_binary(None), Some(real.clone()));
-    #[cfg(not(unix))]
-    assert_eq!(context.find_opencode_binary(None), Some(shadowed.clone()));
+    assert_eq!(context.find_opencode_binary(None), Some(real));
 }
 
 #[test]
@@ -2228,4 +2548,122 @@ async fn upstream_control_trait_delegates_lifecycle_methods() {
     .await;
     let status: UpstreamStatus = control.status();
     assert_eq!(status.pid, None);
+}
+
+/// Generated CA + server-key fixture for the loopback HTTPS probe-trust test.
+///
+/// Certificates are minted at test time with a 30-day validity so the fixture
+/// never expires and stays within Apple's platform validity limit.
+struct TlsFixture {
+    _dir: TempDir,
+    ca: PathBuf,
+    server_cert: PathBuf,
+    server_key: PathBuf,
+}
+
+fn openssl_available() -> bool {
+    std::process::Command::new("openssl")
+        .arg("version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn run_openssl(args: &[&str]) -> bool {
+    std::process::Command::new("openssl")
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn create_tls_fixture() -> Option<TlsFixture> {
+    if !openssl_available() {
+        eprintln!("skipping TLS fixture: openssl CLI unavailable");
+        return None;
+    }
+    let dir = tempfile::tempdir().ok()?;
+    let ca = dir.path().join("ca.pem");
+    let ca_key = dir.path().join("ca-key.pem");
+    let csr = dir.path().join("server.csr");
+    let server_cert = dir.path().join("server.pem");
+    let server_key = dir.path().join("server-key.pem");
+    let ext = dir.path().join("server.ext");
+    std::fs::write(
+        &ext,
+        "subjectAltName=IP:127.0.0.1,DNS:localhost\n\
+         basicConstraints=CA:FALSE\n\
+         keyUsage=critical,digitalSignature,keyEncipherment\n\
+         extendedKeyUsage=serverAuth\n\
+         subjectKeyIdentifier=hash\n\
+         authorityKeyIdentifier=keyid,issuer\n",
+    )
+    .ok()?;
+    let ca_ok = run_openssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        &ca_key.to_string_lossy(),
+        "-out",
+        &ca.to_string_lossy(),
+        "-days",
+        "30",
+        "-subj",
+        "/CN=OpenCode Test CA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
+        "-addext",
+        "subjectKeyIdentifier=hash",
+    ]);
+    let csr_ok = ca_ok
+        && run_openssl(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            &server_key.to_string_lossy(),
+            "-out",
+            &csr.to_string_lossy(),
+            "-subj",
+            "/CN=localhost",
+        ]);
+    let sign_ok = csr_ok
+        && run_openssl(&[
+            "x509",
+            "-req",
+            "-in",
+            &csr.to_string_lossy(),
+            "-CA",
+            &ca.to_string_lossy(),
+            "-CAkey",
+            &ca_key.to_string_lossy(),
+            "-CAcreateserial",
+            "-out",
+            &server_cert.to_string_lossy(),
+            "-days",
+            "30",
+            "-sha256",
+            "-extfile",
+            &ext.to_string_lossy(),
+        ]);
+    if !sign_ok {
+        eprintln!("skipping TLS fixture: openssl certificate generation failed");
+        return None;
+    }
+    Some(TlsFixture {
+        _dir: dir,
+        ca,
+        server_cert,
+        server_key,
+    })
 }

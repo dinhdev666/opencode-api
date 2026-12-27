@@ -95,8 +95,19 @@ impl DiscoveryContext {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            metadata.permissions().mode() & 0o111 != 0
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+
+            // Match Node's `fs.accessSync(candidate, X_OK)`: ask the kernel
+            // whether this process can actually execute the file, including
+            // ownership, ACL and mount `noexec` effects, instead of guessing
+            // from the mode bits.
+            let Ok(path) = CString::new(candidate.as_os_str().as_bytes()) else {
+                return false;
+            };
+            // SAFETY: `path` is a valid NUL-terminated C string for the
+            // duration of the call.
+            unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
         }
         #[cfg(not(unix))]
         {

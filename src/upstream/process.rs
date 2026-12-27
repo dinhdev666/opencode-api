@@ -151,6 +151,10 @@ pub struct UpstreamProcessOptions {
     pub probe_timeout_ms: Option<u64>,
     /// SIGTERM-to-SIGKILL grace for `stop()`/`shutdown()` (default: 5 s).
     pub stop_timeout_ms: Option<u64>,
+    /// Test seam invoked with the child PID after it is adopted and before its
+    /// start is published. Production leaves this unset; concurrency tests use
+    /// it to hold the publication open until the child has exited.
+    pub after_child_adopted: Option<Arc<dyn Fn(u32) + Send + Sync>>,
 }
 
 /// Bounded tail of a child stream.
@@ -390,17 +394,46 @@ fn now_ms() -> u64 {
 
 /// Probe one endpoint; classification is by status alone and the body is never
 /// read (dropping the response cancels it).
+///
+/// Trusts the native platform roots plus the PEM bundle named by
+/// `NODE_EXTRA_CA_CERTS`, the same shared TLS configuration the upstream HTTP
+/// client uses. An unusable extra bundle is ignored, keeping native roots.
 pub async fn probe_endpoint(url: &Url, password: Option<&str>, timeout_ms: u64) -> ProbeResult {
+    let timeout = Duration::from_millis(timeout_ms.max(1));
+    let builder = reqwest::Client::builder().no_proxy().timeout(timeout);
+    let (builder, _ignored) = crate::upstream::tls::apply_env_tls(builder);
+    probe_with_builder(url, password, timeout_ms, builder).await
+}
+
+/// Probe one endpoint with an explicit extra PEM trust bundle instead of the
+/// live `NODE_EXTRA_CA_CERTS` environment variable.
+pub async fn probe_endpoint_with_extra_ca(
+    url: &Url,
+    password: Option<&str>,
+    timeout_ms: u64,
+    extra_ca_certs: Option<&Path>,
+) -> ProbeResult {
+    let timeout = Duration::from_millis(timeout_ms.max(1));
+    let builder = reqwest::Client::builder().no_proxy().timeout(timeout);
+    let builder = match crate::upstream::tls::apply_tls(builder, extra_ca_certs) {
+        Ok(builder) => builder,
+        Err(_) => reqwest::Client::builder().no_proxy().timeout(timeout),
+    };
+    probe_with_builder(url, password, timeout_ms, builder).await
+}
+
+async fn probe_with_builder(
+    url: &Url,
+    password: Option<&str>,
+    timeout_ms: u64,
+    builder: reqwest::ClientBuilder,
+) -> ProbeResult {
     let target = format!("{}/api/model", url.as_str().trim_end_matches('/'));
     let Ok(target) = Url::parse(&target) else {
         return ProbeResult::Absent;
     };
     let timeout = Duration::from_millis(timeout_ms.max(1));
-    let client = match reqwest::Client::builder()
-        .no_proxy()
-        .timeout(timeout)
-        .build()
-    {
+    let client = match builder.build() {
         Ok(client) => client,
         Err(_) => return ProbeResult::Absent,
     };
@@ -475,16 +508,65 @@ impl ExitInfo {
 }
 
 fn signal_name(signal: i32) -> String {
-    match signal {
-        1 => "SIGHUP".to_string(),
-        2 => "SIGINT".to_string(),
-        3 => "SIGQUIT".to_string(),
-        6 => "SIGABRT".to_string(),
-        9 => "SIGKILL".to_string(),
-        13 => "SIGPIPE".to_string(),
-        15 => "SIGTERM".to_string(),
-        other => other.to_string(),
+    #[cfg(unix)]
+    {
+        let names: &[(i32, &str)] = &[
+            (libc::SIGHUP, "SIGHUP"),
+            (libc::SIGINT, "SIGINT"),
+            (libc::SIGQUIT, "SIGQUIT"),
+            (libc::SIGILL, "SIGILL"),
+            (libc::SIGTRAP, "SIGTRAP"),
+            (libc::SIGABRT, "SIGABRT"),
+            (libc::SIGBUS, "SIGBUS"),
+            (libc::SIGFPE, "SIGFPE"),
+            (libc::SIGKILL, "SIGKILL"),
+            (libc::SIGUSR1, "SIGUSR1"),
+            (libc::SIGSEGV, "SIGSEGV"),
+            (libc::SIGUSR2, "SIGUSR2"),
+            (libc::SIGPIPE, "SIGPIPE"),
+            (libc::SIGALRM, "SIGALRM"),
+            (libc::SIGTERM, "SIGTERM"),
+            (libc::SIGCHLD, "SIGCHLD"),
+            (libc::SIGCONT, "SIGCONT"),
+            (libc::SIGSTOP, "SIGSTOP"),
+            (libc::SIGTSTP, "SIGTSTP"),
+            (libc::SIGTTIN, "SIGTTIN"),
+            (libc::SIGTTOU, "SIGTTOU"),
+            (libc::SIGURG, "SIGURG"),
+            (libc::SIGXCPU, "SIGXCPU"),
+            (libc::SIGXFSZ, "SIGXFSZ"),
+            (libc::SIGVTALRM, "SIGVTALRM"),
+            (libc::SIGPROF, "SIGPROF"),
+            (libc::SIGWINCH, "SIGWINCH"),
+            (libc::SIGIO, "SIGIO"),
+            (libc::SIGSYS, "SIGSYS"),
+        ];
+        if let Some((_, name)) = names.iter().find(|(number, _)| *number == signal) {
+            return (*name).to_string();
+        }
+        // Platform-specific signals Node also names in its `constants.signals`.
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(name) = match signal {
+                16 => Some("SIGSTKFLT"),
+                30 => Some("SIGPWR"),
+                _ => None,
+            } {
+                return name.to_string();
+            }
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            if let Some(name) = match signal {
+                7 => Some("SIGEMT"),
+                29 => Some("SIGINFO"),
+                _ => None,
+            } {
+                return name.to_string();
+            }
+        }
     }
+    signal.to_string()
 }
 
 struct Decision {
@@ -1112,22 +1194,46 @@ impl Shared {
 
         if self.config.upstream_autostart {
             self.ensure_not_stopped(stop_generation)?;
-            let spawn_result = self.spawn().await;
+            let spawn_result = self.spawn(stop_generation).await;
             match spawn_result {
                 Ok(spawned) => {
-                    let (published, reason) =
-                        match self.publish_spawned(spawned.endpoint.clone(), stop_generation) {
-                            Ok(published) => published,
-                            Err(error) => {
-                                self.logger.debug(
+                    let (published, reason) = match self.publish_spawned(
+                        &spawned.child,
+                        spawned.endpoint.clone(),
+                        stop_generation,
+                    ) {
+                        PublishOutcome::Published { endpoint, reason } => {
+                            // Hand the child to exit supervision only once the
+                            // endpoint decision has been made, so an exit that
+                            // raced readiness cannot clear state before publish.
+                            spawned.decision.complete(true);
+                            (endpoint, reason)
+                        }
+                        PublishOutcome::ChildExited { code, signal } => {
+                            // The child died before publication: let the driver
+                            // record/log the exit and never publish it healthy.
+                            spawned.decision.complete(true);
+                            let info = ExitInfo { code, signal };
+                            let message = format!(
+                                "OpenCode server exited (code={}, signal={})",
+                                info.code_label(),
+                                info.signal_label()
+                            );
+                            lock(&self.state).last_error = Some(message.clone());
+                            return Err(
+                                ApiError::unavailable(message).with_code("upstream_unavailable")
+                            );
+                        }
+                        PublishOutcome::Rejected(error) => {
+                            self.logger.debug(
                                 LogFields::new().unsigned("pid", spawned.child.pid as u64),
                                 "discarding the child of a start that lost the race with stop()",
                             );
-                                spawned.child.send_signal(ChildSignal::Kill);
-                                spawned.decision.complete(false);
-                                return Err(error);
-                            }
-                        };
+                            spawned.child.send_signal(ChildSignal::Kill);
+                            spawned.decision.complete(false);
+                            return Err(error);
+                        }
+                    };
                     self.metrics
                         .upstream_restarts
                         .inc_one(&[("reason", reason)]);
@@ -1267,17 +1373,32 @@ impl Shared {
 
     /// Publish a freshly spawned endpoint and consume the start-reason flags in
     /// the same critical section.
+    ///
+    /// The child must still be the adopted, live child: a start whose child
+    /// died immediately after readiness is never published as healthy.
     fn publish_spawned(
         &self,
+        child: &ChildHandle,
         mut endpoint: UpstreamEndpoint,
         stop_generation: u64,
-    ) -> Result<(UpstreamEndpoint, &'static str), ApiError> {
+    ) -> PublishOutcome {
         let mut state = lock(&self.state);
         if state.terminated {
-            return Err(shutting_down_error());
+            return PublishOutcome::Rejected(shutting_down_error());
         }
         if state.stop_generation != stop_generation {
-            return Err(stopped_while_starting_error());
+            return PublishOutcome::Rejected(stopped_while_starting_error());
+        }
+        let adopted_alive = state
+            .child
+            .as_ref()
+            .is_some_and(|adopted| adopted.id == child.id && !adopted.is_exited());
+        if !adopted_alive {
+            let exit = child.exit_rx.borrow().clone();
+            return PublishOutcome::ChildExited {
+                code: exit.as_ref().and_then(|info| info.code),
+                signal: exit.as_ref().and_then(|info| info.signal),
+            };
         }
         state.endpoint_generation = state.endpoint_generation.wrapping_add(1);
         endpoint.generation = state.endpoint_generation;
@@ -1289,7 +1410,7 @@ impl Shared {
         state.start_backoff_until = None;
         let reason = next_start_reason(&mut state);
         state.started_once = true;
-        Ok((endpoint, reason))
+        PublishOutcome::Published { endpoint, reason }
     }
 
     fn arm_start_backoff(&self) -> u64 {
@@ -1305,22 +1426,31 @@ impl Shared {
         delay_ms
     }
 
-    async fn spawn(&self) -> Result<Spawned, String> {
+    async fn spawn(&self, stop_generation: u64) -> Result<Spawned, String> {
         {
             let mut state = lock(&self.state);
             state.stopping = false;
             if state.terminated {
                 return Err("upstream is shutting down".to_string());
             }
+            if state.stop_generation != stop_generation {
+                return Err("The upstream was stopped while it was starting.".to_string());
+            }
         }
-        let binary = {
+        let mut binary = lock(&self.state).binary.clone();
+        if binary.is_none() {
+            // Keep the blocking binary lookup outside the state lock so a
+            // concurrent stop can win while discovery/preparation is running;
+            // `spawn_on_port` re-checks the stop generation under the lock
+            // before creating any child.
+            let found = (self.find_binary)(self.config.upstream_bin.as_deref())
+                .map(|path| path.to_string_lossy().into_owned());
             let mut state = lock(&self.state);
             if state.binary.is_none() {
-                state.binary = (self.find_binary)(self.config.upstream_bin.as_deref())
-                    .map(|path| path.to_string_lossy().into_owned());
+                state.binary = found;
             }
-            state.binary.clone()
-        };
+            binary = state.binary.clone();
+        }
         let Some(binary) = binary else {
             return Err(
                 "OpenCode CLI executable not found. Set OPENCODE_BIN to the full path of the opencode binary."
@@ -1340,7 +1470,10 @@ impl Shared {
             let Some(port) = self.config.upstream_port.checked_add(attempt) else {
                 break;
             };
-            match self.spawn_on_port(port, &log_dir, &binary).await {
+            match self
+                .spawn_on_port(port, &log_dir, &binary, stop_generation)
+                .await
+            {
                 Ok(spawned) => {
                     if lock(&self.state).terminated {
                         spawned.child.send_signal(ChildSignal::Kill);
@@ -1348,7 +1481,9 @@ impl Shared {
                         return Err("upstream is shutting down".to_string());
                     }
                     self.adopt(&spawned.child);
-                    spawned.decision.complete(true);
+                    if let Some(hook) = &self.options.after_child_adopted {
+                        hook(spawned.child.pid);
+                    }
                     return Ok(spawned);
                 }
                 Err(error) => {
@@ -1380,6 +1515,7 @@ impl Shared {
         port: u16,
         log_dir: &Path,
         binary: &str,
+        stop_generation: u64,
     ) -> Result<Spawned, String> {
         let args: Vec<String> = [
             "serve".to_string(),
@@ -1427,15 +1563,6 @@ impl Shared {
             command.creation_flags(0x0800_0000);
         }
 
-        let mut child = command
-            .spawn()
-            .map_err(|error| spawn_error_message(binary, &error))?;
-        let pid = child.id().unwrap_or_default();
-        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-            let _ = child.start_kill();
-            return Err("OpenCode server child did not expose stdout/stderr pipes".to_string());
-        };
-
         let (decision, decision_rx) = Decision::new();
         let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<Result<ReadyInfo, String>>();
         let readiness = Arc::new(Readiness {
@@ -1449,6 +1576,40 @@ impl Shared {
         let (exit_tx, exit_rx) = watch::channel::<Option<ExitInfo>>(None);
         let (signal_tx, signal_rx) = mpsc::unbounded_channel::<ChildSignal>();
         let exited = Arc::new(AtomicBool::new(false));
+
+        // Spawn and register the child while holding the state lock: a stop()
+        // either runs before this critical section (and the stop-generation
+        // check aborts the spawn) or after it (and sees the registered child to
+        // kill). A freshly spawned child can therefore never be missed.
+        let (child, pid, stdout, stderr, child_handle) = {
+            let mut state = lock(&self.state);
+            if state.terminated {
+                return Err("upstream is shutting down".to_string());
+            }
+            if state.stop_generation != stop_generation {
+                return Err("The upstream was stopped while it was starting.".to_string());
+            }
+            let mut child = command
+                .spawn()
+                .map_err(|error| spawn_error_message(binary, &error))?;
+            let pid = child.id().unwrap_or_default();
+            let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+                let _ = child.start_kill();
+                return Err("OpenCode server child did not expose stdout/stderr pipes".to_string());
+            };
+            let child_id = state.next_child_id;
+            state.next_child_id = state.next_child_id.wrapping_add(1);
+            let child_handle = ChildHandle {
+                id: child_id,
+                pid,
+                signal_tx: signal_tx.clone(),
+                exit_rx: exit_rx.clone(),
+                exited: exited.clone(),
+            };
+            state.live_children.insert(child_id, child_handle.clone());
+            (child, pid, stdout, stderr, child_handle)
+        };
+
         let (stdout_handle, stderr_handle) = (
             spawn_reader(
                 stdout,
@@ -1466,24 +1627,8 @@ impl Shared {
             ),
         );
 
-        let child_id = {
-            let mut state = lock(&self.state);
-            let id = state.next_child_id;
-            state.next_child_id = state.next_child_id.wrapping_add(1);
-            id
-        };
-        let child_handle = ChildHandle {
-            id: child_id,
-            pid,
-            signal_tx: signal_tx.clone(),
-            exit_rx: exit_rx.clone(),
-            exited: exited.clone(),
-        };
-        lock(&self.state)
-            .live_children
-            .insert(child_id, child_handle.clone());
-
         let weak = self.self_weak.clone();
+        let child_id = child_handle.id;
         tokio::spawn(child_driver(
             child,
             pid,
@@ -1585,6 +1730,18 @@ struct Spawned {
     endpoint: UpstreamEndpoint,
     child: ChildHandle,
     decision: Arc<Decision>,
+}
+
+enum PublishOutcome {
+    Published {
+        endpoint: UpstreamEndpoint,
+        reason: &'static str,
+    },
+    ChildExited {
+        code: Option<i32>,
+        signal: Option<i32>,
+    },
+    Rejected(ApiError),
 }
 
 fn remembered_endpoint(state: &State) -> Option<UpstreamEndpoint> {

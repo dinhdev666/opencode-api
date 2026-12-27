@@ -25,6 +25,9 @@ pub enum ReadyMode {
     Ready,
     /// Print configured stderr, then exit with code 1 before readiness.
     ExitBeforeReady,
+    /// Print the readiness lines and configured output, then exit with code 1
+    /// immediately (a deterministic crash right after becoming ready).
+    ExitAfterReady,
     /// Print configured stderr, then stay alive without reporting readiness.
     NeverReady,
 }
@@ -56,6 +59,9 @@ pub struct FakeCliConfig {
     pub chunk_delay_ms: u64,
     /// Exit with code 1 once this file exists (a deterministic crash trigger).
     pub crash_file: Option<PathBuf>,
+    /// When `crash_file` triggers, die by this POSIX signal instead of exiting
+    /// with code 1 (used to pin Node-style signal names).
+    pub crash_signal: Option<i32>,
     /// Ignore SIGTERM/SIGINT so only SIGKILL terminates the fixture.
     pub ignore_term: bool,
 }
@@ -74,6 +80,7 @@ impl Default for FakeCliConfig {
             post_ready_stderr: Vec::new(),
             chunk_delay_ms: 0,
             crash_file: None,
+            crash_signal: None,
             ignore_term: false,
         }
     }
@@ -320,7 +327,7 @@ fi
         ReadyMode::NeverReady => {
             script.push_str("exec sleep 3600\n");
         }
-        ReadyMode::Ready => {
+        ReadyMode::Ready | ReadyMode::ExitAfterReady => {
             if config.ready_delay_ms > 0 {
                 let _ = writeln!(script, "sleep {}", seconds(config.ready_delay_ms));
             }
@@ -344,33 +351,42 @@ fi
             }
             emit_chunks(&mut script, &config.post_ready_stdout, false);
             emit_chunks(&mut script, &config.post_ready_stderr, true);
-            let crash_check = config
-                .crash_file
-                .as_ref()
-                .map(|path| {
-                    format!(
-                        "if [ -f {} ]; then exit 1; fi\n",
-                        sh_quote(&path.to_string_lossy())
-                    )
-                })
-                .unwrap_or_default();
-            if config.ignore_term {
-                script.push_str("trap '' TERM INT\n");
-                script.push_str("while true; do\n");
-                script.push_str(&crash_check);
-                script.push_str("  sleep 0.2\n");
-                script.push_str("done\n");
+            if config.ready_mode == ReadyMode::ExitAfterReady {
+                script.push_str("exit 1\n");
             } else {
-                script.push_str("child=\"\"\n");
-                script.push_str(
-                    "trap 'printf \"%s\\n\" TERM >> \"$SIGNALLOG\"; if [ -n \"$child\" ]; then kill \"$child\" 2>/dev/null; fi; exit 0' TERM INT\n",
-                );
-                script.push_str("while true; do\n");
-                script.push_str(&crash_check);
-                script.push_str("  sleep 0.2 &\n");
-                script.push_str("  child=$!\n");
-                script.push_str("  wait \"$child\" || true\n");
-                script.push_str("done\n");
+                let crash_check = config
+                    .crash_file
+                    .as_ref()
+                    .map(|path| match config.crash_signal {
+                        Some(signal) => format!(
+                            "if [ -f {} ]; then kill -{} $$; exit 1; fi\n",
+                            sh_quote(&path.to_string_lossy()),
+                            signal
+                        ),
+                        None => format!(
+                            "if [ -f {} ]; then exit 1; fi\n",
+                            sh_quote(&path.to_string_lossy())
+                        ),
+                    })
+                    .unwrap_or_default();
+                if config.ignore_term {
+                    script.push_str("trap '' TERM INT\n");
+                    script.push_str("while true; do\n");
+                    script.push_str(&crash_check);
+                    script.push_str("  sleep 0.2\n");
+                    script.push_str("done\n");
+                } else {
+                    script.push_str("child=\"\"\n");
+                    script.push_str(
+                        "trap 'printf \"%s\\n\" TERM >> \"$SIGNALLOG\"; if [ -n \"$child\" ]; then kill \"$child\" 2>/dev/null; fi; exit 0' TERM INT\n",
+                    );
+                    script.push_str("while true; do\n");
+                    script.push_str(&crash_check);
+                    script.push_str("  sleep 0.2 &\n");
+                    script.push_str("  child=$!\n");
+                    script.push_str("  wait \"$child\" || true\n");
+                    script.push_str("done\n");
+                }
             }
         }
     }
