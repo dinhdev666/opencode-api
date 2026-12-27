@@ -12,6 +12,7 @@ pub mod metrics;
 pub mod startup;
 pub mod types;
 pub mod upstream;
+pub mod usage;
 pub mod util;
 pub mod version;
 
