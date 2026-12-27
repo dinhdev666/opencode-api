@@ -18,7 +18,7 @@ use opencode_api::http::drain::DrainController;
 use opencode_api::http::ShutdownServer;
 use opencode_api::logger::Logger;
 use opencode_api::metrics::Metrics;
-use opencode_api::server::{build_server, serve, ServerHandle};
+use opencode_api::server::{build_server, serve, serve_with_options, ServerHandle, ServerOptions};
 use opencode_api::types::opencode::{
     AgentInfo, ModelCapabilities, ModelInfo, ModelTime, ProviderInfo, Variant,
 };
@@ -281,6 +281,14 @@ impl TestApp {
     }
 
     async fn boot_with(env: &[(&str, &str)], gate: Option<Arc<Gate>>) -> Self {
+        Self::boot_with_options(env, gate, ServerOptions::default()).await
+    }
+
+    async fn boot_with_options(
+        env: &[(&str, &str)],
+        gate: Option<Arc<Gate>>,
+        options: ServerOptions,
+    ) -> Self {
         let config = config_with(env);
         let logs = Arc::new(Mutex::new(Vec::new()));
         let log = {
@@ -343,7 +351,7 @@ impl TestApp {
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let handle = serve(listener, build_server(ctx.clone())).await;
+        let handle = serve_with_options(listener, build_server(ctx.clone()), options).await;
         Self {
             ctx,
             addr,
@@ -435,6 +443,36 @@ async fn raw_http(addr: SocketAddr, request: &str) -> String {
     let mut buffer = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut buffer)).await;
     String::from_utf8_lossy(&buffer).into_owned()
+}
+
+async fn raw_http_bytes(addr: SocketAddr, request: &[u8]) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    stream.write_all(request).await.expect("write");
+    let mut buffer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut buffer)).await;
+    String::from_utf8_lossy(&buffer).into_owned()
+}
+
+async fn read_until_close(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut buffer = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let mut chunk = [0u8; 4096];
+            match stream.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                Err(_) => break,
+            }
+        }
+    })
+    .await;
+    assert!(
+        read.is_ok(),
+        "connection did not close within the test timeout"
+    );
+    buffer
 }
 
 // --------------------------------------------------------------- root index ---
@@ -2377,6 +2415,267 @@ async fn body_deadline_destroys_a_dribbling_connection() {
     // The deadline force-closes the socket rather than answering the request.
     let bytes = read.unwrap().unwrap_or(0);
     assert!(bytes == 0 || bytes < 128);
+    app.shutdown().await;
+}
+
+#[test]
+fn server_options_default_to_node22_http_limits() {
+    let options = ServerOptions::default();
+    assert_eq!(options.headers_timeout, Duration::from_secs(60));
+    assert_eq!(options.keep_alive_timeout, Duration::from_secs(5));
+    assert_eq!(options.max_header_size, 16 * 1024);
+    assert_eq!(options.max_headers, 1000);
+}
+
+#[tokio::test]
+async fn partial_headers_time_out_with_fastify_408_and_close() {
+    use tokio::io::AsyncWriteExt;
+    let app = TestApp::boot_with_options(
+        &[],
+        None,
+        ServerOptions {
+            headers_timeout: Duration::from_millis(250),
+            keep_alive_timeout: Duration::from_millis(200),
+            ..ServerOptions::default()
+        },
+    )
+    .await;
+    let mut stream = tokio::net::TcpStream::connect(app.addr)
+        .await
+        .expect("connect");
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: test\r\nX-Partial: ")
+        .await
+        .expect("write partial headers");
+    let started = std::time::Instant::now();
+    let response = String::from_utf8_lossy(&read_until_close(&mut stream).await).into_owned();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "header timeout did not fire promptly"
+    );
+    assert_eq!(
+        response,
+        "HTTP/1.1 408 Request Timeout\r\nContent-Length: 71\r\nContent-Type: application/json\r\n\r\n{\"error\":\"Request Timeout\",\"message\":\"Client Timeout\",\"statusCode\":408}"
+    );
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_keepalive_socket_closes_silently_after_response_and_rejects_reuse() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let app = TestApp::boot_with_options(
+        &[],
+        None,
+        ServerOptions {
+            headers_timeout: Duration::from_secs(2),
+            keep_alive_timeout: Duration::from_millis(250),
+            ..ServerOptions::default()
+        },
+    )
+    .await;
+    let mut stream = tokio::net::TcpStream::connect(app.addr)
+        .await
+        .expect("connect");
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: test\r\n\r\n")
+        .await
+        .expect("first request");
+    let (status, _) = read_http_response(&mut stream).await;
+    assert_eq!(status, 200);
+
+    // Reuse inside the idle window still works.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: test\r\n\r\n")
+        .await
+        .expect("second request");
+    let (status, _) = read_http_response(&mut stream).await;
+    assert_eq!(status, 200);
+
+    // Idle between requests: no response bytes, socket closed after the idle
+    // timeout, and the next write/read cannot reuse it.
+    let started = std::time::Instant::now();
+    let trailing = read_until_close(&mut stream).await;
+    assert!(
+        trailing.is_empty(),
+        "idle close must not send a response: {:?}",
+        String::from_utf8_lossy(&trailing)
+    );
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let reuse = tokio::time::timeout(Duration::from_secs(1), async {
+        let _ = stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: test\r\n\r\n")
+            .await;
+        let mut buffer = [0u8; 1];
+        stream.read(&mut buffer).await
+    })
+    .await;
+    assert!(
+        matches!(reuse, Ok(Ok(0)) | Ok(Err(_))),
+        "closed idle socket must not answer a reused request: {reuse:?}"
+    );
+
+    // A fresh connection still works.
+    let mut fresh = tokio::net::TcpStream::connect(app.addr)
+        .await
+        .expect("connect fresh");
+    fresh
+        .write_all(b"GET /health HTTP/1.1\r\nHost: test\r\n\r\n")
+        .await
+        .expect("fresh request");
+    let (status, body) = read_http_response(&mut fresh).await;
+    assert_eq!(status, 200, "{body}");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_timeout_does_not_kill_active_buffered_requests_or_streaming_bodies() {
+    use axum::body::Body;
+    use axum::body::Bytes;
+    use axum::routing::get;
+    use axum::Router;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let router = Router::new()
+        .route(
+            "/slow",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                "slow response"
+            }),
+        )
+        .route(
+            "/stream",
+            get(|| async {
+                let stream = async_stream::stream! {
+                    yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b"first\n"));
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    yield Ok(Bytes::from_static(b"second\n"));
+                };
+                axum::response::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/plain")
+                    .body(Body::from_stream(stream))
+                    .expect("response")
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handle = serve_with_options(
+        listener,
+        router,
+        ServerOptions {
+            headers_timeout: Duration::from_secs(2),
+            keep_alive_timeout: Duration::from_millis(150),
+            ..ServerOptions::default()
+        },
+    )
+    .await;
+
+    let mut buffered = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    buffered
+        .write_all(b"GET /slow HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write slow request");
+    let started = std::time::Instant::now();
+    let response = String::from_utf8_lossy(&read_until_close(&mut buffered).await).into_owned();
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    assert!(response.ends_with("slow response"), "{response}");
+
+    let mut streaming = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    streaming
+        .write_all(b"GET /stream HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write stream request");
+    let mut received = Vec::new();
+    let first = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let mut chunk = [0u8; 1024];
+            let read = streaming.read(&mut chunk).await.expect("read stream");
+            assert!(read > 0, "stream closed before the first chunk");
+            received.extend_from_slice(&chunk[..read]);
+            if received.windows(6).any(|window| window == b"first\n") {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(first.is_ok(), "first stream chunk did not arrive");
+    let rest = read_until_close(&mut streaming).await;
+    received.extend_from_slice(&rest);
+    let text = String::from_utf8_lossy(&received);
+    assert!(
+        text.contains("second\n"),
+        "active streaming body was cut off by the idle timeout: {text}"
+    );
+    let _ = ShutdownServer::close(&handle).await;
+}
+
+#[tokio::test]
+async fn oversized_request_header_gets_fastify_431_and_closes() {
+    let app = TestApp::boot(&[]).await;
+    let request = format!(
+        "GET /health HTTP/1.1\r\nHost: test\r\nConnection: close\r\nX-Big: {}\r\n\r\n",
+        "a".repeat(20_000)
+    );
+    let response = raw_http_bytes(app.addr, request.as_bytes()).await;
+    assert_eq!(
+        response,
+        "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 114\r\nContent-Type: application/json\r\n\r\n{\"error\":\"Request Header Fields Too Large\",\"message\":\"Exceeded maximum allowed HTTP header size\",\"statusCode\":431}"
+    );
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn request_header_size_boundary_matches_the_16kib_limit() {
+    let app = TestApp::boot(&[]).await;
+    let build = |total: usize| -> Vec<u8> {
+        let prefix = "GET /health HTTP/1.1\r\nHost: test\r\nConnection: close\r\nX-Big: ";
+        let suffix = "\r\n\r\n";
+        let fill = total - prefix.len() - suffix.len();
+        format!("{prefix}{}{suffix}", "a".repeat(fill)).into_bytes()
+    };
+    let accepted = raw_http_bytes(app.addr, &build(16 * 1024)).await;
+    assert!(
+        accepted.starts_with("HTTP/1.1 200 OK\r\n"),
+        "16 KiB request head should be accepted: {accepted}"
+    );
+    let rejected = raw_http_bytes(app.addr, &build(16 * 1024 + 1)).await;
+    assert!(
+        rejected.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+        "16 KiB + 1 request head should be rejected: {rejected}"
+    );
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn request_header_count_accepts_sdk_headers_and_matches_node_boundary() {
+    let app = TestApp::boot(&[]).await;
+    let build = |lines: usize| -> Vec<u8> {
+        let mut request = String::from("GET /health HTTP/1.1\r\nHost: test\r\n");
+        for index in 0..lines.saturating_sub(2) {
+            request.push_str(&format!("X-H{index}: v\r\n"));
+        }
+        request.push_str("Connection: close\r\n\r\n");
+        request.into_bytes()
+    };
+    let over_100 = raw_http_bytes(app.addr, &build(101)).await;
+    assert!(
+        over_100.starts_with("HTTP/1.1 200 OK\r\n"),
+        "101 ordinary headers must be accepted: {over_100}"
+    );
+    let node_limit = raw_http_bytes(app.addr, &build(1000)).await;
+    assert!(
+        node_limit.starts_with("HTTP/1.1 200 OK\r\n"),
+        "1000 header lines must be accepted like Node: {node_limit}"
+    );
+    let over_node_limit = raw_http_bytes(app.addr, &build(1001)).await;
+    assert!(
+        over_node_limit.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+        "1001 header lines must be rejected with 431: {over_node_limit}"
+    );
     app.shutdown().await;
 }
 

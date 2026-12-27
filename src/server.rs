@@ -15,9 +15,10 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 use async_trait::async_trait;
 use axum::body::{Body, Bytes};
@@ -31,7 +32,7 @@ use futures_util::{Stream, StreamExt};
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
@@ -150,11 +151,212 @@ impl Default for ConnectionContext {
     }
 }
 
+/// Fastify's default `clientError` responses (Node's `clientErrorHandler`).
+/// The gateway never emits 408/431 itself, so these are only written by the
+/// transport layer for parser/header-limit/timeout failures.
+const HEADER_TIMEOUT_RESPONSE: &[u8] = b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 71\r\nContent-Type: application/json\r\n\r\n{\"error\":\"Request Timeout\",\"message\":\"Client Timeout\",\"statusCode\":408}";
+const HEADER_OVERFLOW_RESPONSE: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 114\r\nContent-Type: application/json\r\n\r\n{\"error\":\"Request Header Fields Too Large\",\"message\":\"Exceeded maximum allowed HTTP header size\",\"statusCode\":431}";
+
+/// Idle keep-alive tracking for one connection.
+///
+/// A request is active from the moment hyper hands it to the service until its
+/// response body is complete/dropped. Only after the last active response does
+/// the connection become idle; the first byte of the next request cancels the
+/// idle timer and hands the connection back to hyper's header-read timeout.
+struct ConnectionIdle {
+    state: Mutex<IdleState>,
+    notify: Notify,
+}
+
+#[derive(Default)]
+struct IdleState {
+    active: usize,
+    idle_since: Option<Instant>,
+}
+
+impl ConnectionIdle {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(IdleState::default()),
+            notify: Notify::new(),
+        }
+    }
+
+    fn request_started(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.active = state.active.saturating_add(1);
+        state.idle_since = None;
+        drop(state);
+        self.notify.notify_waiters();
+    }
+
+    fn response_finished(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.active = state.active.saturating_sub(1);
+        if state.active == 0 {
+            state.idle_since = Some(Instant::now());
+        }
+        drop(state);
+        self.notify.notify_waiters();
+    }
+
+    fn bytes_arrived(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if state.active == 0 && state.idle_since.take().is_some() {
+            drop(state);
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn idle_deadline(&self, timeout: Duration) -> Option<Instant> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        (state.active == 0)
+            .then_some(state.idle_since)
+            .flatten()
+            .map(|since| since + timeout)
+    }
+
+    fn expired(&self, timeout: Duration, now: Instant) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.active == 0
+            && state
+                .idle_since
+                .is_some_and(|since| now.duration_since(since) >= timeout)
+    }
+}
+
+async fn wait_idle_expired(idle: Arc<ConnectionIdle>, timeout: Duration) {
+    loop {
+        let notified = idle.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        match idle.idle_deadline(timeout) {
+            Some(deadline) => {
+                tokio::select! {
+                    _ = notified => continue,
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                        if idle.expired(timeout, Instant::now()) {
+                            return;
+                        }
+                    }
+                }
+            }
+            None => notified.await,
+        }
+    }
+}
+
+/// Response-body wrapper that marks the connection idle once hyper has
+/// consumed the complete body (or dropped it). This keeps the idle timer off
+/// active buffered requests and long-lived SSE streams, matching Node's
+/// keep-alive semantics.
+struct IdleBody {
+    inner: Body,
+    idle: Arc<ConnectionIdle>,
+    expected_len: Option<u64>,
+    written: u64,
+    finished: bool,
+}
+
+impl IdleBody {
+    fn complete(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.idle.response_finished();
+    }
+}
+
+impl HttpBody for IdleBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    this.written = this.written.saturating_add(data.len() as u64);
+                    if this.expected_len == Some(this.written) {
+                        this.complete();
+                    }
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(error))) => {
+                this.complete();
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => {
+                this.complete();
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for IdleBody {
+    fn drop(&mut self) {
+        self.complete();
+    }
+}
+
 /// TCP stream wrapper that reports peer EOF/errors to the connection's active
 /// request lifecycles while hyper is still driving the request.
 struct ObservedStream {
-    inner: tokio::net::TcpStream,
+    reader: OwnedReadHalf,
+    writer: Arc<Mutex<OwnedWriteHalf>>,
     state: Arc<ConnectionState>,
+    idle: Arc<ConnectionIdle>,
+    replace_431: bool,
+    inject_remaining: usize,
+    inject_credit: usize,
+}
+
+impl ObservedStream {
+    fn write_to_peer(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let mut guard = self
+            .writer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let result = Pin::new(&mut *guard).poll_write(cx, bytes);
+        if matches!(result, Poll::Ready(Err(_))) {
+            self.state.notify_transport_closed();
+        }
+        result
+    }
 }
 
 impl AsyncRead for ObservedStream {
@@ -164,8 +366,11 @@ impl AsyncRead for ObservedStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let before = buf.filled().len();
-        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        let result = Pin::new(&mut self.reader).poll_read(cx, buf);
         match &result {
+            Poll::Ready(Ok(())) if buf.filled().len() > before => {
+                self.idle.bytes_arrived();
+            }
             Poll::Ready(Ok(())) if buf.filled().len() == before => {
                 self.state.notify_transport_closed();
             }
@@ -180,30 +385,68 @@ impl AsyncRead for ObservedStream {
 
 impl AsyncWrite for ObservedStream {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+        let this = self.get_mut();
+        if !this.replace_431 && buf.starts_with(b"HTTP/1.1 431 Request Header Fields Too Large\r\n")
+        {
+            // hyper answers header-size/header-count parse errors itself with
+            // a bare empty 431. Node's Fastify clientError handler sends this
+            // JSON envelope instead, so substitute it at the transport edge.
+            this.replace_431 = true;
+            this.inject_remaining = HEADER_OVERFLOW_RESPONSE.len();
+            this.inject_credit = buf.len();
+        }
+        if this.replace_431 {
+            let mut written_total = HEADER_OVERFLOW_RESPONSE.len() - this.inject_remaining;
+            while this.inject_remaining > 0 {
+                match this.write_to_peer(cx, &HEADER_OVERFLOW_RESPONSE[written_total..]) {
+                    Poll::Ready(Ok(0)) => {
+                        this.inject_remaining = 0;
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "failed to write header-overflow response",
+                        )));
+                    }
+                    Poll::Ready(Ok(written)) => {
+                        written_total += written;
+                        this.inject_remaining -= written;
+                    }
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            if this.inject_credit > 0 {
+                return Poll::Ready(Ok(std::mem::take(&mut this.inject_credit)));
+            }
+            return Poll::Ready(Ok(buf.len()));
+        }
+        this.write_to_peer(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let result = {
+            let mut guard = this
+                .writer
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            Pin::new(&mut *guard).poll_flush(cx)
+        };
         if matches!(result, Poll::Ready(Err(_))) {
-            self.state.notify_transport_closed();
+            this.state.notify_transport_closed();
         }
         result
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        let result = Pin::new(&mut self.inner).poll_flush(cx);
-        if matches!(result, Poll::Ready(Err(_))) {
-            self.state.notify_transport_closed();
-        }
-        result
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        let mut guard = self
+            .writer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        Pin::new(&mut *guard).poll_shutdown(cx)
     }
 }
 
@@ -234,7 +477,7 @@ pub fn build_server(ctx: Arc<AppContext>) -> Router {
         )
     };
     let runtime = Arc::new(ServerRuntime {
-        idempotency: IdempotencyStore::from_config(&ctx.config),
+        idempotency: IdempotencyStore::from_config(&ctx.config, ctx.log.clone()),
         limiters: create_rate_limiters(&ctx.config, record_rejection),
         key_policies: KeyPolicyTracker::new(),
         admin: Arc::new(AdminState::new()),
@@ -1594,12 +1837,73 @@ impl ServerHandle {
     }
 }
 
+/// HTTP/1 connection limits and timeouts.
+///
+/// Production defaults mirror the Node 22 HTTP server Fastify runs on:
+/// `headersTimeout` 60 s, `keepAliveTimeout` 5 s, `maxHeaderSize` 16 KiB and
+/// the parser's 1 000 request-header-line limit (`HPE_HEADER_OVERFLOW`).
+/// [`serve_with_options`] exists so tests can shorten timeouts without adding
+/// environment variables or widening production limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerOptions {
+    /// Maximum time to receive a complete request head.
+    pub headers_timeout: Duration,
+    /// Idle keep-alive timeout between responses.
+    pub keep_alive_timeout: Duration,
+    /// Maximum request head size in bytes.
+    pub max_header_size: usize,
+    /// Maximum request header fields per request head.
+    pub max_headers: usize,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            headers_timeout: Duration::from_secs(60),
+            keep_alive_timeout: Duration::from_secs(5),
+            max_header_size: 16 * 1024,
+            max_headers: 1000,
+        }
+    }
+}
+
+async fn write_close_response(writer: &Mutex<OwnedWriteHalf>, response: &'static [u8]) {
+    let mut offset = 0usize;
+    while offset < response.len() {
+        let result = std::future::poll_fn(|cx| {
+            let mut guard = writer.lock().unwrap_or_else(|poison| poison.into_inner());
+            Pin::new(&mut *guard).poll_write(cx, &response[offset..])
+        })
+        .await;
+        match result {
+            Ok(0) => break,
+            Ok(written) => offset += written,
+            Err(_) => return,
+        }
+    }
+    let _ = std::future::poll_fn(|cx| {
+        let mut guard = writer.lock().unwrap_or_else(|poison| poison.into_inner());
+        Pin::new(&mut *guard).poll_flush(cx)
+    })
+    .await;
+}
+
 /// Serve `router` on an already-bound listener, returning the shutdown handle.
 ///
 /// Connections are tracked individually so the shutdown helper can gracefully
 /// drain in-flight requests and then force-close the remainder (including SSE
 /// streams) without waiting for a stuck response.
 pub async fn serve(listener: TcpListener, router: Router) -> ServerHandle {
+    serve_with_options(listener, router, ServerOptions::default()).await
+}
+
+/// Serve with explicit transport options (internal/test seam; production uses
+/// [`serve`] and [`ServerOptions::default`]).
+pub async fn serve_with_options(
+    listener: TcpListener,
+    router: Router,
+    options: ServerOptions,
+) -> ServerHandle {
     let registry = Arc::new(ConnectionRegistry::new());
     let graceful = CancelToken::new();
     let accept_graceful = graceful.clone();
@@ -1624,14 +1928,24 @@ pub async fn serve(listener: TcpListener, router: Router) -> ServerHandle {
                     tokio::spawn(async move {
                         let _ = stream.set_nodelay(true);
                         let connection_state = Arc::new(ConnectionState::new());
+                        let idle = Arc::new(ConnectionIdle::new());
+                        let (reader, writer) = stream.into_split();
+                        let writer = Arc::new(Mutex::new(writer));
+                        let fallback_writer = writer.clone();
                         let io = TokioIo::new(ObservedStream {
-                            inner: stream,
+                            reader,
+                            writer,
                             state: connection_state.clone(),
+                            idle: idle.clone(),
+                            replace_431: false,
+                            inject_remaining: 0,
+                            inject_credit: 0,
                         });
                         let service = {
                             let router = router.clone();
                             let token = connection_token.clone();
                             let connection_state = connection_state.clone();
+                            let idle = idle.clone();
                             service_fn(move |mut request: Request<Incoming>| {
                                 request.extensions_mut().insert(ConnectionContext {
                                     token: token.clone(),
@@ -1639,26 +1953,66 @@ pub async fn serve(listener: TcpListener, router: Router) -> ServerHandle {
                                     state: connection_state.clone(),
                                 });
                                 let mut app = router.clone();
+                                let idle = idle.clone();
                                 async move {
+                                    idle.request_started();
                                     let response = app.call(request).await.unwrap_or_else(|never| match never {});
-                                    Ok::<_, Infallible>(response)
+                                    let (parts, body) = response.into_parts();
+                                    let expected_len = parts
+                                        .headers
+                                        .get(axum::http::header::CONTENT_LENGTH)
+                                        .and_then(|value| value.to_str().ok())
+                                        .and_then(|value| value.trim().parse::<u64>().ok());
+                                    let watched = IdleBody {
+                                        inner: body,
+                                        idle,
+                                        expected_len,
+                                        written: 0,
+                                        finished: false,
+                                    };
+                                    Ok::<_, Infallible>(Response::from_parts(
+                                        parts,
+                                        Body::new(watched),
+                                    ))
                                 }
                             })
                         };
-                        let mut connection =
-                            Box::pin(http1::Builder::new().serve_connection(io, service));
-                        let _ = tokio::select! {
-                            result = connection.as_mut() => result,
+                        let mut builder = http1::Builder::new();
+                        builder.timer(TokioTimer::new());
+                        builder.header_read_timeout(Some(options.headers_timeout));
+                        builder.max_header_size(options.max_header_size);
+                        builder.max_headers(options.max_headers);
+                        let mut connection = Box::pin(builder.serve_connection(io, service));
+                        let idle_deadline = wait_idle_expired(idle.clone(), options.keep_alive_timeout);
+                        tokio::pin!(idle_deadline);
+                        enum ConnectionEnd {
+                            Primary(Result<(), hyper::Error>),
+                            Graceful,
+                            Cancelled,
+                            Idle,
+                        }
+                        let end = tokio::select! {
+                            biased;
+                            result = connection.as_mut() => ConnectionEnd::Primary(result),
                             _ = graceful_for_connection.cancelled() => {
                                 connection.as_mut().graceful_shutdown();
-                                tokio::select! {
+                                let _ = tokio::select! {
                                     result = connection.as_mut() => result,
                                     _ = connection_token.cancelled() => Ok(()),
-                                }
+                                    _ = &mut idle_deadline => Ok(()),
+                                };
+                                ConnectionEnd::Graceful
                             }
-                            _ = connection_token.cancelled() => Ok(()),
+                            _ = connection_token.cancelled() => ConnectionEnd::Cancelled,
+                            _ = &mut idle_deadline => ConnectionEnd::Idle,
                         };
                         drop(connection);
+                        if let ConnectionEnd::Primary(Err(error)) = &end {
+                            if error.is_timeout() {
+                                write_close_response(&fallback_writer, HEADER_TIMEOUT_RESPONSE)
+                                    .await;
+                            }
+                        }
                         connection_state.notify_transport_closed();
                         registry_for_connection.remove(id);
                     });
