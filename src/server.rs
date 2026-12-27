@@ -273,14 +273,20 @@ pub fn build_server(ctx: Arc<AppContext>) -> Router {
 /// oracle (`reqId`, `req`, `res.statusCode`, `responseTime`).
 async fn access_log(
     axum::extract::State(runtime): axum::extract::State<Arc<ServerRuntime>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let ctx = runtime.ctx.clone();
     let method = request.method().as_str().to_string();
     let raw_path = request.uri().path().to_string();
     let headers = request.headers().clone();
+    // Resolve the request id exactly once (Node's Fastify `genReqId` runs once
+    // per request): access logs, response headers, completion/error logs and
+    // idempotency all use this same value.
     let request_id = resolve_request_id(&headers);
+    request
+        .extensions_mut()
+        .insert(RequestId(request_id.clone()));
     let connection_peer = request
         .extensions()
         .get::<ConnectionContext>()
@@ -294,10 +300,13 @@ async fn access_log(
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
     let peer_ip = connection_peer.ip().to_string();
     let client_ip = resolve_client_ip(&ctx.config.trust_proxy, &peer_ip, &headers);
-    let request_log = RequestLog::new(method, raw_path)
+    let mut request_log = RequestLog::new(method, raw_path)
         .host_opt(header_value(&headers, "host"))
         .remote_address(client_ip)
         .remote_port(connection_peer.port());
+    if let Some(version) = header_value(&headers, "accept-version") {
+        request_log = request_log.version(version);
+    }
     let started = Instant::now();
     ctx.log.info(
         LogFields::new()
@@ -955,7 +964,11 @@ async fn pipeline(
         .unwrap_or_else(|| "/".to_string());
     let headers = request.headers().clone();
     let origin = header_value(&headers, "origin").filter(|origin| !origin.is_empty());
-    let request_id = resolve_request_id(&headers);
+    let request_id = request
+        .extensions()
+        .get::<RequestId>()
+        .map(|id| id.0.clone())
+        .unwrap_or_else(|| resolve_request_id(&headers));
     let connection_context = request
         .extensions()
         .get::<ConnectionContext>()

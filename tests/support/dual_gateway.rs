@@ -554,9 +554,8 @@ async fn launch(
             Ok(guard) => return guard,
             Err(failure) => {
                 let (guard, message) = *failure;
-                let retryable = message.contains("EADDRINUSE")
-                    || message.contains("address already in use")
-                    || message.contains("exited before GET /health answered");
+                let retryable =
+                    message.contains("EADDRINUSE") || message.contains("address already in use");
                 drop(guard);
                 if retryable && attempt < 5 {
                     continue;

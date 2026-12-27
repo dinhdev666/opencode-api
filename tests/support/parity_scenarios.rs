@@ -1632,7 +1632,7 @@ pub fn operations_gateway_logging() -> Scenario {
         "operations_gateway_logging",
         simple_turn_script(&["Hello", " world"]),
         vec![
-            RequestSpec::get("/health"),
+            RequestSpec::get("/health").header("accept-version", "2024-01-01"),
             RequestSpec::post("/v1/chat/completions").json(chat_body(false)),
             RequestSpec::post("/v1/chat/completions").json(json!({
                 "model": "nope",
@@ -1876,6 +1876,37 @@ pub fn security_idempotency_anthropic() -> Scenario {
     .settle_ms(300)
 }
 
+pub fn operations_request_id_generation() -> Scenario {
+    Scenario::new(
+        "operations_request_id_generation",
+        simple_turn_script(&["Hello", " world"]),
+        vec![
+            RequestSpec::get("/health").no_request_id(),
+            RequestSpec::post("/v1/chat/completions")
+                .json(chat_body(false))
+                .no_request_id(),
+            RequestSpec::post("/v1/chat/completions")
+                .json(json!({
+                    "model": "nope",
+                    "messages": [{ "role": "user", "content": "hi" }]
+                }))
+                .request_id("bad id!"),
+            RequestSpec::post("/v1/chat/completions")
+                .raw("{not json")
+                .header("content-type", "application/json")
+                .no_request_id(),
+            RequestSpec::post("/v1/chat/completions")
+                .json(chat_body(false))
+                .no_auth()
+                .no_request_id(),
+        ],
+    )
+    .env_set("OPENCODE_LOG_LEVEL", "info")
+    .env_set("OPENCODE_LOG_PRETTY", "false")
+    .capture_logs()
+    .no_files()
+}
+
 // ---------------------------------------------------------------------------
 // Scenario groups (one per parity test target)
 // ---------------------------------------------------------------------------
@@ -1947,6 +1978,7 @@ pub fn operations_scenarios() -> Vec<Scenario> {
         operations_gateway_logging(),
         operations_dotenv_loading(),
         operations_admin_cooldown(),
+        operations_request_id_generation(),
     ]
 }
 

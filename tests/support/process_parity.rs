@@ -268,6 +268,7 @@ pub fn process_autostart_lifecycle() -> ProcessScenario {
             RequestSpec::get("/healthz"),
             RequestSpec::get("/admin/status"),
             RequestSpec::get("/admin/config"),
+            RequestSpec::post("/admin/models/refresh"),
         ],
         settle_ms: 150,
         discover_via_path: false,
@@ -284,6 +285,7 @@ pub fn process_admin_restart() -> ProcessScenario {
             RequestSpec::post("/admin/upstream/restart"),
             RequestSpec::get("/admin/status").delay_before(Duration::from_millis(400)),
             RequestSpec::get("/health"),
+            RequestSpec::post("/admin/models/refresh"),
         ],
         settle_ms: 200,
         discover_via_path: false,
@@ -308,6 +310,7 @@ pub fn process_log_rotation() -> ProcessScenario {
         requests: vec![
             RequestSpec::get("/health"),
             RequestSpec::get("/admin/status"),
+            RequestSpec::post("/admin/models/refresh"),
         ],
         settle_ms: 300,
         discover_via_path: false,
@@ -322,6 +325,7 @@ pub fn process_discovery_path() -> ProcessScenario {
         requests: vec![
             RequestSpec::get("/health"),
             RequestSpec::get("/admin/status"),
+            RequestSpec::post("/admin/models/refresh"),
         ],
         settle_ms: 150,
         discover_via_path: true,

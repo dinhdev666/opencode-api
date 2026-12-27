@@ -67,9 +67,61 @@
         "uptimeSeconds": "<dynamic-number>",
         "version": "1.0.0"
       }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "agents": [
+          "build",
+          "plan"
+        ],
+        "models": 2,
+        "providers": [
+          "opencode"
+        ],
+        "refreshedAt": "<dynamic-string>"
+      }
     }
   ],
-  "upstream_requests": [],
+  "upstream_requests": [
+    {
+      "method": "GET",
+      "path": "/api/agent",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>"
+      },
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "/api/model",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>"
+      },
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "/api/provider",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>"
+      },
+      "body": null
+    }
+  ],
   "files": {
     "logs/opencode-<INTERNAL_PORT>.log": "third output line repeats server password [redacted]\nstderr line carries Authorization: Basic [redacted]\n"
   },

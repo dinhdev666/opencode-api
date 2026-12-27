@@ -77,6 +77,7 @@ golden_tests!(
     golden_operations_gateway_logging => operations_gateway_logging,
     golden_operations_dotenv_loading => operations_dotenv_loading,
     golden_operations_admin_cooldown => operations_admin_cooldown,
+    golden_operations_request_id_generation => operations_request_id_generation,
     golden_errors_auth => errors_auth,
     golden_errors_not_found_and_validation => errors_not_found_and_validation,
     golden_errors_upstream_free_limit => errors_upstream_free_limit,

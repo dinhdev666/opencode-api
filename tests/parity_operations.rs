@@ -38,4 +38,5 @@ parity_tests!(
     parity_operations_gateway_logging => operations_gateway_logging,
     parity_operations_dotenv_loading => operations_dotenv_loading,
     parity_operations_admin_cooldown => operations_admin_cooldown,
+    parity_operations_request_id_generation => operations_request_id_generation,
 );

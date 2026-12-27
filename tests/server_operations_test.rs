@@ -2917,3 +2917,120 @@ async fn malformed_target_with_dribbling_body_is_closed_by_the_body_deadline() {
     );
     app.shutdown().await;
 }
+
+#[tokio::test]
+async fn generated_request_ids_are_shared_by_access_error_logs_and_response_header() {
+    let app = TestApp::boot(&[
+        ("OPENCODE_LOG_LEVEL", "info"),
+        ("OPENCODE_LOG_PRETTY", "false"),
+    ])
+    .await;
+    let parsed_logs = || -> Vec<serde_json::Value> {
+        app.logs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect()
+    };
+
+    // No x-request-id: one generated UUID must be used by the response header
+    // and by the incoming/completed access log lines.
+    let health = app.get("/health", &[]).await;
+    let generated = health
+        .header("x-request-id")
+        .expect("generated x-request-id response header")
+        .to_owned();
+    assert_eq!(generated.len(), 36);
+    let logs = parsed_logs();
+    let health_incoming = logs
+        .iter()
+        .find(|record| {
+            record["msg"] == "incoming request"
+                && record["req"]["url"] == "/health"
+                && record["reqId"] == generated
+        })
+        .expect("health incoming request log must use the response request id");
+    assert_eq!(health_incoming["reqId"], generated.as_str());
+    assert!(
+        logs.iter().any(|record| {
+            record["msg"] == "request completed"
+                && record["reqId"] == generated
+                && record["res"]["statusCode"] == 200
+        }),
+        "request completed log must use the response request id"
+    );
+
+    // Invalid x-request-id is replaced by one generated UUID shared by the
+    // response header and both access log lines; the invalid value is not echoed.
+    let invalid = app.get("/health", &[("x-request-id", "bad id!")]).await;
+    let replaced = invalid
+        .header("x-request-id")
+        .expect("generated x-request-id response header")
+        .to_owned();
+    assert_eq!(replaced.len(), 36);
+    assert_ne!(replaced, generated);
+    let logs = parsed_logs();
+    assert!(
+        logs.iter()
+            .any(|record| { record["msg"] == "incoming request" && record["reqId"] == replaced }),
+        "invalid caller id must be replaced by the same generated id in access logs"
+    );
+    assert!(logs
+        .iter()
+        .any(|record| record["msg"] == "request completed" && record["reqId"] == replaced));
+    assert!(!logs.iter().any(|record| record["reqId"] == "bad id!"));
+
+    // A headerless model request uses one generated id for its response header
+    // and access log lines (the differential scenario additionally pins the
+    // orchestrator's `completion finished` requestId to the same id).
+    let chat = app
+        .post_json(
+            "/v1/chat/completions",
+            &[("authorization", "Bearer test-key")],
+            json!({"model": CHAT_MODEL, "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+    assert_eq!(chat.status, 200);
+    let chat_id = chat
+        .header("x-request-id")
+        .expect("generated x-request-id response header")
+        .to_owned();
+    assert_eq!(chat_id.len(), 36);
+    let logs = parsed_logs();
+    assert!(logs
+        .iter()
+        .any(|record| { record["msg"] == "incoming request" && record["reqId"] == chat_id }));
+    assert!(logs
+        .iter()
+        .any(|record| { record["msg"] == "request completed" && record["reqId"] == chat_id }));
+
+    // Error-path log (failed authentication) carries the same generated id in
+    // both its reqId and requestId fields as the response header and access logs.
+    let unauthorized = app
+        .post_json(
+            "/v1/chat/completions",
+            &[("idempotency-key", "unused")],
+            json!({"model": CHAT_MODEL, "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+    assert_eq!(unauthorized.status, 401);
+    let unauthorized_id = unauthorized
+        .header("x-request-id")
+        .expect("generated x-request-id response header")
+        .to_owned();
+    assert_eq!(unauthorized_id.len(), 36);
+    let logs = parsed_logs();
+    let rejected = logs
+        .iter()
+        .find(|record| {
+            record["msg"] == "request rejected: authentication failed"
+                && record["reqId"] == unauthorized_id
+        })
+        .expect("failed-auth error log must use the generated request id");
+    assert_eq!(rejected["requestId"], unauthorized_id.as_str());
+    assert!(logs.iter().any(|record| {
+        record["msg"] == "request completed" && record["reqId"] == unauthorized_id
+    }));
+    app.shutdown().await;
+}

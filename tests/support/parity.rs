@@ -34,7 +34,10 @@
 //!   The Anthropic thinking `signature` is base64-decoded and
 //!   `opencode-api:<id>` becomes `<signature:<mapped-id>>` using the same map,
 //!   proving the signature names the same message id (and a different id would
-//!   produce a distinct placeholder).
+//!   produce a distinct placeholder). Generated UUID v4 request ids (callers
+//!   with no/invalid `x-request-id`) are identity-mapped as `<reqid#n>` across
+//!   the whole side result, so the response header, access logs and
+//!   completion/error logs must all reference the same generated id.
 //! * Gateway logs (stdout/stderr captured for `capture_logs` scenarios): each
 //!   non-empty JSON line is parsed and normalized with the same dynamic-field
 //!   and generated-id rules (timestamps, ports/paths, request timings, remote
@@ -650,7 +653,78 @@ async fn capture_side(scenario: &Scenario, kind: GatewayKind) -> Value {
             .expect("result object")
             .insert("gateway_logs".to_owned(), logs);
     }
+    // Generated UUID request ids are shared across response headers, access
+    // logs and completion/error logs for one request. Map them identity-wise
+    // over the whole side result so repeated references must agree and
+    // distinct requests stay distinct.
+    normalize_generated_request_ids(&mut result);
     result
+}
+
+fn is_uuid_v4(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (index, byte) in bytes.iter().enumerate() {
+        match index {
+            8 | 13 | 18 | 23 => {
+                if *byte != b'-' {
+                    return false;
+                }
+            }
+            14 => {
+                if *byte != b'4' {
+                    return false;
+                }
+            }
+            19 => {
+                if !matches!(*byte, b'8' | b'9' | b'a' | b'b') {
+                    return false;
+                }
+            }
+            _ => {
+                if !byte.is_ascii_hexdigit() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn normalize_generated_request_ids(value: &mut Value) {
+    fn walk(value: &mut Value, map: &mut HashMap<String, String>) {
+        match value {
+            Value::String(text) if is_uuid_v4(text) => {
+                let next = map.len() + 1;
+                let placeholder = map
+                    .entry(text.clone())
+                    .or_insert_with(|| format!("<reqid#{next}>"))
+                    .clone();
+                *text = placeholder;
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, map);
+                }
+            }
+            Value::Object(object) => {
+                // Sorted keys keep placeholder assignment independent of JSON
+                // key insertion order.
+                let mut keys: Vec<String> = object.keys().cloned().collect();
+                keys.sort();
+                for key in keys {
+                    if let Some(item) = object.get_mut(&key) {
+                        walk(item, map);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut map = HashMap::new();
+    walk(value, &mut map);
 }
 
 /// Normalize the gateway's own stdout/stderr. JSON lines are parsed and run

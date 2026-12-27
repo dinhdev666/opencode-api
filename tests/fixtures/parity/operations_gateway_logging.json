@@ -196,7 +196,8 @@
           "method": "GET",
           "remoteAddress": "127.0.0.1",
           "remotePort": "<dynamic-number>",
-          "url": "/health"
+          "url": "/health",
+          "version": "2024-01-01"
         },
         "reqId": "parity-request-0001",
         "service": "opencode-api",
