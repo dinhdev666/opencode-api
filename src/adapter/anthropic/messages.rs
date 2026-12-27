@@ -36,7 +36,7 @@ use crate::adapter::openai::shared::{
 };
 use crate::context::AppContext;
 use crate::errors::{to_anthropic_error, ApiError, ApiErrorOptions, ErrorKind};
-use crate::http::disconnect::create_disconnect_signal;
+use crate::http::disconnect::{create_disconnect_signal, DisconnectSignal};
 use crate::http::sse::{combine_stream_signal, ActiveStreamGuard, SseWriter};
 use crate::media::resolve::{
     assert_encoded_source_valid, create_media_budget, describe_url, resolve_attachments,
@@ -156,8 +156,25 @@ fn validate_number(
     let Some(number) = number.as_f64() else {
         return Err(invalid_at(path, "number", value));
     };
-    if integer && number.fract() != 0.0 {
-        return Err(issue(path, "Invalid input: expected int, received number"));
+    if integer {
+        if number.fract() != 0.0 {
+            return Err(issue(path, "Invalid input: expected int, received number"));
+        }
+        // Zod's `.int()` enforces the JavaScript safe-integer range before any
+        // explicit min/max constraint, with its own `expected int` bounds text.
+        const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+        if number < -MAX_SAFE_INTEGER {
+            return Err(issue(
+                path,
+                "Too small: expected int to be >=-9007199254740991",
+            ));
+        }
+        if number > MAX_SAFE_INTEGER {
+            return Err(issue(
+                path,
+                "Too big: expected int to be <=9007199254740991",
+            ));
+        }
     }
     if let Some(min) = min {
         if number < min {
@@ -1507,7 +1524,7 @@ const MEDIA_BYTES_PER_TOKEN: u64 = 750;
 fn base64_decoded_bytes(payload: &str) -> u64 {
     let cleaned: String = payload
         .chars()
-        .filter(|character| !character.is_whitespace() && *character != '\u{feff}')
+        .filter(|character| !is_js_whitespace(*character))
         .collect();
     let mut slice = cleaned.as_str();
     if let Some(rest) = slice.strip_suffix("==") {
@@ -1515,7 +1532,9 @@ fn base64_decoded_bytes(payload: &str) -> u64 {
     } else if let Some(rest) = slice.strip_suffix('=') {
         slice = rest;
     }
-    ((slice.len() as u128 * 3) / 4) as u64
+    // JavaScript string length counts UTF-16 code units.
+    let units = slice.encode_utf16().count();
+    ((units as u128 * 3) / 4) as u64
 }
 
 fn data_uri_base64_payload(uri: &str) -> Option<&str> {
@@ -2232,6 +2251,7 @@ async fn stream_anthropic_message(
     internal: InternalRequest,
     meta: RequestMeta,
     caller_signal: Option<CancelToken>,
+    disconnect: Option<DisconnectSignal>,
 ) -> Result<Response, ApiError> {
     let (writer, transport, body) = create_sse(&ctx);
     let guard = ActiveStreamGuard::acquire(&ctx.metrics, ANTHROPIC_MESSAGES_SURFACE);
@@ -2317,6 +2337,8 @@ async fn stream_anthropic_message(
     let state = AnthropicStreamState::new(internal);
     tokio::spawn(async move {
         let _guard = guard;
+        // Keep the lifecycle listener subscribed until the stream task ends.
+        let _disconnect = disconnect;
         run_anthropic_stream(state, writer, prefix, stream).await;
     });
     Ok(response)
@@ -2351,7 +2373,7 @@ async fn handle_messages(
     let internal = to_internal_request(&body, &options).await?;
 
     if internal.stream {
-        return stream_anthropic_message(ctx, internal, meta, caller_signal).await;
+        return stream_anthropic_message(ctx, internal, meta, caller_signal, disconnect).await;
     }
 
     let completion_options = CompletionOptions {
@@ -2369,7 +2391,6 @@ async fn handle_messages(
     let mut collected = collected;
     collected.text = text;
     let payload = render_anthropic_message(&collected, &internal, matched.as_deref())?;
-    let _ = disconnect;
     Ok(json_response(200, &payload))
 }
 

@@ -25,6 +25,7 @@ use opencode_api::adapter::openai::{
 use opencode_api::config::{load_config_from, Config};
 use opencode_api::context::AppContext;
 use opencode_api::errors::ApiError;
+use opencode_api::http::disconnect::ConnectionLifecycle;
 use opencode_api::http::drain::DrainController;
 use opencode_api::logger::Logger;
 use opencode_api::metrics::{create_metrics, Metrics};
@@ -1187,6 +1188,105 @@ async fn chat_errored_end_event_streams_error_frame_with_accounting() {
     assert!(!frames
         .iter()
         .any(|(_, json)| json["choices"][0]["finish_reason"] == "stop"));
+}
+
+#[tokio::test]
+async fn streaming_handlers_keep_the_lifecycle_listener_until_the_task_finishes() {
+    let h = boot_with(
+        Arc::new(|request| {
+            let mut events = vec![start_event(request)];
+            for _ in 0..10_000 {
+                events.push(CompletionEvent::TextDelta {
+                    text: "x".to_string(),
+                    ordinal: 0,
+                });
+            }
+            events
+        }),
+        &[],
+        default_models(),
+        true,
+    )
+    .await;
+    let lifecycle = ConnectionLifecycle::new();
+    let injected = lifecycle.clone();
+    let app = Router::new();
+    let app = register_openai_chat_routes(app);
+    let app = register_openai_completion_routes(app);
+    let app = register_openai_responses_routes(app);
+    let app = app
+        .layer(axum::middleware::from_fn(
+            move |mut request: axum::extract::Request, next: axum::middleware::Next| {
+                let lifecycle = injected.clone();
+                async move {
+                    request.extensions_mut().insert(lifecycle);
+                    next.run(request).await
+                }
+            },
+        ))
+        .with_state(h.ctx.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let cases: Vec<(&str, Value)> = vec![
+        (
+            "/v1/chat/completions",
+            json!({ "model": MODEL, "messages": [{ "role": "user", "content": "Hi" }], "stream": true }),
+        ),
+        (
+            "/v1/completions",
+            json!({ "model": MODEL, "prompt": "hi", "stream": true }),
+        ),
+        (
+            "/v1/responses",
+            json!({ "model": MODEL, "input": "hi", "stream": true }),
+        ),
+    ];
+    for (path, payload) in cases {
+        let baseline = h.signals.lock().unwrap().len();
+        let response = h
+            .client
+            .post(format!("http://{addr}{path}"))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&payload).unwrap())
+            .send()
+            .await
+            .expect("stream response");
+        assert_eq!(response.status().as_u16(), 200, "{path}");
+        // Keep the HTTP response alive: only the lifecycle event can cancel here.
+        for _ in 0..200 {
+            if h.signals.lock().unwrap().len() > baseline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            h.signals.lock().unwrap().len() > baseline,
+            "{path}: runner should have started"
+        );
+        lifecycle.emit_response_close();
+        let mut cancelled = false;
+        for _ in 0..200 {
+            if h.signals
+                .lock()
+                .unwrap()
+                .iter()
+                .skip(baseline)
+                .any(|signal| signal.is_cancelled())
+            {
+                cancelled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            cancelled,
+            "{path}: lifecycle response close must cancel the streaming turn"
+        );
+        drop(response);
+    }
 }
 
 #[tokio::test]

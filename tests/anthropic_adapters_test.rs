@@ -32,6 +32,7 @@ use opencode_api::adapter::openai::register_openai_chat_routes;
 use opencode_api::config::{load_config_from, Config};
 use opencode_api::context::AppContext;
 use opencode_api::errors::ApiError;
+use opencode_api::http::disconnect::ConnectionLifecycle;
 use opencode_api::http::drain::DrainController;
 use opencode_api::logger::Logger;
 use opencode_api::media::resolve::{create_media_budget, MediaBudgetLimits};
@@ -2388,6 +2389,14 @@ async fn validation_messages_and_params_match_zod() {
         (mutate(json!({ "output_config": { "format": { "type": "bogus" } } }), |_| {}), "output_config.format.type", "Invalid request body: `output_config.format.type` — Invalid option: expected one of \"text\"|\"json_object\"|\"json_schema\""),
         (mutate(json!({ "output_config": { "format": { "type": "json_schema", "schema": "x" } } }), |_| {}), "output_config.format.schema", "Invalid request body: `output_config.format.schema` — Invalid input: expected record, received string"),
         (mutate(json!({ "mcp_servers": {} }), |_| {}), "mcp_servers", "Invalid request body: `mcp_servers` — Invalid input: expected array, received object"),
+        (mutate(json!({ "max_tokens": 9_007_199_254_740_992u64 }), |_| {}), "max_tokens", "Invalid request body: `max_tokens` — Too big: expected int to be <=9007199254740991"),
+        (mutate(json!({ "max_tokens": 1e30_f64 }), |_| {}), "max_tokens", "Invalid request body: `max_tokens` — Too big: expected int to be <=9007199254740991"),
+        (mutate(json!({ "max_tokens": -9_007_199_254_740_992i64 }), |_| {}), "max_tokens", "Invalid request body: `max_tokens` — Too small: expected int to be >=-9007199254740991"),
+        (mutate(json!({ "max_tokens": -1e30_f64 }), |_| {}), "max_tokens", "Invalid request body: `max_tokens` — Too small: expected int to be >=-9007199254740991"),
+        (mutate(json!({ "thinking": { "type": "enabled", "budget_tokens": 9_007_199_254_740_992u64 } }), |_| {}), "thinking.budget_tokens", "Invalid request body: `thinking.budget_tokens` — Too big: expected int to be <=9007199254740991"),
+        (mutate(json!({ "thinking": { "type": "enabled", "budget_tokens": 1e30_f64 } }), |_| {}), "thinking.budget_tokens", "Invalid request body: `thinking.budget_tokens` — Too big: expected int to be <=9007199254740991"),
+        (mutate(json!({ "thinking": { "type": "enabled", "budget_tokens": -9_007_199_254_740_992i64 } }), |_| {}), "thinking.budget_tokens", "Invalid request body: `thinking.budget_tokens` — Too small: expected int to be >=-9007199254740991"),
+        (mutate(json!({ "thinking": { "type": "enabled", "budget_tokens": -1e30_f64 } }), |_| {}), "thinking.budget_tokens", "Invalid request body: `thinking.budget_tokens` — Too small: expected int to be >=-9007199254740991"),
     ];
     for (body, param, message) in cases {
         let error = parse_anthropic_messages_body(Some(body.clone())).unwrap_err();
@@ -2453,7 +2462,86 @@ async fn validation_messages_and_params_match_zod() {
     assert!(parsed.get("system").is_none());
     assert!(parsed.get("temperature").is_none());
     assert_eq!(parsed["top_k"], 40);
+    assert!(parse_anthropic_messages_body(Some(message_payload(json!({
+        "max_tokens": 9_007_199_254_740_991u64
+    }))))
+    .is_ok());
+    assert!(parse_anthropic_messages_body(Some(message_payload(json!({
+        "thinking": { "type": "enabled", "budget_tokens": 9_007_199_254_740_991u64 }
+    }))))
+    .is_ok());
     let _ = h;
+}
+
+#[tokio::test]
+async fn integer_safe_range_validation_blocks_completion() {
+    let h = boot(Arc::new(default_script)).await;
+    let cases: Vec<(Value, &str, &str)> = vec![
+        (
+            message_payload(json!({ "max_tokens": 9_007_199_254_740_992u64 })),
+            "max_tokens",
+            "Too big: expected int to be <=9007199254740991",
+        ),
+        (
+            message_payload(json!({ "max_tokens": 1e30_f64 })),
+            "max_tokens",
+            "Too big: expected int to be <=9007199254740991",
+        ),
+        (
+            message_payload(json!({ "max_tokens": -9_007_199_254_740_992i64 })),
+            "max_tokens",
+            "Too small: expected int to be >=-9007199254740991",
+        ),
+        (
+            message_payload(
+                json!({ "thinking": { "type": "enabled", "budget_tokens": 9_007_199_254_740_992u64 } }),
+            ),
+            "thinking.budget_tokens",
+            "Too big: expected int to be <=9007199254740991",
+        ),
+        (
+            message_payload(
+                json!({ "thinking": { "type": "enabled", "budget_tokens": 1e30_f64 } }),
+            ),
+            "thinking.budget_tokens",
+            "Too big: expected int to be <=9007199254740991",
+        ),
+        (
+            message_payload(
+                json!({ "thinking": { "type": "enabled", "budget_tokens": -9_007_199_254_740_992i64 } }),
+            ),
+            "thinking.budget_tokens",
+            "Too small: expected int to be >=-9007199254740991",
+        ),
+        (
+            message_payload(
+                json!({ "thinking": { "type": "enabled", "budget_tokens": -1e30_f64 } }),
+            ),
+            "thinking.budget_tokens",
+            "Too small: expected int to be >=-9007199254740991",
+        ),
+    ];
+    for (payload, param, detail) in cases {
+        let (status, body, _) = post(&h, "/v1/messages", &payload).await;
+        assert_eq!(status, 400, "{payload}");
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(
+            body["error"]["message"],
+            format!("Invalid request body: `{param}` — {detail}"),
+            "{payload}"
+        );
+        assert!(h.runs.lock().unwrap().is_empty(), "{payload}");
+    }
+
+    // The largest safe integer is accepted and forwarded, not dropped.
+    let boundary = message_payload(json!({ "max_tokens": 9_007_199_254_740_991u64 }));
+    let (status, body, _) = post(&h, "/v1/messages", &boundary).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["x_opencode"]["unapplied"], json!(["max_tokens"]));
+    let runs = h.runs.lock().unwrap().clone();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].max_tokens, Some(9_007_199_254_740_991u64));
 }
 
 #[tokio::test]
@@ -3020,6 +3108,48 @@ async fn count_tokens_unapplied_breakdown_budget_and_tool_choice_errors() {
 }
 
 #[tokio::test]
+async fn count_tokens_media_estimate_counts_utf16_units_and_js_whitespace() {
+    let estimate = |data: &str| {
+        let body = parse_anthropic_count_tokens_body(Some(json!({
+            "model": MODEL,
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "image",
+                    "source": { "type": "base64", "media_type": "image/png", "data": data }
+                }]
+            }]
+        })))
+        .expect("parsed");
+        estimate_media_token_breakdown(
+            &body,
+            create_media_budget(MediaBudgetLimits::new(16, 8_388_608)),
+        )
+    };
+    // 4000 UTF-16 units -> 3000 decoded bytes -> 4 tokens at 750 bytes/token.
+    assert_eq!(estimate(&"é".repeat(4000)).breakdown.image, 4);
+    // Astral characters are two UTF-16 units each.
+    assert_eq!(estimate(&"😀".repeat(2000)).breakdown.image, 4);
+    // NEL is not JavaScript whitespace, so it stays in the payload length.
+    assert_eq!(estimate(&"\u{0085}".repeat(750)).breakdown.image, 1);
+    // BOM is JavaScript whitespace and is stripped.
+    assert_eq!(estimate(&"\u{FEFF}".repeat(750)).breakdown.image, 0);
+    // NBSP, tabs and newlines are stripped before counting.
+    assert_eq!(
+        estimate(&format!("{}\u{00A0}{}", "A".repeat(1000), "A".repeat(0)))
+            .breakdown
+            .image,
+        1
+    );
+    assert_eq!(
+        estimate(&format!("{}\t\n {}", "A".repeat(500), "A".repeat(500)))
+            .breakdown
+            .image,
+        1
+    );
+}
+
+#[tokio::test]
 async fn count_tokens_media_estimate_ordering_and_unit() {
     // Top-level media is admitted before tool_result media under one slot.
     let body = parse_anthropic_count_tokens_body(Some(json!({
@@ -3421,6 +3551,101 @@ async fn disconnect_cancels_upstream_turn() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(h.produced.load(Ordering::SeqCst) < 10_000);
     for _ in 0..100 {
+        if h.ctx
+            .metrics
+            .active_streams
+            .get(&[("surface", "anthropic.messages")])
+            == 0.0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        h.ctx
+            .metrics
+            .active_streams
+            .get(&[("surface", "anthropic.messages")]),
+        0.0
+    );
+}
+
+#[tokio::test]
+async fn connection_lifecycle_close_cancels_active_stream() {
+    let h = boot_with(
+        Arc::new(|request| {
+            let mut events = vec![start_event(request)];
+            for _ in 0..10_000 {
+                events.push(CompletionEvent::TextDelta {
+                    text: "x".to_string(),
+                    ordinal: 0,
+                });
+            }
+            events
+        }),
+        &[],
+        default_models(),
+        true,
+    )
+    .await;
+    let lifecycle = ConnectionLifecycle::new();
+    let injected = lifecycle.clone();
+    let app = register_anthropic_message_routes(Router::new())
+        .layer(axum::middleware::from_fn(
+            move |mut request: axum::extract::Request, next: axum::middleware::Next| {
+                let lifecycle = injected.clone();
+                async move {
+                    request.extensions_mut().insert(lifecycle);
+                    next.run(request).await
+                }
+            },
+        ))
+        .with_state(h.ctx.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let response = h
+        .client
+        .post(format!("http://{addr}/v1/messages"))
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&message_payload(json!({ "stream": true }))).unwrap())
+        .send()
+        .await
+        .expect("stream response");
+    assert_eq!(response.status().as_u16(), 200);
+    // Keep the HTTP response alive: only the lifecycle event can cancel here.
+    for _ in 0..200 {
+        if !h.signals.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !h.signals.lock().unwrap().is_empty(),
+        "runner should have started"
+    );
+    lifecycle.emit_response_close();
+    let mut cancelled = false;
+    for _ in 0..200 {
+        if h.signals
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|signal| signal.is_cancelled())
+        {
+            cancelled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        cancelled,
+        "lifecycle response close must cancel the streaming turn"
+    );
+    drop(response);
+    for _ in 0..200 {
         if h.ctx
             .metrics
             .active_streams

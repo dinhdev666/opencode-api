@@ -31,7 +31,7 @@ use crate::adapter::openai::shared::{
 };
 use crate::context::AppContext;
 use crate::errors::ApiError;
-use crate::http::disconnect::create_disconnect_signal;
+use crate::http::disconnect::{create_disconnect_signal, DisconnectSignal};
 use crate::http::sse::{combine_stream_signal, ActiveStreamGuard, SseWriter};
 use crate::media::resolve::{
     create_media_budget, MediaBudget, MediaBudgetLimits, MediaSource, OmitCallback,
@@ -2211,7 +2211,7 @@ async fn handle_responses(
     let stream = body.bool("stream") == Some(true);
 
     if stream {
-        return stream_response(ctx, prepared, caller_signal).await;
+        return stream_response(ctx, prepared, caller_signal, disconnect).await;
     }
 
     let options = CompletionOptions {
@@ -3042,6 +3042,7 @@ async fn stream_response(
     ctx: Arc<AppContext>,
     prepared: Prepared,
     caller_signal: Option<crate::CancelToken>,
+    disconnect: Option<DisconnectSignal>,
 ) -> Result<Response, ApiError> {
     let (writer, transport, body) = create_sse(&ctx);
     let run_signal = combine_stream_signal(caller_signal.as_ref(), &writer);
@@ -3062,6 +3063,8 @@ async fn stream_response(
     let state = new_stream_state(&prepared);
     tokio::spawn(async move {
         let _guard = guard;
+        // Keep the lifecycle listener subscribed until the stream task ends.
+        let _disconnect = disconnect;
         run_responses_stream(ctx, prepared, state, writer, first, stream).await;
     });
     Ok(response)

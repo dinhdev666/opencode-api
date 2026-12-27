@@ -35,7 +35,7 @@ use crate::adapter::openai::shared::{
 use crate::config::ReasoningField;
 use crate::context::AppContext;
 use crate::errors::ApiError;
-use crate::http::disconnect::create_disconnect_signal;
+use crate::http::disconnect::{create_disconnect_signal, DisconnectSignal};
 use crate::http::sse::{combine_stream_signal, ActiveStreamGuard, SseWriter};
 use crate::media::resolve::{create_media_budget, MediaBudgetLimits, MediaSource, OmitCallback};
 use crate::types::{
@@ -1314,6 +1314,7 @@ async fn handle_chat(
         internal,
         meta,
         caller_signal,
+        disconnect,
         ChatStreamOptions {
             include_usage,
             unapplied,
@@ -1488,6 +1489,7 @@ async fn stream_chat(
     internal: InternalRequest,
     meta: RequestMeta,
     caller_signal: Option<crate::CancelToken>,
+    disconnect: Option<DisconnectSignal>,
     options: ChatStreamOptions,
 ) -> Result<Response, ApiError> {
     let (writer, transport, body) = create_sse(&ctx);
@@ -1597,6 +1599,8 @@ async fn stream_chat(
     };
     tokio::spawn(async move {
         let _guard = guard;
+        // Keep the lifecycle listener subscribed until the stream task ends.
+        let _disconnect = disconnect;
         run_chat_stream(ctx, internal, state, writer, prefix, stream).await;
     });
     Ok(response)

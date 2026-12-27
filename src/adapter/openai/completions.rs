@@ -27,7 +27,7 @@ use crate::adapter::openai::shared::{
 };
 use crate::context::AppContext;
 use crate::errors::ApiError;
-use crate::http::disconnect::create_disconnect_signal;
+use crate::http::disconnect::{create_disconnect_signal, DisconnectSignal};
 use crate::http::sse::{combine_stream_signal, ActiveStreamGuard, SseWriter};
 use crate::types::{
     CollectedCompletion, CompletionEvent, FinishReason, InternalMessage, InternalRequest,
@@ -424,6 +424,7 @@ async fn handle_completions(
         internal,
         meta,
         caller_signal,
+        disconnect,
         CompletionStreamOptions {
             include_usage,
             unapplied,
@@ -543,6 +544,7 @@ async fn stream_completion(
     internal: InternalRequest,
     meta: RequestMeta,
     caller_signal: Option<crate::CancelToken>,
+    disconnect: Option<DisconnectSignal>,
     options: CompletionStreamOptions,
 ) -> Result<Response, ApiError> {
     let (writer, transport, body) = create_sse(&ctx);
@@ -629,6 +631,8 @@ async fn stream_completion(
     };
     tokio::spawn(async move {
         let _guard = guard;
+        // Keep the lifecycle listener subscribed until the stream task ends.
+        let _disconnect = disconnect;
         run_completion_stream(ctx, internal, state, writer, prefix, stream).await;
     });
     Ok(response)
