@@ -41,6 +41,10 @@ thiserror = "2"
 # Process default collectors (`getrusage`) need libc directly on Unix; the
 # crate is already present transitively in Cargo.lock.
 libc = "0.2"
+# ICU4X collation provides the Node/ICU default `localeCompare` ordering used
+# by the admin health snapshot. 2.1.x keeps the crate's MSRV 1.85.
+icu_collator = "=2.1.2"
+icu_locale_core = "=2.1.1"
 
 [dev-dependencies]
 tempfile = "3"

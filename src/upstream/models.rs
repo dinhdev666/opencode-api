@@ -397,14 +397,19 @@ impl ModelRegistry {
     }
 
     async fn run_load(&self) -> Result<ModelCatalog, ApiError> {
-        let (models, providers, agents) = tokio::join!(
-            self.source.list_models(),
-            async { self.source.list_providers().await.unwrap_or_default() },
-            async { self.source.list_agents().await.unwrap_or_default() },
-        );
-        let mut models = models?;
-        let mut providers = providers;
-        let mut agents = agents;
+        // Like the oracle's `Promise.all([listModels(), listProviders().catch(...),
+        // listAgents().catch(...)])`: start all three, but let a model-list
+        // rejection settle immediately. The dependent requests keep running
+        // independently (dropping a JoinHandle only detaches its task).
+        let provider_source = self.source.clone();
+        let provider_task =
+            tokio::spawn(async move { provider_source.list_providers().await.unwrap_or_default() });
+        let agent_source = self.source.clone();
+        let agent_task =
+            tokio::spawn(async move { agent_source.list_agents().await.unwrap_or_default() });
+        let mut models = self.source.list_models().await?;
+        let mut providers = provider_task.await.unwrap_or_default();
+        let mut agents = agent_task.await.unwrap_or_default();
 
         // A freshly started OpenCode server reports readiness before its
         // providers and built-in agents register. Retry empty lists briefly

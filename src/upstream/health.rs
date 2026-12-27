@@ -6,10 +6,11 @@
 //! prefer a healthy candidate without ever removing the requested model from the
 //! candidate list.
 
-use std::cmp::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use icu_collator::{options::CollatorOptions, Collator};
+use icu_locale_core::locale;
 use serde::{Deserialize, Serialize};
 
 use crate::errors::ApiError;
@@ -281,7 +282,11 @@ impl ModelHealthRegistry {
             .iter()
             .map(|record| view(record, now))
             .collect();
-        entries.sort_by(|left, right| locale_like_cmp(&left.model, &right.model));
+        // Node's `String.prototype.localeCompare()` uses the default ICU
+        // (en-US) collation; array order is observable through `/admin/models`.
+        let collator = Collator::try_new(locale!("en-US").into(), CollatorOptions::default())
+            .expect("compiled en-US collation data");
+        entries.sort_by(|left, right| collator.compare(&left.model, &right.model));
         ModelHealthSnapshot {
             checked_at: now,
             default_cooldown_ms: self.default_cooldown_ms,
@@ -344,22 +349,4 @@ fn view(record: &ModelHealthRecord, now: i64) -> ModelHealthEntry {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
-}
-
-/// Case-insensitive approximation of JavaScript's `localeCompare` used by the
-/// snapshot sort: lowercased letters first, then lowercase before uppercase.
-fn locale_like_cmp(left: &str, right: &str) -> Ordering {
-    let lower_left = left.to_lowercase();
-    let lower_right = right.to_lowercase();
-    match lower_left.cmp(&lower_right) {
-        Ordering::Equal => {
-            for (left_char, right_char) in left.chars().zip(right.chars()) {
-                if left_char != right_char {
-                    return left_char.is_uppercase().cmp(&right_char.is_uppercase());
-                }
-            }
-            left.chars().count().cmp(&right.chars().count())
-        }
-        other => other,
-    }
 }

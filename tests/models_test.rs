@@ -1573,6 +1573,69 @@ fn health_default_entry_bound_is_512() {
 }
 
 #[test]
+fn health_snapshot_sorts_with_node_icu_collation_for_punctuation_and_case() {
+    // Expected order captured from the Node oracle on this machine:
+    // `node -e` sorting these ids with `a.localeCompare(b)` (ICU 79.1, en-US).
+    // In particular Node orders `model_1` before `model-1` (unlike code-point
+    // or lowercase ordering).
+    let ids = [
+        "opencode/model-1",
+        "opencode/model_1",
+        "opencode/model.1",
+        "opencode/model/1",
+        "opencode/model:1",
+        "opencode/model 1",
+        "opencode/modelA",
+        "opencode/modela",
+        "opencode/model0",
+        "opencode/model10",
+        "opencode/model2",
+        "opencode/a_b",
+        "opencode/a-b",
+        "opencode/a.b",
+        "opencode/ab",
+        "opencode/A",
+        "opencode/a",
+    ];
+    let expected = [
+        "opencode/a",
+        "opencode/A",
+        "opencode/a_b",
+        "opencode/a-b",
+        "opencode/a.b",
+        "opencode/ab",
+        "opencode/model 1",
+        "opencode/model_1",
+        "opencode/model-1",
+        "opencode/model:1",
+        "opencode/model.1",
+        "opencode/model/1",
+        "opencode/model0",
+        "opencode/model10",
+        "opencode/model2",
+        "opencode/modela",
+        "opencode/modelA",
+    ];
+    let clock = ManualClock::new(1_000);
+    let registry = ModelHealthRegistry::new(ModelHealthOptions {
+        now: Some(clock.clock()),
+        ..ModelHealthOptions::default()
+    });
+    let failure = ApiError::unavailable("busy").with_code("overloaded_error");
+    for id in ids {
+        assert!(registry.record_failure(id, &failure));
+    }
+
+    let snapshot = registry.snapshot();
+    let models: Vec<&str> = snapshot
+        .entries
+        .iter()
+        .map(|entry| entry.model.as_str())
+        .collect();
+    assert_eq!(models, expected);
+}
+
+#[test]
 fn health_snapshot_serializes_with_the_admin_camel_case_shape() {
     let clock = ManualClock::new(1_000_000);
     let registry = ModelHealthRegistry::new(ModelHealthOptions {
@@ -2047,6 +2110,102 @@ async fn queued_forced_refresh_runs_after_a_failed_in_flight_load() {
     assert_eq!(registry.cached().expect("cached").models[0].id, "refreshed");
 }
 
+struct StallingAfterModelErrorSource {
+    model_calls: Arc<AtomicUsize>,
+    provider_calls: Arc<AtomicUsize>,
+    agent_calls: Arc<AtomicUsize>,
+    provider_finished: Arc<AtomicUsize>,
+    agent_finished: Arc<AtomicUsize>,
+    release: Arc<Semaphore>,
+}
+
+impl StallingAfterModelErrorSource {
+    fn new() -> Self {
+        Self {
+            model_calls: Arc::new(AtomicUsize::new(0)),
+            provider_calls: Arc::new(AtomicUsize::new(0)),
+            agent_calls: Arc::new(AtomicUsize::new(0)),
+            provider_finished: Arc::new(AtomicUsize::new(0)),
+            agent_finished: Arc::new(AtomicUsize::new(0)),
+            release: Arc::new(Semaphore::new(0)),
+        }
+    }
+}
+
+#[async_trait]
+impl CatalogueSource for StallingAfterModelErrorSource {
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ApiError> {
+        self.model_calls.fetch_add(1, Ordering::SeqCst);
+        Err(ApiError::unavailable("catalogue down").with_code("upstream_unreachable"))
+    }
+
+    async fn list_providers(&self) -> Result<Vec<ProviderInfo>, ApiError> {
+        self.provider_calls.fetch_add(1, Ordering::SeqCst);
+        let _permit = self.release.acquire().await.expect("semaphore open");
+        self.provider_finished.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![provider_info()])
+    }
+
+    async fn list_agents(&self) -> Result<Vec<AgentInfo>, ApiError> {
+        self.agent_calls.fetch_add(1, Ordering::SeqCst);
+        let _permit = self.release.acquire().await.expect("semaphore open");
+        self.agent_finished.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![agent_info()])
+    }
+}
+
+#[tokio::test]
+async fn model_list_error_settles_before_stalled_provider_and_agent_requests() {
+    let source = Arc::new(StallingAfterModelErrorSource::new());
+    let config = config_with(|config| config.model_cache_ttl_ms = 60_000);
+    let registry = ModelRegistry::from_source(
+        source.clone(),
+        config.clone(),
+        create_metrics(false),
+        Logger::new(&config),
+        immediate_options(None),
+    );
+
+    let started = Instant::now();
+    let error = tokio::time::timeout(Duration::from_millis(250), registry.catalog(false))
+        .await
+        .expect("model-list error must settle without waiting for provider/agent")
+        .expect_err("catalogue fails");
+    assert_eq!(error.status, 503);
+    assert_eq!(error.code, "upstream_unreachable");
+    assert_eq!(error.message, "catalogue down");
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "model-list rejection was delayed by provider/agent requests: {:?}",
+        started.elapsed()
+    );
+    assert!(registry.cached().is_none());
+
+    // The provider/agent requests were started independently and are still
+    // pending after the model error was returned.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(source.model_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(source.provider_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(source.agent_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(source.provider_finished.load(Ordering::SeqCst), 0);
+    assert_eq!(source.agent_finished.load(Ordering::SeqCst), 0);
+
+    // Release the stalled calls: they settle on their own and their results are
+    // simply discarded, like the oracle's detached `.catch(() => [])` promises.
+    source.release.add_permits(2);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while source.provider_finished.load(Ordering::SeqCst) < 1
+        || source.agent_finished.load(Ordering::SeqCst) < 1
+    {
+        assert!(
+            Instant::now() < deadline,
+            "stalled provider/agent calls did not settle independently"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(registry.cached().is_none());
+}
+
 // ------------------------------------------------ real client over fake HTTP ---
 
 struct StaticUpstream {
@@ -2231,6 +2390,101 @@ async fn model_registry_drives_the_real_client_over_a_fake_upstream() {
         .expect("entry")
         .model_id;
     assert_eq!(format, "big-pickle");
+}
+
+#[tokio::test]
+async fn model_list_http_error_returns_before_stalled_provider_and_agent_responses() {
+    let fake = FakeUpstream::start(
+        UpstreamScript::empty()
+            .json_route(
+                "GET",
+                "/api/model",
+                503,
+                json!({ "type": "provider.unavailable", "message": "catalogue down" }),
+            )
+            .route(
+                ScriptedRoute::exact("GET", "/api/provider").respond(
+                    ScriptedResponse::ok(json!({ "data": [{
+                        "id": "opencode",
+                        "name": "OpenCode",
+                        "activation": "enabled",
+                        "package": "@opencode/ai/providers/openai-compatible",
+                    }] }))
+                    .delayed(Duration::from_millis(400)),
+                ),
+            )
+            .route(
+                ScriptedRoute::exact("GET", "/api/agent").respond(
+                    ScriptedResponse::ok(json!({ "data": [{ "id": "build", "name": "Build", "mode": "primary", "hidden": false, "request": {} }] }))
+                        .delayed(Duration::from_millis(400)),
+                ),
+            ),
+    )
+    .await;
+
+    let endpoint = UpstreamEndpoint {
+        url: Url::parse(fake.url()).expect("url"),
+        password: Some(fake.password().to_string()),
+        source: EndpointSource::Env,
+        binary: None,
+        pid: None,
+        version: None,
+        generation: 0,
+    };
+    let upstream: Arc<dyn UpstreamControl> = Arc::new(StaticUpstream { endpoint });
+    let mut config = base_config();
+    config.upstream_url = Some(fake.url().to_string());
+    config.upstream_password = Some(fake.password().to_string());
+    config.model_cache_ttl_ms = 60_000;
+    let metrics: Metrics = create_metrics(false);
+    let client = OpencodeClient::new(
+        config.clone(),
+        upstream,
+        metrics.clone(),
+        Logger::new(&config),
+    );
+    let registry = ModelRegistry::with_options(
+        client,
+        config.clone(),
+        metrics,
+        Logger::new(&config),
+        ModelRegistryOptions::default(),
+    );
+
+    let started = Instant::now();
+    let error = tokio::time::timeout(Duration::from_millis(250), registry.catalog(false))
+        .await
+        .expect("model-list 503 must settle despite stalled provider/agent responses")
+        .expect_err("catalogue fails");
+    assert_eq!(error.status, 503);
+    assert_eq!(error.code, "provider.unavailable");
+    assert_eq!(error.message, "catalogue down");
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "HTTP model-list error was delayed by provider/agent responses: {:?}",
+        started.elapsed()
+    );
+    assert!(registry.cached().is_none());
+    assert_eq!(fake.requests_for_path("/api/model").len(), 1);
+
+    // The provider and agent requests were already issued and continue
+    // independently; the fake upstream answers them after its 400 ms delay.
+    assert!(
+        fake.wait_for_request("/api/provider", Duration::from_millis(250))
+            .await
+            .is_some(),
+        "provider request should be in flight: {}",
+        fake.request_summary()
+    );
+    assert!(
+        fake.wait_for_request("/api/agent", Duration::from_millis(250))
+            .await
+            .is_some(),
+        "agent request should be in flight: {}",
+        fake.request_summary()
+    );
+    assert!(fake.saw_authorized("GET", "/api/provider"));
+    assert!(fake.saw_authorized("GET", "/api/agent"));
 }
 
 // ------------------------------------------------------- free helper checks ---
