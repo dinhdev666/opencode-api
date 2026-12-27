@@ -7,7 +7,9 @@
 //! container readiness probe: it reads `PORT` with the same rules as the
 //! gateway and exits 0 when `GET /ready` answers 2xx.
 
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(unix)]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::{Arc, OnceLock};

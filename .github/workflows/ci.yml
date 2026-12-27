@@ -247,9 +247,8 @@ jobs:
       # completion answered `503 upstream_unavailable`, which is exactly how the
       # published image shipped unusable to a VPS or Railway.
       #
-      # `-p 127.0.0.1::20123` lets Docker choose a free host port, which is then
-      # read back with `docker port`, so this never conflicts with a gateway
-      # already listening on the runner.
+      # Host networking plus an ephemeral PORT avoids relying on Docker port
+      # publishing on the runner and cannot conflict with a service on 20123.
       - name: Run the image and probe readiness
         run: |
           set -euo pipefail
@@ -263,9 +262,11 @@ jobs:
           docker run --rm opencode-api:ci opencode --version
           docker run --rm opencode-api:ci opencode-api --version
 
+          port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
           container_id="$(docker run --detach --rm \
             --name opencode-api-ci \
-            -p 127.0.0.1::20123 \
+            --network host \
+            --env PORT="$port" \
             --env OPENCODE_API_KEYS=ci-docker-smoke-key \
             opencode-api:ci)"
 
@@ -276,8 +277,6 @@ jobs:
           }
           trap cleanup EXIT
 
-          probing="$(docker port "$container_id" 20123/tcp)"
-          port="${probing##*:}"
           echo "Probing http://127.0.0.1:${port}/ready"
 
           ready="false"
@@ -327,9 +326,11 @@ jobs:
         run: |
           set -euo pipefail
 
+          port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
           container_id="$(docker run --detach --rm \
             --name opencode-api-ci-default-key \
-            -p 127.0.0.1::20123 \
+            --network host \
+            --env PORT="$port" \
             opencode-api:ci)"
 
           cleanup() {
@@ -338,8 +339,6 @@ jobs:
           }
           trap cleanup EXIT
 
-          probing="$(docker port "$container_id" 20123/tcp)"
-          port="${probing##*:}"
           echo "Probing http://127.0.0.1:${port}/ready with no environment"
 
           ready="false"

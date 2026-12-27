@@ -32,6 +32,11 @@
 //!   `responseTime`, `durationMs`, `firstTokenMs`, `elapsedMs`, `remotePort`),
 //!   and the epoch-second `created`/`created_at` fields when they are near the
 //!   test clock. Null stays null; numbers/strings become typed placeholders.
+//!   The host-installed CLI discovery path (`upstream.binary` in
+//!   `/admin/status`) is environment-specific (macOS Homebrew vs Linux
+//!   `PATH`/null), so both sides canonicalize that field to `<binary>` before
+//!   comparison; process scenarios still compare the configured CLI path via
+//!   their fake-CLI replacements.
 //! * Generated response ids (`chatcmpl-<32hex>`, `cmpl-<32hex>`,
 //!   `resp_/msg_/rs_/fc_/call_/turn_<24|32hex>`) are identity-mapped: one raw
 //!   id maps to one stable `<prefix#n>` placeholder for the whole response/file
@@ -839,9 +844,11 @@ pub async fn run_golden_scenario(scenario: Scenario) {
             path.display()
         )
     });
-    let expected: Value = serde_json::from_str(&raw)
+    let mut expected: Value = serde_json::from_str(&raw)
         .unwrap_or_else(|error| panic!("invalid golden fixture {}: {error}", path.display()));
-    let rust = capture_side(&scenario).await;
+    let mut rust = capture_side(&scenario).await;
+    canonicalize_host_binary(&mut expected);
+    canonicalize_host_binary(&mut rust);
     assert_non_empty(&scenario, &rust);
     if expected != rust {
         let mut differences = Vec::new();
@@ -851,6 +858,32 @@ pub async fn run_golden_scenario(scenario: Scenario) {
             scenario.name,
             differences.join("\n")
         );
+    }
+}
+
+/// Canonicalize the environment-dependent CLI discovery path reported by
+/// `/admin/status` so a macOS-captured golden replays on Linux and vice versa.
+fn canonicalize_host_binary(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::Object(upstream)) = map.get_mut("upstream") {
+                if upstream
+                    .get("binary")
+                    .is_some_and(|binary| binary.is_string() || binary.is_null())
+                {
+                    upstream.insert("binary".to_owned(), Value::String("<binary>".to_owned()));
+                }
+            }
+            for child in map.values_mut() {
+                canonicalize_host_binary(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                canonicalize_host_binary(item);
+            }
+        }
+        _ => {}
     }
 }
 
