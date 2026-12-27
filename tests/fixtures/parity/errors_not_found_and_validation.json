@@ -1,0 +1,171 @@
+{
+  "scenario": "errors_not_found_and_validation",
+  "responses": [
+    {
+      "status": 404,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "not_found_error",
+          "message": "No route for GET /does-not-exist.",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "status": 404,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "model_not_found",
+          "message": "Model 'nope' was not found. Call GET /v1/models for the list of available models.",
+          "param": "model",
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "invalid_request",
+          "message": "Too small: expected array to have >=1 items (at messages)",
+          "param": "messages",
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "unsupported_parameter",
+          "message": "`logprobs` is not supported: the gateway cannot return token log probabilities.",
+          "param": "logprobs",
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "unsupported_parameter",
+          "message": "`tools.function.strict` is not supported: the gateway cannot enforce a tool schema.",
+          "param": "tools.function.strict",
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "message": "Invalid request body: `max_tokens` — Too small: expected number to be >=1",
+          "type": "invalid_request_error"
+        },
+        "type": "error"
+      }
+    },
+    {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "message": "`thinking.type: \"enabled\"` requires an integer `budget_tokens` (or the non-standard `effort` alias).",
+          "type": "invalid_request_error"
+        },
+        "type": "error"
+      }
+    },
+    {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "unsupported_parameter",
+          "message": "`previous_response_id` is not supported: the gateway keeps no response store; resend the full `input`.",
+          "param": "previous_response_id",
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "FST_ERR_CTP_INVALID_JSON_BODY",
+          "message": "The request could not be processed.",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "invalid_request",
+          "message": "Invalid input: expected object, received string",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "FST_ERR_CTP_EMPTY_JSON_BODY",
+          "message": "The request could not be processed.",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      }
+    }
+  ],
+  "upstream_requests": [],
+  "files": {},
+  "metrics": null
+}

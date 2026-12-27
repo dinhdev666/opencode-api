@@ -1,0 +1,22 @@
+{
+  "scenario": "anthropic_count_tokens",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "input_tokens": 9,
+        "x_opencode": {
+          "estimated": true,
+          "method": "mixed"
+        }
+      }
+    }
+  ],
+  "upstream_requests": [],
+  "files": {},
+  "metrics": null
+}

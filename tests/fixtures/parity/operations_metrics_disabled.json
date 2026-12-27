@@ -1,0 +1,23 @@
+{
+  "scenario": "operations_metrics_disabled",
+  "responses": [
+    {
+      "status": 404,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "metrics_disabled",
+          "message": "Metrics are disabled.",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      }
+    }
+  ],
+  "upstream_requests": [],
+  "files": {},
+  "metrics": null
+}

@@ -1,0 +1,164 @@
+{
+  "scenario": "chat_sse_grace_expired",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-transform",
+        "content-type": "text/event-stream; charset=utf-8",
+        "x-accel-buffering": "no",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": [
+        {
+          "data": {
+            "choices": [
+              {
+                "delta": {
+                  "content": "",
+                  "role": "assistant"
+                },
+                "finish_reason": null,
+                "index": 0
+              }
+            ],
+            "created": "<dynamic-number>",
+            "id": "<chatcmpl#1>",
+            "model": "opencode/big-pickle",
+            "object": "chat.completion.chunk"
+          }
+        },
+        {
+          "data": {
+            "choices": [
+              {
+                "delta": {
+                  "content": "Hel"
+                },
+                "finish_reason": null,
+                "index": 0
+              }
+            ],
+            "created": "<dynamic-number>",
+            "id": "<chatcmpl#2>",
+            "model": "opencode/big-pickle",
+            "object": "chat.completion.chunk"
+          }
+        },
+        {
+          "data": {
+            "error": {
+              "code": "event_stream_lost",
+              "message": "OpenCode event stream reconnected mid-turn; the response may be incomplete.",
+              "param": null,
+              "type": "api_error"
+            },
+            "x_opencode": {
+              "usage": {
+                "completion_tokens": 0,
+                "completion_tokens_details": {
+                  "reasoning_tokens": 0
+                },
+                "prompt_tokens": 0,
+                "prompt_tokens_details": {
+                  "cached_tokens": 0
+                },
+                "total_tokens": 0
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "upstream_requests": [
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "agent": "build",
+        "location": {
+          "directory": "<DATA_DIR>/workspace"
+        },
+        "metadata": {
+          "gateway": "opencode-api",
+          "surface": "openai.chat"
+        },
+        "model": {
+          "id": "big-pickle",
+          "providerID": "opencode"
+        },
+        "title": "Say hello."
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/ses_test/prompt",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "text": "Say hello."
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/event",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "text/event-stream",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "cache-control": "no-cache"
+      },
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "/api/session/ses_test/message",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>"
+      },
+      "body": null
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/ses_test/interrupt",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {}
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/session/ses_test",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>"
+      },
+      "body": null
+    }
+  ],
+  "files": {},
+  "metrics": null
+}

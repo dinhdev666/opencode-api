@@ -1,0 +1,102 @@
+{
+  "scenario": "operations_root_health",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "endpoints": [
+          "POST /v1/chat/completions",
+          "POST /v1/responses",
+          "POST /v1/responses/input_tokens",
+          "POST /v1/completions",
+          "POST /v1/messages",
+          "POST /v1/messages/count_tokens",
+          "GET  /v1/models",
+          "GET  /v1/models/{id}",
+          "GET  /v1/models/*",
+          "POST /v1/embeddings",
+          "GET  /health",
+          "GET  /ready",
+          "GET  /healthz",
+          "GET  /metrics",
+          "GET  /admin/status",
+          "GET  /admin/config",
+          "GET  /admin/models",
+          "GET  /admin/events",
+          "POST /admin/models/refresh",
+          "DELETE /admin/turns",
+          "DELETE /admin/turns/by-request/{requestId}",
+          "GET  /admin/sessions",
+          "DELETE /admin/sessions",
+          "DELETE /admin/sessions/{key}",
+          "POST /admin/upstream/restart",
+          "POST /admin/events/reconnect",
+          "POST /admin/drain",
+          "POST /admin/resume",
+          "GET  /admin/usage",
+          "DELETE /admin/usage",
+          "GET  /admin/turns",
+          "DELETE /admin/turns/{turnId}"
+        ],
+        "service": "opencode-api",
+        "version": "1.0.0"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "service": "opencode-api",
+        "status": "ok",
+        "upstream": {
+          "ready": true,
+          "source": "env"
+        },
+        "uptimeSeconds": "<dynamic-number>",
+        "version": "1.0.0"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "service": "opencode-api",
+        "status": "ok",
+        "version": "1.0.0"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "service": "opencode-api",
+        "status": "ready",
+        "upstream": {
+          "event_stream": true,
+          "models": 2,
+          "models_age_ms": "<dynamic-number>",
+          "ready": true,
+          "source": "env",
+          "url": "<UPSTREAM_URL>"
+        },
+        "version": "1.0.0"
+      }
+    }
+  ],
+  "upstream_requests": [],
+  "files": {},
+  "metrics": null
+}

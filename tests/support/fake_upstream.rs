@@ -57,6 +57,9 @@ pub struct ScriptedRoute {
     method: Option<String>,
     path: PathMatch,
     responses: Vec<ScriptedResponse>,
+    /// Answer this route without Basic auth (external media fetches are not
+    /// addressed to the OpenCode API and carry no upstream credential).
+    public: bool,
 }
 
 impl ScriptedRoute {
@@ -66,6 +69,7 @@ impl ScriptedRoute {
             method: Some(method.into().to_ascii_uppercase()),
             path: PathMatch::Exact(path.into()),
             responses: Vec::new(),
+            public: false,
         }
     }
 
@@ -75,6 +79,7 @@ impl ScriptedRoute {
             method: Some(method.into().to_ascii_uppercase()),
             path: PathMatch::Prefix(prefix.into()),
             responses: Vec::new(),
+            public: false,
         }
     }
 
@@ -84,12 +89,19 @@ impl ScriptedRoute {
             method: None,
             path,
             responses: Vec::new(),
+            public: false,
         }
     }
 
     /// Append the next response in this route's sequence.
     pub fn respond(mut self, response: ScriptedResponse) -> Self {
         self.responses.push(response);
+        self
+    }
+
+    /// Answer this route without requiring Basic auth.
+    pub fn public(mut self) -> Self {
+        self.public = true;
         self
     }
 }
@@ -193,6 +205,14 @@ pub enum SseAction {
     Delay(Duration),
     /// Keep the stream open with periodic `: heartbeat` comments until shutdown.
     HoldOpen,
+    /// Wait until the fake has recorded at least `count` requests whose path
+    /// starts with `path_prefix`, then continue. This keeps scripted turn
+    /// events ordered after the prompt they answer without relying on sleeps.
+    AwaitRequest {
+        path_prefix: String,
+        count: usize,
+        timeout: Duration,
+    },
     /// End the SSE stream cleanly (the client reconnects).
     Close,
     /// Abort the SSE stream with a transport error.
@@ -443,18 +463,26 @@ impl Inner {
             .send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 
-    fn next_response(&self, method: &str, path: &str) -> ScriptedResponse {
+    fn next_response(
+        &self,
+        method: &str,
+        path: &str,
+        authorized: bool,
+    ) -> Option<ScriptedResponse> {
         for route in &self.routes {
             let method_matches = route
                 .route
                 .method
                 .as_deref()
                 .is_none_or(|expected| expected.eq_ignore_ascii_case(method));
-            if method_matches && route.route.path.matches(path) {
-                return route.next_response();
+            if method_matches
+                && route.route.path.matches(path)
+                && (authorized || route.route.public)
+            {
+                return Some(route.next_response());
             }
         }
-        self.fallback.clone()
+        authorized.then(|| self.fallback.clone())
     }
 }
 
@@ -471,9 +499,16 @@ pub struct FakeUpstream {
 impl FakeUpstream {
     /// Bind `127.0.0.1:0`, install the script and start serving.
     pub async fn start(script: UpstreamScript) -> Self {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        Self::start_on_port(script, 0).await
+    }
+
+    /// Bind `127.0.0.1:<port>` (`0` picks an ephemeral port), install the
+    /// script and start serving. A fixed port lets a spawned fake CLI announce
+    /// this server as its own endpoint.
+    pub async fn start_on_port(script: UpstreamScript, port: u16) -> Self {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
-            .expect("bind fake upstream to a loopback ephemeral port");
+            .expect("bind fake upstream to a loopback port");
         let addr = listener
             .local_addr()
             .expect("read fake upstream local address");
@@ -532,6 +567,11 @@ impl FakeUpstream {
     /// Bound loopback address.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Bound loopback port.
+    pub fn port(&self) -> u16 {
+        self.addr.port()
     }
 
     /// Password accepted for `opencode:<password>` Basic auth.
@@ -666,16 +706,15 @@ async fn handle_request(State(inner): State<Arc<Inner>>, request: Request) -> Re
     };
     inner.record(recorded);
 
-    let scripted = if authorized {
-        inner.next_response(parts.method.as_str(), parts.uri.path())
-    } else {
-        ScriptedResponse::json(
+    let scripted = match inner.next_response(parts.method.as_str(), parts.uri.path(), authorized) {
+        Some(scripted) => scripted,
+        None => ScriptedResponse::json(
             401,
             json!({ "type": "unauthorized", "message": "Unauthorized" }),
         )
-        .header("www-authenticate", "Basic realm=\"opencode\"")
+        .header("www-authenticate", "Basic realm=\"opencode\""),
     };
-    build_response(&scripted, &inner.shutdown).await
+    build_response(&scripted, &inner).await
 }
 
 fn is_authorized(headers: &HeaderMap, password: &str) -> bool {
@@ -712,7 +751,8 @@ fn collect_headers(headers: &HeaderMap) -> HashMap<String, String> {
     collected
 }
 
-async fn build_response(scripted: &ScriptedResponse, shutdown: &CancelToken) -> Response {
+async fn build_response(scripted: &ScriptedResponse, inner: &Arc<Inner>) -> Response {
+    let shutdown = &inner.shutdown;
     if let Some(delay) = scripted.delay {
         tokio::time::sleep(delay).await;
     }
@@ -732,7 +772,7 @@ async fn build_response(scripted: &ScriptedResponse, shutdown: &CancelToken) -> 
         ),
         ScriptBody::Empty => (Body::empty(), &[]),
         ScriptBody::Sse(actions) => (
-            sse_body(actions.clone(), shutdown.clone()),
+            sse_body(actions.clone(), shutdown.clone(), Arc::clone(inner)),
             &[
                 ("content-type", "text/event-stream"),
                 ("cache-control", "no-cache"),
@@ -778,7 +818,7 @@ fn hang_body(shutdown: CancelToken) -> Body {
     Body::from_stream(stream)
 }
 
-fn sse_body(actions: Vec<SseAction>, shutdown: CancelToken) -> Body {
+fn sse_body(actions: Vec<SseAction>, shutdown: CancelToken, inner: Arc<Inner>) -> Body {
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
     tokio::spawn(async move {
         for action in actions {
@@ -833,6 +873,34 @@ fn sse_body(actions: Vec<SseAction>, shutdown: CancelToken) -> Body {
                                     return;
                                 }
                             }
+                        }
+                    }
+                }
+                SseAction::AwaitRequest {
+                    path_prefix,
+                    count,
+                    timeout,
+                } => {
+                    let deadline = tokio::time::Instant::now() + timeout;
+                    loop {
+                        let seen = inner
+                            .requests
+                            .lock()
+                            .expect("fake upstream request log poisoned")
+                            .iter()
+                            .filter(|request| request.path.starts_with(&path_prefix))
+                            .count();
+                        if seen >= count {
+                            break;
+                        }
+                        let now = tokio::time::Instant::now();
+                        if now >= deadline {
+                            return;
+                        }
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                            _ = shutdown.cancelled() => return,
+                            _ = tx.closed() => return,
                         }
                     }
                 }

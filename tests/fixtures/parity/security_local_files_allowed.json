@@ -1,0 +1,105 @@
+{
+  "scenario": "security_local_files_allowed",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "content": "I read the file.",
+              "refusal": null,
+              "role": "assistant"
+            }
+          }
+        ],
+        "created": "<dynamic-number>",
+        "id": "<chatcmpl#1>",
+        "model": "opencode/big-pickle",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 9,
+          "completion_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "prompt_tokens": 12,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "total_tokens": 21
+        },
+        "x_opencode": {
+          "agent": "build",
+          "interrupted": false,
+          "native_tool_calls": [],
+          "reasoning": {
+            "enabled": false,
+            "note": "no thinking effort requested"
+          },
+          "reused_session": false,
+          "session_id": "ses_test",
+          "variant": null
+        }
+      }
+    }
+  ],
+  "upstream_requests": [
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "agent": "build",
+        "location": {
+          "directory": "<DATA_DIR>/workspace"
+        },
+        "metadata": {
+          "gateway": "opencode-api",
+          "surface": "openai.chat"
+        },
+        "model": {
+          "id": "big-pickle",
+          "providerID": "opencode"
+        },
+        "title": "Read this file."
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/ses_test/prompt",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "files": [
+          {
+            "name": "hosts",
+            "source": {
+              "type": "inline"
+            },
+            "uri": "data:application/octet-stream;base64,IyMKIyBIb3N0IERhdGFiYXNlCiMKIyBsb2NhbGhvc3QgaXMgdXNlZCB0byBjb25maWd1cmUgdGhlIGxvb3BiYWNrIGludGVyZmFjZQojIHdoZW4gdGhlIHN5c3RlbSBpcyBib290aW5nLiAgRG8gbm90IGNoYW5nZSB0aGlzIGVudHJ5LgojIwoxMjcuMC4wLjEJbG9jYWxob3N0CjI1NS4yNTUuMjU1LjI1NQlicm9hZGNhc3Rob3N0Cjo6MSAgICAgICAgICAgICBsb2NhbGhvc3QK"
+          }
+        ],
+        "text": "Read this file."
+      }
+    }
+  ],
+  "files": {},
+  "metrics": null
+}

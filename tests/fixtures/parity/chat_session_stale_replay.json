@@ -1,0 +1,232 @@
+{
+  "scenario": "chat_session_stale_replay",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "content": "Hello world",
+              "refusal": null,
+              "role": "assistant"
+            }
+          }
+        ],
+        "created": "<dynamic-number>",
+        "id": "<chatcmpl#1>",
+        "model": "opencode/big-pickle",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 9,
+          "completion_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "prompt_tokens": 12,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "total_tokens": 21
+        },
+        "x_opencode": {
+          "agent": "build",
+          "interrupted": false,
+          "native_tool_calls": [],
+          "reasoning": {
+            "enabled": false,
+            "note": "no thinking effort requested"
+          },
+          "reused_session": false,
+          "session_id": "ses_old",
+          "variant": null
+        }
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "content": "Fresh answer",
+              "refusal": null,
+              "role": "assistant"
+            }
+          }
+        ],
+        "created": "<dynamic-number>",
+        "id": "<chatcmpl#1>",
+        "model": "opencode/big-pickle",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 9,
+          "completion_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "prompt_tokens": 12,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "total_tokens": 21
+        },
+        "x_opencode": {
+          "agent": "build",
+          "interrupted": false,
+          "native_tool_calls": [],
+          "reasoning": {
+            "enabled": false,
+            "note": "no thinking effort requested"
+          },
+          "reused_session": false,
+          "session_id": "ses_new",
+          "variant": null
+        }
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "count": 1,
+        "sessions": [
+          {
+            "agent": "build",
+            "busy": false,
+            "createdAt": "<dynamic-string>",
+            "deliveredCount": 3,
+            "key": "b6842129b33e315d0aa2e969a1ba58c3",
+            "lastUsedAt": "<dynamic-string>",
+            "model": "opencode/big-pickle",
+            "reusedCount": 0,
+            "sessionId": "ses_new",
+            "variant": null
+          }
+        ]
+      }
+    }
+  ],
+  "upstream_requests": [
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "agent": "build",
+        "location": {
+          "directory": "<DATA_DIR>/workspace"
+        },
+        "metadata": {
+          "gateway": "opencode-api",
+          "surface": "openai.chat"
+        },
+        "model": {
+          "id": "big-pickle",
+          "providerID": "opencode"
+        },
+        "title": "Say hello."
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/ses_old/prompt",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "text": "Say hello."
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/ses_old/prompt",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "text": "Again."
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "agent": "build",
+        "location": {
+          "directory": "<DATA_DIR>/workspace"
+        },
+        "metadata": {
+          "gateway": "opencode-api",
+          "surface": "openai.chat"
+        },
+        "model": {
+          "id": "big-pickle",
+          "providerID": "opencode"
+        },
+        "title": "Say hello."
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/ses_new/prompt",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "text": "The following is the earlier part of this conversation, provided for context.\nTreat it as already-said history and continue from the final message.\n\n[user]\nSay hello.\n\n[assistant]\nHello world\n\nAgain."
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/session/ses_old",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>"
+      },
+      "body": null
+    }
+  ],
+  "files": {},
+  "metrics": null
+}

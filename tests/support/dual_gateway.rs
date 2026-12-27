@@ -166,6 +166,11 @@ impl ChildGuard {
         &self.data_dir
     }
 
+    /// Temporary root holding the data directory and captured logs.
+    pub fn root_dir(&self) -> &Path {
+        self._root.path()
+    }
+
     /// File receiving the child's stdout.
     pub fn stdout_path(&self) -> &Path {
         &self.stdout_path
@@ -199,6 +204,31 @@ impl ChildGuard {
     /// Captured stdout and stderr, labelled.
     pub fn logs(&self) -> String {
         format_logs(&self.stdout_path, &self.stderr_path)
+    }
+
+    /// Send SIGTERM to the gateway process and wait up to `timeout` for it to
+    /// exit, returning the exit code when it did. Used by process-lifecycle
+    /// parity tests that must observe graceful shutdown instead of a killed
+    /// process group.
+    #[cfg(unix)]
+    pub async fn terminate_and_wait(&mut self, timeout: Duration) -> Option<i32> {
+        let pid = self.pid?;
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGTERM: i32 = 15;
+        // SAFETY: the pid belongs to the child process this guard spawned.
+        unsafe {
+            kill(pid as i32, SIGTERM);
+        }
+        let child = self.child.as_mut()?;
+        match tokio::time::timeout(timeout, child.wait()).await {
+            Ok(Ok(status)) => {
+                self.child = None;
+                status.code()
+            }
+            _ => None,
+        }
     }
 }
 
@@ -257,10 +287,38 @@ impl NodeGateway {
             node_modules.display()
         );
 
-        let mut command = Command::new(pnpm_program());
-        command.current_dir(manifest_dir);
-        command.args(["exec", "tsx", "src/index.ts"]);
-        launch(GatewayKind::Node, command, upstream, env.into()).await
+        // Run Node directly with the tsx loader so a SIGTERM reaches the
+        // gateway process itself (no package-manager wrapper in between).
+        launch(
+            GatewayKind::Node,
+            || {
+                let mut command = Command::new("node");
+                command.current_dir(manifest_dir);
+                command.args(["--import", "tsx", "src/index.ts"]);
+                command
+            },
+            Some(upstream),
+            env.into(),
+        )
+        .await
+    }
+
+    /// Start the Node oracle without a configured upstream URL: the gateway
+    /// spawns its own child CLI (`OPENCODE_BIN` etc. come from the environment).
+    pub async fn start_process(env: impl Into<EnvOverrides>) -> ChildGuard {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        launch(
+            GatewayKind::Node,
+            || {
+                let mut command = Command::new("node");
+                command.current_dir(manifest_dir);
+                command.args(["--import", "tsx", "src/index.ts"]);
+                command
+            },
+            None,
+            env.into(),
+        )
+        .await
     }
 }
 
@@ -273,20 +331,34 @@ impl RustGateway {
     /// Spawn the Rust binary with the fixed parity environment plus `env`, wait
     /// for `/health` and return the guard.
     pub async fn start(upstream: &FakeUpstream, env: impl Into<EnvOverrides>) -> ChildGuard {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_opencode-api"));
-        command.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")));
-        launch(GatewayKind::Rust, command, upstream, env.into()).await
+        launch(
+            GatewayKind::Rust,
+            || {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_opencode-api"));
+                command.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")));
+                command
+            },
+            Some(upstream),
+            env.into(),
+        )
+        .await
     }
-}
 
-#[cfg(windows)]
-fn pnpm_program() -> &'static str {
-    "pnpm.cmd"
-}
-
-#[cfg(not(windows))]
-fn pnpm_program() -> &'static str {
-    "pnpm"
+    /// Start the Rust binary without a configured upstream URL so it spawns
+    /// its own child CLI.
+    pub async fn start_process(env: impl Into<EnvOverrides>) -> ChildGuard {
+        launch(
+            GatewayKind::Rust,
+            || {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_opencode-api"));
+                command.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")));
+                command
+            },
+            None,
+            env.into(),
+        )
+        .await
+    }
 }
 
 fn allocate_loopback_port() -> u16 {
@@ -302,92 +374,129 @@ fn allocate_loopback_port() -> u16 {
 
 async fn launch(
     kind: GatewayKind,
-    mut command: Command,
-    upstream: &FakeUpstream,
+    make_command: impl Fn() -> Command,
+    upstream: Option<&FakeUpstream>,
     env: EnvOverrides,
 ) -> ChildGuard {
-    let root = tempfile::tempdir().expect("create gateway temp directory");
-    let data_dir = root.path().join("data");
-    std::fs::create_dir_all(&data_dir).expect("create gateway data directory");
-    let stdout_path = root.path().join("stdout.log");
-    let stderr_path = root.path().join("stderr.log");
-    let stdout_file = std::fs::File::create(&stdout_path).expect("create gateway stdout log");
-    let stderr_file = std::fs::File::create(&stderr_path).expect("create gateway stderr log");
-    let port = allocate_loopback_port();
-    let base_url = format!("http://127.0.0.1:{port}");
-    let data_dir_string = data_dir.to_string_lossy().into_owned();
+    // Allocating an ephemeral port and then letting the child bind it has a
+    // small race with other parallel tests/processes. Retry a collision with a
+    // fresh port and data directory instead of failing the parity run.
+    for attempt in 0..6 {
+        let root = tempfile::tempdir().expect("create gateway temp directory");
+        let data_dir = root.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("create gateway data directory");
+        let stdout_path = root.path().join("stdout.log");
+        let stderr_path = root.path().join("stderr.log");
+        let stdout_file = std::fs::File::create(&stdout_path).expect("create gateway stdout log");
+        let stderr_file = std::fs::File::create(&stderr_path).expect("create gateway stderr log");
+        let port = allocate_loopback_port();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let data_dir_string = data_dir.to_string_lossy().into_owned();
+        let root_string = root.path().to_string_lossy().into_owned();
+        let mut command = make_command();
 
-    // The parent environment must not leak into the parity configuration.
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("OPENCODE_") {
-            command.env_remove(key);
+        // The parent environment must not leak into the parity configuration.
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("OPENCODE_") {
+                command.env_remove(key);
+            }
+        }
+
+        let mut parity_env = vec![
+            ("OPENCODE_API_KEY", PARITY_API_KEY.to_owned()),
+            ("OPENCODE_DATA_DIR", data_dir_string.clone()),
+            ("OPENCODE_INSTANCE_ID", PARITY_INSTANCE_ID.to_owned()),
+            ("OPENCODE_LOG_LEVEL", "silent".to_owned()),
+            ("HOST", "127.0.0.1".to_owned()),
+            ("PORT", port.to_string()),
+        ];
+        if let Some(upstream) = upstream {
+            parity_env.push(("OPENCODE_SERVER_URL", upstream.url().to_owned()));
+            parity_env.push(("OPENCODE_SERVER_PASSWORD", upstream.password().to_owned()));
+            parity_env.push(("OPENCODE_AUTOSTART", "false".to_owned()));
+        } else {
+            parity_env.push(("OPENCODE_AUTOSTART", "true".to_owned()));
+        }
+        for (key, value) in parity_env {
+            command.env(key, value);
+        }
+        for (key, value) in &env.entries {
+            let mut value = value
+                .replace("{{DATA_DIR}}", &data_dir_string)
+                .replace("{{TMP_DIR}}", &root_string);
+            if let Some(upstream) = upstream {
+                value = value
+                    .replace("{{UPSTREAM_URL}}", upstream.url())
+                    .replace("{{UPSTREAM_PASSWORD}}", upstream.password());
+            }
+            command.env(key, value);
+        }
+        // These bind the child to this harness instance. Caller overrides cannot
+        // relocate them without breaking `ChildGuard::url()`/`data_dir()`.
+        command.env("HOST", "127.0.0.1");
+        command.env("PORT", port.to_string());
+        if let Some(upstream) = upstream {
+            command.env("OPENCODE_SERVER_URL", upstream.url());
+            command.env("OPENCODE_SERVER_PASSWORD", upstream.password());
+            command.env("OPENCODE_AUTOSTART", "false");
+        }
+        command.env("OPENCODE_DATA_DIR", &data_dir_string);
+        command.env("OPENCODE_API_KEY", PARITY_API_KEY);
+
+        command.stdin(Stdio::null());
+        command.stdout(Stdio::from(stdout_file));
+        command.stderr(Stdio::from(stderr_file));
+        command.kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            command.process_group(0);
+        }
+
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                let hint = kind.failure_hint();
+                let logs = format_logs(&stdout_path, &stderr_path);
+                drop(root);
+                panic!("failed to spawn {}: {error}\n{hint}\n{logs}", kind.as_str());
+            }
+        };
+        let pid = child.id();
+        let guard = ChildGuard {
+            kind,
+            port,
+            base_url,
+            api_key: PARITY_API_KEY.to_owned(),
+            _root: root,
+            data_dir,
+            stdout_path,
+            stderr_path,
+            child: Some(child),
+            pid,
+        };
+        match wait_until_healthy(guard).await {
+            Ok(guard) => return guard,
+            Err(failure) => {
+                let (guard, message) = *failure;
+                let port_collision =
+                    message.contains("EADDRINUSE") || message.contains("address already in use");
+                drop(guard);
+                if port_collision && attempt < 5 {
+                    continue;
+                }
+                panic!("{message}");
+            }
         }
     }
-
-    let parity_env = [
-        ("OPENCODE_SERVER_URL", upstream.url().to_owned()),
-        ("OPENCODE_SERVER_PASSWORD", upstream.password().to_owned()),
-        ("OPENCODE_AUTOSTART", "false".to_owned()),
-        ("OPENCODE_API_KEY", PARITY_API_KEY.to_owned()),
-        ("OPENCODE_DATA_DIR", data_dir_string.clone()),
-        ("OPENCODE_INSTANCE_ID", PARITY_INSTANCE_ID.to_owned()),
-        ("HOST", "127.0.0.1".to_owned()),
-        ("PORT", port.to_string()),
-    ];
-    for (key, value) in parity_env {
-        command.env(key, value);
-    }
-    if kind == GatewayKind::Node {
-        command.env("OPENCODE_LOG_LEVEL", "silent");
-    }
-    for (key, value) in &env.entries {
-        command.env(key, value);
-    }
-    // These bind the child to this harness instance. Caller overrides cannot
-    // relocate them without breaking `ChildGuard::url()`/`data_dir()`.
-    command.env("HOST", "127.0.0.1");
-    command.env("PORT", port.to_string());
-    command.env("OPENCODE_SERVER_URL", upstream.url());
-    command.env("OPENCODE_SERVER_PASSWORD", upstream.password());
-    command.env("OPENCODE_AUTOSTART", "false");
-    command.env("OPENCODE_DATA_DIR", &data_dir_string);
-    command.env("OPENCODE_API_KEY", PARITY_API_KEY);
-
-    command.stdin(Stdio::null());
-    command.stdout(Stdio::from(stdout_file));
-    command.stderr(Stdio::from(stderr_file));
-    command.kill_on_drop(true);
-    #[cfg(unix)]
-    {
-        command.process_group(0);
-    }
-
-    let child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            let hint = kind.failure_hint();
-            let logs = format_logs(&stdout_path, &stderr_path);
-            drop(root);
-            panic!("failed to spawn {}: {error}\n{hint}\n{logs}", kind.as_str());
-        }
-    };
-    let pid = child.id();
-    let guard = ChildGuard {
-        kind,
-        port,
-        base_url,
-        api_key: PARITY_API_KEY.to_owned(),
-        _root: root,
-        data_dir,
-        stdout_path,
-        stderr_path,
-        child: Some(child),
-        pid,
-    };
-    wait_until_healthy(guard).await
+    panic!(
+        "{} failed to start after port-collision retries",
+        kind.as_str()
+    );
 }
 
-async fn wait_until_healthy(mut guard: ChildGuard) -> ChildGuard {
+async fn wait_until_healthy(
+    mut guard: ChildGuard,
+) -> Result<ChildGuard, Box<(ChildGuard, String)>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(500))
         .redirect(reqwest::redirect::Policy::none())
@@ -410,8 +519,7 @@ async fn wait_until_healthy(mut guard: ChildGuard) -> ChildGuard {
                     guard.kind.failure_hint(),
                     guard.logs()
                 );
-                drop(guard);
-                panic!("{message}");
+                return Err(Box::new((guard, message)));
             }
             Err(error) => {
                 let message = format!(
@@ -420,14 +528,23 @@ async fn wait_until_healthy(mut guard: ChildGuard) -> ChildGuard {
                     guard.kind.failure_hint(),
                     guard.logs()
                 );
-                drop(guard);
-                panic!("{message}");
+                return Err(Box::new((guard, message)));
             }
         }
 
-        if let Ok(response) = client.get(guard.health_url()).send().await {
-            if response.status().is_success() {
-                return guard;
+        // Probe the listening socket over TCP first so boot speed does not
+        // change how many HTTP requests hit /health (and therefore metrics).
+        let connected = tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::net::TcpStream::connect(("127.0.0.1", guard.port)),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok());
+        if connected {
+            if let Ok(response) = client.get(guard.health_url()).send().await {
+                if response.status().is_success() {
+                    return Ok(guard);
+                }
             }
         }
 
@@ -439,8 +556,7 @@ async fn wait_until_healthy(mut guard: ChildGuard) -> ChildGuard {
                 guard.kind.failure_hint(),
                 guard.logs()
             );
-            drop(guard);
-            panic!("{message}");
+            return Err(Box::new((guard, message)));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

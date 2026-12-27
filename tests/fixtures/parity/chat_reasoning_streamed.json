@@ -1,0 +1,165 @@
+{
+  "scenario": "chat_reasoning_streamed",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-transform",
+        "content-type": "text/event-stream; charset=utf-8",
+        "x-accel-buffering": "no",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": [
+        {
+          "data": {
+            "choices": [
+              {
+                "delta": {
+                  "content": "",
+                  "role": "assistant"
+                },
+                "finish_reason": null,
+                "index": 0
+              }
+            ],
+            "created": "<dynamic-number>",
+            "id": "<chatcmpl#1>",
+            "model": "opencode/deepseek-v4.1-flash-free",
+            "object": "chat.completion.chunk"
+          }
+        },
+        {
+          "data": {
+            "choices": [
+              {
+                "delta": {
+                  "reasoning_content": "Think "
+                },
+                "finish_reason": null,
+                "index": 0
+              }
+            ],
+            "created": "<dynamic-number>",
+            "id": "<chatcmpl#2>",
+            "model": "opencode/deepseek-v4.1-flash-free",
+            "object": "chat.completion.chunk"
+          }
+        },
+        {
+          "data": {
+            "choices": [
+              {
+                "delta": {
+                  "reasoning_content": "first."
+                },
+                "finish_reason": null,
+                "index": 0
+              }
+            ],
+            "created": "<dynamic-number>",
+            "id": "<chatcmpl#3>",
+            "model": "opencode/deepseek-v4.1-flash-free",
+            "object": "chat.completion.chunk"
+          }
+        },
+        {
+          "data": {
+            "choices": [
+              {
+                "delta": {
+                  "content": "Hello"
+                },
+                "finish_reason": null,
+                "index": 0
+              }
+            ],
+            "created": "<dynamic-number>",
+            "id": "<chatcmpl#4>",
+            "model": "opencode/deepseek-v4.1-flash-free",
+            "object": "chat.completion.chunk"
+          }
+        },
+        {
+          "data": {
+            "choices": [
+              {
+                "delta": {
+                  "content": " world"
+                },
+                "finish_reason": null,
+                "index": 0
+              }
+            ],
+            "created": "<dynamic-number>",
+            "id": "<chatcmpl#5>",
+            "model": "opencode/deepseek-v4.1-flash-free",
+            "object": "chat.completion.chunk"
+          }
+        },
+        {
+          "data": {
+            "choices": [
+              {
+                "delta": {},
+                "finish_reason": "stop",
+                "index": 0
+              }
+            ],
+            "created": "<dynamic-number>",
+            "id": "<chatcmpl#6>",
+            "model": "opencode/deepseek-v4.1-flash-free",
+            "object": "chat.completion.chunk"
+          }
+        },
+        {
+          "data": "[DONE]"
+        }
+      ]
+    }
+  ],
+  "upstream_requests": [
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "agent": "build",
+        "location": {
+          "directory": "<DATA_DIR>/workspace"
+        },
+        "metadata": {
+          "gateway": "opencode-api",
+          "surface": "openai.chat"
+        },
+        "model": {
+          "id": "deepseek-v4.1-flash-free",
+          "providerID": "opencode",
+          "variant": "high"
+        },
+        "title": "Say hello."
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/ses_test/prompt",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "text": "Say hello."
+      }
+    }
+  ],
+  "files": {},
+  "metrics": null
+}

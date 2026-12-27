@@ -1,0 +1,1394 @@
+//! Differential parity runner and the explicit normalization allowlist.
+//!
+//! A scenario starts the Node oracle and the Rust gateway against identical
+//! scripted fake upstreams, sends the same client requests, and compares the
+//! normalized observable results: client status/headers/body/SSE frames,
+//! upstream requests, persisted data files and metrics exposition.
+//!
+//! Normalization is deliberately narrow. Every rule below is reviewed against
+//! the compatibility boundary in spec §7.6 plus documented dynamic fields:
+//!
+//! * Transport artifacts: header name casing/order, `Date`/`Server`/
+//!   `Connection`/`Keep-Alive`, and transfer framing (`Content-Length`/
+//!   `Transfer-Encoding`, chunk boundaries). JSON whitespace/key order and
+//!   equivalent numeric spellings are canonicalized. SSE framing is parsed into
+//!   `(event, data, comments)` records so chunk boundaries do not matter.
+//! * Per-run environment values: the allocated gateway/upstream ports, temp
+//!   data-directory paths, the upstream password, and the API key are replaced
+//!   with fixed placeholders.
+//! * Documented dynamic fields: uptime/clock fields, generated response ids
+//!   (mapped per prefix in traversal order so repeated references must still
+//!   agree), the epoch-second `created`/`created_at` fields when they are near
+//!   the test clock, and `pid`.
+//! * Metrics: names/types/help of the default `prom-client` `process_*` and
+//!   `nodejs_*` families are compared, but their runtime-dependent sample
+//!   values/labels are normalized away. For application duration histograms the
+//!   `_bucket` and `_sum` values are timing-dependent and normalized; `_count`
+//!   and every counter/gauge value stay exact.
+//! * Persisted files: JSON/JSONL are canonicalized; idempotency `bodyBase64`
+//!   payloads are decoded and normalized with the response normalizer. Files
+//!   whose replay body has no declared JSON/SSE content type (Node/Fastify
+//!   replay sends raw Buffer bytes as `application/octet-stream`) are detected
+//!   by JSON/SSE shape before generated ids and timestamps are normalized.
+//! * Independent background request ordering: the three concurrent catalogue
+//!   reads (`GET /api/model`, `/api/provider`, `/api/agent`) are sorted within
+//!   each contiguous group, and best-effort session cleanup
+//!   (`DELETE /api/session/{id}`) requests are compared as a path-sorted set at
+//!   the end. Their arrival order is scheduling-dependent in both runtimes and
+//!   carries no contract; every request and its body/headers is still compared.
+//! * Process scenarios additionally replace the per-run fake-CLI path/directory
+//!   and the allocated internal CLI port (`upstream.port` and the
+//!   `logs/opencode-<port>.log` filename) with fixed placeholders.
+//!
+//! Anything else that differs is a semantic mismatch and fails the gate.
+
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use reqwest::header::HeaderMap;
+use serde_json::{json, Map, Value};
+
+use super::dual_gateway::{
+    EnvOverrides, GatewayKind, NodeGateway, RustGateway, PARITY_API_KEY, PARITY_REQUEST_ID,
+};
+use super::fake_upstream::{FakeUpstream, RecordedRequest, UpstreamScript};
+
+// ---------------------------------------------------------------------------
+// Scenario and request description
+// ---------------------------------------------------------------------------
+
+/// How a request authenticates to the gateway.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthMode {
+    /// Bearer [`PARITY_API_KEY`], unless the request sets its own credential.
+    Default,
+    /// Send no credential at all.
+    None,
+    /// `Authorization: Bearer <key>`.
+    Bearer(String),
+    /// `x-api-key: <key>`.
+    XApiKey(String),
+    /// `Authorization: Basic base64(<key>:)`.
+    BasicKey(String),
+}
+
+/// One client request in a scenario.
+#[derive(Clone, Debug)]
+pub struct RequestSpec {
+    pub method: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: BodyKind,
+    pub auth: AuthMode,
+    pub request_id: Option<String>,
+    /// Drop the connection after the response head/first frame plus this delay
+    /// instead of reading the body (cancellation/disconnect scenarios).
+    pub drop_after: Option<Duration>,
+    /// Sleep before sending this request (for state that settles asynchronously,
+    /// such as a reconnected event stream).
+    pub delay_before: Option<Duration>,
+    pub timeout: Duration,
+}
+
+#[derive(Clone, Debug)]
+pub enum BodyKind {
+    None,
+    Json(Value),
+    Raw(String),
+}
+
+impl RequestSpec {
+    pub fn new(method: &str, path: impl Into<String>) -> Self {
+        Self {
+            method: method.to_owned(),
+            path: path.into(),
+            headers: Vec::new(),
+            body: BodyKind::None,
+            auth: AuthMode::Default,
+            request_id: Some(PARITY_REQUEST_ID.to_owned()),
+            drop_after: None,
+            delay_before: None,
+            timeout: Duration::from_secs(60),
+        }
+    }
+
+    pub fn get(path: impl Into<String>) -> Self {
+        Self::new("GET", path)
+    }
+
+    pub fn post(path: impl Into<String>) -> Self {
+        Self::new("POST", path)
+    }
+
+    pub fn delete(path: impl Into<String>) -> Self {
+        Self::new("DELETE", path)
+    }
+
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    pub fn json(mut self, body: Value) -> Self {
+        self.body = BodyKind::Json(body);
+        self
+    }
+
+    pub fn raw(mut self, body: impl Into<String>) -> Self {
+        self.body = BodyKind::Raw(body.into());
+        self
+    }
+
+    pub fn auth(mut self, auth: AuthMode) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    pub fn no_auth(mut self) -> Self {
+        self.auth = AuthMode::None;
+        self
+    }
+
+    pub fn no_request_id(mut self) -> Self {
+        self.request_id = None;
+        self
+    }
+
+    pub fn request_id(mut self, id: impl Into<String>) -> Self {
+        self.request_id = Some(id.into());
+        self
+    }
+
+    pub fn drop_after(mut self, delay: Duration) -> Self {
+        self.drop_after = Some(delay);
+        self
+    }
+
+    pub fn delay_before(mut self, delay: Duration) -> Self {
+        self.delay_before = Some(delay);
+        self
+    }
+
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+}
+
+/// One differential scenario.
+#[derive(Clone, Debug)]
+pub struct Scenario {
+    pub name: &'static str,
+    pub env: EnvOverrides,
+    pub script: UpstreamScript,
+    pub requests: Vec<RequestSpec>,
+    /// Extra settle time after the fake upstream saw the boot warm-up requests.
+    pub warmup_ms: u64,
+    /// Time to let background cleanup (session deletes, interrupts) settle.
+    pub settle_ms: u64,
+    pub capture_metrics: bool,
+    pub capture_files: bool,
+}
+
+impl Scenario {
+    pub fn new(name: &'static str, script: UpstreamScript, requests: Vec<RequestSpec>) -> Self {
+        Self {
+            name,
+            env: EnvOverrides::new(),
+            script,
+            requests,
+            warmup_ms: 60,
+            settle_ms: 150,
+            capture_metrics: false,
+            capture_files: true,
+        }
+    }
+
+    pub fn env(mut self, env: impl Into<EnvOverrides>) -> Self {
+        self.env = env.into();
+        self
+    }
+
+    pub fn env_set(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.insert(key, value);
+        self
+    }
+
+    pub fn warmup_ms(mut self, ms: u64) -> Self {
+        self.warmup_ms = ms;
+        self
+    }
+
+    pub fn settle_ms(mut self, ms: u64) -> Self {
+        self.settle_ms = ms;
+        self
+    }
+
+    pub fn capture_metrics(mut self) -> Self {
+        self.capture_metrics = true;
+        self
+    }
+
+    pub fn no_files(mut self) -> Self {
+        self.capture_files = false;
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Running a scenario
+// ---------------------------------------------------------------------------
+
+fn gateway_dir() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("parity")
+}
+
+fn fixture_path(name: &str) -> std::path::PathBuf {
+    gateway_dir().join(format!("{name}.json"))
+}
+
+pub(crate) fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+pub(crate) fn build_replacements(
+    guard: &super::dual_gateway::ChildGuard,
+    upstream: &FakeUpstream,
+) -> Vec<(String, String)> {
+    let mut pairs = vec![
+        (upstream.url().to_owned(), "<UPSTREAM_URL>".to_owned()),
+        (
+            format!("127.0.0.1:{}", upstream.port()),
+            "<UPSTREAM_HOST>".to_owned(),
+        ),
+        (guard.url().to_owned(), "<GATEWAY_URL>".to_owned()),
+        (
+            format!("127.0.0.1:{}", guard.port()),
+            "<GATEWAY_HOST>".to_owned(),
+        ),
+        (
+            guard.data_dir().to_string_lossy().into_owned(),
+            "<DATA_DIR>".to_owned(),
+        ),
+        (
+            guard.root_dir().to_string_lossy().into_owned(),
+            "<TMP_DIR>".to_owned(),
+        ),
+        (
+            upstream.password().to_owned(),
+            "<UPSTREAM_PASSWORD>".to_owned(),
+        ),
+        (PARITY_API_KEY.to_owned(), "<API_KEY>".to_owned()),
+        (
+            upstream.basic_authorization(),
+            "<UPSTREAM_AUTHORIZATION>".to_owned(),
+        ),
+    ];
+    // Replace longer strings first so a root path does not partially shadow a
+    // data-directory path (or a URL its host:port).
+    pairs.sort_by_key(|pair| Reverse(pair.0.len()));
+    pairs
+}
+
+pub(crate) fn build_templates(
+    guard: &super::dual_gateway::ChildGuard,
+    upstream: &FakeUpstream,
+) -> Vec<(String, String)> {
+    let mut pairs = vec![
+        ("{{UPSTREAM_URL}}".to_owned(), upstream.url().to_owned()),
+        ("{{GATEWAY_URL}}".to_owned(), guard.url().to_owned()),
+        (
+            "{{UPSTREAM_PASSWORD}}".to_owned(),
+            upstream.password().to_owned(),
+        ),
+        (
+            "{{DATA_DIR}}".to_owned(),
+            guard.data_dir().to_string_lossy().into_owned(),
+        ),
+        (
+            "{{TMP_DIR}}".to_owned(),
+            guard.root_dir().to_string_lossy().into_owned(),
+        ),
+    ];
+    pairs.sort_by_key(|pair| Reverse(pair.0.len()));
+    pairs
+}
+
+pub(crate) async fn execute_request(
+    client: &reqwest::Client,
+    guard: &super::dual_gateway::ChildGuard,
+    upstream: &FakeUpstream,
+    spec: &RequestSpec,
+) -> Value {
+    let replacements = build_replacements(guard, upstream);
+    let templates = build_templates(guard, upstream);
+    let template_text = |text: &str| replace_text(text, &templates);
+    if let Some(delay) = spec.delay_before {
+        tokio::time::sleep(delay).await;
+    }
+    let path = template_text(&spec.path);
+    let url = format!("{}{}", guard.url(), path);
+    let method = reqwest::Method::from_bytes(spec.method.as_bytes()).expect("valid HTTP method");
+    let mut builder = client.request(method, &url);
+    let mut has_auth_header = false;
+    for (name, value) in &spec.headers {
+        let lower = name.to_ascii_lowercase();
+        if lower == "authorization" || lower == "x-api-key" {
+            has_auth_header = true;
+        }
+        builder = builder.header(name, template_text(value));
+    }
+    if !has_auth_header {
+        match &spec.auth {
+            AuthMode::Default => {
+                builder = builder.bearer_auth(PARITY_API_KEY);
+            }
+            AuthMode::None => {}
+            AuthMode::Bearer(key) => {
+                builder = builder.bearer_auth(key);
+            }
+            AuthMode::XApiKey(key) => {
+                builder = builder.header("x-api-key", key);
+            }
+            AuthMode::BasicKey(key) => {
+                let token = base64::engine::general_purpose::STANDARD.encode(format!("{key}:"));
+                builder = builder.header("authorization", format!("Basic {token}"));
+            }
+        }
+    }
+    let has_request_id = spec
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("x-request-id"));
+    if !has_request_id {
+        if let Some(id) = &spec.request_id {
+            builder = builder.header("x-request-id", id);
+        }
+    }
+    match &spec.body {
+        BodyKind::None => {}
+        BodyKind::Json(value) => {
+            let mut value = value.clone();
+            substitute_value(&mut value, &templates);
+            let has_content_type = spec
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+            if !has_content_type {
+                builder = builder.header("content-type", "application/json");
+            }
+            let encoded = serde_json::to_vec(&value).expect("serialize scenario JSON body");
+            builder = builder.body(encoded);
+        }
+        BodyKind::Raw(text) => {
+            builder = builder.body(template_text(text));
+        }
+    }
+    if let Some(delay) = spec.drop_after {
+        let response = match builder.timeout(spec.timeout).send().await {
+            Ok(response) => response,
+            Err(error) => {
+                return json!({ "drop_after": format!("{delay:?}"), "error": error.to_string() });
+            }
+        };
+        tokio::time::sleep(delay).await;
+        drop(response);
+        return json!({ "drop_after": format!("{delay:?}"), "dropped": true });
+    }
+    let response = match builder.timeout(spec.timeout).send().await {
+        Ok(response) => response,
+        Err(error) => {
+            panic!("scenario request {url} failed: {error}");
+        }
+    };
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let bytes = match response.bytes().await {
+        Ok(bytes) => bytes,
+        Err(error) => panic!("reading scenario response {url} failed: {error}"),
+    };
+    normalize_response(status, &headers, &bytes, &replacements, now_secs())
+}
+
+/// Send one request against the Rust gateway for golden replay.
+pub async fn golden_request(
+    client: &reqwest::Client,
+    guard: &super::dual_gateway::ChildGuard,
+    upstream: &FakeUpstream,
+    spec: &RequestSpec,
+) -> Value {
+    execute_request(client, guard, upstream, spec).await
+}
+
+/// Run the boot warm-up wait, clearing the upstream log once the gateway has
+/// fetched the catalogue and connected the event stream.
+async fn await_warmup(upstream: &FakeUpstream, scenario: &Scenario) {
+    for path in ["/api/model", "/api/provider", "/api/agent", "/api/event"] {
+        let seen = upstream
+            .wait_for_request(path, Duration::from_secs(10))
+            .await;
+        assert!(
+            seen.is_some(),
+            "scenario {}: gateway never requested upstream {path}; recorded: {}",
+            scenario.name,
+            upstream.request_summary()
+        );
+    }
+    let extra = if scenario.warmup_ms == 0 {
+        60
+    } else {
+        scenario.warmup_ms
+    };
+    tokio::time::sleep(Duration::from_millis(extra)).await;
+    upstream.clear_requests();
+}
+
+/// Capture one implementation's normalized observable result.
+async fn capture_side(scenario: &Scenario, kind: GatewayKind) -> Value {
+    let upstream = FakeUpstream::start(scenario.script.clone()).await;
+    let guard = match kind {
+        GatewayKind::Node => NodeGateway::start(&upstream, scenario.env.clone()).await,
+        GatewayKind::Rust => RustGateway::start(&upstream, scenario.env.clone()).await,
+    };
+    await_warmup(&upstream, scenario).await;
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build scenario HTTP client");
+
+    let mut responses = Vec::new();
+    for spec in &scenario.requests {
+        responses.push(execute_request(&client, &guard, &upstream, spec).await);
+    }
+    if scenario.settle_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(scenario.settle_ms)).await;
+    }
+
+    let replacements = build_replacements(&guard, &upstream);
+    let now = now_secs();
+    let mut upstream_requests = Vec::new();
+    for request in upstream.requests() {
+        upstream_requests.push(normalize_recorded_request(&request, &replacements, now));
+    }
+    // The catalogue refresh issues /api/model, /api/provider and /api/agent
+    // concurrently (`Promise.all` / `join!`); their arrival order at the fake is
+    // scheduling-dependent and carries no contract. Sort each contiguous group
+    // of those independent reads by path; every other request keeps its order.
+    sort_catalogue_groups(&mut upstream_requests);
+    // Best-effort session cleanup (`DELETE /api/session/{id}`) is fire-and-forget
+    // in both implementations; its position relative to the next session
+    // create/prompt is scheduling-dependent. Keep every cleanup request in the
+    // comparison, sorted by path at the end.
+    sort_session_cleanup_deletes(&mut upstream_requests);
+
+    let metrics = if scenario.capture_metrics {
+        let response = client
+            .get(format!("{}/metrics", guard.url()))
+            .bearer_auth(PARITY_API_KEY)
+            .header("x-request-id", PARITY_REQUEST_ID)
+            .send()
+            .await
+            .expect("capture /metrics");
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let bytes = response.bytes().await.expect("read /metrics");
+        let body = normalize_response(status, &headers, &bytes, &replacements, now);
+        Some(json!({ "status": status, "body": body }))
+    } else {
+        None
+    };
+
+    let files = if scenario.capture_files {
+        capture_files(guard.data_dir(), &replacements, now)
+    } else {
+        Value::Object(Map::new())
+    };
+
+    json!({
+        "scenario": scenario.name,
+        "responses": responses,
+        "upstream_requests": upstream_requests,
+        "files": files,
+        "metrics": metrics,
+    })
+}
+
+fn sort_catalogue_groups(requests: &mut [Value]) {
+    const CATALOGUE_PATHS: &[&str] = &["/api/agent", "/api/model", "/api/provider"];
+    let mut index = 0;
+    while index < requests.len() {
+        let is_catalogue = requests[index]["path"]
+            .as_str()
+            .is_some_and(|path| CATALOGUE_PATHS.contains(&path))
+            && requests[index]["method"].as_str() == Some("GET");
+        if !is_catalogue {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < requests.len()
+            && requests[index]["method"].as_str() == Some("GET")
+            && requests[index]["path"]
+                .as_str()
+                .is_some_and(|path| CATALOGUE_PATHS.contains(&path))
+        {
+            index += 1;
+        }
+        requests[start..index]
+            .sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
+    }
+}
+
+fn sort_session_cleanup_deletes(requests: &mut Vec<Value>) {
+    let mut cleanup = Vec::new();
+    let mut kept = Vec::new();
+    for request in requests.drain(..) {
+        let is_cleanup = request["method"].as_str() == Some("DELETE")
+            && request["path"]
+                .as_str()
+                .is_some_and(|path| path.starts_with("/api/session/"));
+        if is_cleanup {
+            cleanup.push(request);
+        } else {
+            kept.push(request);
+        }
+    }
+    cleanup.sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
+    kept.extend(cleanup);
+    *requests = kept;
+}
+
+fn assert_non_empty(scenario: &Scenario, result: &Value) {
+    let responses = result["responses"].as_array().expect("responses array");
+    assert_eq!(
+        responses.len(),
+        scenario.requests.len(),
+        "scenario {} must execute every request",
+        scenario.name
+    );
+    assert!(
+        !responses.is_empty(),
+        "scenario {} has no requests",
+        scenario.name
+    );
+}
+
+/// Run one differential scenario. With `UPDATE_GOLDENS=1` the Node oracle
+/// result is written to `tests/fixtures/parity/<name>.json`; otherwise Node and
+/// Rust run and every normalized field must match.
+pub async fn run_parity_scenario(scenario: Scenario) {
+    let update = std::env::var("UPDATE_GOLDENS").is_ok_and(|value| value == "1");
+    if update {
+        let node = capture_side(&scenario, GatewayKind::Node).await;
+        assert_non_empty(&scenario, &node);
+        let dir = gateway_dir();
+        std::fs::create_dir_all(&dir).expect("create parity fixture directory");
+        let path = fixture_path(scenario.name);
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&node).expect("serialize golden fixture"),
+        )
+        .expect("write golden fixture");
+        return;
+    }
+
+    let (node, rust) = tokio::join!(
+        capture_side(&scenario, GatewayKind::Node),
+        capture_side(&scenario, GatewayKind::Rust)
+    );
+    assert_non_empty(&scenario, &node);
+    assert_non_empty(&scenario, &rust);
+    if node != rust {
+        let mut differences = Vec::new();
+        collect_differences(&node, &rust, "$", &mut differences, 40);
+        panic!(
+            "parity mismatch in scenario {} (Node oracle vs Rust gateway):\n{}\n\nSet UPDATE_GOLDENS=1 to refresh the oracle fixture only after reviewing a real change.",
+            scenario.name,
+            differences.join("\n")
+        );
+    }
+}
+
+/// Replay a scenario against the Rust gateway and compare with the committed
+/// Node-oracle fixture. No Node process or Node dependency is involved.
+pub async fn run_golden_scenario(scenario: Scenario) {
+    let path = fixture_path(scenario.name);
+    let raw = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!(
+            "missing golden fixture {}: {error}. Run `UPDATE_GOLDENS=1 cargo test --test parity_*` to capture it.",
+            path.display()
+        )
+    });
+    let expected: Value = serde_json::from_str(&raw)
+        .unwrap_or_else(|error| panic!("invalid golden fixture {}: {error}", path.display()));
+    let rust = capture_side(&scenario, GatewayKind::Rust).await;
+    assert_non_empty(&scenario, &rust);
+    if expected != rust {
+        let mut differences = Vec::new();
+        collect_differences(&expected, &rust, "$", &mut differences, 40);
+        panic!(
+            "golden fixture mismatch in scenario {} (fixture vs Rust gateway):\n{}",
+            scenario.name,
+            differences.join("\n")
+        );
+    }
+}
+
+/// Print path-level differences (expected = left/Node, actual = right/Rust).
+pub(crate) fn collect_differences(
+    left: &Value,
+    right: &Value,
+    path: &str,
+    out: &mut Vec<String>,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    match (left, right) {
+        (Value::Object(a), Value::Object(b)) => {
+            for (key, value) in a {
+                if out.len() >= limit {
+                    return;
+                }
+                match b.get(key) {
+                    Some(other) => {
+                        collect_differences(value, other, &format!("{path}.{key}"), out, limit)
+                    }
+                    None => out.push(format!("{path}.{key}: missing in Rust (Node: {value})")),
+                }
+            }
+            for key in b.keys() {
+                if !a.contains_key(key) {
+                    out.push(format!("{path}.{key}: missing in Node (Rust: {})", b[key]));
+                }
+            }
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            if a.len() != b.len() {
+                out.push(format!(
+                    "{path}: array length differs (Node {} vs Rust {})",
+                    a.len(),
+                    b.len()
+                ));
+            }
+            for (index, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+                collect_differences(x, y, &format!("{path}[{index}]"), out, limit);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        _ if left != right => {
+            out.push(format!("{path}: Node {left} != Rust {right}"));
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Normalization helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) fn replace_in_value(value: &mut Value, replacements: &[(String, String)]) {
+    match value {
+        Value::String(text) => {
+            *text = replace_text(text, replacements);
+        }
+        Value::Array(items) => {
+            for item in items {
+                replace_in_value(item, replacements);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                replace_in_value(item, replacements);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn substitute_value(value: &mut Value, replacements: &[(String, String)]) {
+    match value {
+        Value::String(text) => {
+            for (from, to) in replacements {
+                *text = text.replace(from, to);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                substitute_value(item, replacements);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                substitute_value(item, replacements);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn replace_text(text: &str, replacements: &[(String, String)]) -> String {
+    let mut output = text.to_owned();
+    for (from, to) in replacements {
+        output = output.replace(from, to);
+    }
+    output
+}
+
+pub(crate) fn normalize_response(
+    status: u16,
+    headers: &HeaderMap,
+    body: &[u8],
+    replacements: &[(String, String)],
+    now: i64,
+) -> Value {
+    let mut header_map = BTreeMap::new();
+    for (name, value) in headers {
+        let name = name.as_str().to_ascii_lowercase();
+        // Transport artifacts excluded by spec §7.6 (plus framing headers that
+        // only describe chunking/fixed-length transfer).
+        if matches!(
+            name.as_str(),
+            "date"
+                | "server"
+                | "connection"
+                | "keep-alive"
+                | "transfer-encoding"
+                | "content-length"
+        ) {
+            continue;
+        }
+        let value = value.to_str().unwrap_or("<non-utf8>");
+        header_map.insert(name, replace_text(value, replacements));
+    }
+    let content_type = header_map
+        .get("content-type")
+        .cloned()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let body_value = if body.is_empty() {
+        Value::Null
+    } else if content_type.contains("application/json") {
+        let mut normalizer = JsonNormalizer::new(replacements, now);
+        match serde_json::from_slice::<Value>(body) {
+            Ok(value) => canonical_json(&normalizer.normalize(&value, &mut Vec::new())),
+            Err(_) => Value::String(replace_text(&String::from_utf8_lossy(body), replacements)),
+        }
+    } else if content_type.contains("text/event-stream") {
+        let mut normalizer = JsonNormalizer::new(replacements, now);
+        normalize_sse(&String::from_utf8_lossy(body), &mut normalizer)
+    } else if content_type.contains("text/plain")
+        && (String::from_utf8_lossy(body).starts_with("# HELP")
+            || String::from_utf8_lossy(body).starts_with("# TYPE"))
+    {
+        normalize_metrics(&String::from_utf8_lossy(body))
+    } else {
+        normalize_untyped_body(&String::from_utf8_lossy(body), replacements, now)
+    };
+    json!({
+        "status": status,
+        "headers": header_map,
+        "body": body_value,
+    })
+}
+
+/// Normalize a body without a declared JSON/SSE content type. Idempotency
+/// replay sends raw cached bytes as `application/octet-stream` (matching
+/// Node/Fastify's Buffer default), so JSON/SSE payloads are detected by shape
+/// before falling back to plain text.
+fn normalize_untyped_body(text: &str, replacements: &[(String, String)], now: i64) -> Value {
+    let trimmed = text.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && serde_json::from_str::<Value>(trimmed).is_ok()
+    {
+        let mut normalizer = JsonNormalizer::new(replacements, now);
+        let parsed: Value = serde_json::from_str(trimmed).expect("checked JSON");
+        return canonical_json(&normalizer.normalize(&parsed, &mut Vec::new()));
+    }
+    if text.contains("\n\n")
+        && (text.starts_with("data:") || text.starts_with("event:") || text.starts_with(':'))
+    {
+        let mut normalizer = JsonNormalizer::new(replacements, now);
+        return normalize_sse(text, &mut normalizer);
+    }
+    Value::String(replace_text(text, replacements))
+}
+
+fn normalize_sse(raw: &str, normalizer: &mut JsonNormalizer<'_>) -> Value {
+    let mut frames = Vec::new();
+    for block in raw.replace("\r\n", "\n").split("\n\n") {
+        if block.trim().is_empty() {
+            continue;
+        }
+        let mut event: Option<String> = None;
+        let mut data_lines: Vec<String> = Vec::new();
+        let mut comments: Vec<String> = Vec::new();
+        let mut other: Vec<String> = Vec::new();
+        for line in block.lines() {
+            if let Some(comment) = line.strip_prefix(':') {
+                comments.push(comment.trim().to_owned());
+            } else if let Some(value) = line.strip_prefix("event:") {
+                event = Some(value.strip_prefix(' ').unwrap_or(value).to_owned());
+            } else if let Some(value) = line.strip_prefix("data:") {
+                data_lines.push(value.strip_prefix(' ').unwrap_or(value).to_owned());
+            } else if !line.trim().is_empty() {
+                other.push(line.to_owned());
+            }
+        }
+        if data_lines.is_empty() && event.is_none() && other.is_empty() {
+            frames.push(json!({ "comment": comments.join("\n") }));
+            continue;
+        }
+        let data_text = data_lines.join("\n");
+        let data = if data_text == "[DONE]" {
+            json!("[DONE]")
+        } else {
+            match serde_json::from_str::<Value>(&data_text) {
+                Ok(value) => canonical_json(&normalizer.normalize(&value, &mut Vec::new())),
+                Err(_) => Value::String(replace_text(&data_text, normalizer.replacements)),
+            }
+        };
+        let mut frame = Map::new();
+        if let Some(event) = event {
+            frame.insert("event".to_owned(), Value::String(event));
+        }
+        frame.insert("data".to_owned(), data);
+        if !comments.is_empty() {
+            frame.insert("comments".to_owned(), json!(comments));
+        }
+        if !other.is_empty() {
+            frame.insert("other".to_owned(), json!(other));
+        }
+        frames.push(Value::Object(frame));
+    }
+    Value::Array(frames)
+}
+
+fn normalize_recorded_request(
+    request: &RecordedRequest,
+    replacements: &[(String, String)],
+    now: i64,
+) -> Value {
+    let mut headers = BTreeMap::new();
+    for (name, value) in &request.headers {
+        // Client-library defaults that carry no application semantics.
+        if matches!(
+            name.as_str(),
+            "host"
+                | "user-agent"
+                | "accept-encoding"
+                | "content-length"
+                | "connection"
+                | "accept-language"
+                | "sec-fetch-mode"
+                | "priority"
+                | "te"
+        ) {
+            continue;
+        }
+        headers.insert(name.clone(), replace_text(value, replacements));
+    }
+    let body = if request.body.is_empty() {
+        Value::Null
+    } else {
+        match serde_json::from_slice::<Value>(&request.body) {
+            Ok(value) => {
+                let mut normalizer = JsonNormalizer::new(replacements, now);
+                canonical_json(&normalizer.normalize(&value, &mut Vec::new()))
+            }
+            Err(_) => Value::String(replace_text(&request.body_text(), replacements)),
+        }
+    };
+    let query = request.query.as_ref().map(|query| {
+        let mut pairs: Vec<&str> = query.split('&').collect();
+        pairs.sort_unstable();
+        pairs.join("&")
+    });
+    json!({
+        "method": request.method,
+        "path": request.path,
+        "query": query,
+        "authorized": request.authorized,
+        "headers": headers,
+        "body": body,
+    })
+}
+
+fn canonical_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|left, right| left.0.cmp(right.0));
+            let mut sorted = Map::new();
+            for (key, item) in entries {
+                sorted.insert(key.clone(), canonical_json(item));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_json).collect()),
+        Value::Number(number) => {
+            if let Some(integer) = number.as_i64() {
+                json!(integer)
+            } else if let Some(unsigned) = number.as_u64() {
+                json!(unsigned)
+            } else if let Some(float) = number.as_f64() {
+                if float.is_finite()
+                    && float == float.trunc()
+                    && float.abs() < 9_007_199_254_740_991.0
+                {
+                    json!(float as i64)
+                } else {
+                    json!(float)
+                }
+            } else {
+                Value::Number(number.clone())
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+/// Clock/uptime fields whose values are inherently different on every run.
+/// Null stays null; numbers and strings are replaced with a typed placeholder
+/// so a type mismatch still fails.
+const DYNAMIC_KEYS: &[&str] = &[
+    "uptimeSeconds",
+    "uptime",
+    "startedAt",
+    "startedAtMs",
+    "lastStartedAt",
+    "since",
+    "drainingSince",
+    "sinceMs",
+    "untilMs",
+    "fetchedAt",
+    "refreshedAt",
+    "ageMs",
+    "models_age_ms",
+    "modelsAgeMs",
+    "checkedAt",
+    "lastFailureAt",
+    "lastSuccessAt",
+    "cooldownUntil",
+    "lastConnectedAt",
+    "lastFrameAt",
+    "lastReconnectAt",
+    "at",
+    "atMs",
+    "createdAt",
+    "lastUsedAt",
+    "expiresAt",
+    "pid",
+];
+
+struct JsonNormalizer<'a> {
+    replacements: &'a [(String, String)],
+    now: i64,
+    next_id: BTreeMap<String, usize>,
+}
+
+impl<'a> JsonNormalizer<'a> {
+    fn new(replacements: &'a [(String, String)], now: i64) -> Self {
+        Self {
+            replacements,
+            now,
+            next_id: BTreeMap::new(),
+        }
+    }
+
+    fn normalize(&mut self, value: &Value, path: &mut Vec<String>) -> Value {
+        match value {
+            Value::Object(map) => {
+                // Sort keys before traversal so generated-id placeholders are
+                // assigned in the same order regardless of JSON key order.
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                let mut out = Map::new();
+                for key in keys {
+                    let item = &map[key];
+                    path.push(key.clone());
+                    let normalized = self.normalize_field(key, item, path);
+                    path.pop();
+                    out.insert(key.clone(), normalized);
+                }
+                Value::Object(out)
+            }
+            Value::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    path.push(format!("[{index}]"));
+                    out.push(self.normalize(item, path));
+                    path.pop();
+                }
+                Value::Array(out)
+            }
+            Value::String(text) => Value::String(self.normalize_string(text)),
+            other => other.clone(),
+        }
+    }
+
+    fn normalize_field(&mut self, key: &str, value: &Value, path: &[String]) -> Value {
+        if key == "signature" {
+            if let Value::String(text) = value {
+                if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(text) {
+                    if let Ok(decoded) = String::from_utf8(decoded) {
+                        if let Some(inner) = decoded.strip_prefix("opencode-api:") {
+                            return Value::String(format!(
+                                "<signature:{}>",
+                                self.map_generated_id(inner)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let is_dynamic_key = DYNAMIC_KEYS.contains(&key)
+            || (key == "port" && path.len() == 1)
+            || (matches!(key, "created" | "created_at") && is_near_now(value, self.now));
+        if is_dynamic_key {
+            match value {
+                Value::Null | Value::Bool(_) => return value.clone(),
+                Value::Number(_) => return Value::String("<dynamic-number>".to_owned()),
+                Value::String(_) => return Value::String("<dynamic-string>".to_owned()),
+                _ => {}
+            }
+        }
+        self.normalize(value, &mut path.to_vec())
+    }
+
+    fn normalize_string(&mut self, text: &str) -> String {
+        let replaced = replace_text(text, self.replacements);
+        self.map_generated_id(&replaced)
+    }
+
+    fn map_generated_id(&mut self, text: &str) -> String {
+        if let Some((prefix, hex)) = split_generated_id(text) {
+            if hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                let counter = self.next_id.entry(prefix.to_owned()).or_insert(0);
+                *counter += 1;
+                return format!("<{prefix}#{counter}>");
+            }
+        }
+        text.to_owned()
+    }
+}
+
+fn split_generated_id(text: &str) -> Option<(&str, &str)> {
+    for prefix in ["chatcmpl-", "cmpl-"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            if rest.len() == 32 {
+                return Some((prefix.trim_end_matches('-'), rest));
+            }
+        }
+    }
+    for prefix in ["resp", "msg", "rs", "fc", "call"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            if let Some(hex) = rest.strip_prefix('_') {
+                if hex.len() == 32 || hex.len() == 24 {
+                    return Some((prefix, hex));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_near_now(value: &Value, now: i64) -> bool {
+    value
+        .as_i64()
+        .is_some_and(|seconds| (seconds - now).abs() <= 600)
+}
+
+// ---------------------------------------------------------------------------
+// Metrics normalization
+// ---------------------------------------------------------------------------
+
+const DEFAULT_METRIC_PREFIXES: &[&str] = &["opencode_api_process_", "opencode_api_nodejs_"];
+const DURATION_HISTOGRAMS: &[&str] = &[
+    "opencode_api_http_request_duration_seconds",
+    "opencode_api_upstream_request_duration_seconds",
+    "opencode_api_time_to_first_token_seconds",
+];
+
+fn canonical_metric_value(raw: &str) -> Value {
+    if raw == "NaN" || raw == "+Inf" || raw == "-Inf" {
+        return Value::String(raw.to_owned());
+    }
+    match raw.parse::<f64>() {
+        Ok(value)
+            if value.is_finite()
+                && value == value.trunc()
+                && value.abs() < 9_007_199_254_740_991.0 =>
+        {
+            json!(value as i64)
+        }
+        Ok(value) => json!(value),
+        Err(_) => Value::String(raw.to_owned()),
+    }
+}
+
+fn normalize_metrics(raw: &str) -> Value {
+    #[derive(Default)]
+    struct Family {
+        help: Option<String>,
+        kind: Option<String>,
+        samples: BTreeMap<String, Value>,
+    }
+    let mut families: BTreeMap<String, Family> = BTreeMap::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("# HELP ") {
+            let mut parts = rest.splitn(2, ' ');
+            let name = parts.next().unwrap_or_default().to_owned();
+            let help = parts.next().unwrap_or_default().to_owned();
+            families.entry(name).or_default().help = Some(help);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let mut parts = rest.splitn(2, ' ');
+            let name = parts.next().unwrap_or_default().to_owned();
+            let kind = parts.next().unwrap_or_default().to_owned();
+            families.entry(name).or_default().kind = Some(kind);
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        let (sample_name, rest) = match line.find(['{', ' ']) {
+            Some(index) => (&line[..index], &line[index..]),
+            None => continue,
+        };
+        let (labels, value_text) = if let Some(rest) = rest.strip_prefix('{') {
+            match rest.find('}') {
+                Some(end) => {
+                    let labels = canonical_labels(&rest[..end]);
+                    let value = rest[end + 1..].trim();
+                    (labels, value)
+                }
+                None => continue,
+            }
+        } else {
+            (String::new(), rest.trim())
+        };
+        let value_text = value_text.split_whitespace().next().unwrap_or_default();
+        // Find the family name by stripping a histogram suffix.
+        let mut base = sample_name;
+        let mut suffix = "";
+        for candidate in ["_bucket", "_sum", "_count"] {
+            if let Some(stripped) = sample_name.strip_suffix(candidate) {
+                if families.contains_key(stripped) || DURATION_HISTOGRAMS.contains(&stripped) {
+                    base = stripped;
+                    suffix = candidate;
+                    break;
+                }
+            }
+        }
+        if !families.contains_key(base) {
+            families.entry(base.to_owned()).or_default();
+        }
+        let family = families.get_mut(base).expect("family exists");
+        let is_default = DEFAULT_METRIC_PREFIXES
+            .iter()
+            .any(|prefix| base.starts_with(prefix));
+        if is_default {
+            // Default collector sample values/labels are runtime-dependent.
+            continue;
+        }
+        let is_duration = DURATION_HISTOGRAMS.contains(&base);
+        let sample_key = if labels.is_empty() {
+            suffix.to_owned()
+        } else {
+            format!("{{{labels}}}{suffix}")
+        };
+        let value = if is_duration && matches!(suffix, "_bucket" | "_sum") {
+            Value::String("<dynamic>".to_owned())
+        } else {
+            canonical_metric_value(value_text)
+        };
+        family.samples.insert(sample_key, value);
+    }
+    let mut out = Map::new();
+    for (name, family) in families {
+        let mut entry = Map::new();
+        if let Some(help) = family.help {
+            entry.insert("help".to_owned(), Value::String(help));
+        }
+        if let Some(kind) = family.kind {
+            entry.insert("type".to_owned(), Value::String(kind));
+        }
+        if !family.samples.is_empty() {
+            let samples: Map<String, Value> = family.samples.into_iter().collect();
+            entry.insert("samples".to_owned(), Value::Object(samples));
+        }
+        out.insert(name, Value::Object(entry));
+    }
+    canonical_json(&Value::Object(out))
+}
+
+/// Label order is exposition formatting, not contract: sort labels so the
+/// harness compares the label set and values, not the emitter's ordering.
+fn canonical_labels(raw: &str) -> String {
+    let mut labels = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for character in raw.chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' if in_quotes => {
+                current.push(character);
+                escaped = true;
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+                current.push(character);
+            }
+            ',' if !in_quotes => {
+                labels.push(std::mem::take(&mut current));
+            }
+            _ => current.push(character),
+        }
+    }
+    if !current.is_empty() {
+        labels.push(current);
+    }
+    labels.sort();
+    labels.join(",")
+}
+
+// ---------------------------------------------------------------------------
+// Persisted-file capture
+// ---------------------------------------------------------------------------
+
+pub(crate) fn capture_files(data_dir: &Path, replacements: &[(String, String)], now: i64) -> Value {
+    let mut files = Map::new();
+    if data_dir.is_dir() {
+        walk_files(data_dir, data_dir, &mut files, replacements, now);
+    }
+    canonical_json(&Value::Object(files))
+}
+
+fn walk_files(
+    root: &Path,
+    dir: &Path,
+    files: &mut Map<String, Value>,
+    replacements: &[(String, String)],
+    now: i64,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<_> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            walk_files(root, &path, files, replacements, now);
+            continue;
+        }
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        let name = replace_text(&relative.to_string_lossy().replace('\\', "/"), replacements);
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let value = if name.ends_with(".json") {
+            match serde_json::from_str::<Value>(&text) {
+                Ok(value) => {
+                    let mut normalizer = JsonNormalizer::new(replacements, now);
+                    canonical_json(&normalizer.normalize(&value, &mut Vec::new()))
+                }
+                Err(_) => Value::String(replace_text(&text, replacements)),
+            }
+        } else if name.ends_with(".jsonl") {
+            let mut lines = Vec::new();
+            for line in text.lines().filter(|line| !line.trim().is_empty()) {
+                match serde_json::from_str::<Value>(line) {
+                    Ok(value) => {
+                        let mut normalizer = JsonNormalizer::new(replacements, now);
+                        lines.push(normalize_persisted_entry(&value, &mut normalizer));
+                    }
+                    Err(_) => lines.push(Value::String(replace_text(line, replacements))),
+                }
+            }
+            Value::Array(lines)
+        } else {
+            Value::String(replace_text(&text, replacements))
+        };
+        files.insert(name, value);
+    }
+}
+
+/// Normalize one persisted JSON object, decoding idempotency response bodies so
+/// generated ids and timestamps inside the cached payload stay comparable.
+fn normalize_persisted_entry(value: &Value, normalizer: &mut JsonNormalizer<'_>) -> Value {
+    if let Value::Object(map) = value {
+        if let Some(Value::String(encoded)) = map.get("bodyBase64") {
+            if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded) {
+                let content_type = map
+                    .get("headers")
+                    .and_then(|headers| headers.get("content-type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let body_text = String::from_utf8_lossy(&decoded);
+                let normalized_body = if content_type.contains("text/event-stream") {
+                    let mut body_normalizer =
+                        JsonNormalizer::new(normalizer.replacements, normalizer.now);
+                    normalize_sse(&body_text, &mut body_normalizer)
+                } else if content_type.contains("application/json") {
+                    match serde_json::from_str::<Value>(&body_text) {
+                        Ok(parsed) => {
+                            let mut body_normalizer =
+                                JsonNormalizer::new(normalizer.replacements, normalizer.now);
+                            canonical_json(&body_normalizer.normalize(&parsed, &mut Vec::new()))
+                        }
+                        Err(_) => normalize_untyped_body(
+                            &body_text,
+                            normalizer.replacements,
+                            normalizer.now,
+                        ),
+                    }
+                } else {
+                    normalize_untyped_body(&body_text, normalizer.replacements, normalizer.now)
+                };
+                let mut outer = map.clone();
+                outer.remove("bodyBase64");
+                let mut normalized_outer =
+                    normalizer.normalize(&Value::Object(outer), &mut Vec::new());
+                if let Value::Object(ref mut object) = normalized_outer {
+                    object.insert(
+                        "bodyBase64".to_owned(),
+                        json!({ "decoded": normalized_body }),
+                    );
+                }
+                return canonical_json(&normalized_outer);
+            }
+        }
+    }
+    canonical_json(&normalizer.normalize(value, &mut Vec::new()))
+}

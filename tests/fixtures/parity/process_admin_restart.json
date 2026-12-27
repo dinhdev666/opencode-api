@@ -1,0 +1,143 @@
+{
+  "scenario": "process_admin_restart",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "config": {
+          "allowLocalFiles": false,
+          "defaultAgent": "build",
+          "exposeNativeTools": false,
+          "reasoningDefault": "on-request",
+          "sessionCache": true,
+          "sessionTtlMs": 1800000,
+          "workdir": "<DATA_DIR>/workspace"
+        },
+        "draining": false,
+        "drainingSince": null,
+        "eventStream": {
+          "connected": true,
+          "generation": 0,
+          "reconnectDelayMs": 250,
+          "started": true
+        },
+        "models": {
+          "ageMs": "<dynamic-number>",
+          "agents": 2,
+          "cached": 2,
+          "fetchedAt": "<dynamic-string>"
+        },
+        "service": "opencode-api",
+        "sessions": {
+          "entries": 0,
+          "serialisedCharacters": 0
+        },
+        "upstream": {
+          "binary": "<FAKE_CLI>",
+          "lastStartedAt": "<dynamic-number>",
+          "pid": "<dynamic-number>",
+          "ready": true,
+          "source": "spawned",
+          "stderrTail": [],
+          "url": "<UPSTREAM_URL>"
+        },
+        "uptimeSeconds": "<dynamic-number>",
+        "version": "1.0.0"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "pid": "<dynamic-number>",
+        "source": "spawned",
+        "url": "<UPSTREAM_URL>"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "config": {
+          "allowLocalFiles": false,
+          "defaultAgent": "build",
+          "exposeNativeTools": false,
+          "reasoningDefault": "on-request",
+          "sessionCache": true,
+          "sessionTtlMs": 1800000,
+          "workdir": "<DATA_DIR>/workspace"
+        },
+        "draining": false,
+        "drainingSince": null,
+        "eventStream": {
+          "connected": true,
+          "generation": 0,
+          "reconnectDelayMs": 250,
+          "started": true
+        },
+        "models": {
+          "ageMs": "<dynamic-number>",
+          "agents": 2,
+          "cached": 2,
+          "fetchedAt": "<dynamic-string>"
+        },
+        "service": "opencode-api",
+        "sessions": {
+          "entries": 0,
+          "serialisedCharacters": 0
+        },
+        "upstream": {
+          "binary": "<FAKE_CLI>",
+          "lastStartedAt": "<dynamic-number>",
+          "pid": "<dynamic-number>",
+          "ready": true,
+          "source": "spawned",
+          "stderrTail": [],
+          "url": "<UPSTREAM_URL>"
+        },
+        "uptimeSeconds": "<dynamic-number>",
+        "version": "1.0.0"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "service": "opencode-api",
+        "status": "ok",
+        "upstream": {
+          "ready": true,
+          "source": "spawned"
+        },
+        "uptimeSeconds": "<dynamic-number>",
+        "version": "1.0.0"
+      }
+    }
+  ],
+  "files": {
+    "logs/opencode-<INTERNAL_PORT>.log": "server listening on <UPSTREAM_URL>\nserver password [redacted]\nserver listening on <UPSTREAM_URL>\nserver password [redacted]\n"
+  },
+  "cli_invocations": [
+    "serve --hostname 127.0.0.1 --port <INTERNAL_PORT>",
+    "serve --hostname 127.0.0.1 --port <INTERNAL_PORT>"
+  ],
+  "cli_pid_count": 2,
+  "cli_signals": [
+    "TERM",
+    "TERM"
+  ],
+  "exit_code": 0
+}

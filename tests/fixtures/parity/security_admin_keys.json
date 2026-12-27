@@ -1,0 +1,204 @@
+{
+  "scenario": "security_admin_keys",
+  "responses": [
+    {
+      "status": 401,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "authentication_error",
+          "message": "Missing or invalid admin API key. /admin/* requires a key from OPENCODE_ADMIN_API_KEYS.",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "agent": {
+          "maxSteps": null,
+          "name": "build",
+          "permissionRuleCount": 0,
+          "workdir": "<DATA_DIR>/workspace"
+        },
+        "auth": {
+          "adminKeyCount": 1,
+          "allowNoAuth": false,
+          "apiKeyCount": 1,
+          "keyPolicyCount": 0,
+          "metricsPublic": false,
+          "metricsTokenConfigured": false,
+          "usingDefaultApiKey": false
+        },
+        "bodyLimitBytes": 67108864,
+        "bodyTimeoutMs": 300000,
+        "corsOrigins": [],
+        "drainMs": 10000,
+        "host": "127.0.0.1",
+        "instanceId": "parity-test",
+        "logLevel": "silent",
+        "media": {
+          "allowLocalFiles": false,
+          "allowPrivateMediaUrls": false,
+          "allowRemoteMediaUrls": true,
+          "allowedFileRoots": [
+            "<DATA_DIR>/workspace"
+          ],
+          "fetchTimeoutMs": 15000,
+          "maxAttachmentBytes": 20971520,
+          "maxAttachments": 16
+        },
+        "metricsEnabled": true,
+        "models": {
+          "aliases": [],
+          "cacheTtlMs": 300000,
+          "fallbacks": {}
+        },
+        "port": "<dynamic-number>",
+        "rateLimit": {
+          "burst": 1,
+          "rpm": 0
+        },
+        "reasoning": {
+          "default": "on-request",
+          "exposeNativeTools": false,
+          "field": "reasoning_content",
+          "nativeToolEventName": "opencode.tool_call",
+          "toolBridgeDenyNativeTools": true
+        },
+        "sessions": {
+          "cacheEnabled": true,
+          "dataDir": "<DATA_DIR>",
+          "maxEntries": 500,
+          "persist": false,
+          "ttlMs": 1800000
+        },
+        "trustProxy": false,
+        "upstream": {
+          "autostart": false,
+          "binary": null,
+          "extraArgs": [],
+          "firstTokenTimeoutMs": 180000,
+          "host": "127.0.0.1",
+          "logMaxBytes": 33554432,
+          "maxResponseBytes": 16777216,
+          "passwordConfigured": true,
+          "port": 20124,
+          "requestTimeoutMs": 600000,
+          "restartCooldownMs": 5000,
+          "startTimeoutMs": 30000,
+          "url": "<UPSTREAM_URL>"
+        }
+      }
+    },
+    {
+      "status": 401,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "authentication_error",
+          "message": "Missing or invalid API key. Send it as `Authorization: Bearer <key>`, `x-api-key: <key>`, or `Authorization: Basic <base64(key:)>`.",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "agent": {
+          "maxSteps": null,
+          "name": "build",
+          "permissionRuleCount": 0,
+          "workdir": "<DATA_DIR>/workspace"
+        },
+        "auth": {
+          "adminKeyCount": 1,
+          "allowNoAuth": false,
+          "apiKeyCount": 1,
+          "keyPolicyCount": 0,
+          "metricsPublic": false,
+          "metricsTokenConfigured": false,
+          "usingDefaultApiKey": false
+        },
+        "bodyLimitBytes": 67108864,
+        "bodyTimeoutMs": 300000,
+        "corsOrigins": [],
+        "drainMs": 10000,
+        "host": "127.0.0.1",
+        "instanceId": "parity-test",
+        "logLevel": "silent",
+        "media": {
+          "allowLocalFiles": false,
+          "allowPrivateMediaUrls": false,
+          "allowRemoteMediaUrls": true,
+          "allowedFileRoots": [
+            "<DATA_DIR>/workspace"
+          ],
+          "fetchTimeoutMs": 15000,
+          "maxAttachmentBytes": 20971520,
+          "maxAttachments": 16
+        },
+        "metricsEnabled": true,
+        "models": {
+          "aliases": [],
+          "cacheTtlMs": 300000,
+          "fallbacks": {}
+        },
+        "port": "<dynamic-number>",
+        "rateLimit": {
+          "burst": 1,
+          "rpm": 0
+        },
+        "reasoning": {
+          "default": "on-request",
+          "exposeNativeTools": false,
+          "field": "reasoning_content",
+          "nativeToolEventName": "opencode.tool_call",
+          "toolBridgeDenyNativeTools": true
+        },
+        "sessions": {
+          "cacheEnabled": true,
+          "dataDir": "<DATA_DIR>",
+          "maxEntries": 500,
+          "persist": false,
+          "ttlMs": 1800000
+        },
+        "trustProxy": false,
+        "upstream": {
+          "autostart": false,
+          "binary": null,
+          "extraArgs": [],
+          "firstTokenTimeoutMs": 180000,
+          "host": "127.0.0.1",
+          "logMaxBytes": 33554432,
+          "maxResponseBytes": 16777216,
+          "passwordConfigured": true,
+          "port": 20124,
+          "requestTimeoutMs": 600000,
+          "restartCooldownMs": 5000,
+          "startTimeoutMs": 30000,
+          "url": "<UPSTREAM_URL>"
+        }
+      }
+    }
+  ],
+  "upstream_requests": [],
+  "files": {},
+  "metrics": null
+}

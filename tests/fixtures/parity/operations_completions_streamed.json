@@ -1,0 +1,134 @@
+{
+  "scenario": "operations_completions_streamed",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-transform",
+        "content-type": "text/event-stream; charset=utf-8",
+        "x-accel-buffering": "no",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": [
+        {
+          "data": {
+            "choices": [
+              {
+                "finish_reason": null,
+                "index": 0,
+                "logprobs": null,
+                "text": "Hello"
+              }
+            ],
+            "created": "<dynamic-number>",
+            "id": "<cmpl#1>",
+            "model": "opencode/big-pickle",
+            "object": "text_completion",
+            "usage": null
+          }
+        },
+        {
+          "data": {
+            "choices": [
+              {
+                "finish_reason": null,
+                "index": 0,
+                "logprobs": null,
+                "text": " world"
+              }
+            ],
+            "created": "<dynamic-number>",
+            "id": "<cmpl#2>",
+            "model": "opencode/big-pickle",
+            "object": "text_completion",
+            "usage": null
+          }
+        },
+        {
+          "data": {
+            "choices": [
+              {
+                "finish_reason": "stop",
+                "index": 0,
+                "logprobs": null,
+                "text": ""
+              }
+            ],
+            "created": "<dynamic-number>",
+            "id": "<cmpl#3>",
+            "model": "opencode/big-pickle",
+            "object": "text_completion",
+            "usage": null
+          }
+        },
+        {
+          "data": {
+            "choices": [],
+            "created": "<dynamic-number>",
+            "id": "<cmpl#4>",
+            "model": "opencode/big-pickle",
+            "object": "text_completion",
+            "usage": {
+              "completion_tokens": 9,
+              "completion_tokens_details": {
+                "reasoning_tokens": 0
+              },
+              "prompt_tokens": 12,
+              "prompt_tokens_details": {
+                "cached_tokens": 0
+              },
+              "total_tokens": 21
+            }
+          }
+        },
+        {
+          "data": "[DONE]"
+        }
+      ]
+    }
+  ],
+  "upstream_requests": [
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "agent": "build",
+        "location": {
+          "directory": "<DATA_DIR>/workspace"
+        },
+        "metadata": {
+          "gateway": "opencode-api",
+          "surface": "openai.completions"
+        },
+        "model": {
+          "id": "big-pickle",
+          "providerID": "opencode"
+        },
+        "title": "Say hello."
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/ses_test/prompt",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "text": "Say hello."
+      }
+    }
+  ],
+  "files": {},
+  "metrics": null
+}

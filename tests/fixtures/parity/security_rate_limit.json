@@ -1,0 +1,109 @@
+{
+  "scenario": "security_rate_limit",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "data": [
+          {
+            "capabilities": {
+              "input": [
+                "text"
+              ],
+              "output": [
+                "text"
+              ],
+              "temperature": true,
+              "tools": true
+            },
+            "context_length": 200000,
+            "created": 1700000000,
+            "enabled": true,
+            "id": "opencode/big-pickle",
+            "max_output_tokens": 8192,
+            "name": "Big Pickle",
+            "object": "model",
+            "owned_by": "opencode",
+            "reasoning": {
+              "default_effort": null,
+              "efforts": [],
+              "supported": false
+            },
+            "status": "active"
+          },
+          {
+            "capabilities": {
+              "input": [
+                "text",
+                "image"
+              ],
+              "output": [
+                "text"
+              ],
+              "temperature": true,
+              "tools": true
+            },
+            "context_length": 200000,
+            "created": 1700000000,
+            "enabled": true,
+            "id": "opencode/deepseek-v4.1-flash-free",
+            "max_output_tokens": 8192,
+            "name": "DeepSeek V4.1 Flash Free",
+            "object": "model",
+            "owned_by": "opencode",
+            "reasoning": {
+              "default_effort": "high",
+              "efforts": [
+                "low",
+                "high",
+                "max"
+              ],
+              "supported": true
+            },
+            "status": "active"
+          }
+        ],
+        "object": "list"
+      }
+    },
+    {
+      "status": 429,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "retry-after": "1",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "rate_limit_exceeded",
+          "message": "Rate limit exceeded: at most 60 requests per minute per API key. Retry in 1s.",
+          "param": null,
+          "type": "rate_limit_error"
+        }
+      }
+    },
+    {
+      "status": 429,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "retry-after": "1",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "rate_limit_exceeded",
+          "message": "Rate limit exceeded: at most 60 requests per minute per API key. Retry in 1s.",
+          "param": null,
+          "type": "rate_limit_error"
+        }
+      }
+    }
+  ],
+  "upstream_requests": [],
+  "files": {},
+  "metrics": null
+}

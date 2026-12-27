@@ -1,0 +1,366 @@
+{
+  "scenario": "security_idempotency_stream",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-transform",
+        "content-type": "text/event-stream; charset=utf-8",
+        "x-accel-buffering": "no",
+        "x-request-id": "parity-request-0101"
+      },
+      "body": [
+        {
+          "data": {
+            "choices": [
+              {
+                "delta": {
+                  "content": "",
+                  "role": "assistant"
+                },
+                "finish_reason": null,
+                "index": 0
+              }
+            ],
+            "created": "<dynamic-number>",
+            "id": "<chatcmpl#1>",
+            "model": "opencode/big-pickle",
+            "object": "chat.completion.chunk",
+            "usage": null
+          }
+        },
+        {
+          "data": {
+            "choices": [
+              {
+                "delta": {
+                  "content": "Hello"
+                },
+                "finish_reason": null,
+                "index": 0
+              }
+            ],
+            "created": "<dynamic-number>",
+            "id": "<chatcmpl#2>",
+            "model": "opencode/big-pickle",
+            "object": "chat.completion.chunk",
+            "usage": null
+          }
+        },
+        {
+          "data": {
+            "choices": [
+              {
+                "delta": {
+                  "content": " world"
+                },
+                "finish_reason": null,
+                "index": 0
+              }
+            ],
+            "created": "<dynamic-number>",
+            "id": "<chatcmpl#3>",
+            "model": "opencode/big-pickle",
+            "object": "chat.completion.chunk",
+            "usage": null
+          }
+        },
+        {
+          "data": {
+            "choices": [
+              {
+                "delta": {},
+                "finish_reason": "stop",
+                "index": 0
+              }
+            ],
+            "created": "<dynamic-number>",
+            "id": "<chatcmpl#4>",
+            "model": "opencode/big-pickle",
+            "object": "chat.completion.chunk",
+            "usage": null
+          }
+        },
+        {
+          "data": {
+            "choices": [],
+            "created": "<dynamic-number>",
+            "id": "<chatcmpl#5>",
+            "model": "opencode/big-pickle",
+            "object": "chat.completion.chunk",
+            "usage": {
+              "completion_tokens": 9,
+              "completion_tokens_details": {
+                "reasoning_tokens": 0
+              },
+              "prompt_tokens": 12,
+              "prompt_tokens_details": {
+                "cached_tokens": 0
+              },
+              "total_tokens": 21
+            }
+          }
+        },
+        {
+          "data": "[DONE]"
+        }
+      ]
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/octet-stream",
+        "idempotency-replayed": "true",
+        "x-request-id": "parity-request-0102"
+      },
+      "body": [
+        {
+          "data": {
+            "choices": [
+              {
+                "delta": {
+                  "content": "",
+                  "role": "assistant"
+                },
+                "finish_reason": null,
+                "index": 0
+              }
+            ],
+            "created": "<dynamic-number>",
+            "id": "<chatcmpl#1>",
+            "model": "opencode/big-pickle",
+            "object": "chat.completion.chunk",
+            "usage": null
+          }
+        },
+        {
+          "data": {
+            "choices": [
+              {
+                "delta": {
+                  "content": "Hello"
+                },
+                "finish_reason": null,
+                "index": 0
+              }
+            ],
+            "created": "<dynamic-number>",
+            "id": "<chatcmpl#2>",
+            "model": "opencode/big-pickle",
+            "object": "chat.completion.chunk",
+            "usage": null
+          }
+        },
+        {
+          "data": {
+            "choices": [
+              {
+                "delta": {
+                  "content": " world"
+                },
+                "finish_reason": null,
+                "index": 0
+              }
+            ],
+            "created": "<dynamic-number>",
+            "id": "<chatcmpl#3>",
+            "model": "opencode/big-pickle",
+            "object": "chat.completion.chunk",
+            "usage": null
+          }
+        },
+        {
+          "data": {
+            "choices": [
+              {
+                "delta": {},
+                "finish_reason": "stop",
+                "index": 0
+              }
+            ],
+            "created": "<dynamic-number>",
+            "id": "<chatcmpl#4>",
+            "model": "opencode/big-pickle",
+            "object": "chat.completion.chunk",
+            "usage": null
+          }
+        },
+        {
+          "data": {
+            "choices": [],
+            "created": "<dynamic-number>",
+            "id": "<chatcmpl#5>",
+            "model": "opencode/big-pickle",
+            "object": "chat.completion.chunk",
+            "usage": {
+              "completion_tokens": 9,
+              "completion_tokens_details": {
+                "reasoning_tokens": 0
+              },
+              "prompt_tokens": 12,
+              "prompt_tokens_details": {
+                "cached_tokens": 0
+              },
+              "total_tokens": 21
+            }
+          }
+        },
+        {
+          "data": "[DONE]"
+        }
+      ]
+    }
+  ],
+  "upstream_requests": [
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "agent": "build",
+        "location": {
+          "directory": "<DATA_DIR>/workspace"
+        },
+        "metadata": {
+          "gateway": "opencode-api",
+          "surface": "openai.chat"
+        },
+        "model": {
+          "id": "big-pickle",
+          "providerID": "opencode"
+        },
+        "title": "Say hello."
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/ses_test/prompt",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "text": "Say hello."
+      }
+    }
+  ],
+  "files": {
+    "idempotency.jsonl": [
+      {
+        "bodyBase64": {
+          "decoded": [
+            {
+              "data": {
+                "choices": [
+                  {
+                    "delta": {
+                      "content": "",
+                      "role": "assistant"
+                    },
+                    "finish_reason": null,
+                    "index": 0
+                  }
+                ],
+                "created": "<dynamic-number>",
+                "id": "<chatcmpl#1>",
+                "model": "opencode/big-pickle",
+                "object": "chat.completion.chunk",
+                "usage": null
+              }
+            },
+            {
+              "data": {
+                "choices": [
+                  {
+                    "delta": {
+                      "content": "Hello"
+                    },
+                    "finish_reason": null,
+                    "index": 0
+                  }
+                ],
+                "created": "<dynamic-number>",
+                "id": "<chatcmpl#2>",
+                "model": "opencode/big-pickle",
+                "object": "chat.completion.chunk",
+                "usage": null
+              }
+            },
+            {
+              "data": {
+                "choices": [
+                  {
+                    "delta": {
+                      "content": " world"
+                    },
+                    "finish_reason": null,
+                    "index": 0
+                  }
+                ],
+                "created": "<dynamic-number>",
+                "id": "<chatcmpl#3>",
+                "model": "opencode/big-pickle",
+                "object": "chat.completion.chunk",
+                "usage": null
+              }
+            },
+            {
+              "data": {
+                "choices": [
+                  {
+                    "delta": {},
+                    "finish_reason": "stop",
+                    "index": 0
+                  }
+                ],
+                "created": "<dynamic-number>",
+                "id": "<chatcmpl#4>",
+                "model": "opencode/big-pickle",
+                "object": "chat.completion.chunk",
+                "usage": null
+              }
+            },
+            {
+              "data": {
+                "choices": [],
+                "created": "<dynamic-number>",
+                "id": "<chatcmpl#5>",
+                "model": "opencode/big-pickle",
+                "object": "chat.completion.chunk",
+                "usage": {
+                  "completion_tokens": 9,
+                  "completion_tokens_details": {
+                    "reasoning_tokens": 0
+                  },
+                  "prompt_tokens": 12,
+                  "prompt_tokens_details": {
+                    "cached_tokens": 0
+                  },
+                  "total_tokens": 21
+                }
+              }
+            },
+            {
+              "data": "[DONE]"
+            }
+          ]
+        },
+        "bodyHash": "ef96e4546bee6e4f81550c629d9cab5d5486720174e3a7a98a350c2048dcf6f1",
+        "expiresAt": "<dynamic-number>",
+        "headers": {},
+        "scope": "key:eea3ce2bab71eada\u0000/v1/chat/completions\u0000idem-sse",
+        "statusCode": 200
+      }
+    ]
+  },
+  "metrics": null
+}

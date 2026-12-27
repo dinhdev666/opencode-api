@@ -1,0 +1,23 @@
+{
+  "scenario": "security_media_ssrf",
+  "responses": [
+    {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "private_media_blocked",
+          "message": "Refusing to fetch a private network address (127.0.0.1); set OPENCODE_ALLOW_PRIVATE_MEDIA_URLS=true to allow it.",
+          "param": "messages",
+          "type": "invalid_request_error"
+        }
+      }
+    }
+  ],
+  "upstream_requests": [],
+  "files": {},
+  "metrics": null
+}

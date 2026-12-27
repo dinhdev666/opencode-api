@@ -1,0 +1,615 @@
+{
+  "scenario": "operations_admin_config",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "agent": {
+          "maxSteps": null,
+          "name": "build",
+          "permissionRuleCount": 0,
+          "workdir": "<DATA_DIR>/workspace"
+        },
+        "auth": {
+          "adminKeyCount": 0,
+          "allowNoAuth": false,
+          "apiKeyCount": 1,
+          "keyPolicyCount": 0,
+          "metricsPublic": false,
+          "metricsTokenConfigured": false,
+          "usingDefaultApiKey": false
+        },
+        "bodyLimitBytes": 67108864,
+        "bodyTimeoutMs": 300000,
+        "corsOrigins": [],
+        "drainMs": 10000,
+        "host": "127.0.0.1",
+        "instanceId": "parity-test",
+        "logLevel": "silent",
+        "media": {
+          "allowLocalFiles": false,
+          "allowPrivateMediaUrls": false,
+          "allowRemoteMediaUrls": true,
+          "allowedFileRoots": [
+            "<DATA_DIR>/workspace"
+          ],
+          "fetchTimeoutMs": 15000,
+          "maxAttachmentBytes": 20971520,
+          "maxAttachments": 16
+        },
+        "metricsEnabled": true,
+        "models": {
+          "aliases": [],
+          "cacheTtlMs": 300000,
+          "fallbacks": {}
+        },
+        "port": "<dynamic-number>",
+        "rateLimit": {
+          "burst": 1,
+          "rpm": 0
+        },
+        "reasoning": {
+          "default": "on-request",
+          "exposeNativeTools": false,
+          "field": "reasoning_content",
+          "nativeToolEventName": "opencode.tool_call",
+          "toolBridgeDenyNativeTools": true
+        },
+        "sessions": {
+          "cacheEnabled": true,
+          "dataDir": "<DATA_DIR>",
+          "maxEntries": 500,
+          "persist": false,
+          "ttlMs": 1800000
+        },
+        "trustProxy": false,
+        "upstream": {
+          "autostart": false,
+          "binary": null,
+          "extraArgs": [],
+          "firstTokenTimeoutMs": 180000,
+          "host": "127.0.0.1",
+          "logMaxBytes": 33554432,
+          "maxResponseBytes": 16777216,
+          "passwordConfigured": true,
+          "port": 20124,
+          "requestTimeoutMs": 600000,
+          "restartCooldownMs": 5000,
+          "startTimeoutMs": 30000,
+          "url": "<UPSTREAM_URL>"
+        }
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "config": {
+          "allowLocalFiles": false,
+          "defaultAgent": "build",
+          "exposeNativeTools": false,
+          "reasoningDefault": "on-request",
+          "sessionCache": true,
+          "sessionTtlMs": 1800000,
+          "workdir": "<DATA_DIR>/workspace"
+        },
+        "draining": false,
+        "drainingSince": null,
+        "eventStream": {
+          "connected": true,
+          "generation": 0,
+          "reconnectDelayMs": 250,
+          "started": true
+        },
+        "models": {
+          "ageMs": "<dynamic-number>",
+          "agents": 2,
+          "cached": 2,
+          "fetchedAt": "<dynamic-string>"
+        },
+        "service": "opencode-api",
+        "sessions": {
+          "entries": 0,
+          "serialisedCharacters": 0
+        },
+        "upstream": {
+          "binary": "/opt/homebrew/bin/opencode",
+          "ready": true,
+          "source": "env",
+          "stderrTail": [],
+          "url": "<UPSTREAM_URL>"
+        },
+        "uptimeSeconds": "<dynamic-number>",
+        "version": "1.0.0"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "cached": {
+          "agents": [
+            {
+              "hidden": false,
+              "id": "build",
+              "mode": "primary",
+              "name": "Build",
+              "request": {}
+            },
+            {
+              "hidden": false,
+              "id": "plan",
+              "mode": "primary",
+              "name": "Plan",
+              "request": {}
+            }
+          ],
+          "fetchedAt": "<dynamic-number>",
+          "models": [
+            {
+              "capabilities": {
+                "input": [
+                  "text"
+                ],
+                "output": [
+                  "text"
+                ],
+                "temperature": true,
+                "tools": true
+              },
+              "cost": [],
+              "enabled": true,
+              "id": "big-pickle",
+              "limit": {
+                "context": 200000,
+                "output": 8192
+              },
+              "modelID": "big-pickle",
+              "name": "Big Pickle",
+              "providerID": "opencode",
+              "status": "active",
+              "time": {
+                "released": 1700000000000
+              },
+              "variants": []
+            },
+            {
+              "capabilities": {
+                "input": [
+                  "text",
+                  "image"
+                ],
+                "output": [
+                  "text"
+                ],
+                "temperature": true,
+                "tools": true
+              },
+              "cost": [],
+              "enabled": true,
+              "id": "deepseek-v4.1-flash-free",
+              "limit": {
+                "context": 200000,
+                "output": 8192
+              },
+              "modelID": "deepseek-v4.1-flash-free",
+              "name": "DeepSeek V4.1 Flash Free",
+              "providerID": "opencode",
+              "status": "active",
+              "time": {
+                "released": 1700000000000
+              },
+              "variants": [
+                {
+                  "id": "low"
+                },
+                {
+                  "id": "high"
+                },
+                {
+                  "id": "max"
+                }
+              ]
+            }
+          ],
+          "providers": [
+            {
+              "activation": "enabled",
+              "id": "opencode",
+              "name": "OpenCode",
+              "package": "@opencode/ai/providers/openai-compatible"
+            }
+          ]
+        },
+        "health": {
+          "checkedAt": "<dynamic-number>",
+          "defaultCooldownMs": 30000,
+          "entries": []
+        }
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "connected": true,
+        "droppedFrames": {
+          "malformed": 0,
+          "no_session": 0,
+          "no_subscriber": 0
+        },
+        "frameCount": 1,
+        "generation": 0,
+        "lastConnectedAt": "<dynamic-number>",
+        "lastFrameAt": "<dynamic-number>",
+        "lastReconnectAt": null,
+        "reconnectCount": 0,
+        "reconnectDelayMs": 250,
+        "started": true
+      }
+    }
+  ],
+  "upstream_requests": [],
+  "files": {},
+  "metrics": {
+    "status": 200,
+    "body": {
+      "status": 200,
+      "headers": {
+        "content-type": "text/plain; version=0.0.4; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "opencode_api_active_completions": {
+          "help": "In-flight completion turns by surface and stream mode.",
+          "type": "gauge"
+        },
+        "opencode_api_active_streams": {
+          "help": "Number of in-flight streaming responses.",
+          "type": "gauge"
+        },
+        "opencode_api_attachment_omissions_total": {
+          "help": "Attachments omitted by the request media budget, by reason: count or bytes.",
+          "type": "counter"
+        },
+        "opencode_api_completions_total": {
+          "help": "Completed chat/completion requests per public surface.",
+          "type": "counter"
+        },
+        "opencode_api_cost_total": {
+          "help": "Model spend reported by the upstream provider, summed by model.",
+          "type": "counter"
+        },
+        "opencode_api_event_frames_dropped_total": {
+          "help": "Upstream event frames the hub could not deliver, by reason: no_session, no_subscriber, malformed or stale.",
+          "type": "counter"
+        },
+        "opencode_api_event_stream_connected": {
+          "help": "1 while the upstream event stream is connected, 0 otherwise.",
+          "samples": {
+            "": 1
+          },
+          "type": "gauge"
+        },
+        "opencode_api_event_stream_reconnects_total": {
+          "help": "Upstream event-stream reconnects by trigger: idle, ended or rejected.",
+          "type": "counter"
+        },
+        "opencode_api_http_request_duration_seconds": {
+          "help": "HTTP request latency in seconds.",
+          "samples": {
+            "{le=\"+Inf\",method=\"GET\",route=\"/admin/config\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"+Inf\",method=\"GET\",route=\"/admin/events\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"+Inf\",method=\"GET\",route=\"/admin/models\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"+Inf\",method=\"GET\",route=\"/admin/status\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"+Inf\",method=\"GET\",route=\"/health\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.01\",method=\"GET\",route=\"/admin/config\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.01\",method=\"GET\",route=\"/admin/events\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.01\",method=\"GET\",route=\"/admin/models\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.01\",method=\"GET\",route=\"/admin/status\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.01\",method=\"GET\",route=\"/health\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.05\",method=\"GET\",route=\"/admin/config\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.05\",method=\"GET\",route=\"/admin/events\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.05\",method=\"GET\",route=\"/admin/models\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.05\",method=\"GET\",route=\"/admin/status\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.05\",method=\"GET\",route=\"/health\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.1\",method=\"GET\",route=\"/admin/config\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.1\",method=\"GET\",route=\"/admin/events\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.1\",method=\"GET\",route=\"/admin/models\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.1\",method=\"GET\",route=\"/admin/status\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.1\",method=\"GET\",route=\"/health\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.25\",method=\"GET\",route=\"/admin/config\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.25\",method=\"GET\",route=\"/admin/events\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.25\",method=\"GET\",route=\"/admin/models\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.25\",method=\"GET\",route=\"/admin/status\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.25\",method=\"GET\",route=\"/health\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.5\",method=\"GET\",route=\"/admin/config\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.5\",method=\"GET\",route=\"/admin/events\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.5\",method=\"GET\",route=\"/admin/models\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.5\",method=\"GET\",route=\"/admin/status\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"0.5\",method=\"GET\",route=\"/health\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"1\",method=\"GET\",route=\"/admin/config\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"1\",method=\"GET\",route=\"/admin/events\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"1\",method=\"GET\",route=\"/admin/models\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"1\",method=\"GET\",route=\"/admin/status\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"1\",method=\"GET\",route=\"/health\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"10\",method=\"GET\",route=\"/admin/config\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"10\",method=\"GET\",route=\"/admin/events\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"10\",method=\"GET\",route=\"/admin/models\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"10\",method=\"GET\",route=\"/admin/status\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"10\",method=\"GET\",route=\"/health\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"120\",method=\"GET\",route=\"/admin/config\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"120\",method=\"GET\",route=\"/admin/events\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"120\",method=\"GET\",route=\"/admin/models\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"120\",method=\"GET\",route=\"/admin/status\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"120\",method=\"GET\",route=\"/health\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"2.5\",method=\"GET\",route=\"/admin/config\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"2.5\",method=\"GET\",route=\"/admin/events\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"2.5\",method=\"GET\",route=\"/admin/models\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"2.5\",method=\"GET\",route=\"/admin/status\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"2.5\",method=\"GET\",route=\"/health\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"30\",method=\"GET\",route=\"/admin/config\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"30\",method=\"GET\",route=\"/admin/events\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"30\",method=\"GET\",route=\"/admin/models\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"30\",method=\"GET\",route=\"/admin/status\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"30\",method=\"GET\",route=\"/health\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"300\",method=\"GET\",route=\"/admin/config\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"300\",method=\"GET\",route=\"/admin/events\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"300\",method=\"GET\",route=\"/admin/models\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"300\",method=\"GET\",route=\"/admin/status\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"300\",method=\"GET\",route=\"/health\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"5\",method=\"GET\",route=\"/admin/config\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"5\",method=\"GET\",route=\"/admin/events\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"5\",method=\"GET\",route=\"/admin/models\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"5\",method=\"GET\",route=\"/admin/status\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"5\",method=\"GET\",route=\"/health\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"60\",method=\"GET\",route=\"/admin/config\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"60\",method=\"GET\",route=\"/admin/events\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"60\",method=\"GET\",route=\"/admin/models\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"60\",method=\"GET\",route=\"/admin/status\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"60\",method=\"GET\",route=\"/health\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"600\",method=\"GET\",route=\"/admin/config\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"600\",method=\"GET\",route=\"/admin/events\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"600\",method=\"GET\",route=\"/admin/models\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"600\",method=\"GET\",route=\"/admin/status\",status=\"200\"}_bucket": "<dynamic>",
+            "{le=\"600\",method=\"GET\",route=\"/health\",status=\"200\"}_bucket": "<dynamic>",
+            "{method=\"GET\",route=\"/admin/config\",status=\"200\"}_count": 1,
+            "{method=\"GET\",route=\"/admin/config\",status=\"200\"}_sum": "<dynamic>",
+            "{method=\"GET\",route=\"/admin/events\",status=\"200\"}_count": 1,
+            "{method=\"GET\",route=\"/admin/events\",status=\"200\"}_sum": "<dynamic>",
+            "{method=\"GET\",route=\"/admin/models\",status=\"200\"}_count": 1,
+            "{method=\"GET\",route=\"/admin/models\",status=\"200\"}_sum": "<dynamic>",
+            "{method=\"GET\",route=\"/admin/status\",status=\"200\"}_count": 1,
+            "{method=\"GET\",route=\"/admin/status\",status=\"200\"}_sum": "<dynamic>",
+            "{method=\"GET\",route=\"/health\",status=\"200\"}_count": 1,
+            "{method=\"GET\",route=\"/health\",status=\"200\"}_sum": "<dynamic>"
+          },
+          "type": "histogram"
+        },
+        "opencode_api_http_requests_total": {
+          "help": "Total HTTP requests handled by the gateway.",
+          "samples": {
+            "{method=\"GET\",route=\"/admin/config\",status=\"200\"}": 1,
+            "{method=\"GET\",route=\"/admin/events\",status=\"200\"}": 1,
+            "{method=\"GET\",route=\"/admin/models\",status=\"200\"}": 1,
+            "{method=\"GET\",route=\"/admin/status\",status=\"200\"}": 1,
+            "{method=\"GET\",route=\"/health\",status=\"200\"}": 1
+          },
+          "type": "counter"
+        },
+        "opencode_api_nodejs_active_handles": {
+          "help": "Number of active libuv handles grouped by handle type. Every handle type is C++ class name.",
+          "type": "gauge"
+        },
+        "opencode_api_nodejs_active_handles_total": {
+          "help": "Total number of active handles.",
+          "type": "gauge"
+        },
+        "opencode_api_nodejs_active_requests": {
+          "help": "Number of active libuv requests grouped by request type. Every request type is C++ class name.",
+          "type": "gauge"
+        },
+        "opencode_api_nodejs_active_requests_total": {
+          "help": "Total number of active requests.",
+          "type": "gauge"
+        },
+        "opencode_api_nodejs_active_resources": {
+          "help": "Number of active resources that are currently keeping the event loop alive, grouped by async resource type.",
+          "type": "gauge"
+        },
+        "opencode_api_nodejs_active_resources_total": {
+          "help": "Total number of active resources.",
+          "type": "gauge"
+        },
+        "opencode_api_nodejs_eventloop_lag_max_seconds": {
+          "help": "The maximum recorded event loop delay.",
+          "type": "gauge"
+        },
+        "opencode_api_nodejs_eventloop_lag_mean_seconds": {
+          "help": "The mean of the recorded event loop delays.",
+          "type": "gauge"
+        },
+        "opencode_api_nodejs_eventloop_lag_min_seconds": {
+          "help": "The minimum recorded event loop delay.",
+          "type": "gauge"
+        },
+        "opencode_api_nodejs_eventloop_lag_p50_seconds": {
+          "help": "The 50th percentile of the recorded event loop delays.",
+          "type": "gauge"
+        },
+        "opencode_api_nodejs_eventloop_lag_p90_seconds": {
+          "help": "The 90th percentile of the recorded event loop delays.",
+          "type": "gauge"
+        },
+        "opencode_api_nodejs_eventloop_lag_p99_seconds": {
+          "help": "The 99th percentile of the recorded event loop delays.",
+          "type": "gauge"
+        },
+        "opencode_api_nodejs_eventloop_lag_seconds": {
+          "help": "Lag of event loop in seconds.",
+          "type": "gauge"
+        },
+        "opencode_api_nodejs_eventloop_lag_stddev_seconds": {
+          "help": "The standard deviation of the recorded event loop delays.",
+          "type": "gauge"
+        },
+        "opencode_api_nodejs_external_memory_bytes": {
+          "help": "Node.js external memory size in bytes.",
+          "type": "gauge"
+        },
+        "opencode_api_nodejs_gc_duration_seconds": {
+          "help": "Garbage collection duration by kind, one of major, minor, incremental or weakcb.",
+          "type": "histogram"
+        },
+        "opencode_api_nodejs_heap_size_total_bytes": {
+          "help": "Process heap size from Node.js in bytes.",
+          "type": "gauge"
+        },
+        "opencode_api_nodejs_heap_size_used_bytes": {
+          "help": "Process heap size used from Node.js in bytes.",
+          "type": "gauge"
+        },
+        "opencode_api_nodejs_heap_space_size_available_bytes": {
+          "help": "Process heap space size available from Node.js in bytes.",
+          "type": "gauge"
+        },
+        "opencode_api_nodejs_heap_space_size_total_bytes": {
+          "help": "Process heap space size total from Node.js in bytes.",
+          "type": "gauge"
+        },
+        "opencode_api_nodejs_heap_space_size_used_bytes": {
+          "help": "Process heap space size used from Node.js in bytes.",
+          "type": "gauge"
+        },
+        "opencode_api_nodejs_version_info": {
+          "help": "Node.js version info.",
+          "type": "gauge"
+        },
+        "opencode_api_process_cpu_seconds_total": {
+          "help": "Total user and system CPU time spent in seconds.",
+          "type": "counter"
+        },
+        "opencode_api_process_cpu_system_seconds_total": {
+          "help": "Total system CPU time spent in seconds.",
+          "type": "counter"
+        },
+        "opencode_api_process_cpu_user_seconds_total": {
+          "help": "Total user CPU time spent in seconds.",
+          "type": "counter"
+        },
+        "opencode_api_process_resident_memory_bytes": {
+          "help": "Resident memory size in bytes.",
+          "type": "gauge"
+        },
+        "opencode_api_process_start_time_seconds": {
+          "help": "Start time of the process since unix epoch in seconds.",
+          "type": "gauge"
+        },
+        "opencode_api_rate_limit_rejections_total": {
+          "help": "Requests rejected by the in-process rate limiter, by bucket scope.",
+          "type": "counter"
+        },
+        "opencode_api_session_cache_entries": {
+          "help": "Entries currently held in the sticky session cache.",
+          "samples": {
+            "{state=\"busy\"}": 0,
+            "{state=\"entries\"}": 0
+          },
+          "type": "gauge"
+        },
+        "opencode_api_session_cache_lookups_total": {
+          "help": "Sticky-session acquire decisions, by the store's own reason.",
+          "type": "counter"
+        },
+        "opencode_api_time_to_first_token_seconds": {
+          "help": "Seconds from completion admission to the first visible content event.",
+          "type": "histogram"
+        },
+        "opencode_api_tokens_total": {
+          "help": "Model tokens reported by the upstream provider.",
+          "type": "counter"
+        },
+        "opencode_api_upstream_request_duration_seconds": {
+          "help": "Latency of OpenCode upstream API calls.",
+          "samples": {
+            "{le=\"+Inf\",operation=\"agent.list\"}_bucket": "<dynamic>",
+            "{le=\"+Inf\",operation=\"model.list\"}_bucket": "<dynamic>",
+            "{le=\"+Inf\",operation=\"provider.list\"}_bucket": "<dynamic>",
+            "{le=\"0.01\",operation=\"agent.list\"}_bucket": "<dynamic>",
+            "{le=\"0.01\",operation=\"model.list\"}_bucket": "<dynamic>",
+            "{le=\"0.01\",operation=\"provider.list\"}_bucket": "<dynamic>",
+            "{le=\"0.05\",operation=\"agent.list\"}_bucket": "<dynamic>",
+            "{le=\"0.05\",operation=\"model.list\"}_bucket": "<dynamic>",
+            "{le=\"0.05\",operation=\"provider.list\"}_bucket": "<dynamic>",
+            "{le=\"0.1\",operation=\"agent.list\"}_bucket": "<dynamic>",
+            "{le=\"0.1\",operation=\"model.list\"}_bucket": "<dynamic>",
+            "{le=\"0.1\",operation=\"provider.list\"}_bucket": "<dynamic>",
+            "{le=\"0.25\",operation=\"agent.list\"}_bucket": "<dynamic>",
+            "{le=\"0.25\",operation=\"model.list\"}_bucket": "<dynamic>",
+            "{le=\"0.25\",operation=\"provider.list\"}_bucket": "<dynamic>",
+            "{le=\"0.5\",operation=\"agent.list\"}_bucket": "<dynamic>",
+            "{le=\"0.5\",operation=\"model.list\"}_bucket": "<dynamic>",
+            "{le=\"0.5\",operation=\"provider.list\"}_bucket": "<dynamic>",
+            "{le=\"1\",operation=\"agent.list\"}_bucket": "<dynamic>",
+            "{le=\"1\",operation=\"model.list\"}_bucket": "<dynamic>",
+            "{le=\"1\",operation=\"provider.list\"}_bucket": "<dynamic>",
+            "{le=\"10\",operation=\"agent.list\"}_bucket": "<dynamic>",
+            "{le=\"10\",operation=\"model.list\"}_bucket": "<dynamic>",
+            "{le=\"10\",operation=\"provider.list\"}_bucket": "<dynamic>",
+            "{le=\"120\",operation=\"agent.list\"}_bucket": "<dynamic>",
+            "{le=\"120\",operation=\"model.list\"}_bucket": "<dynamic>",
+            "{le=\"120\",operation=\"provider.list\"}_bucket": "<dynamic>",
+            "{le=\"2.5\",operation=\"agent.list\"}_bucket": "<dynamic>",
+            "{le=\"2.5\",operation=\"model.list\"}_bucket": "<dynamic>",
+            "{le=\"2.5\",operation=\"provider.list\"}_bucket": "<dynamic>",
+            "{le=\"30\",operation=\"agent.list\"}_bucket": "<dynamic>",
+            "{le=\"30\",operation=\"model.list\"}_bucket": "<dynamic>",
+            "{le=\"30\",operation=\"provider.list\"}_bucket": "<dynamic>",
+            "{le=\"300\",operation=\"agent.list\"}_bucket": "<dynamic>",
+            "{le=\"300\",operation=\"model.list\"}_bucket": "<dynamic>",
+            "{le=\"300\",operation=\"provider.list\"}_bucket": "<dynamic>",
+            "{le=\"5\",operation=\"agent.list\"}_bucket": "<dynamic>",
+            "{le=\"5\",operation=\"model.list\"}_bucket": "<dynamic>",
+            "{le=\"5\",operation=\"provider.list\"}_bucket": "<dynamic>",
+            "{le=\"60\",operation=\"agent.list\"}_bucket": "<dynamic>",
+            "{le=\"60\",operation=\"model.list\"}_bucket": "<dynamic>",
+            "{le=\"60\",operation=\"provider.list\"}_bucket": "<dynamic>",
+            "{operation=\"agent.list\"}_count": 1,
+            "{operation=\"agent.list\"}_sum": "<dynamic>",
+            "{operation=\"model.list\"}_count": 1,
+            "{operation=\"model.list\"}_sum": "<dynamic>",
+            "{operation=\"provider.list\"}_count": 1,
+            "{operation=\"provider.list\"}_sum": "<dynamic>"
+          },
+          "type": "histogram"
+        },
+        "opencode_api_upstream_requests_total": {
+          "help": "Requests issued to the OpenCode upstream API.",
+          "samples": {
+            "{operation=\"agent.list\",outcome=\"success\"}": 1,
+            "{operation=\"model.list\",outcome=\"success\"}": 1,
+            "{operation=\"provider.list\",outcome=\"success\"}": 1
+          },
+          "type": "counter"
+        },
+        "opencode_api_upstream_restarts_total": {
+          "help": "Upstream server (re)starts by reason: initial, stale, invalidated or restart.",
+          "type": "counter"
+        }
+      }
+    }
+  }
+}

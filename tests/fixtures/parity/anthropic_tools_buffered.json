@@ -1,0 +1,138 @@
+{
+  "scenario": "anthropic_tools_buffered",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "content": [
+          {
+            "id": "<call#1>",
+            "input": {
+              "city": "Hanoi"
+            },
+            "name": "get_weather",
+            "type": "tool_use"
+          }
+        ],
+        "id": "<msg#1>",
+        "model": "opencode/big-pickle",
+        "role": "assistant",
+        "stop_reason": "tool_use",
+        "stop_sequence": null,
+        "type": "message",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "input_tokens": 12,
+          "output_tokens": 9
+        },
+        "x_opencode": {
+          "agent": "build",
+          "interrupted": false,
+          "native_tool_calls": 0,
+          "reasoning": {
+            "enabled": false,
+            "note": "no thinking effort requested",
+            "requested": false
+          },
+          "reused_session": false,
+          "session_id": "ses_test",
+          "unapplied": [
+            "max_tokens"
+          ],
+          "variant": null
+        }
+      }
+    }
+  ],
+  "upstream_requests": [
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "agent": "build",
+        "location": {
+          "directory": "<DATA_DIR>/workspace"
+        },
+        "metadata": {
+          "gateway": "opencode-api",
+          "surface": "anthropic.messages"
+        },
+        "model": {
+          "id": "big-pickle",
+          "providerID": "opencode"
+        },
+        "permissions": [
+          {
+            "action": "bash",
+            "effect": "deny",
+            "resource": "*"
+          },
+          {
+            "action": "webfetch",
+            "effect": "deny",
+            "resource": "*"
+          },
+          {
+            "action": "websearch",
+            "effect": "deny",
+            "resource": "*"
+          },
+          {
+            "action": "edit",
+            "effect": "deny",
+            "resource": "*"
+          },
+          {
+            "action": "write",
+            "effect": "deny",
+            "resource": "*"
+          },
+          {
+            "action": "patch",
+            "effect": "deny",
+            "resource": "*"
+          },
+          {
+            "action": "task",
+            "effect": "deny",
+            "resource": "*"
+          },
+          {
+            "action": "skill",
+            "effect": "deny",
+            "resource": "*"
+          }
+        ],
+        "title": "What is the weather in Hanoi?"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/ses_test/prompt",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "text": "# Tool calling\n\nHARD RULE: for this turn the only tools that exist are the ones listed under\n`## Available tools` below. You have no shell, no web access and no sub-agents.\nNever call bash, webfetch, websearch, write, edit, task or any other built-in tool.\nDo not explain that a tool is missing.\n\nTool results are not available to you: the calling application executes the tool and\nreturns the result in a later message.\n\nWhen you call one or more tools, reply with only tool call blocks and no other prose,\nusing exactly this format (one block per call):\n\n[[OPENCODE_TOOL_CALL]]\n{\"name\":\"<tool name>\",\"arguments\":{ }}\n[[/OPENCODE_TOOL_CALL]]\n\n`arguments` must validate against the tool's JSON Schema. Never wrap the block in a code\nfence, never add commentary inside the block, and never mention the block markers in prose.\n\n## Available tools\n\n### get_weather\nGet the weather for a city.\nArguments JSON Schema:\n{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}\n\n## Tool choice\n\nCall a tool only when it is genuinely required to answer; otherwise answer directly in plain text.\n\nWhat is the weather in Hanoi?"
+      }
+    }
+  ],
+  "files": {},
+  "metrics": null
+}

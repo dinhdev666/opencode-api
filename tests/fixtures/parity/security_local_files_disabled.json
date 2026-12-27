@@ -1,0 +1,23 @@
+{
+  "scenario": "security_local_files_disabled",
+  "responses": [
+    {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "local_files_disabled",
+          "message": "Local file attachments are disabled on this server (OPENCODE_ALLOW_LOCAL_FILES=false).",
+          "param": "messages",
+          "type": "invalid_request_error"
+        }
+      }
+    }
+  ],
+  "upstream_requests": [],
+  "files": {},
+  "metrics": null
+}
