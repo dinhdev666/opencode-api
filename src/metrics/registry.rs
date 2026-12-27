@@ -4,12 +4,16 @@
 //! orders labels differently (and does not expose the exact `prom-client`
 //! histogram/TYPE/HELP layout), so this module keeps a small internal registry
 //! whose exposition is byte-compatible with `prom-client` 15 for every
-//! application series.
+//! application series and the default `process_*`/`nodejs_*` collectors that
+//! `collectDefaultMetrics({ prefix })` registers when metrics are enabled.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
+
+use crate::logger::{LogFields, Logger};
 
 /// Content type returned by the `/metrics` route.
 pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -75,15 +79,59 @@ fn is_http_status_code(code: &str) -> bool {
     rest.len() == 3 && rest.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+/// Classification of an `ApiError.code` against the bounded label vocabulary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricErrorCode {
+    /// Label value to record (`code` itself, empty, or `"other"`).
+    pub label: String,
+    /// True when the raw code was outside the allow-list and became `"other"`.
+    pub unmapped: bool,
+}
+
+/// Classify an `ApiError.code` and expose whether it was unmapped.
+///
+/// Completion code should use this result (or
+/// [`metric_error_code_with_logger`]) to preserve the Node debug event
+/// `{ code } "unmapped upstream error code reported as other"`.
+pub fn classify_metric_error_code(code: &str) -> MetricErrorCode {
+    if code.is_empty() || COMPLETION_ERROR_CODES.contains(&code) || is_http_status_code(code) {
+        return MetricErrorCode {
+            label: code.to_string(),
+            unmapped: false,
+        };
+    }
+    MetricErrorCode {
+        label: OTHER_ERROR_CODE.to_string(),
+        unmapped: true,
+    }
+}
+
 /// Map an `ApiError.code` onto the bounded `error_code` label vocabulary.
 ///
 /// An empty code (a successful turn) passes through unchanged. Everything
 /// outside the allow-list and `http_<status>` becomes `"other"`.
 pub fn metric_error_code(code: &str) -> String {
-    if code.is_empty() || COMPLETION_ERROR_CODES.contains(&code) || is_http_status_code(code) {
-        return code.to_string();
+    classify_metric_error_code(code).label
+}
+
+/// Map an error code and log the Node-compatible debug event for unmapped
+/// codes.
+///
+/// Node logs `log.debug({ code }, "unmapped upstream error code reported as
+/// other")` in the completion layer. Rust completion code must call this helper
+/// (or inspect [`classify_metric_error_code`]) instead of calling the silent
+/// [`metric_error_code`] when recording completion outcomes. The registry
+/// still filters `error_code` as a safety net, but that filter cannot recover
+/// the lost debug event.
+pub fn metric_error_code_with_logger(code: &str, log: &Logger) -> String {
+    let classified = classify_metric_error_code(code);
+    if classified.unmapped {
+        log.debug(
+            LogFields::new().field("code", code),
+            "unmapped upstream error code reported as other",
+        );
     }
-    OTHER_ERROR_CODE.to_string()
+    classified.label
 }
 
 /// Validation error from a metric mutation.
@@ -227,7 +275,8 @@ fn escape_label_value(value: &str) -> String {
 
 fn format_number(value: f64) -> String {
     if value.is_nan() {
-        return "NaN".to_string();
+        // prom-client's `getValueAsString` spells NaN as `Nan`.
+        return "Nan".to_string();
     }
     if value == f64::INFINITY {
         return "+Inf".to_string();
@@ -586,11 +635,438 @@ impl Histogram {
     }
 }
 
+/// Default GC histogram buckets from `prom-client/lib/metrics/gc.js`.
+pub const DEFAULT_GC_DURATION_BUCKETS: [f64; 6] = [0.001, 0.01, 0.1, 1.0, 2.0, 5.0];
+
+const HEAP_SPACES: [&str; 13] = [
+    "read_only",
+    "new",
+    "old",
+    "code",
+    "shared",
+    "trusted",
+    "shared_trusted",
+    "new_large_object",
+    "large_object",
+    "code_large_object",
+    "shared_large_object",
+    "shared_trusted_large_object",
+    "trusted_large_object",
+];
+
+const EVENT_LOOP_LAG_MIN_INITIAL_SECONDS: f64 = 9_223_372_036.854_776;
+
+/// Snapshot of Unix process CPU time (microseconds, cumulative).
+#[cfg(unix)]
+fn current_cpu_micros() -> (i128, i128) {
+    // SAFETY: `getrusage` writes into a valid, initialised `rusage` on return
+    // of 0; the pointer is derived from a stack `MaybeUninit` of the correct
+    // type. The call has no aliasing or thread-safety requirements.
+    unsafe {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        if libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) == 0 {
+            let usage = usage.assume_init();
+            let user = usage.ru_utime.tv_sec as i128 * 1_000_000 + usage.ru_utime.tv_usec as i128;
+            let system = usage.ru_stime.tv_sec as i128 * 1_000_000 + usage.ru_stime.tv_usec as i128;
+            (user, system)
+        } else {
+            (0, 0)
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn current_cpu_micros() -> (i128, i128) {
+    (0, 0)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_status_bytes(field: &str) -> Option<f64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix(field) {
+            let rest = rest.strip_prefix(':')?.trim();
+            let number = rest.strip_suffix(" kB").unwrap_or(rest).trim();
+            return number.parse::<f64>().ok().map(|value| value * 1024.0);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn resident_memory_bytes() -> Option<f64> {
+    linux_status_bytes("VmRSS")
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn resident_memory_bytes() -> Option<f64> {
+    // SAFETY: see `current_cpu_seconds`.
+    unsafe {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        if libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) == 0 {
+            let usage = usage.assume_init();
+            let raw = usage.ru_maxrss as f64;
+            // macOS reports peak RSS in bytes; other Unix platforms use KiB.
+            let multiplier = if cfg!(target_os = "macos") {
+                1.0
+            } else {
+                1024.0
+            };
+            Some(raw * multiplier)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn resident_memory_bytes() -> Option<f64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn virtual_memory_bytes() -> Option<f64> {
+    linux_status_bytes("VmSize")
+}
+
+#[cfg(target_os = "linux")]
+fn heap_bytes() -> Option<f64> {
+    linux_status_bytes("VmData")
+}
+
+#[cfg(target_os = "linux")]
+fn open_file_descriptors() -> Option<f64> {
+    let count = std::fs::read_dir("/proc/self/fd").ok()?.count() as f64;
+    // Minus one for the directory handle read_dir holds while iterating.
+    Some((count - 1.0).max(0.0))
+}
+
+#[cfg(target_os = "linux")]
+fn max_file_descriptors() -> Option<f64> {
+    let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
+    for line in limits.lines() {
+        if line.starts_with("Max open files") {
+            // Max open files <soft> <hard> files
+            return line
+                .split_whitespace()
+                .nth(3)
+                .and_then(|value| value.parse::<f64>().ok());
+        }
+    }
+    None
+}
+
+fn sample_without_labels(name: &str, value: f64) -> String {
+    format!("{name} {}", format_number(value))
+}
+
+fn sample_with_labels(name: &str, labels: &[(&str, &str)], value: f64) -> String {
+    let owned: LabelSet = labels
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+        .collect();
+    format!(
+        "{name}{} {}",
+        format_labels(&owned, None),
+        format_number(value)
+    )
+}
+
+fn family_with_samples(name: &str, help: &str, kind: &str, samples: Vec<String>) -> String {
+    let mut out = family_header(name, help, kind);
+    for sample in samples {
+        out.push('\n');
+        out.push_str(&sample);
+    }
+    out
+}
+
+fn single_sample_family(name: &str, help: &str, kind: &str, value: f64) -> String {
+    family_with_samples(name, help, kind, vec![sample_without_labels(name, value)])
+}
+
+/// The default `prom-client` collectors (`collectDefaultMetrics`) registered
+/// when `OPENCODE_METRICS_ENABLED` is true.
+///
+/// Names, HELP text, types, order, labels and histogram buckets mirror
+/// `prom-client` 15. Dynamic values are runtime-specific: process CPU/memory
+/// come from the OS, while Node.js/libuv/V8-only internals (event loop
+/// delay, active libuv handles/requests, V8 heap spaces and GC) have no Rust
+/// counterpart and are reported at their empty-process values (zeros, the
+/// initial event-loop histogram sentinels, and no GC observations). All 27
+/// non-Linux families are always present; Linux adds its four Node-only
+/// procfs families (`process_virtual_memory_bytes`, `process_heap_bytes`,
+/// `process_open_fds`, `process_max_fds`).
+struct DefaultCollectors {
+    prefix: String,
+    start_time_seconds: f64,
+    initial_cpu_user_micros: i128,
+    initial_cpu_system_micros: i128,
+}
+
+impl DefaultCollectors {
+    fn new(prefix: &str) -> Self {
+        let (user, system) = current_cpu_micros();
+        let start_time_seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64()
+            .round();
+        Self {
+            prefix: prefix.to_string(),
+            start_time_seconds,
+            initial_cpu_user_micros: user,
+            initial_cpu_system_micros: system,
+        }
+    }
+
+    fn render_families(&self) -> Vec<String> {
+        let prefix = &self.prefix;
+        let mut families = Vec::new();
+
+        // processCpuTotal
+        let (current_user, current_system) = current_cpu_micros();
+        let user_delta = (current_user - self.initial_cpu_user_micros).max(0);
+        let system_delta = (current_system - self.initial_cpu_system_micros).max(0);
+        let user = user_delta as f64 / 1_000_000.0;
+        let system = system_delta as f64 / 1_000_000.0;
+        let total = (user_delta + system_delta) as f64 / 1_000_000.0;
+        families.push(single_sample_family(
+            &format!("{prefix}process_cpu_user_seconds_total"),
+            "Total user CPU time spent in seconds.",
+            "counter",
+            user,
+        ));
+        families.push(single_sample_family(
+            &format!("{prefix}process_cpu_system_seconds_total"),
+            "Total system CPU time spent in seconds.",
+            "counter",
+            system,
+        ));
+        families.push(single_sample_family(
+            &format!("{prefix}process_cpu_seconds_total"),
+            "Total user and system CPU time spent in seconds.",
+            "counter",
+            total,
+        ));
+
+        // processStartTime
+        families.push(single_sample_family(
+            &format!("{prefix}process_start_time_seconds"),
+            "Start time of the process since unix epoch in seconds.",
+            "gauge",
+            self.start_time_seconds,
+        ));
+
+        // osMemoryHeap (Linux registers resident, virtual and heap; others
+        // register resident only).
+        families.push(single_sample_family(
+            &format!("{prefix}process_resident_memory_bytes"),
+            "Resident memory size in bytes.",
+            "gauge",
+            resident_memory_bytes().unwrap_or(0.0),
+        ));
+        #[cfg(target_os = "linux")]
+        {
+            families.push(single_sample_family(
+                &format!("{prefix}process_virtual_memory_bytes"),
+                "Virtual memory size in bytes.",
+                "gauge",
+                virtual_memory_bytes().unwrap_or(0.0),
+            ));
+            families.push(single_sample_family(
+                &format!("{prefix}process_heap_bytes"),
+                "Process heap size in bytes.",
+                "gauge",
+                heap_bytes().unwrap_or(0.0),
+            ));
+
+            // processOpenFileDescriptors / processMaxFileDescriptors
+            families.push(single_sample_family(
+                &format!("{prefix}process_open_fds"),
+                "Number of open file descriptors.",
+                "gauge",
+                open_file_descriptors().unwrap_or(0.0),
+            ));
+            families.push(single_sample_family(
+                &format!("{prefix}process_max_fds"),
+                "Maximum number of open file descriptors.",
+                "gauge",
+                max_file_descriptors().unwrap_or(0.0),
+            ));
+        }
+
+        // eventLoopLag: no Node/libuv event loop exists here. These are the
+        // initial gauges prom-client exposes before its monitor has samples.
+        let event_loop = [
+            (
+                "nodejs_eventloop_lag_seconds",
+                "Lag of event loop in seconds.",
+                0.0,
+            ),
+            (
+                "nodejs_eventloop_lag_min_seconds",
+                "The minimum recorded event loop delay.",
+                EVENT_LOOP_LAG_MIN_INITIAL_SECONDS,
+            ),
+            (
+                "nodejs_eventloop_lag_max_seconds",
+                "The maximum recorded event loop delay.",
+                0.0,
+            ),
+            (
+                "nodejs_eventloop_lag_mean_seconds",
+                "The mean of the recorded event loop delays.",
+                f64::NAN,
+            ),
+            (
+                "nodejs_eventloop_lag_stddev_seconds",
+                "The standard deviation of the recorded event loop delays.",
+                f64::NAN,
+            ),
+            (
+                "nodejs_eventloop_lag_p50_seconds",
+                "The 50th percentile of the recorded event loop delays.",
+                0.0,
+            ),
+            (
+                "nodejs_eventloop_lag_p90_seconds",
+                "The 90th percentile of the recorded event loop delays.",
+                0.0,
+            ),
+            (
+                "nodejs_eventloop_lag_p99_seconds",
+                "The 99th percentile of the recorded event loop delays.",
+                0.0,
+            ),
+        ];
+        for (suffix, help, value) in event_loop {
+            families.push(single_sample_family(
+                &format!("{prefix}{suffix}"),
+                help,
+                "gauge",
+                value,
+            ));
+        }
+
+        // processResources / processHandles / processRequests. There are no
+        // libuv handles to group by `type`, so the breakdown gauges have no
+        // series and the totals are zero.
+        for (plural, help, total_help) in [
+            (
+                "nodejs_active_resources",
+                "Number of active resources that are currently keeping the event loop alive, grouped by async resource type.",
+                "Total number of active resources.",
+            ),
+            (
+                "nodejs_active_handles",
+                "Number of active libuv handles grouped by handle type. Every handle type is C++ class name.",
+                "Total number of active handles.",
+            ),
+            (
+                "nodejs_active_requests",
+                "Number of active libuv requests grouped by request type. Every request type is C++ class name.",
+                "Total number of active requests.",
+            ),
+        ] {
+            families.push(family_header(
+                &format!("{prefix}{plural}"),
+                help,
+                "gauge",
+            ));
+            families.push(single_sample_family(
+                &format!("{prefix}{plural}_total"),
+                total_help,
+                "gauge",
+                0.0,
+            ));
+        }
+
+        // heapSizeAndUsed
+        families.push(single_sample_family(
+            &format!("{prefix}nodejs_heap_size_total_bytes"),
+            "Process heap size from Node.js in bytes.",
+            "gauge",
+            0.0,
+        ));
+        families.push(single_sample_family(
+            &format!("{prefix}nodejs_heap_size_used_bytes"),
+            "Process heap size used from Node.js in bytes.",
+            "gauge",
+            0.0,
+        ));
+        families.push(single_sample_family(
+            &format!("{prefix}nodejs_external_memory_bytes"),
+            "Node.js external memory size in bytes.",
+            "gauge",
+            0.0,
+        ));
+
+        // heapSpacesSizeAndUsed: the 13 V8 heap spaces are reported empty.
+        for (metric, help) in [
+            (
+                "total",
+                "Process heap space size total from Node.js in bytes.",
+            ),
+            (
+                "used",
+                "Process heap space size used from Node.js in bytes.",
+            ),
+            (
+                "available",
+                "Process heap space size available from Node.js in bytes.",
+            ),
+        ] {
+            let name = format!("{prefix}nodejs_heap_space_size_{metric}_bytes");
+            let samples = HEAP_SPACES
+                .iter()
+                .map(|space| sample_with_labels(&name, &[("space", space)], 0.0))
+                .collect();
+            families.push(family_with_samples(&name, help, "gauge", samples));
+        }
+
+        // version
+        let version = format!("v{}", crate::version::VERSION);
+        let mut segments = crate::version::VERSION.split('.');
+        let major = segments.next().unwrap_or("0");
+        let minor = segments.next().unwrap_or("0");
+        let patch = segments.next().unwrap_or("0");
+        let name = format!("{prefix}nodejs_version_info");
+        families.push(family_with_samples(
+            &name,
+            "Node.js version info.",
+            "gauge",
+            vec![sample_with_labels(
+                &name,
+                &[
+                    ("version", version.as_str()),
+                    ("major", major),
+                    ("minor", minor),
+                    ("patch", patch),
+                ],
+                1.0,
+            )],
+        ));
+
+        // gc: Rust has no V8 garbage collector, so the histogram is registered
+        // with the same buckets but has no observations (prom-client renders
+        // an empty histogram family in that state too).
+        families.push(family_header(
+            &format!("{prefix}nodejs_gc_duration_seconds"),
+            "Garbage collection duration by kind, one of major, minor, incremental or weakcb.",
+            "histogram",
+        ));
+
+        families
+    }
+}
+
 /// The complete bounded metrics registry.
 #[derive(Clone)]
 pub struct Metrics {
     prefix: String,
     enabled: bool,
+    defaults: Option<Arc<DefaultCollectors>>,
     pub http_requests: Counter,
     pub http_duration: Histogram,
     pub upstream_requests: Counter,
@@ -643,9 +1119,11 @@ impl Metrics {
         let prefix = prefix.into();
         let prefix_for_names = prefix.clone();
         let p = prefix_for_names.as_str();
+        let defaults = enabled.then(|| Arc::new(DefaultCollectors::new(p)));
         Self {
             prefix,
             enabled,
+            defaults,
             http_requests: counter(
                 p,
                 "http_requests_total",
@@ -789,11 +1267,15 @@ impl Metrics {
 
     /// Render every metric family in prom-client-compatible text format.
     ///
-    /// Node's default `process_*`/`nodejs_*` collectors are runtime
-    /// instrumentation with no Rust equivalent and are intentionally not part
-    /// of the application metric contract.
+    /// When metrics are enabled, the default `process_*`/`nodejs_*` families
+    /// come first, in the same order `collectDefaultMetrics({ prefix })`
+    /// registers them in Node, followed by the application families.
     pub fn render(&self) -> String {
-        let families = [
+        let mut families = Vec::with_capacity(18 + 31);
+        if let Some(defaults) = &self.defaults {
+            families.extend(defaults.render_families());
+        }
+        families.extend([
             self.http_requests.render_family(),
             self.http_duration.render_family(),
             self.upstream_requests.render_family(),
@@ -812,7 +1294,7 @@ impl Metrics {
             self.rate_limit_rejections.render_family(),
             self.attachment_omissions.render_family(),
             self.session_cache_lookups.render_family(),
-        ];
+        ]);
         format!("{}\n", families.join("\n\n"))
     }
 }

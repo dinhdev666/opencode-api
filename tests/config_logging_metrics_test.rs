@@ -16,7 +16,8 @@ use opencode_api::config::{
 use opencode_api::errors::{ApiError, ErrorKind};
 use opencode_api::logger::{error_log_value, init_logging, LogFields, Logger, RequestLog};
 use opencode_api::metrics::{
-    create_metrics, metric_error_code, Metrics, COMPLETION_ERROR_CODES, OTHER_ERROR_CODE,
+    classify_metric_error_code, create_metrics, metric_error_code, metric_error_code_with_logger,
+    Metrics, COMPLETION_ERROR_CODES, DEFAULT_GC_DURATION_BUCKETS, OTHER_ERROR_CODE,
 };
 use opencode_api::startup::{
     default_api_key_note, default_key_exposure_warning, is_loopback_host, metrics_public_warning,
@@ -1938,6 +1939,291 @@ fn content_type_is_the_prometheus_text_exposition_type() {
         Metrics::content_type(),
         "text/plain; version=0.0.4; charset=utf-8"
     );
+}
+
+#[test]
+fn default_collectors_follow_metrics_enabled_and_match_prom_client_metadata() {
+    let disabled = create_metrics(false);
+    assert!(!disabled.enabled());
+    let disabled_text = disabled.render();
+    assert!(!disabled_text.contains(&format!("{PREFIX}process_")));
+    assert!(!disabled_text.contains(&format!("{PREFIX}nodejs_")));
+
+    let enabled = create_metrics(true);
+    assert!(enabled.enabled());
+    let text = enabled.render();
+    let app_start = text
+        .find(&format!("# HELP {PREFIX}http_requests_total"))
+        .expect("application metrics");
+    let default_part = &text[..app_start];
+
+    let mut expected: Vec<(&str, &str, &str)> = vec![
+        (
+            "process_cpu_user_seconds_total",
+            "counter",
+            "Total user CPU time spent in seconds.",
+        ),
+        (
+            "process_cpu_system_seconds_total",
+            "counter",
+            "Total system CPU time spent in seconds.",
+        ),
+        (
+            "process_cpu_seconds_total",
+            "counter",
+            "Total user and system CPU time spent in seconds.",
+        ),
+        (
+            "process_start_time_seconds",
+            "gauge",
+            "Start time of the process since unix epoch in seconds.",
+        ),
+        (
+            "process_resident_memory_bytes",
+            "gauge",
+            "Resident memory size in bytes.",
+        ),
+    ];
+    if cfg!(target_os = "linux") {
+        expected.extend([
+            (
+                "process_virtual_memory_bytes",
+                "gauge",
+                "Virtual memory size in bytes.",
+            ),
+            ("process_heap_bytes", "gauge", "Process heap size in bytes."),
+            (
+                "process_open_fds",
+                "gauge",
+                "Number of open file descriptors.",
+            ),
+            (
+                "process_max_fds",
+                "gauge",
+                "Maximum number of open file descriptors.",
+            ),
+        ]);
+    }
+    expected.extend([
+        (
+            "nodejs_eventloop_lag_seconds",
+            "gauge",
+            "Lag of event loop in seconds.",
+        ),
+        (
+            "nodejs_eventloop_lag_min_seconds",
+            "gauge",
+            "The minimum recorded event loop delay.",
+        ),
+        (
+            "nodejs_eventloop_lag_max_seconds",
+            "gauge",
+            "The maximum recorded event loop delay.",
+        ),
+        (
+            "nodejs_eventloop_lag_mean_seconds",
+            "gauge",
+            "The mean of the recorded event loop delays.",
+        ),
+        (
+            "nodejs_eventloop_lag_stddev_seconds",
+            "gauge",
+            "The standard deviation of the recorded event loop delays.",
+        ),
+        (
+            "nodejs_eventloop_lag_p50_seconds",
+            "gauge",
+            "The 50th percentile of the recorded event loop delays.",
+        ),
+        (
+            "nodejs_eventloop_lag_p90_seconds",
+            "gauge",
+            "The 90th percentile of the recorded event loop delays.",
+        ),
+        (
+            "nodejs_eventloop_lag_p99_seconds",
+            "gauge",
+            "The 99th percentile of the recorded event loop delays.",
+        ),
+        (
+            "nodejs_active_resources",
+            "gauge",
+            "Number of active resources that are currently keeping the event loop alive, grouped by async resource type.",
+        ),
+        (
+            "nodejs_active_resources_total",
+            "gauge",
+            "Total number of active resources.",
+        ),
+        (
+            "nodejs_active_handles",
+            "gauge",
+            "Number of active libuv handles grouped by handle type. Every handle type is C++ class name.",
+        ),
+        (
+            "nodejs_active_handles_total",
+            "gauge",
+            "Total number of active handles.",
+        ),
+        (
+            "nodejs_active_requests",
+            "gauge",
+            "Number of active libuv requests grouped by request type. Every request type is C++ class name.",
+        ),
+        (
+            "nodejs_active_requests_total",
+            "gauge",
+            "Total number of active requests.",
+        ),
+        (
+            "nodejs_heap_size_total_bytes",
+            "gauge",
+            "Process heap size from Node.js in bytes.",
+        ),
+        (
+            "nodejs_heap_size_used_bytes",
+            "gauge",
+            "Process heap size used from Node.js in bytes.",
+        ),
+        (
+            "nodejs_external_memory_bytes",
+            "gauge",
+            "Node.js external memory size in bytes.",
+        ),
+        (
+            "nodejs_heap_space_size_total_bytes",
+            "gauge",
+            "Process heap space size total from Node.js in bytes.",
+        ),
+        (
+            "nodejs_heap_space_size_used_bytes",
+            "gauge",
+            "Process heap space size used from Node.js in bytes.",
+        ),
+        (
+            "nodejs_heap_space_size_available_bytes",
+            "gauge",
+            "Process heap space size available from Node.js in bytes.",
+        ),
+        ("nodejs_version_info", "gauge", "Node.js version info."),
+        (
+            "nodejs_gc_duration_seconds",
+            "histogram",
+            "Garbage collection duration by kind, one of major, minor, incremental or weakcb.",
+        ),
+    ]);
+    let mut expected_headers = Vec::new();
+    for (name, kind, help) in &expected {
+        expected_headers.push(format!("# HELP {PREFIX}{name} {help}"));
+        expected_headers.push(format!("# TYPE {PREFIX}{name} {kind}"));
+    }
+    let actual_headers: Vec<&str> = default_part
+        .lines()
+        .filter(|line| line.starts_with("# HELP ") || line.starts_with("# TYPE "))
+        .collect();
+    assert_eq!(actual_headers, expected_headers);
+    assert!(default_part.ends_with('\n'));
+
+    // Dynamic process samples are present and parseable.
+    let sample_value = |name: &str| -> f64 {
+        let line = default_part
+            .lines()
+            .find(|line| line.starts_with(&format!("{PREFIX}{name} ")))
+            .unwrap_or_else(|| panic!("missing sample for {name}"));
+        line.rsplit(' ')
+            .next()
+            .expect("value")
+            .parse::<f64>()
+            .expect("numeric sample")
+    };
+    assert!(sample_value("process_start_time_seconds") > 0.0);
+    assert!(sample_value("process_cpu_user_seconds_total") >= 0.0);
+    assert!(sample_value("process_cpu_system_seconds_total") >= 0.0);
+    assert!(sample_value("process_cpu_seconds_total") >= 0.0);
+    assert!(sample_value("process_resident_memory_bytes") >= 0.0);
+
+    // Event-loop gauges expose prom-client's initial values, including the
+    // lowercase `Nan` spelling.
+    assert!(default_part.contains(&format!("{PREFIX}nodejs_eventloop_lag_seconds 0")));
+    assert!(default_part.contains(&format!(
+        "{PREFIX}nodejs_eventloop_lag_min_seconds 9223372036.854776"
+    )));
+    assert!(default_part.contains(&format!("{PREFIX}nodejs_eventloop_lag_mean_seconds Nan")));
+    assert!(default_part.contains(&format!("{PREFIX}nodejs_eventloop_lag_stddev_seconds Nan")));
+    assert!(default_part.contains(&format!("{PREFIX}nodejs_eventloop_lag_p99_seconds 0")));
+
+    // Empty libuv/V8 breakdowns still preserve their families and labels.
+    assert!(default_part.contains(&format!("{PREFIX}nodejs_active_resources_total 0")));
+    assert!(default_part.contains(&format!("{PREFIX}nodejs_active_handles_total 0")));
+    assert!(default_part.contains(&format!("{PREFIX}nodejs_active_requests_total 0")));
+    for metric in ["total", "used", "available"] {
+        let name = format!("{PREFIX}nodejs_heap_space_size_{metric}_bytes");
+        let samples: Vec<&str> = default_part
+            .lines()
+            .filter(|line| line.starts_with(&format!("{name}{{")))
+            .collect();
+        assert_eq!(samples.len(), 13, "{metric}");
+        assert_eq!(samples[0], format!("{name}{{space=\"read_only\"}} 0"));
+        assert_eq!(
+            samples[12],
+            format!("{name}{{space=\"trusted_large_object\"}} 0")
+        );
+    }
+    assert!(default_part.contains(&format!(
+        "{PREFIX}nodejs_version_info{{version=\"v1.0.0\",major=\"1\",minor=\"0\",patch=\"0\"}} 1"
+    )));
+    // No V8 GC exists, so the histogram is registered with its buckets but no
+    // observations (the same shape prom-client renders before its first GC).
+    assert_eq!(
+        DEFAULT_GC_DURATION_BUCKETS,
+        [0.001, 0.01, 0.1, 1.0, 2.0, 5.0]
+    );
+    assert!(!default_part.contains(&format!("{PREFIX}nodejs_gc_duration_seconds_bucket")));
+
+    // Application families follow the default collectors.
+    assert!(text[app_start..].contains(&format!("# HELP {PREFIX}http_requests_total")));
+    assert!(text[app_start..].contains(&format!("# TYPE {PREFIX}http_requests_total counter")));
+}
+
+#[test]
+fn unmapped_error_code_debug_event_is_preserved_for_completion_logging() {
+    let dir = tempdir();
+    let cwd = dir.path();
+    let debug_config = logger_config(&[("OPENCODE_LOG_LEVEL", "debug")], cwd);
+    let lines = capture(&debug_config, |log| {
+        assert_eq!(
+            metric_error_code_with_logger("timeout_error", log),
+            "timeout_error"
+        );
+        assert_eq!(metric_error_code_with_logger("", log), "");
+        assert_eq!(metric_error_code_with_logger("http_404", log), "http_404");
+        assert_eq!(metric_error_code_with_logger("made.up", log), "other");
+    });
+    assert_eq!(lines.len(), 1);
+    let record = parse_line(&lines[0]);
+    assert_eq!(record["level"], 20);
+    assert_eq!(
+        record["msg"],
+        "unmapped upstream error code reported as other"
+    );
+    assert_eq!(record["code"], "made.up");
+
+    let unmapped = classify_metric_error_code("made.up");
+    assert!(unmapped.unmapped);
+    assert_eq!(unmapped.label, "other");
+    let mapped = classify_metric_error_code("provider.free-limit");
+    assert!(!mapped.unmapped);
+    assert_eq!(mapped.label, "provider.free-limit");
+    let empty = classify_metric_error_code("");
+    assert!(!empty.unmapped);
+    assert_eq!(empty.label, "");
+
+    // The event is a debug event, so it is dropped at the default level.
+    let info_config = logger_config(&[("OPENCODE_LOG_LEVEL", "info")], cwd);
+    let lines = capture(&info_config, |log| {
+        assert_eq!(metric_error_code_with_logger("made.up", log), "other");
+    });
+    assert!(lines.is_empty());
 }
 
 #[test]

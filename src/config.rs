@@ -11,7 +11,9 @@ use std::fs;
 use std::io::IsTerminal;
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -1120,14 +1122,58 @@ fn project_root() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn load_dotenv_into(file: &Path, env: &mut HashMap<String, String>) {
-    if !file.is_file() {
-        return;
+fn dotenv_line_regex() -> &'static Regex {
+    static LINE: OnceLock<Regex> = OnceLock::new();
+    LINE.get_or_init(|| {
+        // Same grammar as `dotenv@17`'s `LINE` regex: optional `export`, a
+        // key of word/dot/hyphen characters, `=` or `: `, then a quoted or
+        // unquoted value with an optional trailing comment. Values are never
+        // variable-expanded: Node's `dotenv.parse()` keeps `$` literal.
+        Regex::new(
+            r##"(?m)^\s*(?:export\s+)?([A-Za-z0-9_.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?$"##,
+        )
+        .expect("valid dotenv line regex")
+    })
+}
+
+/// Parse one `.env` source with Node `dotenv@17` value semantics.
+///
+/// Unlike `dotenvy`, `$NAME` and `${NAME}` stay literal. Duplicate keys keep
+/// their first position and the last value, matching `JSON`/JavaScript object
+/// assignment in `dotenv.parse()`.
+fn parse_dotenv(source: &str) -> Vec<(String, String)> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let normalised = source.replace("\r\n", "\n").replace('\r', "\n");
+    let mut parsed: OrderedMap<String> = OrderedMap::new();
+    for captures in dotenv_line_regex().captures_iter(&normalised) {
+        let Some(key) = captures.get(1) else {
+            continue;
+        };
+        let raw_value = captures.get(2).map(|value| value.as_str()).unwrap_or("");
+        let trimmed = raw_value.trim();
+        let maybe_quote = trimmed.chars().next();
+        let mut value = trimmed.to_string();
+        if let Some(first) = maybe_quote {
+            if matches!(first, '\'' | '"' | '`')
+                && trimmed.len() >= first.len_utf8() * 2
+                && trimmed.ends_with(first)
+            {
+                value = trimmed[first.len_utf8()..trimmed.len() - first.len_utf8()].to_string();
+            }
+        }
+        if maybe_quote == Some('"') {
+            value = value.replace("\\n", "\n").replace("\\r", "\r");
+        }
+        parsed.insert(key.as_str().to_string(), value);
     }
-    let Ok(iter) = dotenvy::from_path_iter(file) else {
+    parsed.into_entries()
+}
+
+fn load_dotenv_into(file: &Path, env: &mut HashMap<String, String>) {
+    let Ok(source) = fs::read_to_string(file) else {
         return;
     };
-    for (name, value) in iter.flatten() {
+    for (name, value) in parse_dotenv(&source) {
         env.entry(name).or_insert(value);
     }
 }
@@ -1528,5 +1574,55 @@ mod tests {
             env.get("OPENCODE_NATIVE_TOOL_EVENT").map(String::as_str),
             Some("cwd.tool")
         );
+    }
+
+    #[test]
+    fn dotenv_keeps_dollar_signs_literal_and_matches_node_value_semantics() {
+        // Expected values were produced by `dotenv@17.4.2` `parse()` on this
+        // exact source. dotenvy substituted `$HOME`/`${HOME}`; Node leaves them
+        // literal, so a key or password containing `$` must survive unchanged.
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let file = directory.path().join(".env");
+        fs::write(
+            &file,
+            concat!(
+                "# comment\n",
+                "OPENCODE_API_KEYS=sk-$HOME-${HOME}-$$-pa$$word # inline comment\n",
+                "OPENCODE_SERVER_PASSWORD=\"pa$$word-${HOME}-\\nline\\rret\"\n",
+                "SINGLE='literal $HOME # not comment'\n",
+                "export EXPORTED=exported value\n",
+                "COLON: colon value\n",
+                "DUP=first\n",
+                "DUP=second\n",
+                "EMPTY=\n",
+                "ESCAPED=\"a\\\"b\\\\c\"\n",
+                "BACKTICK=`tick $HOME`\n",
+            ),
+        )
+        .expect("write dotenv");
+
+        let mut env = HashMap::new();
+        load_dotenv_into(&file, &mut env);
+        assert_eq!(
+            env.get("OPENCODE_API_KEYS").map(String::as_str),
+            Some("sk-$HOME-${HOME}-$$-pa$$word")
+        );
+        assert_eq!(
+            env.get("OPENCODE_SERVER_PASSWORD").map(String::as_str),
+            Some("pa$$word-${HOME}-\nline\rret")
+        );
+        assert_eq!(
+            env.get("SINGLE").map(String::as_str),
+            Some("literal $HOME # not comment")
+        );
+        assert_eq!(
+            env.get("EXPORTED").map(String::as_str),
+            Some("exported value")
+        );
+        assert_eq!(env.get("COLON").map(String::as_str), Some("colon value"));
+        assert_eq!(env.get("DUP").map(String::as_str), Some("second"));
+        assert_eq!(env.get("EMPTY").map(String::as_str), Some(""));
+        assert_eq!(env.get("ESCAPED").map(String::as_str), Some(r#"a\"b\\c"#));
+        assert_eq!(env.get("BACKTICK").map(String::as_str), Some("tick $HOME"));
     }
 }
