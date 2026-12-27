@@ -84,8 +84,11 @@ fn schema_to_text(tool: &ToolDefinition) -> String {
         .unwrap_or("(no description provided)");
     let parameters = match &tool.parameters {
         Value::Null => "{\"type\":\"object\",\"properties\":{}}".to_string(),
-        other => serde_json::to_string(other)
-            .unwrap_or_else(|_| "{\"type\":\"object\",\"properties\":{}}".to_string()),
+        // JavaScript `JSON.stringify` semantics: insertion/property order with
+        // integer-index keys first, and JS number spelling (`1.0` -> `1`,
+        // `1e21` -> `1e+21`). `serde_json::Value` preserves the caller's key
+        // order because the crate enables `preserve_order`.
+        other => stringify_ordered(&ordered_from_serde(other)),
     };
     format!(
         "### {}\n{}\nArguments JSON Schema:\n{}",

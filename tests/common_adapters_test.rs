@@ -1001,7 +1001,10 @@ fn strip_null_fields_keeps_dunder_proto_as_plain_data() {
 }
 
 #[test]
-fn header_value_trims_and_reads_the_first_repeated_header() {
+fn header_value_matches_node_duplicate_and_latin1_semantics() {
+    // Loopback Node oracle: duplicate custom headers join with ", ", duplicate
+    // `cookie` with "; ", `set-cookie` is an array read from its first entry,
+    // obs-text bytes decode as latin1, and the joined string is JS-trimmed.
     let mut headers = HeaderMap::new();
     headers.insert("x-conversation-id", HeaderValue::from_static("  conv-1  "));
     headers.insert("x-opencode-agent", HeaderValue::from_static("   "));
@@ -1021,20 +1024,73 @@ fn header_value_trims_and_reads_the_first_repeated_header() {
     repeated.append("x-conversation-id", HeaderValue::from_static("second"));
     assert_eq!(
         header_value(&repeated, "x-conversation-id"),
-        Some("first".to_string())
+        Some("first, second".to_string())
+    );
+
+    let mut padded = HeaderMap::new();
+    padded.append("x-conversation-id", HeaderValue::from_static("   padded  "));
+    padded.append("x-conversation-id", HeaderValue::from_static("\tsecond\t"));
+    assert_eq!(
+        header_value(&padded, "x-conversation-id"),
+        Some("padded, second".to_string())
     );
 
     let mut empty_first = HeaderMap::new();
     empty_first.append("x-conversation-id", HeaderValue::from_static("   "));
     empty_first.append("x-conversation-id", HeaderValue::from_static("second"));
-    assert_eq!(header_value(&empty_first, "x-conversation-id"), None);
+    assert_eq!(
+        header_value(&empty_first, "x-conversation-id"),
+        Some(", second".to_string())
+    );
 
-    let mut non_utf8 = HeaderMap::new();
-    non_utf8.insert(
+    let mut both_empty = HeaderMap::new();
+    both_empty.append("x-conversation-id", HeaderValue::from_static(" "));
+    both_empty.append("x-conversation-id", HeaderValue::from_static("\t"));
+    assert_eq!(
+        header_value(&both_empty, "x-conversation-id"),
+        Some(",".to_string())
+    );
+
+    let mut cookies = HeaderMap::new();
+    cookies.append("cookie", HeaderValue::from_static("a=1"));
+    cookies.append("cookie", HeaderValue::from_static("b=2"));
+    assert_eq!(
+        header_value(&cookies, "cookie"),
+        Some("a=1; b=2".to_string())
+    );
+
+    let mut set_cookies = HeaderMap::new();
+    set_cookies.append("set-cookie", HeaderValue::from_static("c=1"));
+    set_cookies.append("set-cookie", HeaderValue::from_static("d=2"));
+    assert_eq!(
+        header_value(&set_cookies, "set-cookie"),
+        Some("c=1".to_string())
+    );
+
+    let mut empty_set_cookie = HeaderMap::new();
+    empty_set_cookie.append("set-cookie", HeaderValue::from_static("   "));
+    empty_set_cookie.append("set-cookie", HeaderValue::from_static("d=2"));
+    assert_eq!(header_value(&empty_set_cookie, "set-cookie"), None);
+
+    let mut latin1 = HeaderMap::new();
+    latin1.insert(
         "x-conversation-id",
         HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
     );
-    assert_eq!(header_value(&non_utf8, "x-conversation-id"), None);
+    assert_eq!(
+        header_value(&latin1, "x-conversation-id"),
+        Some("ÿþ".to_string())
+    );
+
+    let mut utf8_bytes = HeaderMap::new();
+    utf8_bytes.insert(
+        "x-conversation-id",
+        HeaderValue::from_bytes(b"caf\xc3\xa9").unwrap(),
+    );
+    assert_eq!(
+        header_value(&utf8_bytes, "x-conversation-id"),
+        Some("cafÃ©".to_string())
+    );
 }
 
 // --------------------------------------------------------------------- tools
@@ -1101,6 +1157,13 @@ fn tool_bridge_instructions_match_the_protocol_wording() {
     assert!(weather.instructions.contains(TOOL_CALL_OPEN));
     assert!(weather.instructions.contains(TOOL_CALL_CLOSE));
     assert!(!weather.instructions.contains("at most one tool call block"));
+    // Node oracle: JSON.stringify preserves the caller's schema key order.
+    assert!(weather.instructions.contains(
+        "### get_weather\nLook up the weather\nArguments JSON Schema:\n{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}"
+    ));
+    assert!(!weather
+        .instructions
+        .contains("{\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"}"));
 
     let required = ToolChoice::Required;
     let required_bridge = create_tool_bridge(&[weather_tool()], Some(&required), None).unwrap();
@@ -1124,7 +1187,7 @@ fn tool_bridge_instructions_match_the_protocol_wording() {
             .instructions
             .replace("{\"type\":\"object\"}", ""),
         many.instructions.replace(
-            "{\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"}",
+            "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}",
             ""
         )
     );
@@ -1138,6 +1201,38 @@ fn tool_bridge_instructions_match_the_protocol_wording() {
     assert!(bare
         .instructions
         .contains("### bare\n(no description provided)\nArguments JSON Schema:\n{\"type\":\"object\",\"properties\":{}}"));
+}
+
+#[test]
+fn tool_schema_and_arguments_preserve_caller_order_and_js_number_spelling() {
+    // Node oracle: JSON.stringify({type:"object",properties:{a:{type:"number",default:1.0,maximum:1e21},"2":{x:1}},required:[]})
+    // renders integer-index keys first and JS number spelling.
+    let parameters: Value = serde_json::from_str(
+        r#"{"type":"object","properties":{"a":{"type":"number","default":1.0,"maximum":1e21},"2":{"x":1}},"required":[]}"#,
+    )
+    .unwrap();
+    let tool = ToolDefinition {
+        name: "ordered".to_string(),
+        description: Some("Ordered schema".to_string()),
+        parameters,
+    };
+    let auto = ToolChoice::Auto;
+    let bridge = create_tool_bridge(&[tool], Some(&auto), None).unwrap();
+    assert!(bridge.instructions.contains(
+        "### ordered\nOrdered schema\nArguments JSON Schema:\n{\"type\":\"object\",\"properties\":{\"2\":{\"x\":1},\"a\":{\"type\":\"number\",\"default\":1,\"maximum\":1e+21}},\"required\":[]}"
+    ));
+
+    // Node oracle: JSON.stringify(JSON.parse('{"b":1,"a":1.0,"2":1e21,"1":2}'))
+    // => '{"1":2,"2":1e+21,"b":1,"a":1}'.
+    let value: Value = serde_json::from_str(r#"{"b":1,"a":1.0,"2":1e21,"1":2}"#).unwrap();
+    assert_eq!(
+        normalise_arguments(value),
+        r#"{"1":2,"2":1e+21,"b":1,"a":1}"#
+    );
+    let value: Value = serde_json::from_str(r#"{"z":1,"a":2,"m":3}"#).unwrap();
+    assert_eq!(normalise_arguments(value), r#"{"z":1,"a":2,"m":3}"#);
+    let borrowed: Value = serde_json::from_str(r#"{"z":1,"a":2}"#).unwrap();
+    assert_eq!(normalise_arguments(&borrowed), r#"{"z":1,"a":2}"#);
 }
 
 #[test]

@@ -20,7 +20,7 @@ axum = "0.8.9"
 hyper = { version = "1.13.1", features = ["http1", "server"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 prometheus = "0.14"
@@ -50,3 +50,9 @@ tempfile = "3"
 # without warning on every scaffold build.
 [lints.cargo]
 unused_dependencies = "allow"
+
+# `serde_json`'s `preserve_order` feature makes `Value`'s map footprint larger,
+# which pushes the pre-existing frozen `AssistantPart` enum past clippy's
+# `large_enum_variant` threshold. Keep the frozen domain type unchanged.
+[lints.clippy]
+large_enum_variant = "allow"
