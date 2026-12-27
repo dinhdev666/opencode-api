@@ -4,6 +4,7 @@
 
 pub mod client;
 pub mod discovery;
+pub mod events;
 pub mod health;
 pub mod models;
 pub mod process;
@@ -18,6 +19,13 @@ pub use client::{
 pub use discovery::{
     find_opencode_binary, is_process_alive, read_service_descriptor, service_descriptor_paths,
     DiscoveryContext, Platform, ServiceDescriptor,
+};
+pub use events::{
+    EventEnvelope, EventFrameDropCounts, EventFrameDropReason, EventHub, EventHubOptions,
+    EventListener, EventStreamSnapshot, EventSubscription, ReconnectGuard, ReconnectListener,
+    ReconnectReason, SubscriptionGuard, DEFAULT_ENSURE_CONNECTED_MS, HEALTHY_CONNECTION_MS,
+    HEARTBEAT_INTERVAL_MS, IDLE_READ_TIMEOUT_MS, INITIAL_RECONNECT_DELAY_MS,
+    MAX_FRAME_BUFFER_BYTES, MAX_RECONNECT_DELAY_MS,
 };
 pub use health::{
     is_retryable_model_failure, system_clock, Clock, ModelFailureLike, ModelHealthEntry,
