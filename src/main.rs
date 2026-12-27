@@ -126,13 +126,15 @@ async fn run_gateway() -> i32 {
             return 1;
         }
     };
+    let url = format!("http://{}:{}", config.host, config.port);
+    log.info(LogFields::new(), &format!("Server listening at {url}"));
     let server = serve(listener, app).await;
 
     log.info(
         LogFields::new()
             .string("service", SERVICE_NAME)
             .string("version", VERSION)
-            .string("url", format!("http://{}:{}", config.host, config.port))
+            .string("url", url)
             .string("workdir", config.workdir.to_string_lossy().into_owned())
             .string("agent", config.agent.clone())
             .boolean(

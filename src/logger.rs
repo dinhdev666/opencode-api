@@ -129,6 +129,11 @@ impl RequestLog {
         self
     }
 
+    pub fn host_opt(mut self, host: Option<String>) -> Self {
+        self.host = host;
+        self
+    }
+
     pub fn remote_address(mut self, address: impl Into<String>) -> Self {
         self.remote_address = Some(address.into());
         self

@@ -28,7 +28,7 @@ use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
 use futures_util::{Stream, StreamExt};
-use hyper::body::Incoming;
+use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -62,7 +62,7 @@ use crate::http::{
     apply_cors_headers, resolve_client_ip, resolve_request_id, AppErrorRenderer,
     ErrorRenderContext, FrameworkError, HttpMetricsRecorder, UNMATCHED_ROUTE,
 };
-use crate::logger::LogFields;
+use crate::logger::{LogFields, Logger, RequestLog};
 use crate::routes::admin::{register_admin_routes, AdminState};
 use crate::routes::health::register_health_routes;
 use crate::routes::metrics::register_metrics_routes;
@@ -263,7 +263,134 @@ pub fn build_server(ctx: Arc<AppContext>) -> Router {
     let inner = router.with_state(ctx);
     Router::new()
         .fallback_service(inner)
-        .layer(middleware::from_fn_with_state(runtime, pipeline))
+        .layer(middleware::from_fn_with_state(runtime.clone(), pipeline))
+        .layer(middleware::from_fn_with_state(runtime, access_log))
+}
+
+/// Fastify-style access logging: one `incoming request` line before any hook
+/// and one `request completed` line when the response body finishes. The
+/// request serializer drops query strings and headers; fields mirror the Node
+/// oracle (`reqId`, `req`, `res.statusCode`, `responseTime`).
+async fn access_log(
+    axum::extract::State(runtime): axum::extract::State<Arc<ServerRuntime>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let ctx = runtime.ctx.clone();
+    let method = request.method().as_str().to_string();
+    let raw_path = request.uri().path().to_string();
+    let headers = request.headers().clone();
+    let request_id = resolve_request_id(&headers);
+    let connection_peer = request
+        .extensions()
+        .get::<ConnectionContext>()
+        .map(|context| context.peer)
+        .or_else(|| {
+            request
+                .extensions()
+                .get::<axum::extract::ConnectInfo<SocketAddr>>()
+                .map(|info| info.0)
+        })
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
+    let peer_ip = connection_peer.ip().to_string();
+    let client_ip = resolve_client_ip(&ctx.config.trust_proxy, &peer_ip, &headers);
+    let request_log = RequestLog::new(method, raw_path)
+        .host_opt(header_value(&headers, "host"))
+        .remote_address(client_ip)
+        .remote_port(connection_peer.port());
+    let started = Instant::now();
+    ctx.log.info(
+        LogFields::new()
+            .string("reqId", request_id.clone())
+            .req(request_log),
+        "incoming request",
+    );
+    let response = next.run(request).await;
+    let status = response.status().as_u16();
+    wrap_access_log_body(response, ctx.log.clone(), request_id, status, started)
+}
+
+struct AccessLogBody {
+    inner: Body,
+    log: Logger,
+    request_id: String,
+    status: u16,
+    started: Instant,
+    finished: bool,
+}
+
+impl AccessLogBody {
+    fn complete(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        self.log.info(
+            LogFields::new()
+                .string("reqId", self.request_id.clone())
+                .field("res", json!({ "statusCode": self.status }))
+                .float("responseTime", elapsed_ms),
+            "request completed",
+        );
+    }
+}
+
+impl HttpBody for AccessLogBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+            Poll::Ready(Some(Err(error))) => {
+                this.complete();
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => {
+                this.complete();
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for AccessLogBody {
+    fn drop(&mut self) {
+        self.complete();
+    }
+}
+
+fn wrap_access_log_body(
+    response: Response,
+    log: Logger,
+    request_id: String,
+    status: u16,
+    started: Instant,
+) -> Response {
+    let (parts, body) = response.into_parts();
+    let wrapped = AccessLogBody {
+        inner: body,
+        log,
+        request_id,
+        status,
+        started,
+        finished: false,
+    };
+    Response::from_parts(parts, Body::new(wrapped))
 }
 
 async fn root_handler() -> Response {
