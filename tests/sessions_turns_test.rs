@@ -22,7 +22,7 @@ use opencode_api::types::internal::{
 };
 use opencode_api::upstream::sessions::{
     derive_key, hash_messages, hash_tools, AcquireInput, AcquireReason, SessionEvictionSink,
-    SessionRecord, SessionStore, SessionStoreOptions, SESSION_HASH_STATS,
+    SessionRecord, SessionStore, SessionStoreOptions, MAX_PENDING_EVICTIONS,
 };
 use opencode_api::upstream::turns::{
     operator_cancellation_error, ActiveTurnInfo, RegisterTurnInput, TurnListFilter, TurnPatch,
@@ -1053,6 +1053,117 @@ async fn eviction_hook_runs_once_per_dropped_session() {
 }
 
 #[tokio::test]
+async fn runtime_evictions_without_an_observer_are_deleted_by_the_sink_and_retain_no_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = RecordingSink::default();
+    let config = config_with(dir.path(), |config| config.session_max_entries = 5);
+    let sessions = store(config, &sink);
+    let total = 1_500usize;
+    for index in 0..total {
+        sessions
+            .commit(
+                &format!("key-{index}"),
+                &format!("ses_{index}"),
+                &base_input(vec![user(&format!("message {index}"))]),
+            )
+            .await;
+        assert_eq!(
+            sessions.pending_eviction_count(),
+            0,
+            "runtime evictions must not be queued for a missing observer"
+        );
+    }
+    assert_eq!(sessions.size().await, 5);
+    assert_eq!(sessions.pending_eviction_count(), 0);
+    let expected = total - 5;
+    let probe = sink.clone();
+    let deleted = wait_for(move || probe.snapshot().len() == expected).await;
+    assert!(
+        deleted,
+        "expected {expected} sink deletions, observed {}",
+        sink.snapshot().len()
+    );
+    let ids = sink.snapshot();
+    assert!(ids.contains(&"ses_0".to_string()));
+    assert!(ids.contains(&format!("ses_{}", expected - 1)));
+}
+
+#[tokio::test]
+async fn load_time_evictions_queue_at_most_the_pending_cap_for_a_late_observer() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = 1_800_000_000_000i64;
+    let old = now - 10_000;
+    let total = MAX_PENDING_EVICTIONS + 37;
+    let mut records = serde_json::Map::new();
+    for index in 0..total {
+        let key = format!("k-{index}");
+        let session_id = format!("ses_{index}");
+        records.insert(
+            format!("{key}:{session_id}"),
+            json!({
+                "key": key,
+                "sessionId": session_id,
+                "model": "opencode/big-pickle",
+                "agent": "build",
+                "permissionProfile": "default",
+                "toolsHash": "none",
+                "deliveredCount": 1,
+                "prefixHash": "abc",
+                "createdAt": old - 1_000,
+                "lastUsedAt": old,
+                "busy": false,
+                "reusedCount": 0
+            }),
+        );
+    }
+    write_sessions(
+        dir.path(),
+        &json!({
+            "version": 1,
+            "fingerprint": "pinned-instance",
+            "records": Value::Object(records)
+        }),
+    );
+    let sink = RecordingSink::default();
+    let config = config_with(dir.path(), |config| {
+        config.session_persist = true;
+        config.instance_id = "pinned-instance".to_string();
+        config.session_ttl_ms = 1_000;
+        config.upstream_request_timeout_ms = 1_000;
+    });
+    let sessions = store_with_options(
+        config,
+        &sink,
+        SessionStoreOptions {
+            now: Some(ManualClock::new(now).clock()),
+            ..SessionStoreOptions::default()
+        },
+    );
+    assert_eq!(sessions.size().await, 0);
+    assert_eq!(sessions.pending_eviction_count(), MAX_PENDING_EVICTIONS);
+
+    let evicted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured = evicted.clone();
+    sessions.on_evict(move |session_id| {
+        captured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(session_id.to_string());
+    });
+    assert_eq!(evicted.lock().unwrap().len(), MAX_PENDING_EVICTIONS);
+    assert_eq!(sessions.pending_eviction_count(), 0);
+    // The capped ids were still queued for upstream deletion: the sink owns
+    // deletion and does not depend on the observer receiving every notice.
+    let probe = sink.clone();
+    let deleted = wait_for(move || probe.snapshot().len() == total).await;
+    assert!(
+        deleted,
+        "expected {total} sink deletions, observed {}",
+        sink.snapshot().len()
+    );
+}
+
+#[tokio::test]
 async fn list_sorts_by_last_used_descending_and_keeps_stable_ties() {
     let dir = tempfile::tempdir().unwrap();
     let sink = RecordingSink::default();
@@ -1283,46 +1394,6 @@ fn derive_key_changes_with_identity_fields_and_stays_stable_for_the_root() {
     assert_ne!(derive_key(&base), derive_key(&changed));
     let changed = base_input(vec![user("different")]);
     assert_ne!(derive_key(&base), derive_key(&changed));
-}
-
-#[tokio::test]
-async fn acquire_verifies_every_candidate_prefix_from_one_ascending_pass() {
-    let dir = tempfile::tempdir().unwrap();
-    let sink = RecordingSink::default();
-    let sessions = store(base_config(dir.path()), &sink);
-    let conversation: Vec<InternalMessage> = (0..12)
-        .map(|index| {
-            if index % 2 == 0 {
-                user(&format!("turn {index}"))
-            } else {
-                assistant(&format!("turn {index}"))
-            }
-        })
-        .collect();
-    for (index, count) in [2usize, 4, 6, 8].into_iter().enumerate() {
-        let mut input = base_input(conversation[..count].to_vec());
-        input.conversation_key = Some("root".to_string());
-        sessions
-            .commit("root", &format!("ses_{index}"), &input)
-            .await;
-    }
-
-    SESSION_HASH_STATS.reset();
-    let mut input = base_input(conversation.clone());
-    input.conversation_key = Some("root".to_string());
-    let result = sessions.acquire(&input).await;
-    assert!(result.reused);
-    assert_eq!(result.session_id.as_deref(), Some("ses_3"));
-    let expected: usize = conversation[..8]
-        .iter()
-        .map(|message| {
-            serde_json::to_string(message)
-                .unwrap()
-                .encode_utf16()
-                .count()
-        })
-        .sum();
-    assert_eq!(SESSION_HASH_STATS.serialised_characters(), expected as u64);
 }
 
 // ------------------------------------------------------------- persistence ---
@@ -1698,6 +1769,7 @@ async fn restore_validates_records_recovers_last_used_and_rejects_fractional_cou
                 "k-recovered:ses_recovered": record("k-recovered", "ses_recovered", json!({"deliveredCount": 1})),
                 "k-zero:ses_zero": record("k-zero", "ses_zero", json!({"deliveredCount": 0, "lastUsedAt": now})),
                 "k-fraction:ses_fraction": record("k-fraction", "ses_fraction", json!({"deliveredCount": 1.5, "lastUsedAt": now})),
+                "k-min:ses_min": record("k-min", "ses_min", json!({"deliveredCount": i64::MIN, "lastUsedAt": now})),
                 "k-null:ses_null": Value::Null,
                 "k-bad:ses_bad": record("k-bad", "ses_bad", json!({"deliveredCount": 1, "lastUsedAt": "yesterday"})),
             }

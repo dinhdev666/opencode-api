@@ -7,7 +7,6 @@
 //! with the Node implementation: a v1 `sessions.json` written by Node loads in
 //! Rust and the other way around, and a foreign fingerprint is ignored.
 
-use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs;
@@ -49,37 +48,40 @@ pub const DEFAULT_SWEEP_INTERVAL_MS: u64 = 60_000;
 /// Default debounce window for persisted writes.
 pub const DEFAULT_SAVE_DEBOUNCE_MS: u64 = 1_000;
 
+/// Maximum pre-registration eviction ids retained for a late `on_evict()`
+/// observer. Upstream deletion already happens through the constructor's sink;
+/// anything beyond this cap is only not replayed to an observer attached later.
+pub const MAX_PENDING_EVICTIONS: usize = 1_024;
+
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
 /// Clock used for timestamps and expiry checks; production is `Date.now()`.
 pub type SessionClock = Clock;
 
-thread_local! {
-    static SERIALISED_CHARACTERS: Cell<u64> = const { Cell::new(0) };
-}
+static SERIALISED_CHARACTERS: AtomicU64 = AtomicU64::new(0);
 
 /// Counters for the prefix/whole-conversation digest work.
 ///
-/// The oracle exposes a mutable `sessionHashStats` object. Rust keeps the count
-/// per thread so parallel tests stay isolated while the hashing passes report
-/// exactly how many serialised UTF-16 code units they fed into SHA-256.
+/// The oracle exposes a mutable process-global `sessionHashStats` object, reported
+/// by `/admin/status` as `serialisedCharacters`. The count is therefore one
+/// process-global atomic shared by every worker thread, not a per-thread value.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SessionHashStats;
 
 impl SessionHashStats {
-    /// Characters fed into conversation digests on this thread.
+    /// Characters fed into conversation digests since startup (or the last reset).
     pub fn serialised_characters(&self) -> u64 {
-        SERIALISED_CHARACTERS.with(Cell::get)
+        SERIALISED_CHARACTERS.load(Ordering::SeqCst)
     }
 
     /// Reset the counter (test helper).
     pub fn reset(&self) {
-        SERIALISED_CHARACTERS.with(|count| count.set(0));
+        SERIALISED_CHARACTERS.store(0, Ordering::SeqCst);
     }
 
     /// Add serialised characters to the counter.
     pub fn add(&self, characters: usize) {
-        SERIALISED_CHARACTERS.with(|count| count.set(count.get() + characters as u64));
+        SERIALISED_CHARACTERS.fetch_add(characters as u64, Ordering::SeqCst);
     }
 }
 
@@ -249,13 +251,17 @@ type EvictHandler = Arc<dyn Fn(&str) + Send + Sync>;
 struct EvictionState {
     handler: Option<EvictHandler>,
     pending: VecDeque<String>,
+    pre_registration: bool,
 }
 
 /// Delivers evictions to the optional observer and to the async deletion sink.
 ///
-/// Like the oracle, evictions that happen before `on_evict()` (load-time expiry
-/// and trimming) are queued and replayed when the handler arrives. Upstream
-/// deletion is fire-and-forget, so eviction never blocks request handling.
+/// Upstream deletion is sink-owned and fire-and-forget, so eviction never blocks
+/// request handling and never depends on an observer being installed. Like the
+/// oracle, evictions that happen while the constructor loads persisted state
+/// (load-time expiry and trimming) are queued up to [`MAX_PENDING_EVICTIONS`] and
+/// replayed when `on_evict()` arrives. Runtime evictions are only delivered to an
+/// observer that was already registered; with no observer they retain nothing.
 struct EvictionNotifier {
     sink: Arc<dyn SessionEvictionSink>,
     state: Mutex<EvictionState>,
@@ -267,6 +273,10 @@ impl EvictionNotifier {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    fn set_pre_registration(&self, value: bool) {
+        self.lock_state().pre_registration = value;
+    }
+
     fn notify(&self, session_id: &str) {
         self.spawn_delete(session_id);
         let handler = {
@@ -274,7 +284,9 @@ impl EvictionNotifier {
             match state.handler.clone() {
                 Some(handler) => Some(handler),
                 None => {
-                    state.pending.push_back(session_id.to_string());
+                    if state.pre_registration && state.pending.len() < MAX_PENDING_EVICTIONS {
+                        state.pending.push_back(session_id.to_string());
+                    }
                     None
                 }
             }
@@ -282,6 +294,10 @@ impl EvictionNotifier {
         if let Some(handler) = handler {
             invoke_handler(&handler, session_id);
         }
+    }
+
+    fn pending_count(&self) -> usize {
+        self.lock_state().pending.len()
     }
 
     fn on_evict<F>(&self, handler: F)
@@ -553,7 +569,9 @@ impl SessionStore {
         let save_debounce_ms = options.save_debounce_ms.unwrap_or(DEFAULT_SAVE_DEBOUNCE_MS);
         let mut state = StoreState::default();
         if config.session_persist {
+            notifier.set_pre_registration(true);
             load_persisted(&config, &logger, (clock)(), &notifier, &mut state);
+            notifier.set_pre_registration(false);
         }
         state.publish_gauges(&metrics);
         Self {
@@ -573,13 +591,25 @@ impl SessionStore {
         }
     }
 
-    /// Register the eviction observer. Pending load-time evictions are delivered
-    /// immediately, matching the oracle's `onEvict()`.
+    /// Register the optional eviction observer.
+    ///
+    /// Upstream deletion is already performed best-effort by the constructor's
+    /// [`SessionEvictionSink`]; this hook is notification only. Load-time
+    /// evictions recorded before this call are replayed immediately (up to
+    /// [`MAX_PENDING_EVICTIONS`]). Register before runtime evictions if they must
+    /// be observed: with no observer installed, runtime evictions retain no ids.
     pub fn on_evict<F>(&self, handler: F)
     where
         F: Fn(&str) + Send + Sync + 'static,
     {
         self.inner.notifier.on_evict(handler);
+    }
+
+    /// Number of pre-registration eviction ids currently queued for a late
+    /// observer. Runtime evictions never grow this queue; load-time entries are
+    /// capped at [`MAX_PENDING_EVICTIONS`].
+    pub fn pending_eviction_count(&self) -> usize {
+        self.inner.notifier.pending_count()
     }
 
     /// Start the background TTL sweeper; repeated calls are no-ops.
@@ -1365,7 +1395,7 @@ fn finite_number(value: Option<&Value>) -> Option<f64> {
 fn js_safe_integer(value: Option<&Value>) -> Option<i64> {
     let value = value?;
     if let Some(integer) = value.as_i64() {
-        return (integer.abs() <= MAX_SAFE_INTEGER).then_some(integer);
+        return (integer.unsigned_abs() <= MAX_SAFE_INTEGER as u64).then_some(integer);
     }
     if let Some(unsigned) = value.as_u64() {
         return (unsigned <= MAX_SAFE_INTEGER as u64).then_some(unsigned as i64);

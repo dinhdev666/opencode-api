@@ -39,8 +39,8 @@ pub use sessions::{
     derive_key, hash_messages, hash_tools, session_hash_stats, AcquireInput, AcquireReason,
     AcquireResult, SessionClock, SessionEvictionSink, SessionHashStats, SessionRecord,
     SessionStore, SessionStoreOptions, DEFAULT_SAVE_DEBOUNCE_MS, DEFAULT_SWEEP_INTERVAL_MS,
-    MAX_CANDIDATES_PER_ROOT, PERSIST_VERSION, SESSION_HASH_STATS, UNKNOWN_PERMISSION_PROFILE,
-    UNKNOWN_TOOLS_HASH,
+    MAX_CANDIDATES_PER_ROOT, MAX_PENDING_EVICTIONS, PERSIST_VERSION, SESSION_HASH_STATS,
+    UNKNOWN_PERMISSION_PROFILE, UNKNOWN_TOOLS_HASH,
 };
 pub use tls::{
     apply_env_tls, apply_tls, build_client, extra_ca_certs_path, load_extra_ca_certs,
