@@ -8,6 +8,7 @@ pub mod adapter;
 pub mod config;
 pub mod errors;
 pub mod logger;
+pub mod media;
 pub mod metrics;
 pub mod startup;
 pub mod types;
