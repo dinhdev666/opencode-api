@@ -873,9 +873,6 @@ async fn pipeline(
                 }
             },
         );
-        if body_complete.load(Ordering::SeqCst) {
-            timeout_state.clear_body_deadline();
-        }
         let code = if let Some(error) = &charge {
             error.code.clone()
         } else {
@@ -903,6 +900,12 @@ async fn pipeline(
             );
         }
         guard.record_status(rendered.status);
+        // The router rejected the target before any request hook ran. Still
+        // consume/drain a declared body so a completed small body clears the
+        // body deadline and keeps the connection usable, while a dribbling body
+        // stays bounded by the wall-clock deadline.
+        let (_parts, body) = request.into_parts();
+        discard_request_body(body, body_complete, timeout_state);
         return rendered_response(rendered);
     };
 

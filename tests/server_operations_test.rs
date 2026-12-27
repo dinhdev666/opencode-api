@@ -2781,6 +2781,24 @@ async fn early_rejections_clear_the_body_deadline_for_keepalive_reuse() {
             ),
             415,
         ),
+        (
+            "malformed target JSON body",
+            format!(
+                "POST /%FF HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                public_body.len(),
+                public_body
+            ),
+            400,
+        ),
+        (
+            "malformed target other content type",
+            format!(
+                "POST /%FF HTTP/1.1\r\nHost: test\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+                parser_body.len(),
+                parser_body
+            ),
+            400,
+        ),
     ];
     for (name, request, expected) in scenarios {
         let mut stream = tokio::net::TcpStream::connect(app.addr)
@@ -2804,5 +2822,39 @@ async fn early_rejections_clear_the_body_deadline_for_keepalive_reuse() {
         assert_eq!(status, 200, "{name}: {body}");
         assert!(body.contains("\"status\":\"ok\""), "{name}: {body}");
     }
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn malformed_target_with_dribbling_body_is_closed_by_the_body_deadline() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let app = TestApp::boot(&[("OPENCODE_BODY_TIMEOUT_MS", "1000")]).await;
+    let mut stream = tokio::net::TcpStream::connect(app.addr)
+        .await
+        .expect("connect");
+    // A declared body that never finishes: the malformed-target 400 must still
+    // be bounded by the wall-clock body deadline and close the socket.
+    stream
+        .write_all(
+            b"POST /%FF HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"model\":",
+        )
+        .await
+        .expect("write partial malformed request");
+    let (status, _) = read_http_response(&mut stream).await;
+    assert_eq!(status, 400);
+    let closed = tokio::time::timeout(Duration::from_secs(4), async {
+        let mut buffer = [0u8; 64];
+        loop {
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => continue,
+            }
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "malformed-target dribbling body was not closed by the body deadline"
+    );
     app.shutdown().await;
 }
