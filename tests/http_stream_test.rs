@@ -630,6 +630,157 @@ async fn dropping_the_last_writer_clone_still_closes_the_stream() {
     assert_eq!(closes.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn channel_transport_hard_cap_destroys_and_never_grows_the_queue() {
+    let (transport, mut body) = ChannelSseTransport::new(ChannelSseTransportOptions {
+        high_water_bytes: 8,
+        max_buffered_bytes: 12,
+    });
+    let closes = Arc::new(AtomicUsize::new(0));
+    let hook = Arc::clone(&closes);
+    let writer = SseWriter::new(
+        transport.clone(),
+        SseWriterOptions {
+            heartbeat_ms: Some(0),
+            drain_timeout_ms: Some(5_000),
+            on_close: Some(Arc::new(move || {
+                hook.fetch_add(1, Ordering::SeqCst);
+            })),
+            ..SseWriterOptions::default()
+        },
+    );
+    assert!(writer.head());
+    // "data: \n\n" is 8 bytes: accepted exactly at the cap boundary and
+    // reported as backpressure at the high-water mark.
+    assert!(writer.frame("", None));
+    assert_eq!(transport.buffered_bytes(), 8);
+    // A second 8-byte frame would push the queue to 16 > 12: the transport must
+    // fail instead of queueing unbounded; the writer closes, cancels the signal
+    // and drops later frames without waiting for the 5 s drain deadline.
+    let started = std::time::Instant::now();
+    assert!(!writer.frame("", None));
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(writer.closed());
+    assert!(writer.closed_signal().is_cancelled());
+    assert!(!writer.is_stalled());
+    assert_eq!(closes.load(Ordering::SeqCst), 1);
+    assert_eq!(transport.buffered_bytes(), 0);
+    assert!(!writer.frame("late", None));
+    assert!(!writer.comment("late"));
+    // The destroyed body stream aborts the HTTP connection rather than ending
+    // cleanly as a successful response.
+    let first = body.next().await.expect("broken-pipe item");
+    assert_eq!(
+        first.expect_err("destroyed transport errors").kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert!(body.next().await.is_none());
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(closes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_transport_multi_thread_accounting_never_spuriously_stalls() {
+    const ROUNDS: usize = 4;
+    const CHUNKS_PER_ROUND: usize = 100_000;
+    const CHUNK: usize = 64;
+    for _ in 0..ROUNDS {
+        let (transport, body) = ChannelSseTransport::new(ChannelSseTransportOptions {
+            high_water_bytes: CHUNK,
+            max_buffered_bytes: 16 * 1024 * 1024,
+        });
+        // A raw polling thread keeps the body stream busy while the producer
+        // writes: no wake-up/park latency hides the enqueue-vs-consume race.
+        let consumer = std::thread::spawn(move || {
+            let waker = futures_util::task::noop_waker_ref();
+            let mut context = std::task::Context::from_waker(waker);
+            let mut body = Box::pin(body);
+            let mut bytes = 0usize;
+            loop {
+                match futures_util::Stream::poll_next(body.as_mut(), &mut context) {
+                    std::task::Poll::Ready(Some(Ok(chunk))) => bytes += chunk.len(),
+                    std::task::Poll::Ready(Some(Err(error))) => {
+                        panic!("transport failed on a healthy stream: {error}")
+                    }
+                    std::task::Poll::Ready(None) => break,
+                    std::task::Poll::Pending => std::hint::spin_loop(),
+                }
+            }
+            // Keep the body stream alive until after `wait_writable` runs, so
+            // the closed token is still clear and only the byte accounting is
+            // under test.
+            (bytes, body)
+        });
+        let chunk = Bytes::from(vec![b'x'; CHUNK]);
+        for _ in 0..CHUNKS_PER_ROUND {
+            match transport.write(chunk.clone()) {
+                SseWrite::Ready | SseWrite::Backpressure => {}
+                SseWrite::Closed => panic!("transport closed while the body was alive"),
+            }
+        }
+        transport.finish();
+        let (received, retained_body) = consumer.join().expect("consumer thread");
+        assert_eq!(received, CHUNKS_PER_ROUND * CHUNK);
+        assert_eq!(
+            transport.buffered_bytes(),
+            0,
+            "write/poll accounting drifted"
+        );
+        let writable = tokio::time::timeout(Duration::from_millis(500), transport.wait_writable())
+            .await
+            .expect("wait_writable must not trust a stale high-water value");
+        assert!(writable);
+        drop(retained_body);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sse_writer_multi_thread_crossing_high_water_never_stalls_a_healthy_stream() {
+    const FRAMES: usize = 1_000;
+    for _ in 0..4 {
+        let (transport, mut body) = ChannelSseTransport::new(ChannelSseTransportOptions {
+            high_water_bytes: 64,
+            max_buffered_bytes: 8 * 1024 * 1024,
+        });
+        let writer = SseWriter::new(
+            transport.clone(),
+            SseWriterOptions {
+                heartbeat_ms: Some(0),
+                drain_timeout_ms: Some(1_000),
+                ..SseWriterOptions::default()
+            },
+        );
+        assert!(writer.head());
+        let consumer = tokio::spawn(async move {
+            let mut chunks = 0usize;
+            let mut bytes = 0usize;
+            while let Some(item) = body.next().await {
+                let item = item.expect("healthy stream chunk");
+                chunks += 1;
+                bytes += item.len();
+            }
+            (chunks, bytes)
+        });
+        let payload = "x".repeat(200);
+        let frame_len = "data: ".len() + payload.len() + "\n\n".len();
+        for _ in 0..FRAMES {
+            assert!(writer.frame(&payload, None));
+            writer.drain().await;
+            assert!(
+                !writer.is_stalled(),
+                "healthy stream was spuriously stalled"
+            );
+            assert!(!writer.closed(), "healthy stream was spuriously closed");
+        }
+        writer.close();
+        let (chunks, bytes) = consumer.await.expect("consumer task");
+        assert_eq!(chunks, FRAMES);
+        assert_eq!(bytes, FRAMES * frame_len);
+        assert!(!writer.is_stalled());
+        assert_eq!(transport.buffered_bytes(), 0);
+    }
+}
+
 // ------------------------------------------------------- real loopback SSE ---
 
 fn axum_sse_response(head: SseHead, body: SseBodyStream) -> Response {

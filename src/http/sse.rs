@@ -9,7 +9,7 @@
 //! destroyed.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -197,15 +197,30 @@ impl Default for ChannelSseTransportOptions {
     }
 }
 
+struct ChannelQueue {
+    sender: Option<mpsc::UnboundedSender<Bytes>>,
+    /// Bytes accepted by the transport but not yet handed to the body stream.
+    /// Guarded together with `sender` so enqueue, byte accounting and the
+    /// watch notification are one atomic transition.
+    queued: usize,
+}
+
 struct ChannelInner {
-    sender: Mutex<Option<mpsc::UnboundedSender<Bytes>>>,
-    queued: AtomicUsize,
+    queue: Mutex<ChannelQueue>,
     queued_tx: watch::Sender<usize>,
     closed: CancelToken,
     destroyed: AtomicBool,
     head: Mutex<Option<SseHead>>,
     high_water_bytes: usize,
     max_buffered_bytes: usize,
+}
+
+impl ChannelInner {
+    fn lock_queue(&self) -> std::sync::MutexGuard<'_, ChannelQueue> {
+        self.queue
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
 }
 
 /// In-process transport between [`SseWriter`] and an HTTP body stream.
@@ -227,8 +242,10 @@ impl ChannelSseTransport {
         let (sender, receiver) = mpsc::unbounded_channel();
         let (queued_tx, _) = watch::channel(0usize);
         let inner = Arc::new(ChannelInner {
-            sender: Mutex::new(Some(sender)),
-            queued: AtomicUsize::new(0),
+            queue: Mutex::new(ChannelQueue {
+                sender: Some(sender),
+                queued: 0,
+            }),
             queued_tx,
             closed: CancelToken::new(),
             destroyed: AtomicBool::new(false),
@@ -267,7 +284,7 @@ impl ChannelSseTransport {
 
     /// Bytes accepted by the transport but not yet handed to the body stream.
     pub fn buffered_bytes(&self) -> usize {
-        self.inner.queued.load(Ordering::SeqCst)
+        self.inner.lock_queue().queued
     }
 }
 
@@ -292,34 +309,41 @@ impl SseTransport for ChannelSseTransport {
         if self.inner.destroyed.load(Ordering::SeqCst) || self.inner.closed.is_cancelled() {
             return SseWrite::Closed;
         }
-        let mut sender = self
-            .inner
-            .sender
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let current = self.inner.queued.load(Ordering::SeqCst);
+        let mut queue = self.inner.lock_queue();
+        // Re-check under the accounting lock: `finish()`, `destroy()` and the
+        // body drop may have raced the lock-free pre-check.
+        if self.inner.destroyed.load(Ordering::SeqCst) || self.inner.closed.is_cancelled() {
+            return SseWrite::Closed;
+        }
+        let current = queue.queued;
         if current.saturating_add(chunk.len()) > self.inner.max_buffered_bytes {
             // Never grow the queue past the hard cap: fail the transport so the
-            // body stream aborts the connection instead. Mark destroyed before
-            // dropping the sender so a woken body stream observes the abort.
+            // body stream aborts the connection instead. Every queue mutation
+            // happens under the one lock, so the count and watch value cannot
+            // drift from the bytes actually queued.
+            queue.sender = None;
+            queue.queued = 0;
+            self.inner.queued_tx.send_replace(0);
             self.inner.destroyed.store(true, Ordering::SeqCst);
-            let _ = sender.take();
+            drop(queue);
             self.inner.closed.cancel();
             return SseWrite::Closed;
         }
-        let Some(sender) = sender.as_ref() else {
+        let Some(sender) = queue.sender.clone() else {
             return SseWrite::Closed;
         };
         if sender.send(chunk.clone()).is_err() {
+            queue.sender = None;
+            queue.queued = 0;
+            self.inner.queued_tx.send_replace(0);
+            drop(queue);
             self.inner.closed.cancel();
             return SseWrite::Closed;
         }
-        let queued = self
-            .inner
-            .queued
-            .fetch_add(chunk.len(), Ordering::SeqCst)
-            .saturating_add(chunk.len());
+        let queued = current.saturating_add(chunk.len());
+        queue.queued = queued;
         self.inner.queued_tx.send_replace(queued);
+        drop(queue);
         if queued >= self.inner.high_water_bytes {
             SseWrite::Backpressure
         } else {
@@ -328,16 +352,22 @@ impl SseTransport for ChannelSseTransport {
     }
 
     async fn wait_writable(&self) -> bool {
-        let mut queued = self.inner.queued_tx.subscribe();
+        let mut wake = self.inner.queued_tx.subscribe();
         loop {
             if self.inner.destroyed.load(Ordering::SeqCst) || self.inner.closed.is_cancelled() {
                 return false;
             }
-            if *queued.borrow_and_update() < self.inner.high_water_bytes {
-                return true;
+            // The watch channel is only a wake-up hint; the byte count guarded
+            // by the queue mutex is authoritative. Never decide from a
+            // potentially stale notification value.
+            {
+                let queue = self.inner.lock_queue();
+                if queue.queued < self.inner.high_water_bytes {
+                    return true;
+                }
             }
             tokio::select! {
-                changed = queued.changed() => {
+                changed = wake.changed() => {
                     if changed.is_err() {
                         return false;
                     }
@@ -348,22 +378,16 @@ impl SseTransport for ChannelSseTransport {
     }
 
     fn finish(&self) {
-        let _ = self
-            .inner
-            .sender
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take();
+        self.inner.lock_queue().sender = None;
     }
 
     fn destroy(&self) {
+        let mut queue = self.inner.lock_queue();
+        queue.sender = None;
+        queue.queued = 0;
+        self.inner.queued_tx.send_replace(0);
         self.inner.destroyed.store(true, Ordering::SeqCst);
-        let _ = self
-            .inner
-            .sender
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take();
+        drop(queue);
         self.inner.closed.cancel();
     }
 
@@ -415,9 +439,14 @@ impl Stream for SseBodyStream {
                     return Poll::Ready(None);
                 }
                 let len = chunk.len();
-                let previous = this.inner.queued.fetch_sub(len, Ordering::SeqCst);
-                let remaining = previous.saturating_sub(len);
-                this.inner.queued_tx.send_replace(remaining);
+                // Decrement under the same lock `write()` holds from enqueue to
+                // count update, so a fast consumer can never subtract before
+                // the producer adds.
+                {
+                    let mut queue = this.inner.lock_queue();
+                    queue.queued = queue.queued.saturating_sub(len);
+                    this.inner.queued_tx.send_replace(queue.queued);
+                }
                 Poll::Ready(Some(Ok(chunk)))
             }
             Poll::Ready(None) => {
@@ -438,6 +467,11 @@ impl Stream for SseBodyStream {
 
 impl Drop for SseBodyStream {
     fn drop(&mut self) {
+        let mut queue = self.inner.lock_queue();
+        queue.sender = None;
+        queue.queued = 0;
+        self.inner.queued_tx.send_replace(0);
+        drop(queue);
         self.inner.closed.cancel();
     }
 }
