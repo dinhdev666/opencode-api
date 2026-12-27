@@ -29,8 +29,11 @@ use crate::errors::{from_upstream_error, ApiError, ErrorKind};
 use crate::logger::{LogFields, Logger};
 use crate::metrics::Metrics;
 use crate::types::opencode::{
-    AgentInfo, Message, ModelCapabilities, ModelCost, ModelCostCache, ModelInfo, ModelLimit,
-    ModelTime, PromptFileAttachment, ProviderInfo, SessionInfo, TokenUsage, Variant,
+    AgentInfo, AgentRequest, AssistantMessage, AssistantPart, IdleMessage, LocationRef, Message,
+    MessageOutcome, MessageTime, ModelCapabilities, ModelCost, ModelCostCache, ModelInfo,
+    ModelLimit, ModelRef, ModelTime, OpencodeFinish, PermissionRule, PromptFileAttachment,
+    ProviderInfo, SessionInfo, SessionTime, StructuredError, StructuredErrorResponse, TokenCache,
+    TokenUsage, ToolPartState, UserMessage, Variant,
 };
 use crate::upstream::process::{basic_auth_header, UpstreamControl, UpstreamEndpoint};
 use crate::upstream::tls::{apply_env_tls, apply_tls};
@@ -111,7 +114,7 @@ pub struct GenerateOptions {
 }
 
 /// Acknowledgement returned by `POST /api/session/{id}/prompt`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct PromptAcknowledgement {
     pub id: String,
 }
@@ -136,8 +139,16 @@ struct RawResponse {
 }
 
 enum ExchangeError {
-    Network(reqwest::Error),
-    TooLarge { status: u16, max_bytes: u64 },
+    /// The request failed before a response head was received (connection
+    /// refused/reset, TLS, protocol error). Node's undici reports `fetch failed`.
+    Send,
+    /// The response head arrived but the body stream failed (reset, truncated
+    /// body, invalid chunk). Node's undici reports `terminated`.
+    Body,
+    TooLarge {
+        status: u16,
+        max_bytes: u64,
+    },
 }
 
 enum ExchangeResult {
@@ -242,32 +253,37 @@ impl OpencodeClient {
     ///
     /// The metric label defaults to `"request"`; use
     /// [`OpencodeClient::request_with_operation`] to name the logical
-    /// operation explicitly.
-    pub async fn request<T: DeserializeOwned>(
+    /// operation explicitly. The request succeeds as soon as the 2xx body is
+    /// accepted as a JSON object, like the Node oracle; a typed `T` that does
+    /// not fit the answer is converted through its default instead of turning
+    /// a Node success into an error.
+    pub async fn request<T: DeserializeOwned + Default>(
         &self,
         path: &str,
         options: RequestOptions,
     ) -> Result<T, ApiError> {
-        self.send(path, options, "request", false).await
+        let value = self.send(path, options, "request", false).await?;
+        Ok(serde_json::from_value::<T>(value).unwrap_or_default())
     }
 
     /// Perform a JSON request with an explicit metric operation label.
-    pub async fn request_with_operation<T: DeserializeOwned>(
+    pub async fn request_with_operation<T: DeserializeOwned + Default>(
         &self,
         path: &str,
         options: RequestOptions,
         operation: &str,
     ) -> Result<T, ApiError> {
-        self.send(path, options, operation, false).await
+        let value = self.send(path, options, operation, false).await?;
+        Ok(serde_json::from_value::<T>(value).unwrap_or_default())
     }
 
-    async fn send<T: DeserializeOwned>(
+    async fn send(
         &self,
         path: &str,
         options: RequestOptions,
         operation: &str,
         allow_empty_body: bool,
-    ) -> Result<T, ApiError> {
+    ) -> Result<Value, ApiError> {
         let endpoint = self.upstream.resolve().await?;
         let started = Instant::now();
         let timeout_ms = options.timeout_ms.unwrap_or(if options.catalogue {
@@ -285,16 +301,10 @@ impl OpencodeClient {
             .exchange(&endpoint, path, &options, timeout_ms, allow_empty_body)
             .await;
         match outcome {
-            ExchangeOutcome::Value(value) => match serde_json::from_value::<T>(value) {
-                Ok(typed) => {
-                    self.record(operation, "success", started);
-                    Ok(typed)
-                }
-                Err(_) => {
-                    self.record(operation, "invalid_json", started);
-                    Err(malformed_data_error())
-                }
-            },
+            ExchangeOutcome::Value(value) => {
+                self.record(operation, "success", started);
+                Ok(value)
+            }
             ExchangeOutcome::Failed {
                 outcome,
                 error,
@@ -324,6 +334,19 @@ impl OpencodeClient {
             .observe(&[("operation", operation)], started.elapsed().as_secs_f64());
     }
 
+    fn network_failure(&self, reason: &str, endpoint: &UpstreamEndpoint) -> ExchangeOutcome {
+        self.upstream.mark_stale(
+            &format!("Upstream request failed: {reason}"),
+            Some(endpoint.generation),
+        );
+        ExchangeOutcome::Failed {
+            outcome: "network_error".to_string(),
+            error: ApiError::unavailable(format!("Could not reach the OpenCode server: {reason}"))
+                .with_code("upstream_unreachable"),
+            debug_err: Some(reason.to_string()),
+        }
+    }
+
     async fn exchange(
         &self,
         endpoint: &UpstreamEndpoint,
@@ -334,21 +357,7 @@ impl OpencodeClient {
     ) -> ExchangeOutcome {
         let client = match &self.http {
             Ok(client) => client,
-            Err(reason) => {
-                let reason = reason.clone();
-                self.upstream.mark_stale(
-                    &format!("Upstream request failed: {reason}"),
-                    Some(endpoint.generation),
-                );
-                return ExchangeOutcome::Failed {
-                    outcome: "network_error".to_string(),
-                    error: ApiError::unavailable(format!(
-                        "Could not reach the OpenCode server: {reason}"
-                    ))
-                    .with_code("upstream_unreachable"),
-                    debug_err: Some(reason),
-                };
-            }
+            Err(_) => return self.network_failure("fetch failed", endpoint),
         };
         let mut request = client.request(options.method.to_reqwest(), build_url(endpoint, path));
         if let Some(authorization) = basic_auth_header(endpoint.password.as_deref()) {
@@ -362,16 +371,11 @@ impl OpencodeClient {
                 }
                 Err(error) => {
                     let reason = format!("could not serialize the request body: {error}");
-                    self.upstream.mark_stale(
-                        &format!("Upstream request failed: {reason}"),
-                        Some(endpoint.generation),
-                    );
                     return ExchangeOutcome::Failed {
-                        outcome: "network_error".to_string(),
-                        error: ApiError::unavailable(format!(
-                            "Could not reach the OpenCode server: {reason}"
-                        ))
-                        .with_code("upstream_unreachable"),
+                        outcome: "invalid_json".to_string(),
+                        error: ApiError::internal(format!(
+                            "Could not serialize the upstream request body: {error}"
+                        )),
                         debug_err: Some(reason),
                     };
                 }
@@ -379,7 +383,7 @@ impl OpencodeClient {
         }
         let max_bytes = self.config.max_upstream_response_bytes;
         let exchange_future = async move {
-            let response = request.send().await.map_err(ExchangeError::Network)?;
+            let response = request.send().await.map_err(|_| ExchangeError::Send)?;
             let status = response.status().as_u16();
             if status == 401 {
                 // Release the body before throwing: dropping the response
@@ -445,20 +449,11 @@ impl OpencodeClient {
                     debug_err: None,
                 }
             }
-            ExchangeResult::Done(Err(ExchangeError::Network(error))) => {
-                let reason = error.to_string();
-                self.upstream.mark_stale(
-                    &format!("Upstream request failed: {reason}"),
-                    Some(endpoint.generation),
-                );
-                ExchangeOutcome::Failed {
-                    outcome: "network_error".to_string(),
-                    error: ApiError::unavailable(format!(
-                        "Could not reach the OpenCode server: {reason}"
-                    ))
-                    .with_code("upstream_unreachable"),
-                    debug_err: Some(reason),
-                }
+            ExchangeResult::Done(Err(ExchangeError::Send)) => {
+                self.network_failure("fetch failed", endpoint)
+            }
+            ExchangeResult::Done(Err(ExchangeError::Body)) => {
+                self.network_failure("terminated", endpoint)
             }
             ExchangeResult::Done(Ok(raw)) => {
                 self.classify_response(raw, endpoint, allow_empty_body)
@@ -531,7 +526,7 @@ impl OpencodeClient {
     /// exactly like `isUsableModelInfo()` + `normaliseModelInfo()`.
     pub async fn list_models(&self) -> Result<Vec<ModelInfo>, ApiError> {
         let response = self
-            .send::<Value>(
+            .send(
                 "/api/model",
                 RequestOptions {
                     catalogue: true,
@@ -550,7 +545,7 @@ impl OpencodeClient {
     /// List the upstream providers.
     pub async fn list_providers(&self) -> Result<Vec<ProviderInfo>, ApiError> {
         let response = self
-            .send::<Value>(
+            .send(
                 "/api/provider",
                 RequestOptions {
                     catalogue: true,
@@ -562,14 +557,14 @@ impl OpencodeClient {
             .await?;
         Ok(data_array(&response)
             .iter()
-            .filter_map(|entry| serde_json::from_value::<ProviderInfo>(entry.clone()).ok())
+            .filter_map(parse_provider_info)
             .collect())
     }
 
     /// List the upstream agents.
     pub async fn list_agents(&self) -> Result<Vec<AgentInfo>, ApiError> {
         let response = self
-            .send::<Value>(
+            .send(
                 "/api/agent",
                 RequestOptions {
                     catalogue: true,
@@ -581,7 +576,7 @@ impl OpencodeClient {
             .await?;
         Ok(data_array(&response)
             .iter()
-            .filter_map(|entry| serde_json::from_value::<AgentInfo>(entry.clone()).ok())
+            .filter_map(parse_agent_info)
             .collect())
     }
 
@@ -602,7 +597,7 @@ impl OpencodeClient {
             ))
         })?;
         let response = self
-            .send::<Value>(
+            .send(
                 "/api/session",
                 RequestOptions {
                     method: HttpMethod::Post,
@@ -615,14 +610,13 @@ impl OpencodeClient {
             )
             .await?;
         let data = require_data_id(&response, "a session")?;
-        serde_json::from_value::<SessionInfo>(Value::Object(data.clone()))
-            .map_err(|_| malformed_data_error())
+        Ok(parse_session_info(&Value::Object(data.clone())).unwrap_or_default())
     }
 
     /// Fetch one session, requiring an object `data` envelope.
     pub async fn get_session(&self, session_id: &str) -> Result<SessionInfo, ApiError> {
         let response = self
-            .send::<Value>(
+            .send(
                 &format!("/api/session/{}", encode_path_segment(session_id)),
                 RequestOptions::default(),
                 "session.get",
@@ -630,8 +624,7 @@ impl OpencodeClient {
             )
             .await?;
         let data = require_data_object(&response)?;
-        serde_json::from_value::<SessionInfo>(Value::Object(data.clone()))
-            .map_err(|_| malformed_data_error())
+        Ok(parse_session_info(&Value::Object(data.clone())).unwrap_or_default())
     }
 
     /// Fetch the session messages; a non-array `data` is an empty list.
@@ -641,7 +634,7 @@ impl OpencodeClient {
         options: GetMessagesOptions,
     ) -> Result<Vec<Message>, ApiError> {
         let response = self
-            .send::<Value>(
+            .send(
                 &format!("/api/session/{}/message", encode_path_segment(session_id)),
                 RequestOptions {
                     timeout_ms: options.timeout_ms,
@@ -654,7 +647,7 @@ impl OpencodeClient {
             .await?;
         Ok(data_array(&response)
             .iter()
-            .filter_map(|entry| serde_json::from_value::<Message>(entry.clone()).ok())
+            .filter_map(parse_message)
             .collect())
     }
 
@@ -675,7 +668,7 @@ impl OpencodeClient {
             payload.insert("files".to_string(), value);
         }
         let response = self
-            .send::<Value>(
+            .send(
                 &format!("/api/session/{}/prompt", encode_path_segment(session_id)),
                 RequestOptions {
                     method: HttpMethod::Post,
@@ -698,7 +691,7 @@ impl OpencodeClient {
 
     /// Interrupt the running turn of a session.
     pub async fn interrupt(&self, session_id: &str) -> Result<(), ApiError> {
-        self.send::<Value>(
+        self.send(
             &format!("/api/session/{}/interrupt", encode_path_segment(session_id)),
             RequestOptions {
                 method: HttpMethod::Post,
@@ -716,7 +709,7 @@ impl OpencodeClient {
     /// Delete a session. The success shape is not validated: a void operation
     /// only requires the upstream to accept the DELETE.
     pub async fn delete_session(&self, session_id: &str) -> Result<(), ApiError> {
-        self.send::<Value>(
+        self.send(
             &format!("/api/session/{}", encode_path_segment(session_id)),
             RequestOptions {
                 method: HttpMethod::Delete,
@@ -739,7 +732,7 @@ impl OpencodeClient {
         options: GenerateOptions,
     ) -> Result<GenerateResult, ApiError> {
         let response = self
-            .send::<Value>(
+            .send(
                 &format!("/api/session/{}/generate", encode_path_segment(session_id)),
                 RequestOptions {
                     method: HttpMethod::Post,
@@ -752,19 +745,15 @@ impl OpencodeClient {
                 false,
             )
             .await?;
-        match response.get("data") {
-            None | Some(Value::Null) => Ok(GenerateResult::default()),
-            Some(Value::Object(_)) => {
-                let data = response.get("data").cloned().unwrap_or(Value::Null);
-                serde_json::from_value::<GenerateResult>(data).map_err(|_| malformed_data_error())
-            }
-            Some(_) => Err(malformed_data_error()),
-        }
+        Ok(response
+            .get("data")
+            .map(parse_generate_result)
+            .unwrap_or_default())
     }
 
     /// Cheap reachability probe used by `/ready`.
     pub async fn ping(&self) -> bool {
-        self.send::<Value>(
+        self.send(
             "/api/model",
             RequestOptions {
                 timeout_ms: Some(PING_TIMEOUT_MS),
@@ -824,7 +813,7 @@ async fn read_bounded_response(
     let mut stream = response.bytes_stream();
     let mut bytes: Vec<u8> = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(ExchangeError::Network)?;
+        let chunk = chunk.map_err(|_| ExchangeError::Body)?;
         let total = (bytes.len() as u64).saturating_add(chunk.len() as u64);
         if total > max_bytes {
             drop(stream);
@@ -892,6 +881,328 @@ fn data_array(response: &Value) -> &[Value] {
     match response.get("data") {
         Some(Value::Array(items)) => items.as_slice(),
         _ => &[],
+    }
+}
+
+// ---------------------------------------------- tolerant typed conversion ---
+//
+// The Node oracle treats upstream JSON as untyped records and only dereferences
+// a handful of fields. Rust's typed structs are kept, but every optional or
+// loosely-typed field defaults instead of failing the whole entry/message, so a
+// wrong-typed optional field never turns a Node success into a 503 or drops an
+// entry Node keeps.
+
+fn string_field(record: &Map<String, Value>, key: &str) -> String {
+    record
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn number_i64(value: Option<&Value>) -> Option<i64> {
+    value.and_then(|value| {
+        value.as_i64().or_else(|| {
+            value
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .map(|number| number as i64)
+        })
+    })
+}
+
+fn number_u64(value: Option<&Value>) -> Option<u64> {
+    value.and_then(|value| {
+        value.as_u64().or_else(|| {
+            value
+                .as_f64()
+                .filter(|number| number.is_finite() && *number >= 0.0)
+                .map(|number| number as u64)
+        })
+    })
+}
+
+fn parse_provider_info(entry: &Value) -> Option<ProviderInfo> {
+    let record = entry.as_object()?;
+    Some(ProviderInfo {
+        id: string_field(record, "id"),
+        canonical: optional_string(record, "canonical"),
+        integration_id: optional_string(record, "integrationID"),
+        name: string_field(record, "name"),
+        activation: string_field(record, "activation"),
+        package: string_field(record, "package"),
+    })
+}
+
+fn parse_model_ref(record: &Map<String, Value>) -> ModelRef {
+    ModelRef {
+        id: string_field(record, "id"),
+        provider_id: string_field(record, "providerID"),
+        variant: optional_string(record, "variant"),
+    }
+}
+
+fn parse_agent_request(record: &Map<String, Value>) -> AgentRequest {
+    AgentRequest {
+        settings: record.get("settings").and_then(Value::as_object).cloned(),
+        headers: normalise_headers(record.get("headers")),
+        body: record.get("body").and_then(Value::as_object).cloned(),
+    }
+}
+
+fn parse_permission_rule(value: &Value) -> Option<PermissionRule> {
+    let record = value.as_object()?;
+    Some(PermissionRule {
+        action: string_field(record, "action"),
+        resource: string_field(record, "resource"),
+        effect: string_field(record, "effect"),
+    })
+}
+
+fn parse_agent_info(entry: &Value) -> Option<AgentInfo> {
+    let record = entry.as_object()?;
+    Some(AgentInfo {
+        id: string_field(record, "id"),
+        name: string_field(record, "name"),
+        model: record
+            .get("model")
+            .and_then(Value::as_object)
+            .map(parse_model_ref),
+        request: record
+            .get("request")
+            .and_then(Value::as_object)
+            .map(parse_agent_request),
+        system: optional_string(record, "system"),
+        description: optional_string(record, "description"),
+        mode: string_field(record, "mode"),
+        hidden: js_truthy(record.get("hidden")),
+        steps: number_u64(record.get("steps")),
+        permissions: record
+            .get("permissions")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(parse_permission_rule).collect()),
+    })
+}
+
+fn parse_token_usage(value: &Value) -> Option<TokenUsage> {
+    let record = value.as_object()?;
+    let cache = record
+        .get("cache")
+        .and_then(Value::as_object)
+        .map(|cache| TokenCache {
+            read: cache.get("read").and_then(Value::as_f64).unwrap_or(0.0),
+            write: cache.get("write").and_then(Value::as_f64).unwrap_or(0.0),
+        });
+    Some(TokenUsage {
+        input: record.get("input").and_then(Value::as_f64).unwrap_or(0.0),
+        output: record.get("output").and_then(Value::as_f64).unwrap_or(0.0),
+        reasoning: record
+            .get("reasoning")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+        cache,
+    })
+}
+
+fn parse_location_ref(value: Option<&Value>) -> LocationRef {
+    let directory = value
+        .and_then(Value::as_object)
+        .map(|record| string_field(record, "directory"))
+        .unwrap_or_default();
+    LocationRef { directory }
+}
+
+fn parse_session_time(value: Option<&Value>) -> SessionTime {
+    let Some(record) = value.and_then(Value::as_object) else {
+        return SessionTime::default();
+    };
+    SessionTime {
+        created: number_i64(record.get("created")).unwrap_or(0),
+        updated: number_i64(record.get("updated")).unwrap_or(0),
+        busy: number_i64(record.get("busy")),
+        idle: number_i64(record.get("idle")),
+        viewed: number_i64(record.get("viewed")),
+        archived: number_i64(record.get("archived")),
+    }
+}
+
+fn parse_session_info(value: &Value) -> Option<SessionInfo> {
+    let record = value.as_object()?;
+    Some(SessionInfo {
+        id: string_field(record, "id"),
+        parent_id: optional_string(record, "parentID"),
+        project_id: string_field(record, "projectID"),
+        agent: optional_string(record, "agent"),
+        model: record
+            .get("model")
+            .and_then(Value::as_object)
+            .map(parse_model_ref),
+        cost: record.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
+        tokens: record
+            .get("tokens")
+            .and_then(parse_token_usage)
+            .unwrap_or_default(),
+        outcome: record
+            .get("outcome")
+            .and_then(Value::as_str)
+            .and_then(parse_message_outcome),
+        time: parse_session_time(record.get("time")),
+        title: optional_string(record, "title"),
+        metadata: record.get("metadata").cloned(),
+        permissions: record
+            .get("permissions")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(parse_permission_rule).collect()),
+        location: parse_location_ref(record.get("location")),
+    })
+}
+
+fn parse_message_time(value: Option<&Value>) -> MessageTime {
+    let Some(record) = value.and_then(Value::as_object) else {
+        return MessageTime::default();
+    };
+    MessageTime {
+        created: number_i64(record.get("created")).unwrap_or(0),
+        first_token: number_i64(record.get("firstToken")),
+        streamed: number_i64(record.get("streamed")),
+        completed: number_i64(record.get("completed")),
+    }
+}
+
+fn parse_message_outcome(value: &str) -> Option<MessageOutcome> {
+    match value {
+        "succeeded" => Some(MessageOutcome::Succeeded),
+        "failed" => Some(MessageOutcome::Failed),
+        "interrupted" => Some(MessageOutcome::Interrupted),
+        _ => None,
+    }
+}
+
+fn parse_finish(value: &str) -> Option<OpencodeFinish> {
+    match value {
+        "stop" => Some(OpencodeFinish::Stop),
+        "length" => Some(OpencodeFinish::Length),
+        "tool-calls" => Some(OpencodeFinish::ToolCalls),
+        "content-filter" => Some(OpencodeFinish::ContentFilter),
+        "error" => Some(OpencodeFinish::Error),
+        "unknown" => Some(OpencodeFinish::Unknown),
+        _ => None,
+    }
+}
+
+fn parse_structured_error(value: &Value) -> Option<StructuredError> {
+    let record = value.as_object()?;
+    Some(StructuredError {
+        r#type: optional_string(record, "type"),
+        message: optional_string(record, "message"),
+        status: number_i64(record.get("status")),
+        response: record
+            .get("response")
+            .and_then(Value::as_object)
+            .map(|response| StructuredErrorResponse {
+                body: string_field(response, "body"),
+            }),
+        retry_after_ms: record.get("retryAfterMs").and_then(Value::as_f64),
+    })
+}
+
+fn parse_tool_part_state(record: &Map<String, Value>) -> ToolPartState {
+    ToolPartState {
+        status: optional_string(record, "status"),
+        input: record.get("input").cloned(),
+        output: record.get("output").cloned(),
+        error: record.get("error").cloned(),
+    }
+}
+
+fn parse_assistant_part(value: &Value) -> Option<AssistantPart> {
+    let record = value.as_object()?;
+    match record.get("type").and_then(Value::as_str)? {
+        "text" => Some(AssistantPart::Text {
+            text: string_field(record, "text"),
+        }),
+        "reasoning" => Some(AssistantPart::Reasoning {
+            text: string_field(record, "text"),
+        }),
+        "tool" => Some(AssistantPart::Tool {
+            id: string_field(record, "id"),
+            name: string_field(record, "name"),
+            executed: record.get("executed").and_then(Value::as_bool),
+            state: record
+                .get("state")
+                .and_then(Value::as_object)
+                .map(parse_tool_part_state),
+        }),
+        _ => None,
+    }
+}
+
+fn parse_assistant_message(record: &Map<String, Value>) -> AssistantMessage {
+    AssistantMessage {
+        id: string_field(record, "id"),
+        time: parse_message_time(record.get("time")),
+        agent: string_field(record, "agent"),
+        model: record
+            .get("model")
+            .and_then(Value::as_object)
+            .map(parse_model_ref)
+            .unwrap_or_default(),
+        content: record
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(parse_assistant_part).collect())
+            .unwrap_or_default(),
+        finish: record
+            .get("finish")
+            .and_then(Value::as_str)
+            .and_then(parse_finish),
+        raw_finish: optional_string(record, "rawFinish"),
+        cost: record.get("cost").and_then(Value::as_f64),
+        tokens: record.get("tokens").and_then(parse_token_usage),
+        error: record.get("error").and_then(parse_structured_error),
+    }
+}
+
+fn parse_user_message(record: &Map<String, Value>) -> UserMessage {
+    UserMessage {
+        id: string_field(record, "id"),
+        time: parse_message_time(record.get("time")),
+        text: string_field(record, "text"),
+    }
+}
+
+fn parse_idle_message(record: &Map<String, Value>) -> IdleMessage {
+    IdleMessage {
+        id: string_field(record, "id"),
+        time: parse_message_time(record.get("time")),
+        outcome: record
+            .get("outcome")
+            .and_then(Value::as_str)
+            .and_then(parse_message_outcome),
+        error: record.get("error").and_then(parse_structured_error),
+    }
+}
+
+fn parse_message(entry: &Value) -> Option<Message> {
+    let record = entry.as_object()?;
+    match record.get("type").and_then(Value::as_str)? {
+        "assistant" => Some(Message::Assistant(Box::new(parse_assistant_message(
+            record,
+        )))),
+        "user" => Some(Message::User(parse_user_message(record))),
+        "idle" => Some(Message::Idle(parse_idle_message(record))),
+        _ => None,
+    }
+}
+
+fn parse_generate_result(value: &Value) -> GenerateResult {
+    let Some(record) = value.as_object() else {
+        return GenerateResult::default();
+    };
+    GenerateResult {
+        text: string_field(record, "text"),
+        tokens: record.get("tokens").and_then(parse_token_usage),
+        cost: record.get("cost").and_then(Value::as_f64),
     }
 }
 

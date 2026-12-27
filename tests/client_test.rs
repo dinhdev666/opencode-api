@@ -31,7 +31,8 @@ use opencode_api::errors::ApiError;
 use opencode_api::logger::Logger;
 use opencode_api::metrics::{create_metrics, Metrics};
 use opencode_api::types::opencode::{
-    Message, ModelRef, PromptFileAttachment, PromptFileSource, SessionCreateRequest,
+    AssistantPart, Message, MessageOutcome, ModelRef, OpencodeFinish, PromptFileAttachment,
+    PromptFileSource, SessionCreateRequest, SessionInfo,
 };
 use opencode_api::upstream::client::{
     GenerateOptions, GetMessagesOptions, HttpMethod, OpencodeClient, OpencodeClientOptions,
@@ -300,6 +301,38 @@ fn refused_url() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind and release port");
     let address = listener.local_addr().expect("released address");
     drop(listener);
+    format!("http://{address}")
+}
+
+/// A raw one-shot TCP server that reads the request head and then hands the
+/// socket to `handler` for the response (or an abrupt close).
+async fn raw_exchange_server<F, Fut>(handler: F) -> String
+where
+    F: FnOnce(tokio::net::TcpStream) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind raw upstream");
+    let address = listener.local_addr().expect("raw upstream address");
+    tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                match socket.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        buffer.extend_from_slice(&chunk[..read]);
+                        if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            handler(socket).await;
+        }
+    });
     format!("http://{address}")
 }
 
@@ -1082,18 +1115,21 @@ async fn network_errors_mark_the_endpoint_stale() {
     assert_eq!(error.status, 503);
     assert_eq!(error.kind, opencode_api::errors::ErrorKind::OverloadedError);
     assert_eq!(error.code, "upstream_unreachable");
-    assert!(
-        error
-            .message
-            .starts_with("Could not reach the OpenCode server:"),
-        "{}",
-        error.message
+    assert_eq!(
+        error.message,
+        "Could not reach the OpenCode server: fetch failed"
     );
+    assert!(!error.message.contains("http://"), "{}", error.message);
+    assert!(!error.message.contains("127.0.0.1"), "{}", error.message);
     assert_eq!(outcomes(&fixture, "model.list", "network_error"), 1.0);
     assert_eq!(duration_count(&fixture, "model.list"), 1);
     let stale = fixture.upstream.stale_reasons();
-    assert_eq!(stale.len(), 1);
-    assert!(stale[0].contains("failed"), "{:?}", stale[0]);
+    assert_eq!(
+        stale,
+        vec!["Upstream request failed: fetch failed".to_string()]
+    );
+    assert!(!stale[0].contains("http://"));
+    assert!(!stale[0].contains("127.0.0.1"));
     assert!(fixture.upstream.reprobe_reasons().is_empty());
     assert_eq!(
         *fixture.upstream.stale_generations.lock().unwrap(),
@@ -1109,8 +1145,108 @@ async fn network_errors_mark_the_endpoint_stale() {
     assert_eq!(line["level"], 20);
     assert_eq!(line["operation"], "model.list");
     assert_eq!(line["outcome"], "network_error");
-    assert!(line["err"]["message"].is_string());
+    assert_eq!(line["err"]["message"], "fetch failed");
     assert!(!logs.iter().any(|line| line.contains("Authorization")));
+    assert!(!logs.iter().any(|line| line.contains("http://")));
+    assert!(!logs.iter().any(|line| line.contains("127.0.0.1")));
+}
+
+#[tokio::test]
+async fn network_failure_reasons_match_node_messages_without_urls() {
+    // Connection closed before any response head: Node reports `fetch failed`.
+    let url = raw_exchange_server(|socket| async move {
+        drop(socket);
+    })
+    .await;
+    let fixture = self::fixture(&url);
+    let error = fixture
+        .client
+        .list_models()
+        .await
+        .expect_err("closed before headers");
+    assert_eq!(
+        error.message,
+        "Could not reach the OpenCode server: fetch failed"
+    );
+    assert_eq!(
+        fixture.upstream.stale_reasons(),
+        vec!["Upstream request failed: fetch failed".to_string()]
+    );
+    assert_eq!(outcomes(&fixture, "model.list", "network_error"), 1.0);
+    let logs = fixture.logs.lock().unwrap().clone();
+    let line = logs
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|line| line["msg"] == "upstream request failed")
+        .expect("debug log line");
+    assert_eq!(line["err"]["message"], "fetch failed");
+    for line in &logs {
+        assert!(!line.contains("http://"), "{line}");
+        assert!(!line.contains("127.0.0.1"), "{line}");
+    }
+
+    // Truncated body (FIN mid-body): Node reports `terminated`, not `fetch failed`.
+    let url = raw_exchange_server(|mut socket| async move {
+        let _ = socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"data\":",
+            )
+            .await;
+        let _ = socket.flush().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(socket);
+    })
+    .await;
+    let fixture = self::fixture(&url);
+    let error = fixture
+        .client
+        .list_models()
+        .await
+        .expect_err("truncated body");
+    assert_eq!(
+        error.message,
+        "Could not reach the OpenCode server: terminated"
+    );
+    assert_eq!(
+        fixture.upstream.stale_reasons(),
+        vec!["Upstream request failed: terminated".to_string()]
+    );
+    assert_eq!(outcomes(&fixture, "model.list", "network_error"), 1.0);
+    let logs = fixture.logs.lock().unwrap().clone();
+    let line = logs
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|line| line["msg"] == "upstream request failed")
+        .expect("debug log line");
+    assert_eq!(line["err"]["message"], "terminated");
+    assert!(fixture.upstream.reprobe_reasons().is_empty());
+
+    // Malformed chunked framing after the head: also a body-stream failure.
+    let url = raw_exchange_server(|mut socket| async move {
+        let _ = socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\nhello\r\n",
+            )
+            .await;
+        let _ = socket.flush().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    })
+    .await;
+    let fixture = self::fixture(&url);
+    let error = fixture
+        .client
+        .list_models()
+        .await
+        .expect_err("bad chunk framing");
+    assert_eq!(
+        error.message,
+        "Could not reach the OpenCode server: terminated"
+    );
+    assert_eq!(
+        fixture.upstream.stale_reasons(),
+        vec!["Upstream request failed: terminated".to_string()]
+    );
+    assert_eq!(outcomes(&fixture, "model.list", "network_error"), 1.0);
 }
 
 #[tokio::test]
@@ -1816,7 +1952,7 @@ async fn list_models_normalises_entries_like_the_oracle() {
 }
 
 #[tokio::test]
-async fn list_accessors_require_arrays_and_skip_malformed_entries() {
+async fn list_accessors_require_arrays_and_tolerate_malformed_entries() {
     for body in ["{\"data\":{}}", "{\"data\":null}", "{}", "{\"data\":\"x\"}"] {
         let server = FakeUpstream::start(vec![
             text_reply(200, body),
@@ -1894,11 +2030,14 @@ async fn list_accessors_require_arrays_and_skip_malformed_entries() {
     .await;
     let fixture = fixture(&server.url);
     let providers = fixture.client.list_providers().await.expect("providers");
-    assert_eq!(providers.len(), 1);
+    assert_eq!(providers.len(), 2);
     assert_eq!(providers[0].id, "p1");
+    assert_eq!(providers[1].id, "");
+    assert_eq!(providers[1].name, "");
     let agents = fixture.client.list_agents().await.expect("agents");
-    assert_eq!(agents.len(), 1);
+    assert_eq!(agents.len(), 2);
     assert_eq!(agents[0].id, "build");
+    assert_eq!(agents[1].id, "");
     let messages = fixture
         .client
         .get_messages("ses_1", GetMessagesOptions::default())
@@ -1907,6 +2046,492 @@ async fn list_accessors_require_arrays_and_skip_malformed_entries() {
     assert_eq!(messages.len(), 2);
     assert!(matches!(messages[0], Message::User(_)));
     assert!(matches!(messages[1], Message::Assistant(_)));
+}
+
+#[tokio::test]
+async fn providers_and_agents_tolerate_wrong_typed_optional_fields() {
+    let server = FakeUpstream::start(vec![
+        json_reply(
+            200,
+            json!({ "data": [
+                {
+                    "id": "p1",
+                    "name": "Provider",
+                    "canonical": 123,
+                    "integrationID": true,
+                    "activation": ["auto"],
+                    "package": { "name": "pkg" }
+                },
+                {
+                    "id": 5,
+                    "name": null,
+                    "canonical": "canon",
+                    "integrationID": "int",
+                    "activation": "enabled",
+                    "package": "p"
+                }
+            ] }),
+        ),
+        json_reply(
+            200,
+            json!({ "data": [
+                {
+                    "id": "a1",
+                    "name": "Agent",
+                    "model": "not-an-object",
+                    "request": 42,
+                    "system": 99,
+                    "description": { "x": 1 },
+                    "mode": true,
+                    "hidden": "yes",
+                    "steps": "many",
+                    "permissions": "none"
+                },
+                {
+                    "id": "a2",
+                    "name": "Two",
+                    "mode": "subagent",
+                    "hidden": 0,
+                    "steps": 3.0,
+                    "permissions": [
+                        { "action": "*", "resource": "*", "effect": "allow" },
+                        { "action": 5, "effect": null },
+                        "junk"
+                    ],
+                    "model": { "id": 5, "providerID": "opencode", "variant": 7 },
+                    "request": {
+                        "settings": "bad",
+                        "headers": { "x": 1, "ok": "v" },
+                        "body": [1]
+                    }
+                }
+            ] }),
+        ),
+    ])
+    .await;
+    let fixture = fixture(&server.url);
+    let providers = fixture.client.list_providers().await.expect("providers");
+    assert_eq!(providers.len(), 2);
+    assert_eq!(providers[0].id, "p1");
+    assert_eq!(providers[0].name, "Provider");
+    assert_eq!(providers[0].canonical, None);
+    assert_eq!(providers[0].integration_id, None);
+    assert_eq!(providers[0].activation, "");
+    assert_eq!(providers[0].package, "");
+    assert_eq!(providers[1].id, "");
+    assert_eq!(providers[1].name, "");
+    assert_eq!(providers[1].canonical.as_deref(), Some("canon"));
+    assert_eq!(providers[1].integration_id.as_deref(), Some("int"));
+    assert_eq!(providers[1].activation, "enabled");
+    assert_eq!(providers[1].package, "p");
+
+    let agents = fixture.client.list_agents().await.expect("agents");
+    assert_eq!(agents.len(), 2);
+    let first = &agents[0];
+    assert_eq!(first.id, "a1");
+    assert_eq!(first.name, "Agent");
+    assert_eq!(first.model, None);
+    assert!(first.request.is_none());
+    assert_eq!(first.system, None);
+    assert_eq!(first.description, None);
+    assert_eq!(first.mode, "");
+    assert!(first.hidden);
+    assert_eq!(first.steps, None);
+    assert!(first.permissions.is_none());
+
+    let second = &agents[1];
+    assert_eq!(second.id, "a2");
+    assert_eq!(second.name, "Two");
+    assert_eq!(second.mode, "subagent");
+    assert!(!second.hidden);
+    assert_eq!(second.steps, Some(3));
+    let model = second.model.as_ref().expect("model object kept");
+    assert_eq!(model.id, "");
+    assert_eq!(model.provider_id, "opencode");
+    assert_eq!(model.variant, None);
+    let permissions = second.permissions.as_ref().expect("permissions array kept");
+    assert_eq!(permissions.len(), 2);
+    assert_eq!(permissions[0].action, "*");
+    assert_eq!(permissions[0].resource, "*");
+    assert_eq!(permissions[0].effect, "allow");
+    assert_eq!(permissions[1].action, "");
+    assert_eq!(permissions[1].resource, "");
+    assert_eq!(permissions[1].effect, "");
+    let request = second.request.as_ref().expect("request object kept");
+    assert_eq!(request.settings, None);
+    assert_eq!(
+        request
+            .headers
+            .as_ref()
+            .and_then(|headers| headers.get("ok"))
+            .map(String::as_str),
+        Some("v")
+    );
+    assert_eq!(request.headers.as_ref().map(HashMap::len), Some(1));
+    assert_eq!(request.body, None);
+}
+
+#[tokio::test]
+async fn assistant_messages_ignore_unknown_and_malformed_parts() {
+    let server = FakeUpstream::start(vec![json_reply(
+        200,
+        json!({ "data": [
+            {
+                "type": "assistant",
+                "id": "msg_a1",
+                "time": { "created": 100, "firstToken": "bad" },
+                "agent": 123,
+                "model": "bad",
+                "content": [
+                    { "type": "text", "text": "hello" },
+                    { "type": "unknown", "foo": 1 },
+                    null,
+                    "junk",
+                    { "type": "reasoning", "text": 5 },
+                    {
+                        "type": "tool",
+                        "id": "t1",
+                        "name": "bash",
+                        "executed": "yes",
+                        "state": {
+                            "status": "done",
+                            "input": { "cmd": "ls" },
+                            "output": "ok"
+                        }
+                    },
+                    { "type": "text" },
+                    { "type": "tool", "id": 7, "name": null }
+                ],
+                "finish": "stop",
+                "cost": 0.25,
+                "tokens": {
+                    "input": 100,
+                    "output": 5,
+                    "reasoning": 0,
+                    "cache": { "read": 10, "write": 0 }
+                },
+                "error": {
+                    "type": "provider.error",
+                    "message": "boom",
+                    "status": 500,
+                    "retryAfterMs": 1500.5,
+                    "response": { "body": "raw" }
+                }
+            },
+            {
+                "type": "assistant",
+                "id": "msg_a2",
+                "content": "not-an-array"
+            },
+            {
+                "type": "user",
+                "id": 5,
+                "text": 7,
+                "time": "bad"
+            },
+            {
+                "type": "idle",
+                "id": "msg_i1",
+                "outcome": "cancelled",
+                "error": "bad",
+                "time": []
+            },
+            { "type": "unknown", "id": "msg_x" },
+            "junk"
+        ] }),
+    )])
+    .await;
+    let fixture = fixture(&server.url);
+    let messages = fixture
+        .client
+        .get_messages("ses_1", GetMessagesOptions::default())
+        .await
+        .expect("messages");
+    assert_eq!(messages.len(), 4);
+    assert!(matches!(messages[0], Message::Assistant(_)));
+    assert!(matches!(messages[1], Message::Assistant(_)));
+    assert!(matches!(messages[2], Message::User(_)));
+    assert!(matches!(messages[3], Message::Idle(_)));
+
+    let Message::Assistant(assistant) = &messages[0] else {
+        unreachable!("checked above");
+    };
+    assert_eq!(assistant.id, "msg_a1");
+    assert_eq!(assistant.agent, "");
+    assert_eq!(assistant.model.id, "");
+    assert_eq!(assistant.model.provider_id, "");
+    assert_eq!(assistant.time.created, 100);
+    assert_eq!(assistant.time.first_token, None);
+    assert_eq!(assistant.finish, Some(OpencodeFinish::Stop));
+    assert_eq!(assistant.raw_finish, None);
+    assert_eq!(assistant.cost, Some(0.25));
+    let tokens = assistant.tokens.expect("usage kept");
+    assert_eq!(tokens.input, 100.0);
+    assert_eq!(tokens.output, 5.0);
+    assert_eq!(tokens.reasoning, 0.0);
+    let cache = tokens.cache.expect("cache kept");
+    assert_eq!(cache.read, 10.0);
+    assert_eq!(cache.write, 0.0);
+    let error = assistant.error.as_ref().expect("error kept");
+    assert_eq!(error.r#type.as_deref(), Some("provider.error"));
+    assert_eq!(error.message.as_deref(), Some("boom"));
+    assert_eq!(error.status, Some(500));
+    assert_eq!(error.retry_after_ms, Some(1500.5));
+    assert_eq!(
+        error
+            .response
+            .as_ref()
+            .map(|response| response.body.as_str()),
+        Some("raw")
+    );
+
+    assert_eq!(assistant.content.len(), 5);
+    assert!(matches!(
+        &assistant.content[0],
+        AssistantPart::Text { text } if text == "hello"
+    ));
+    assert!(matches!(
+        &assistant.content[1],
+        AssistantPart::Reasoning { text } if text.is_empty()
+    ));
+    let AssistantPart::Tool {
+        id,
+        name,
+        executed,
+        state,
+    } = &assistant.content[2]
+    else {
+        panic!("third part is the valid tool part");
+    };
+    assert_eq!(id, "t1");
+    assert_eq!(name, "bash");
+    assert_eq!(*executed, None);
+    let state = state.as_ref().expect("tool state kept");
+    assert_eq!(state.status.as_deref(), Some("done"));
+    assert_eq!(state.input, Some(json!({ "cmd": "ls" })));
+    assert_eq!(state.output, Some(json!("ok")));
+    assert_eq!(state.error, None);
+    assert!(matches!(
+        &assistant.content[3],
+        AssistantPart::Text { text } if text.is_empty()
+    ));
+    let AssistantPart::Tool {
+        id,
+        name,
+        executed,
+        state,
+    } = &assistant.content[4]
+    else {
+        panic!("fifth part is the malformed-optional tool part");
+    };
+    assert_eq!(id, "");
+    assert_eq!(name, "");
+    assert_eq!(*executed, None);
+    assert!(state.is_none());
+
+    let Message::Assistant(second) = &messages[1] else {
+        unreachable!("checked above");
+    };
+    assert_eq!(second.id, "msg_a2");
+    assert!(second.content.is_empty());
+    let Message::User(user) = &messages[2] else {
+        unreachable!("checked above");
+    };
+    assert_eq!(user.id, "");
+    assert_eq!(user.text, "");
+    assert_eq!(user.time.created, 0);
+    let Message::Idle(idle) = &messages[3] else {
+        unreachable!("checked above");
+    };
+    assert_eq!(idle.id, "msg_i1");
+    assert_eq!(idle.outcome, None);
+    assert!(idle.error.is_none());
+}
+
+#[tokio::test]
+async fn sessions_tolerate_wrong_typed_optional_fields() {
+    let server = FakeUpstream::start(vec![
+        json_reply(
+            200,
+            json!({ "data": {
+                "id": "ses_1",
+                "parentID": 5,
+                "projectID": 123,
+                "agent": false,
+                "model": "bad",
+                "cost": "free",
+                "tokens": {
+                    "input": "bad",
+                    "output": 5,
+                    "reasoning": null,
+                    "cache": "bad"
+                },
+                "outcome": "weird",
+                "time": { "created": "bad", "updated": 2, "busy": "x" },
+                "title": 7,
+                "metadata": { "k": 1 },
+                "permissions": "none",
+                "location": "bad"
+            } }),
+        ),
+        json_reply(
+            200,
+            json!({ "data": {
+                "id": "ses_2",
+                "parentID": "parent",
+                "projectID": "proj",
+                "agent": "build",
+                "model": { "id": 5, "providerID": "opencode", "variant": 7 },
+                "cost": 1.5,
+                "tokens": {
+                    "input": 1,
+                    "output": 2,
+                    "reasoning": 3,
+                    "cache": { "read": 4, "write": 5 }
+                },
+                "outcome": "succeeded",
+                "time": {
+                    "created": 10,
+                    "updated": 20,
+                    "busy": null,
+                    "idle": 30,
+                    "viewed": 40,
+                    "archived": 50
+                },
+                "title": "T",
+                "metadata": [1, 2],
+                "permissions": [
+                    { "action": "*", "resource": "*", "effect": "allow" },
+                    { "action": 5 },
+                    "junk"
+                ],
+                "location": { "directory": 7 }
+            } }),
+        ),
+    ])
+    .await;
+    let fixture = fixture(&server.url);
+    let created = fixture
+        .client
+        .create_session(&SessionCreateRequest::default(), None)
+        .await
+        .expect("session create must not 503 on wrong-typed optional fields");
+    assert_eq!(created.id, "ses_1");
+    assert_eq!(created.parent_id, None);
+    assert_eq!(created.project_id, "");
+    assert_eq!(created.agent, None);
+    assert_eq!(created.model, None);
+    assert_eq!(created.cost, 0.0);
+    assert_eq!(created.tokens.input, 0.0);
+    assert_eq!(created.tokens.output, 5.0);
+    assert_eq!(created.tokens.reasoning, 0.0);
+    assert_eq!(created.tokens.cache, None);
+    assert_eq!(created.outcome, None);
+    assert_eq!(created.time.created, 0);
+    assert_eq!(created.time.updated, 2);
+    assert_eq!(created.time.busy, None);
+    assert_eq!(created.title, None);
+    assert_eq!(created.metadata, Some(json!({ "k": 1 })));
+    assert_eq!(created.permissions, None);
+    assert_eq!(created.location.directory, "");
+    assert_eq!(outcomes(&fixture, "session.create", "success"), 1.0);
+    assert_eq!(outcomes(&fixture, "session.create", "invalid_json"), 0.0);
+
+    let fetched = fixture
+        .client
+        .get_session("ses_2")
+        .await
+        .expect("session get must not 503 on wrong-typed optional fields");
+    assert_eq!(fetched.id, "ses_2");
+    assert_eq!(fetched.parent_id.as_deref(), Some("parent"));
+    assert_eq!(fetched.project_id, "proj");
+    assert_eq!(fetched.agent.as_deref(), Some("build"));
+    let model = fetched.model.as_ref().expect("model object kept");
+    assert_eq!(model.id, "");
+    assert_eq!(model.provider_id, "opencode");
+    assert_eq!(model.variant, None);
+    assert_eq!(fetched.cost, 1.5);
+    assert_eq!(fetched.tokens.input, 1.0);
+    assert_eq!(fetched.tokens.output, 2.0);
+    assert_eq!(fetched.tokens.reasoning, 3.0);
+    let cache = fetched.tokens.cache.expect("cache kept");
+    assert_eq!(cache.read, 4.0);
+    assert_eq!(cache.write, 5.0);
+    assert_eq!(fetched.outcome, Some(MessageOutcome::Succeeded));
+    assert_eq!(fetched.time.created, 10);
+    assert_eq!(fetched.time.updated, 20);
+    assert_eq!(fetched.time.busy, None);
+    assert_eq!(fetched.time.idle, Some(30));
+    assert_eq!(fetched.time.viewed, Some(40));
+    assert_eq!(fetched.time.archived, Some(50));
+    assert_eq!(fetched.title.as_deref(), Some("T"));
+    assert_eq!(fetched.metadata, Some(json!([1, 2])));
+    let permissions = fetched
+        .permissions
+        .as_ref()
+        .expect("permissions array kept");
+    assert_eq!(permissions.len(), 2);
+    assert_eq!(permissions[0].effect, "allow");
+    assert_eq!(permissions[1].action, "");
+    assert_eq!(permissions[1].resource, "");
+    assert_eq!(permissions[1].effect, "");
+    assert_eq!(fetched.location.directory, "");
+    assert_eq!(outcomes(&fixture, "session.get", "success"), 1.0);
+    assert_eq!(outcomes(&fixture, "session.get", "invalid_json"), 0.0);
+}
+
+#[tokio::test]
+async fn raw_requests_record_success_for_any_accepted_json_object() {
+    let server = FakeUpstream::start(vec![
+        json_reply(200, json!({ "id": "x", "cost": "free", "time": "bad" })),
+        json_reply(200, json!({ "weird": true, "extra": [1, 2, 3] })),
+        json_reply(200, json!({ "ok": 1 })),
+    ])
+    .await;
+    let fixture = fixture(&server.url);
+    let session = fixture
+        .client
+        .request::<SessionInfo>("/api/session/x", RequestOptions::default())
+        .await
+        .expect("a typed mismatch must not turn a Node success into an error");
+    assert_eq!(session.id, "");
+    assert_eq!(session.cost, 0.0);
+    let value = fixture
+        .client
+        .request::<Value>("/api/session/x", RequestOptions::default())
+        .await
+        .expect("raw value");
+    assert_eq!(value, json!({ "weird": true, "extra": [1, 2, 3] }));
+    let value = fixture
+        .client
+        .request_with_operation::<Value>("/api/custom", RequestOptions::default(), "custom.op")
+        .await
+        .expect("custom operation");
+    assert_eq!(value, json!({ "ok": 1 }));
+    assert_eq!(outcomes(&fixture, "request", "success"), 2.0);
+    assert_eq!(outcomes(&fixture, "request", "invalid_json"), 0.0);
+    assert_eq!(outcomes(&fixture, "custom.op", "success"), 1.0);
+    assert_eq!(duration_count(&fixture, "request"), 2);
+}
+
+#[tokio::test]
+async fn generate_tolerates_wrong_typed_data() {
+    let server = FakeUpstream::start(vec![json_reply(
+        200,
+        json!({ "data": { "text": 5, "tokens": "bad", "cost": "free" } }),
+    )])
+    .await;
+    let fixture = fixture(&server.url);
+    let generated = fixture
+        .client
+        .generate("ses_1", "hi", GenerateOptions::default())
+        .await
+        .expect("generate must not 503 on wrong-typed optional fields");
+    assert_eq!(generated.text, "");
+    assert_eq!(generated.tokens, None);
+    assert_eq!(generated.cost, None);
+    assert_eq!(outcomes(&fixture, "session.generate", "success"), 1.0);
+    assert_eq!(outcomes(&fixture, "session.generate", "invalid_json"), 0.0);
 }
 
 #[tokio::test]
