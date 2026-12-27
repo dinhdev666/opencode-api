@@ -9,9 +9,10 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use opencode_api::config::{credential_fingerprint, load_config_from, Config, LogLevel};
 use opencode_api::logger::Logger;
@@ -1682,4 +1683,211 @@ fn ledger_handle_is_cloneable_send_sync_and_accepts_owned_or_borrowed_config() {
     assert_eq!(owned.snapshot().totals.turns, 2);
     assert_eq!(fs::read_to_string(&file).expect("file").lines().count(), 2);
     assert!(lines.lock().expect("log lines").is_empty());
+}
+
+/// A clock whose first sample blocks until a second sample arrives (or a short
+/// timeout elapses). Under the oracle's serialized model the caller holding the
+/// state lock can never observe a second sample, so the timeout is what keeps a
+/// correctly locked ledger from deadlocking; a caller that samples the clock
+/// outside the lock lets the other operation take the lock immediately.
+struct BlockingFirstClock {
+    state: Arc<BlockingClockState>,
+    first_ms: i64,
+    later_ms: i64,
+}
+
+struct BlockingClockState {
+    calls: AtomicUsize,
+    first_entered: AtomicBool,
+    second_sampled: AtomicBool,
+    lock: Mutex<()>,
+    condvar: Condvar,
+}
+
+impl BlockingFirstClock {
+    fn new(first_ms: i64, later_ms: i64) -> Self {
+        Self {
+            state: Arc::new(BlockingClockState {
+                calls: AtomicUsize::new(0),
+                first_entered: AtomicBool::new(false),
+                second_sampled: AtomicBool::new(false),
+                lock: Mutex::new(()),
+                condvar: Condvar::new(),
+            }),
+            first_ms,
+            later_ms,
+        }
+    }
+
+    fn clock(&self) -> UsageClock {
+        let state = self.state.clone();
+        let first_ms = self.first_ms;
+        let later_ms = self.later_ms;
+        Arc::new(move || {
+            let call = state.calls.fetch_add(1, Ordering::SeqCst);
+            // Call 0 is the constructor's startedAt sample.
+            if call == 0 {
+                return first_ms;
+            }
+            if call == 1 {
+                state.first_entered.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_millis(500);
+                let mut guard = state.lock.lock().expect("clock mutex");
+                while !state.second_sampled.load(Ordering::SeqCst) {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (next, _) = state
+                        .condvar
+                        .wait_timeout(guard, deadline - now)
+                        .expect("clock condvar");
+                    guard = next;
+                }
+                let saw_second = state.second_sampled.load(Ordering::SeqCst);
+                drop(guard);
+                if saw_second {
+                    // An unlocked implementation let the other operation take
+                    // the state lock; give it time to commit before returning
+                    // this stale sample so the regression is deterministic.
+                    thread::sleep(Duration::from_millis(50));
+                }
+                first_ms
+            } else {
+                let _guard = state.lock.lock().expect("clock mutex");
+                state.second_sampled.store(true, Ordering::SeqCst);
+                state.condvar.notify_all();
+                later_ms
+            }
+        })
+    }
+
+    fn wait_first_sample(&self) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !self.state.first_entered.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "ledger never sampled the injected clock"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+#[test]
+fn concurrent_record_and_reset_sample_the_clock_under_the_state_lock() {
+    let race = BlockingFirstClock::new(1_000, 2_000);
+    let ledger = UsageLedger::with_options(UsageLedgerOptions {
+        now: Some(race.clock()),
+        ..UsageLedgerOptions::default()
+    });
+    let recorder = {
+        let ledger = ledger.clone();
+        thread::spawn(move || {
+            ledger.record(UsageEntry::new(
+                LedgerOutcome::Success,
+                "key:aaaaaaaaaaaaaaaa",
+                "openai.chat",
+                "m",
+            ));
+        })
+    };
+    race.wait_first_sample();
+    let cleared = ledger.reset();
+    recorder.join().expect("record thread joins");
+
+    // The record sampled and committed first, so reset clears it and starts a
+    // fresh epoch. A pre-reset timestamp must never land after the reset.
+    assert_eq!(cleared, 1);
+    let snapshot = ledger.snapshot();
+    assert_eq!(snapshot.started_at_ms, 2_000);
+    assert_eq!(snapshot.started_at, "1970-01-01T00:00:02.000Z");
+    assert_eq!(snapshot.totals.turns, 0);
+    assert!(snapshot.recent.is_empty());
+    assert!(snapshot
+        .recent
+        .iter()
+        .all(|entry| entry.at_ms >= snapshot.started_at_ms));
+    assert_eq!(ledger.recent(0).len(), 0);
+}
+
+#[test]
+fn concurrent_snapshot_window_never_contains_an_entry_after_its_until_ms() {
+    let race = BlockingFirstClock::new(1_000, 2_000);
+    let ledger = UsageLedger::with_options(UsageLedgerOptions {
+        now: Some(race.clock()),
+        ..UsageLedgerOptions::default()
+    });
+    let snapshots = {
+        let ledger = ledger.clone();
+        thread::spawn(move || {
+            ledger.snapshot_window(UsageLedgerSnapshotOptions {
+                since_ms: Some(0),
+                window_ms: None,
+            })
+        })
+    };
+    race.wait_first_sample();
+    ledger.record(UsageEntry::new(
+        LedgerOutcome::Success,
+        "key:aaaaaaaaaaaaaaaa",
+        "openai.chat",
+        "m",
+    ));
+    let snapshot = snapshots.join().expect("snapshot thread joins");
+    let window = snapshot.window.expect("window metadata");
+
+    assert_eq!(window.until_ms, 1_000);
+    assert_eq!(window.entries, 0);
+    assert_eq!(snapshot.totals.turns, 0);
+    assert!(snapshot.recent.is_empty());
+    assert!(snapshot
+        .recent
+        .iter()
+        .all(|entry| entry.at_ms <= window.until_ms));
+
+    let after = ledger.snapshot();
+    assert_eq!(after.totals.turns, 1);
+    assert_eq!(after.recent[0].at_ms, 2_000);
+}
+
+#[test]
+fn concurrent_recent_never_observes_entries_newer_than_its_clock_sample() {
+    let race = BlockingFirstClock::new(1_000, 2_000);
+    let ledger = UsageLedger::with_options(UsageLedgerOptions {
+        now: Some(race.clock()),
+        ..UsageLedgerOptions::default()
+    });
+    let recent = {
+        let ledger = ledger.clone();
+        thread::spawn(move || ledger.recent(0))
+    };
+    race.wait_first_sample();
+    ledger.record(UsageEntry::new(
+        LedgerOutcome::Success,
+        "key:aaaaaaaaaaaaaaaa",
+        "openai.chat",
+        "m",
+    ));
+    let entries = recent.join().expect("recent thread joins");
+    assert!(entries.is_empty());
+    let after = ledger.snapshot();
+    assert_eq!(after.recent.len(), 1);
+    assert_eq!(after.recent[0].at_ms, 2_000);
+}
+
+#[test]
+fn rejects_usage_tokens_at_or_above_two_to_the_sixty_fourth() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = temp_file(&dir, "boundary.jsonl");
+    let line = r#"{"outcome":"success","keyFingerprint":"key:aaaaaaaaaaaaaaaa","surface":"openai.chat","model":"model-a","atMs":5000,"usage":{"inputTokens":18446744073709551616,"outputTokens":2,"reasoningTokens":3,"cacheReadTokens":4,"cacheWriteTokens":5,"totalTokens":6}}"#;
+    fs::write(&file, format!("{line}\n")).expect("write boundary line");
+    let clock = ManualClock::new(6_000);
+    let ledger = UsageLedger::with_options(UsageLedgerOptions {
+        now: Some(clock.clock()),
+        persist_path: Some(file),
+        ..UsageLedgerOptions::default()
+    });
+    assert_eq!(ledger.snapshot().totals.turns, 0);
+    assert!(ledger.snapshot().recent.is_empty());
 }

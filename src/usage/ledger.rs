@@ -330,6 +330,10 @@ impl UsageLedger {
     /// Record one settled turn. Invalid (negative or non-finite) costs are
     /// treated as absent; every valid entry counts one turn.
     pub fn record(&self, entry: UsageLedgerEntry) {
+        // Sample the clock while holding the state lock: the oracle is
+        // synchronous, so callers can never order a later clock reading before
+        // an earlier state mutation.
+        let mut state = self.lock_state();
         let at_ms = self.now();
         let recent = UsageLedgerRecentEntry {
             outcome: entry.outcome,
@@ -341,7 +345,6 @@ impl UsageLedger {
             at: iso_timestamp_from_ms(at_ms),
             at_ms,
         };
-        let mut state = self.lock_state();
         apply_entry(&mut state, recent, self.inner.max_recent_entries);
         self.persist_locked(&state);
     }
@@ -369,8 +372,8 @@ impl UsageLedger {
         let Some(since_ms) = options.since_ms else {
             return self.snapshot();
         };
-        let until_ms = self.now();
         let state = self.lock_state();
+        let until_ms = self.now();
         let mut totals = UsageTotals::default();
         let mut by_model = OrderedMap::new();
         let mut by_surface = OrderedMap::new();
@@ -415,10 +418,10 @@ impl UsageLedger {
     /// Retained recent entries whose timestamp falls within the last
     /// `window_ms` milliseconds (inclusive lower bound `now - window_ms`).
     pub fn recent(&self, window_ms: u64) -> Vec<UsageLedgerRecentEntry> {
+        let state = self.lock_state();
         let since_ms = self
             .now()
             .saturating_sub(window_ms.min(i64::MAX as u64) as i64);
-        let state = self.lock_state();
         state
             .recent
             .iter()
@@ -430,8 +433,8 @@ impl UsageLedger {
     /// Clear lifetime totals, breakdowns, the recent ring and the persisted
     /// file. Returns the number of lifetime turns that were cleared.
     pub fn reset(&self) -> u64 {
-        let now = self.now();
         let mut state = self.lock_state();
+        let now = self.now();
         let cleared = state.totals.turns;
         *state = LedgerState::new(now);
         self.persist_locked(&state);
@@ -570,7 +573,9 @@ fn parse_usage(value: &Value) -> Option<Usage> {
         if !candidate.is_finite() || candidate < 0.0 || candidate.fract() != 0.0 {
             return None;
         }
-        if candidate > u64::MAX as f64 {
+        // `u64::MAX as f64` rounds up to 2^64, which would let exactly 2^64
+        // through and silently saturate to `u64::MAX`; reject that boundary.
+        if candidate >= 18_446_744_073_709_551_616.0 {
             return None;
         }
         Some(candidate as u64)
