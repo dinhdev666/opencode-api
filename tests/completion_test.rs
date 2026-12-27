@@ -2616,6 +2616,82 @@ async fn reconnect_before_first_frame_is_ignored() {
 }
 
 #[tokio::test]
+async fn reconnect_during_prompt_with_queued_turn_frame_counts_as_gap() {
+    // The prompt response is delayed long enough for the event stream to emit
+    // this turn's frame, close, and reconnect before the completion task
+    // resumes after the prompt POST. The queued delta is the only turn frame;
+    // the second stream never sends a terminal event, so losing the gap here
+    // would hang until the request timeout instead of failing after grace.
+    let harness = Harness::start(HarnessOptions {
+        event_grace_ms: 50,
+        request_timeout_ms: 5_000,
+        first_token_timeout_ms: 5_000,
+        ..Default::default()
+    })
+    .await;
+    harness.state.prompt_delay_ms.store(400, Ordering::SeqCst);
+    let deps = harness.deps.clone();
+    let task = tokio::spawn(async move {
+        collect_completion_core(request(), deps, CompletionOptions::default()).await
+    });
+    harness.wait_for_prompt(1).await;
+    harness.push_event(
+        "ses_test",
+        "session.step.started",
+        json!({ "assistantMessageID": "msg_a1" }),
+    );
+    harness.push_event(
+        "ses_test",
+        "session.text.delta",
+        json!({ "assistantMessageID": "msg_a1", "ordinal": 0, "delta": "Hel" }),
+    );
+    harness.close_event_stream();
+    harness.wait_for_reconnect().await;
+    let result = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("turn must fail after the grace window, not wait for the request timeout")
+        .expect("join");
+    let error = result.expect_err("the queued frame plus reconnect gap must fail the turn");
+    assert_eq!(error.status, 503);
+    assert_eq!(error.code, "event_stream_lost");
+    assert!(error.message.contains("reconnected mid-turn"));
+    assert_eq!(harness.message_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn reconnect_during_prompt_with_queued_turn_frames_keeps_healthy_turn() {
+    // Same race, but the complete turn (terminal frame included) is already
+    // queued when the task resumes. The latched gap arms after the first frame,
+    // then the queued terminal frame finishes the turn inside the grace window.
+    let harness = Harness::start(HarnessOptions {
+        event_grace_ms: 50,
+        request_timeout_ms: 5_000,
+        first_token_timeout_ms: 5_000,
+        ..Default::default()
+    })
+    .await;
+    harness.state.prompt_delay_ms.store(400, Ordering::SeqCst);
+    let deps = harness.deps.clone();
+    let task = tokio::spawn(async move {
+        collect_completion_core(request(), deps, CompletionOptions::default()).await
+    });
+    harness.wait_for_prompt(1).await;
+    harness.close_event_stream();
+    harness.wait_for_reconnect().await;
+    harness
+        .state
+        .push_frames("ses_test", &simple_turn("Healthy", "stop"));
+    let collected = tokio::time::timeout(Duration::from_secs(4), task)
+        .await
+        .expect("turn timeout")
+        .expect("join")
+        .expect("collect");
+    assert_eq!(collected.text, "Healthy");
+    assert_eq!(collected.finish_reason, FinishReason::Stop);
+    assert_eq!(harness.interrupted().len(), 0);
+}
+
+#[tokio::test]
 async fn queue_overflow_fails_event_stream_lost() {
     let harness = Harness::start(HarnessOptions {
         queue_max_events: 3,

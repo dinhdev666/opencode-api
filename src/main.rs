@@ -31,7 +31,8 @@ use opencode_api::version::{SERVICE_NAME, VERSION};
 use regex::Regex;
 use serde_json::json;
 
-const USAGE: &str = "Usage: opencode-api [setup [--random] [--force]]";
+const USAGE: &str =
+    "Usage: opencode-api [setup [--random] [--force] | healthcheck | --help | --version]";
 
 #[tokio::main]
 async fn main() {

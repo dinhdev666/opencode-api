@@ -143,20 +143,21 @@ jobs:
       - name: Lint with clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
-      # Build the release binary before the full test run: `cargo test` includes
-      # `tests/smoke_release.rs`, which deliberately fails with a clear message
-      # when `target/release/opencode-api` is missing instead of silently
-      # testing the debug artifact.
-      - name: Build the release binary
-        run: cargo build --release --locked
-
-      # Node-free: the golden fixtures under tests/fixtures/parity/ replay the
-      # Rust binary against the committed Node-oracle captures.
+      # Node-free and green on a fresh clone: the golden fixtures under
+      # tests/fixtures/parity/ replay the Rust binary against the committed
+      # Node-oracle captures. `tests/smoke_release.rs` is ignored by default
+      # because it needs the release artifact built in the next step.
       - name: Run the test suite
         run: cargo test --locked
 
+      - name: Build the release binary
+        run: cargo build --release --locked
+
+      # Explicitly run the ignored release smoke: it fails with a clear message
+      # if `target/release/opencode-api` is missing, and exercises the artifact
+      # operators actually run rather than the debug test binary.
       - name: Smoke-test the release binary
-        run: cargo test --test smoke_release --locked
+        run: cargo test --test smoke_release --locked -- --ignored
 
   # The manifest declares `rust-version = "1.85"`. Run the full compile check on
   # that exact toolchain so the MSRV claim cannot drift silently. Clippy and

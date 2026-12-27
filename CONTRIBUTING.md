@@ -16,8 +16,8 @@ For a quick development loop use `cargo run` (unoptimised) or `cargo run --
 setup --random`.
 
 Requirements: Rust 1.85 or newer with Cargo (the manifest declares
-`rust-version = "1.85"`; CI checks that toolchain and current stable on Linux
-and Windows) and an installed OpenCode CLI 2.x (`opencode --version`). No
+`rust-version = "1.85"`; CI checks that toolchain on Ubuntu and current stable on
+Linux and Windows) and an installed OpenCode CLI 2.x (`opencode --version`). No
 Node.js runtime, pnpm, or Node package manager is needed to build, test or run
 the gateway. The gateway spawns its own `opencode serve` process, so you do not
 need to start anything else.
@@ -27,9 +27,9 @@ Run the same checks CI would run before opening a pull request:
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
-cargo build --release               # build first: `cargo test` includes tests/smoke_release.rs
-cargo test
-cargo test --test smoke_release     # boots target/release/opencode-api, probes /health, requires clean SIGTERM exit
+cargo test                          # green on a fresh clone; the release smoke test is ignored by default
+cargo build --release
+cargo test --test smoke_release -- --ignored   # boots target/release/opencode-api, probes /health, requires clean SIGTERM exit
 cargo audit                         # RustSec advisories against Cargo.lock (cargo install cargo-audit --locked)
 cargo run --quiet --bin lint-commits -- --head HEAD
 cargo run --quiet --bin lint-commits -- main HEAD   # every commit in a range, merges included
@@ -145,8 +145,7 @@ commit before pushing.
 ```
 
 * **Header** — required, at most 100 characters (the commitlint
-  config-conventional default; kept at 100 so the committed branch history
-  passes the same gate).
+  config-conventional default).
 * **Body** — optional, wrapped at 72 columns; explain *why* the change is needed
   and any trade-off made. Do not restate the diff. Separate it from the header
   with a blank line.
@@ -178,8 +177,16 @@ an error).
 `reasoning` · `tools` · `upstream` · `sessions` · `events` · `auth` · `config` ·
 `server` · `metrics` · `docs` · `deps` · `release` · `rust` · `plan` · `spec`
 
-`plan` and `spec` exist for the committed rewrite plan/spec history; prefer a
-module scope for new code and `docs` for documentation changes.
+**Policy note (Rust switchover):** the deleted `commitlint.config.mjs` capped
+headers at 72 characters and did not list `rust`, `plan` or `spec`. The Rust gate
+deliberately uses the commitlint config-conventional default of **100
+characters** for the header and adds the **`rust`, `plan` and `spec`** scopes so
+the committed branch history (headers up to 83 characters, `docs(plan)` and
+`docs(spec)` commits) passes the same gate without grandfather lists or
+exemptions. Body lines remain capped at 72, footer lines at 100, and all other
+rules are unchanged. `plan` and `spec` exist for the committed rewrite
+plan/spec history; prefer a module scope for new code and `docs` for
+documentation changes.
 
 ### Subject rules
 
@@ -247,9 +254,9 @@ Avoid:
 
 - [ ] `cargo fmt --all -- --check` passes.
 - [ ] `cargo clippy --all-targets -- -D warnings` is clean.
+- [ ] `cargo test` passes on a fresh clone (the release smoke test is ignored by default).
 - [ ] `cargo build --release` succeeds.
-- [ ] `cargo test` passes (build the release binary first; the suite includes the release smoke test).
-- [ ] `cargo test --test smoke_release` passes.
+- [ ] `cargo test --test smoke_release -- --ignored` passes.
 - [ ] `cargo audit` reports no advisory in the locked dependencies.
 - [ ] New behaviour is covered by a test (golden fixture where the wire
       contract is involved).
@@ -257,6 +264,11 @@ Avoid:
       contract, an environment variable or a wire format changed.
 - [ ] No secrets, no debug logging, no commented-out code.
 - [ ] Commits follow the convention above.
+- [ ] For the Rust switchover/release PR: update `main` branch protection so its
+      required checks are `Commit messages` plus `Verify (Rust ubuntu-latest)` and
+      `Verify (Rust windows-latest)` instead of the removed `Verify (Node …)`
+      entries (otherwise merges stay blocked waiting on check names that no
+      longer run).
 
 ## Reporting bugs
 

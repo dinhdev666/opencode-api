@@ -76,14 +76,21 @@ These were documented by the parity review rather than claimed as covered:
   values/histogram buckets are excluded by the reviewed metric normalization;
   all application `opencode_api_*` names/types/labels and non-timing values are
   compared exactly.
-* **Timing sensitivity.** `golden_chat_sse_grace_expired` uses a 600 ms grace
-  window. During Task 20 verification it twice exceeded the harness's 60 s client
-  bound when the full suite ran immediately after heavy build/lint activity, then
-  passed in isolation (5/5), in standalone `golden_fixtures` runs, and in the
-  final full `cargo test`. Treat a failure of that one scenario on a heavily
-  loaded runner as a timing signal to re-run before assuming a semantic
-  regression, but never weaken the fixture or grace setting to hide a real
-  mismatch.
+* **Early-reconnect gap race (fixed in Task 20 review).** The earlier
+  intermittent 60 s timeout of `golden_chat_sse_grace_expired` was a real
+  production race, not timing noise. If the event hub latched a reconnect gap
+  after the prompt response resolved but before the completion task resumed, the
+  old code cleared the gap before the queued turn frame was observed, so the
+  turn waited for the terminal frame until the request timeout. Completion now
+  keeps the gap latched after the prompt response until a turn frame is observed
+  or queued, arms `stream_gap` after the first frame, and clears a gap only when
+  no turn frame has been queued (preserving the "reconnect during prompt or
+  before first frame is ignored" contract). Deterministic tests
+  `reconnect_during_prompt_with_queued_turn_frame_counts_as_gap` and
+  `reconnect_during_prompt_with_queued_turn_frames_keeps_healthy_turn` in
+  `tests/completion_test.rs` cover both sides of the race. The scenario was run
+  20 consecutive times after the fix (20/20 passed), the full golden suite
+  passes, and no fixture or normalizer was changed.
 
 ## 2. Node removal and packaging (Task 20)
 
@@ -106,11 +113,18 @@ Kept and made Node-free:
   and `tests/fixtures/parity/*.json`.
 * A Rust Conventional Commit gate, `src/bin/lint-commits.rs`, replacing
   commitlint and the two `.mjs` range scripts. It preserves type/scope/header/
-  body/footer rules, adds the `rust`, `plan` and `spec` scopes, uses the
-  commitlint config-conventional 100-character header limit (body stays 72) so
-  all 43 existing branch commits pass, resolves CI push/PR range floors the same
-  way (`--pushed`), and has **no** default-ignore exemptions for merge or revert
-  subjects. CI job "Commit messages" builds and runs it.
+  body/footer rules, adds the `rust`, `plan` and `spec` scopes, and uses the
+  commitlint config-conventional 100-character header limit (body stays 72).
+  **This is the explicit policy for the Rust gate, accepted at switchover with
+  lead sign-off:** the old commitlint config capped headers at 72 and lacked
+  `rust`/`plan`/`spec`, which would reject already-committed branch history
+  (headers up to 83 characters, `docs(plan)`/`docs(spec)` commits) under a range
+  gate. The rationale and exact rules are documented in `CONTRIBUTING.md`; no
+  grandfather list or exemption is used. The gate resolves CI push/PR range
+  floors the same way (`--pushed`), and has **no** default-ignore exemptions for
+  merge or revert subjects. CI job "Commit messages" builds and runs it. The
+  footer heuristic treats only the final blank-line-separated footer block as
+  footer (body prose such as `Note: ...` stays body), with regression tests.
 * `opencode-api setup` replaces `scripts/init-env.mjs` (the subcommand already
   existed; its user-facing messages now name `opencode-api setup`).
 * `opencode-api healthcheck` (new small subcommand) replaces
@@ -152,19 +166,20 @@ required status checks on `main` previously named "Verify (Node …)" matrix
 entries. Update them to the new "Verify (Rust ubuntu-latest)" and
 "Verify (Rust windows-latest)" entries; "Commit messages" keeps its name.
 
-## 3. Final Rust-only verification (Task 20)
+## 3. Final Rust-only verification (Task 20 + review fixes)
 
-Run from the repository root on the final tree. Build the release binary before
-`cargo test`: the default suite includes `tests/smoke_release.rs`, which
-deliberately fails with a clear message when `target/release/opencode-api` is
-missing.
+Run from the repository root on the final tree. `cargo test` is green on a fresh
+clone: `tests/smoke_release.rs` is `#[ignore]` by default because it needs
+`target/release/opencode-api`. Run it explicitly with `--ignored` after building
+the release binary; when explicitly run without the artifact it fails clearly
+with the missing path and build command.
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked                                   # clean-state: 771 passed, 1 ignored (smoke)
 cargo build --release --locked
-cargo test --locked
-cargo test --test smoke_release --locked
+cargo test --test smoke_release --locked -- --ignored # explicit release smoke: 1 passed
 cargo audit
 cargo run --quiet --bin lint-commits -- --head HEAD
 ```
@@ -175,19 +190,22 @@ Results on the final tree (macOS aarch64, rustc 1.100.1):
 | --- | --- |
 | `cargo fmt --all -- --check` | clean (no output) |
 | `cargo clippy --all-targets --locked -- -D warnings` | clean (`Finished` with no warnings) |
+| `cargo test --locked` with `target/release/opencode-api` removed | **771 passed, 0 failed, 1 ignored** across all test targets (24 result blocks, including a 0-test doctest run); the ignored test is the explicit release smoke |
 | `cargo build --release --locked` | succeeded; `target/release/opencode-api` produced |
-| `cargo test --locked` | **768 passed, 0 failed** across all test targets (24 result blocks, including a 0-test doctest run) |
 | `cargo test --test golden_fixtures --locked` | **76 passed, 0 failed** (74 fixtures + architecture guard + ID/signature regression) |
-| `cargo test --test smoke_release --locked` | **1 passed** — release binary answered `/health` `200` with `status: "ok"`, then exited 0 after SIGTERM |
+| `cargo test --test smoke_release --locked -- --ignored` | **1 passed** — release binary answered `/health` `200` with `status: "ok"`, then exited 0 after SIGTERM |
+| `cargo test --test smoke_release --locked -- --ignored` with `OPENCODE_RELEASE_BIN` missing | fails clearly: `release binary not found at /tmp/does-not-exist-opencode-api.` |
+| `golden_chat_sse_grace_expired` repeated | **20/20 passed** after the gap fix (standalone `golden_fixtures` also 76/76) |
 | `cargo +1.85.0 check --all-targets --locked --offline` | passed (MSRV toolchain 1.85.0; CI repeats this on Ubuntu) |
 | `cargo audit` (cargo-audit 0.23.0) | exit 0, **no vulnerabilities** (advisory DB 1695 advisories, 209 locked crates scanned) |
 | `git ls-files` scan | no `.ts`/`.mjs`, `package.json`, `pnpm-*`, `tsconfig*`, `vitest*`, `commitlint*`, `test/` or `scripts/` entries remain |
-| `lint-commits` | unit tests 8 passed; accepts `chore(rust): switch runtime and packaging to Rust`; rejects `Merge branch …`, `Merge pull request …` and `Revert …` default subjects |
+| `lint-commits` | unit tests 10 passed; accepts the Task 20 commit and the review-fix commit; accepts all 45 branch-history commits (range `main HEAD` / `--pushed`); rejects `Merge branch …`, `Merge pull request …` and `Revert …` default subjects |
 
-The 768 tests comprise the ported Rust unit/component/integration suite, the 76
-golden/guard tests, the release smoke test, the 8 `lint-commits` rule tests, and
-the `healthcheck` port-normalisation test. The default suite needs no Node, no
-network and no OpenCode CLI.
+The 771 default tests comprise the ported Rust unit/component/integration suite
+(including the two deterministic reconnect-during-prompt regression tests), the
+76 golden/guard tests, the 10 `lint-commits` rule tests, and the `healthcheck`
+port-normalisation test. The default suite needs no Node, no network, no
+OpenCode CLI and no prior release build.
 
 ### Manual release-binary probe
 
@@ -207,13 +225,15 @@ an ephemeral `PORT`. Observed:
 
 The release smoke test independently covers the case where `/health` must answer
 with no configured upstream (`OPENCODE_AUTOSTART=false`, no
-`OPENCODE_SERVER_URL`, fresh temp environment).
+`OPENCODE_SERVER_URL`, fresh temp environment). It is run explicitly with
+`--ignored` after `cargo build --release`; the default `cargo test` leaves it
+ignored.
 
 ### Manual verification of the Node-free commit gate
 
 ```text
 $ cargo run --quiet --bin lint-commits -- --head HEAD
-✔ fix(rust): share request ids across logs and extend process parity HEAD
+✔ fix(rust): close reconnect gap race and clean-state gates HEAD
 
 ✔ all 1 commit message(s) follow CONTRIBUTING.md.
 
@@ -223,9 +243,9 @@ $ cargo run --quiet --bin lint-commits -- --message "Merge branch 'main' into x"
 exit 1
 ```
 
-After the Task 20 commit, `--head HEAD` accepts
-`chore(rust): switch runtime and packaging to Rust`, and
-`--range <base> HEAD` / `--pushed <base> HEAD` accept the branch history.
+`--head HEAD` accepts the Task 20 switchover commit
+(`chore(rust): switch runtime and packaging to Rust`) and this review-fix commit;
+`--range main HEAD` / `--pushed main HEAD` accept all 45 branch-history commits.
 
 ## 4. Reproducing a fixture change (maintainers only)
 

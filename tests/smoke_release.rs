@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! cargo build --release
-//! cargo test --test smoke_release
+//! cargo test --test smoke_release -- --ignored
 //! ```
 //!
 //! It needs no OpenCode CLI, no network beyond loopback and no Node runtime:
@@ -15,6 +15,9 @@
 //! `/health` is public, and the test sends SIGTERM and requires a clean exit 0.
 //! On a missing or stale release binary the test fails with the exact path and
 //! build command instead of silently testing the debug artifact.
+//! The test is `#[ignore]` by default so `cargo test` is green on a fresh clone
+//! (which has no release artifact); CI and the documented release gate run it
+//! explicitly with `--ignored` after `cargo build --release`.
 //!
 //! Set `OPENCODE_RELEASE_BIN` to smoke a different release binary path (for
 //! example an artifact downloaded from CI). `CARGO_TARGET_DIR` is honoured.
@@ -102,6 +105,7 @@ fn read_log(path: &Path) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires target/release/opencode-api; run `cargo build --release` then `cargo test --test smoke_release -- --ignored`"]
 async fn release_binary_answers_health_and_shuts_down_cleanly() {
     let binary = release_binary();
     assert!(

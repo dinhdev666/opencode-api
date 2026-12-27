@@ -2215,7 +2215,6 @@ impl Execute {
             self.cleanup.cleanup().await;
             return ExecuteOutcome::Thrown(error);
         }
-        let _ = self.subscription.take_gap();
         self.prompt_issued = true;
 
         let start = CompletionEvent::Start {
@@ -2245,8 +2244,21 @@ impl Execute {
         }
 
         loop {
-            if self.subscription.take_gap() && self.prompt_issued && self.saw_frame {
-                self.stream_gap = true;
+            // A reconnect gap belongs to this turn only once a frame has been
+            // observed (or is already queued) for it. A gap that arrives after
+            // the prompt response but before the first turn frame is ignored;
+            // a gap that lands while turn frames are queued (for example the
+            // upstream emitted a delta, closed the stream and reconnected
+            // before this task resumed after the prompt POST) must stay
+            // latched until those frames are processed, or the turn would wait
+            // forever for a terminal frame that the lost stream already took.
+            if self.subscription.gap() && self.prompt_issued {
+                if self.saw_frame {
+                    let _ = self.subscription.take_gap();
+                    self.stream_gap = true;
+                } else if self.subscription.pending() == 0 {
+                    let _ = self.subscription.take_gap();
+                }
             }
             let now = now_ms();
             let remaining = self.deadline.saturating_sub(now);

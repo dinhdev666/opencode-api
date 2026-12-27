@@ -1,7 +1,8 @@
 //! Golden fixture replay against the Rust gateway with no Node dependency.
 //!
-//! Fixtures under `tests/fixtures/parity/*.json` are captured from the Node
-//! oracle with `UPDATE_GOLDENS=1 cargo test --test parity_*`. This target
+//! Fixtures under `tests/fixtures/parity/*.json` are the permanent Node-oracle
+//! captures from task 19 of the Rust rewrite. The Node implementation is gone,
+//! so they cannot be regenerated; restore them from git if edited. This target
 //! replays every scenario against the Rust binary and asserts exact normalized
 //! equality, so the behavioral contract stays pinned after Node is removed.
 

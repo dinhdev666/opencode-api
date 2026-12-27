@@ -12,9 +12,9 @@ existing OpenAI or Anthropic SDK at it by changing only the base URL.
 ## Requirements
 
 * **Rust 1.85 or newer** and Cargo (the manifest declares
-  `rust-version = "1.85"`; CI checks that exact toolchain plus current stable on
-  Linux and Windows). No Node.js runtime is required to build, test or run the
-  gateway.
+  `rust-version = "1.85"`; CI checks that exact toolchain on Ubuntu and current
+  stable on Linux and Windows). No Node.js runtime is required to build, test or
+  run the gateway.
 * An installed **`opencode` CLI 2.x** on `PATH`, or an explicit path through
   `OPENCODE_BIN` (verified against **2.3.2** and **2.4.3**)
 * Network access for the OpenCode runtime to reach its model providers
@@ -941,9 +941,9 @@ Actions), because the workflow pushes to an account it authenticates as:
 | `./target/release/opencode-api setup` | Write `.env` (keeps `sk-dummy-123`; `--random` generates a strong key instead). |
 | `cargo fmt --all -- --check` | Check Rust formatting. |
 | `cargo clippy --all-targets -- -D warnings` | Lint all targets; warnings are errors. |
-| `cargo test` | Unit, component, process, golden-fixture and release-smoke tests. Needs no Node, no network and no OpenCode CLI; run `cargo build --release` first because the default suite includes `tests/smoke_release.rs`. |
+| `cargo test` | Unit, component, process and golden-fixture tests. Green on a fresh clone; needs no Node, no network and no OpenCode CLI. The release smoke test is ignored by default. |
 | `cargo test --test golden_fixtures` | Replay the committed Node-oracle fixtures against the Rust binary only. |
-| `cargo build --release && cargo test --test smoke_release` | Boot the actual release binary, assert `/health` returns `200` with `status: ok`, and require a clean SIGTERM shutdown. |
+| `cargo build --release && cargo test --test smoke_release -- --ignored` | Boot the actual release binary, assert `/health` returns `200` with `status: ok`, and require a clean SIGTERM shutdown (fails clearly if the release binary is missing). |
 | `cargo run --quiet --bin lint-commits -- --head HEAD` | Lint the latest commit's raw message against the rules in `CONTRIBUTING.md`; there is no default-ignore exemption for merge or revert subjects. |
 | `cargo run --quiet --bin lint-commits -- main HEAD` | Lint every commit message in a range, **including merge commits**. |
 | `cargo run --quiet --bin lint-commits -- --message "<subject>"` | Lint one raw subject (used for pull request titles in CI). |
@@ -954,9 +954,9 @@ The local merge gate is:
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
-cargo build --release
 cargo test
-cargo test --test smoke_release
+cargo build --release
+cargo test --test smoke_release -- --ignored
 cargo audit
 cargo run --quiet --bin lint-commits -- --head HEAD
 ```
@@ -1042,9 +1042,9 @@ Before opening a pull request:
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
-cargo build --release
 cargo test
-cargo test --test smoke_release
+cargo build --release
+cargo test --test smoke_release -- --ignored
 cargo run --quiet --bin lint-commits -- --head HEAD
 ```
 

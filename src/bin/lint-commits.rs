@@ -231,14 +231,18 @@ fn lint_message(message: &str) -> Outcome {
         paragraphs.push(current);
     }
 
-    let footer_start = paragraphs
-        .iter()
-        .position(|paragraph| is_footer_line(paragraph[0]))
-        .filter(|start| {
-            paragraphs[*start..]
-                .iter()
-                .all(|paragraph| is_footer_line(paragraph[0]))
-        });
+    // Only the final footer block is a footer: walk backwards over the
+    // trailing paragraphs whose first line is a footer token. Prose in the
+    // body that happens to start with `Note: ` (or any `Word: `) stays body.
+    let mut footer_start = paragraphs.len();
+    for index in (0..paragraphs.len()).rev() {
+        if is_footer_line(paragraphs[index][0]) {
+            footer_start = index;
+        } else {
+            break;
+        }
+    }
+    let footer_start = (footer_start < paragraphs.len()).then_some(footer_start);
     let (body_paragraphs, footer_paragraphs) = match footer_start {
         Some(index) => (&paragraphs[..index], &paragraphs[index..]),
         None => (&paragraphs[..], &[][..]),
@@ -253,11 +257,6 @@ fn lint_message(message: &str) -> Outcome {
                     line
                 ));
             }
-            if is_footer_line(line) {
-                outcome.error(format!(
-                    "footer token must be separated from the body by a blank line: {line}"
-                ));
-            }
         }
     }
     for paragraph in footer_paragraphs {
@@ -268,16 +267,6 @@ fn lint_message(message: &str) -> Outcome {
                     line.chars().count(),
                     line
                 ));
-            }
-        }
-    }
-    // A footer token immediately after a body line (no blank line) is not
-    // detected as a separate paragraph above; catch it explicitly.
-    for window in rest.windows(2) {
-        if !window[0].trim().is_empty() && is_footer_line(window[1]) {
-            let message = "footer token must be separated from the body by a blank line";
-            if !outcome.errors.iter().any(|error| error.contains(message)) {
-                outcome.error(format!("{message}: {}", window[1]));
             }
         }
     }
@@ -654,9 +643,53 @@ mod tests {
         assert!(!lint_message("feat(server): Add a route").is_valid());
         assert!(!lint_message("feat(server): add a route.").is_valid());
         assert!(!lint_message("feat(server): add a route\nbody without blank line").is_valid());
+    }
+
+    #[test]
+    fn body_prose_with_colons_is_not_a_misplaced_footer() {
+        for message in [
+            "feat(server): add a route\n\nNote: this explains the route.\nThe next line is prose.",
+            "feat(server): add a route\n\nbody line\nNote: still body prose\nRefs: #1",
+            "feat(server): add a route\n\nNote: a body paragraph.\n\nRefs: #12",
+            "feat(server): add a route\n\nNote: first paragraph.\n\nAnother body paragraph.\n\nRefs: #12",
+        ] {
+            let outcome = lint_message(message);
+            assert!(
+                outcome.is_valid(),
+                "{message}: {:?}",
+                outcome.errors
+            );
+        }
+    }
+
+    #[test]
+    fn final_footer_block_uses_the_footer_limit() {
+        let body_note = format!(
+            "feat(server): add a route\n\nNote: {}\n\nMore body prose.\n\nRefs: #12",
+            "a".repeat(67)
+        );
+        let outcome = lint_message(&body_note);
         assert!(
-            !lint_message("feat(server): add a route\n\nbody line\nRefs: #1").is_valid(),
-            "footer must be separated from the body by a blank line"
+            outcome
+                .errors
+                .iter()
+                .any(|error| error.starts_with("body line is 73 characters")),
+            "prose after a colon is a body line: {:?}",
+            outcome.errors
+        );
+
+        let long_footer = format!(
+            "feat(server): add a route\n\nbody line\n\nRefs: {}",
+            "a".repeat(100)
+        );
+        let outcome = lint_message(&long_footer);
+        assert!(
+            outcome
+                .errors
+                .iter()
+                .any(|error| error.starts_with("footer line is 106 characters")),
+            "the final footer block uses the footer limit: {:?}",
+            outcome.errors
         );
     }
 

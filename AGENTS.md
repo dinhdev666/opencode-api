@@ -37,9 +37,9 @@ cargo build --release                     # binary: target/release/opencode-api
 cargo run                                 # quick development build
 cargo fmt --all -- --check                # formatting gate
 cargo clippy --all-targets -- -D warnings # lint gate
-cargo test                                # unit/component/process/golden/release-smoke tests, Node-free
+cargo test                                # unit/component/process/golden tests, Node-free, green on a fresh clone
 cargo test --test golden_fixtures         # Node-oracle golden replays + architecture guard
-cargo test --test smoke_release           # release binary /health + clean SIGTERM shutdown
+cargo build --release && cargo test --test smoke_release -- --ignored  # release binary /health + clean SIGTERM shutdown
 cargo audit                               # RustSec advisory gate (cargo install cargo-audit --locked)
 cargo run --quiet --bin lint-commits -- --head HEAD              # lint HEAD's commit message
 cargo run --quiet --bin lint-commits -- main HEAD                # every commit in a range, merges included
@@ -156,17 +156,18 @@ These were verified against `opencode serve` 2.3.2; re-read
   contract change needs explicit justification and review.
 * The static architecture guard and generated-ID/signature regression live in
   `tests/golden_fixtures.rs` and must stay green.
-* `tests/smoke_release.rs` requires a prior `cargo build --release`; it fails
-  clearly if `target/release/opencode-api` is missing.
+* `tests/smoke_release.rs` is ignored by default so `cargo test` is green on a
+  fresh clone; run it explicitly with `--ignored` after `cargo build --release`.
+  It fails clearly if `target/release/opencode-api` is missing.
 
 ## Before you finish
 
 1. `cargo fmt --all -- --check` — clean.
 2. `cargo clippy --all-targets -- -D warnings` — clean.
-3. `cargo build --release` — clean.
-4. `cargo test` — green (includes the release smoke test).
-5. `cargo test --test smoke_release` — release binary answers `/health`
-   `200`/`status: ok` and exits cleanly on SIGTERM.
+3. `cargo test` — green on a fresh clone (release smoke ignored by default).
+4. `cargo build --release` — clean.
+5. `cargo test --test smoke_release -- --ignored` — release binary answers
+   `/health` `200`/`status: ok` and exits cleanly on SIGTERM.
 6. `cargo audit` — no advisory in locked dependencies (CI merge gate).
 7. Docs updated when a contract, env var or wire format changed.
 8. No secrets, no debug logging, no commented-out code, no scratch files
