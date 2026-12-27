@@ -1,8 +1,12 @@
 //! OpenCode API gateway library.
 //!
 //! Modules land across the migration tasks. The crate root exposes the package
-//! version and the cancellation token type shared by every cancellation-aware
-//! API.
+//! version, the cancellation token type shared by every cancellation-aware API,
+//! and the domain contracts every later module builds on.
+
+pub mod adapter;
+pub mod errors;
+pub mod types;
 
 /// Package version reported by health responses.
 pub const VERSION: &str = "1.0.0";
