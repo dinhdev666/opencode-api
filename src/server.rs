@@ -50,7 +50,9 @@ use crate::auth::{classify_path, require_api_key};
 use crate::context::{AppContext, RequestId};
 use crate::errors::{ApiError, ApiErrorOptions, ErrorKind};
 use crate::http::disconnect::{ConnectionLifecycle, DisconnectEvents};
-use crate::http::idempotency::{IdempotencyCapture, IdempotencyDecision, IdempotencyStore};
+use crate::http::idempotency::{
+    IdempotencyCapture, IdempotencyDecision, IdempotencyHeaders, IdempotencyStore,
+};
 use crate::http::rate_limit::{
     charge_failed_auth, create_rate_limiters, require_rate_limit, was_auth_rate_limited,
     KeyPolicyLease, KeyPolicyTracker, RateLimiters,
@@ -1129,7 +1131,17 @@ async fn pipeline(
                 .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
                 .body(Body::from(replay.body.clone()))
                 .unwrap_or_else(|_| Response::new(Body::empty()));
-            *response.headers_mut() = replay.to_header_map();
+            let mut replay_headers = replay.to_header_map();
+            // Fastify sends a replayed Buffer without a stored content-type as
+            // `application/octet-stream`; persisted entries that carry a
+            // representation header keep it.
+            if !replay_headers.contains_key(axum::http::header::CONTENT_TYPE) {
+                replay_headers.insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("application/octet-stream"),
+                );
+            }
+            *response.headers_mut() = replay_headers;
             if let Ok(value) = HeaderValue::from_str(&request_id) {
                 response
                     .headers_mut()
@@ -1248,7 +1260,14 @@ async fn pipeline(
     let status = response.status().as_u16();
     guard.set_status(status);
     if let Some(handle) = &capture {
-        let _ = handle.record_head(status, response.headers());
+        // Node's idempotency capture wraps `raw.writeHead`/`raw.end` and reads
+        // `raw.getHeaders()`, which does not contain headers passed to
+        // `writeHead` by Fastify or the SSE writer. Every production response
+        // therefore captures an empty representation-header set; replay relies
+        // on Node's Buffer default (`application/octet-stream`). Keep the same
+        // observable behavior instead of storing headers the oracle never
+        // captures.
+        let _ = handle.record_head_ordered(status, &IdempotencyHeaders::new());
     }
     let registration = lifecycle_guard.take().and_then(|mut guard_holder| {
         guard_holder.armed = false;

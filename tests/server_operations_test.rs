@@ -1564,12 +1564,71 @@ async fn idempotency_replays_json_and_sse_with_current_request_id_and_cors() {
         )
         .await;
     assert_eq!(stream_second.status, 200);
-    assert!(stream_second
+    // Node replays a cached Buffer without captured representation headers, so
+    // Fastify's default `application/octet-stream` is the replay content type.
+    assert_eq!(
+        stream_second.header("content-type"),
+        Some("application/octet-stream")
+    );
+    assert_eq!(stream_second.header("idempotency-replayed"), Some("true"));
+    assert_eq!(stream_second.text, stream_first.text);
+    assert_eq!(app.runs.load(Ordering::SeqCst), 2);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn idempotency_replay_uses_node_buffer_framing_and_captures_no_headers() {
+    let app = TestApp::boot(&[]).await;
+    let chat = json!({"model": CHAT_MODEL, "messages": [{"role": "user", "content": "hello"}]});
+    let headers = [
+        ("authorization", "Bearer test-key"),
+        ("idempotency-key", "framing-json"),
+    ];
+    let first = app
+        .post_json("/v1/chat/completions", &headers, chat.clone())
+        .await;
+    assert_eq!(first.status, 200);
+    assert!(first
+        .header("content-type")
+        .unwrap()
+        .contains("application/json"));
+    let replay = app.post_json("/v1/chat/completions", &headers, chat).await;
+    assert_eq!(replay.status, 200);
+    assert_eq!(replay.header("idempotency-replayed"), Some("true"));
+    assert_eq!(
+        replay.header("content-type"),
+        Some("application/octet-stream")
+    );
+    assert_eq!(replay.text, first.text);
+    assert_eq!(app.runs.load(Ordering::SeqCst), 1);
+
+    let stream_payload = json!({"model": CHAT_MODEL, "stream": true, "messages": [{"role": "user", "content": "hello"}]});
+    let stream_headers = [
+        ("authorization", "Bearer test-key"),
+        ("idempotency-key", "framing-sse"),
+    ];
+    let stream_first = app
+        .post_json(
+            "/v1/chat/completions",
+            &stream_headers,
+            stream_payload.clone(),
+        )
+        .await;
+    assert_eq!(stream_first.status, 200);
+    assert!(stream_first
         .header("content-type")
         .unwrap()
         .contains("text/event-stream"));
-    assert_eq!(stream_second.header("idempotency-replayed"), Some("true"));
-    assert_eq!(stream_second.text, stream_first.text);
+    let stream_replay = app
+        .post_json("/v1/chat/completions", &stream_headers, stream_payload)
+        .await;
+    assert_eq!(stream_replay.status, 200);
+    assert_eq!(stream_replay.header("idempotency-replayed"), Some("true"));
+    assert_eq!(
+        stream_replay.header("content-type"),
+        Some("application/octet-stream")
+    );
+    assert_eq!(stream_replay.text, stream_first.text);
     assert_eq!(app.runs.load(Ordering::SeqCst), 2);
     app.shutdown().await;
 }
