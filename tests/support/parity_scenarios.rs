@@ -8,11 +8,11 @@ use serde_json::{json, Value};
 
 use base64::Engine as _;
 
-use super::dual_gateway::{PARITY_API_KEY, PARITY_INSTANCE_ID};
 use super::fake_upstream::{
     ScriptBody, ScriptedResponse, ScriptedRoute, SseAction, UpstreamScript,
 };
 use super::parity::{AuthMode, RequestSpec, Scenario};
+use super::rust_gateway::{PARITY_API_KEY, PARITY_INSTANCE_ID};
 
 pub const CHAT_MODEL: &str = "opencode/big-pickle";
 pub const REASONING_MODEL: &str = "opencode/deepseek-v4.1-flash-free";

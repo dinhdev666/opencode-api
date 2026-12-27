@@ -1,9 +1,15 @@
-//! Differential parity runner and the explicit normalization allowlist.
+//! Golden fixture replay harness and the explicit normalization allowlist.
 //!
-//! A scenario starts the Node oracle and the Rust gateway against identical
-//! scripted fake upstreams, sends the same client requests, and compares the
-//! normalized observable results: client status/headers/body/SSE frames,
-//! upstream requests, persisted data files and metrics exposition.
+//! A scenario starts the Rust gateway against a scripted fake upstream, sends
+//! the scenario's client requests, and compares the normalized observable
+//! result with the committed golden fixture: client status/headers/body/SSE
+//! frames, upstream requests, persisted data files, metrics exposition and
+//! captured gateway logs.
+//!
+//! The fixtures under `tests/fixtures/parity/` were captured from the last
+//! TypeScript/Node oracle before the switchover (task 19 of the Rust rewrite).
+//! They are now the permanent executable record of the contract; this harness
+//! never starts Node and `cargo test` needs no Node toolchain.
 //!
 //! Normalization is deliberately narrow. Every rule below is reviewed against
 //! the compatibility boundary in spec §7.6 plus documented dynamic fields:
@@ -74,8 +80,8 @@
 //!     sets are not compared.
 //! * Persisted files: JSON/JSONL are canonicalized; idempotency `bodyBase64`
 //!   payloads are decoded and normalized with the response normalizer. Files
-//!   whose replay body has no declared JSON/SSE content type (Node/Fastify
-//!   replay sends raw Buffer bytes as `application/octet-stream`) are detected
+//!   whose replay body has no declared JSON/SSE content type (the v1 replay
+//!   contract sends raw bytes as `application/octet-stream`) are detected
 //!   by JSON/SSE shape before generated ids and timestamps are normalized.
 //! * Independent background request ordering: the three concurrent catalogue
 //!   reads (`GET /api/model`, `/api/provider`, `/api/agent`) are sorted within
@@ -102,10 +108,8 @@ use base64::Engine as _;
 use reqwest::header::HeaderMap;
 use serde_json::{json, Map, Value};
 
-use super::dual_gateway::{
-    EnvOverrides, GatewayKind, NodeGateway, RustGateway, PARITY_API_KEY, PARITY_REQUEST_ID,
-};
 use super::fake_upstream::{FakeUpstream, RecordedRequest, UpstreamScript};
+use super::rust_gateway::{EnvOverrides, RustGateway, PARITY_API_KEY, PARITY_REQUEST_ID};
 
 // ---------------------------------------------------------------------------
 // Scenario and request description
@@ -352,7 +356,7 @@ pub(crate) fn now_secs() -> i64 {
 }
 
 pub(crate) fn build_replacements(
-    guard: &super::dual_gateway::ChildGuard,
+    guard: &super::rust_gateway::ChildGuard,
     upstream: &FakeUpstream,
 ) -> Vec<(String, String)> {
     let mut pairs = vec![
@@ -391,7 +395,7 @@ pub(crate) fn build_replacements(
 }
 
 pub(crate) fn build_templates(
-    guard: &super::dual_gateway::ChildGuard,
+    guard: &super::rust_gateway::ChildGuard,
     upstream: &FakeUpstream,
 ) -> Vec<(String, String)> {
     let mut pairs = vec![
@@ -416,7 +420,7 @@ pub(crate) fn build_templates(
 
 pub(crate) async fn execute_request(
     client: &reqwest::Client,
-    guard: &super::dual_gateway::ChildGuard,
+    guard: &super::rust_gateway::ChildGuard,
     upstream: &FakeUpstream,
     spec: &RequestSpec,
 ) -> Value {
@@ -513,7 +517,7 @@ pub(crate) async fn execute_request(
 /// Send one request against the Rust gateway for golden replay.
 pub async fn golden_request(
     client: &reqwest::Client,
-    guard: &super::dual_gateway::ChildGuard,
+    guard: &super::rust_gateway::ChildGuard,
     upstream: &FakeUpstream,
     spec: &RequestSpec,
 ) -> Value {
@@ -543,8 +547,8 @@ async fn await_warmup(upstream: &FakeUpstream, scenario: &Scenario) {
     upstream.clear_requests();
 }
 
-/// Capture one implementation's normalized observable result.
-async fn capture_side(scenario: &Scenario, kind: GatewayKind) -> Value {
+/// Capture the Rust gateway's normalized observable result.
+async fn capture_side(scenario: &Scenario) -> Value {
     let upstream = Arc::new(FakeUpstream::start(scenario.script.clone()).await);
     let env_dir = match &scenario.env_file {
         Some(contents) => {
@@ -555,26 +559,13 @@ async fn capture_side(scenario: &Scenario, kind: GatewayKind) -> Value {
         None => None,
     };
     let cwd = env_dir.as_ref().map(|dir| dir.path().to_path_buf());
-    let guard = match kind {
-        GatewayKind::Node => {
-            NodeGateway::start_with(
-                &upstream,
-                scenario.env.clone(),
-                cwd,
-                scenario.seed_files.clone(),
-            )
-            .await
-        }
-        GatewayKind::Rust => {
-            RustGateway::start_with(
-                &upstream,
-                scenario.env.clone(),
-                cwd,
-                scenario.seed_files.clone(),
-            )
-            .await
-        }
-    };
+    let guard = RustGateway::start_with(
+        &upstream,
+        scenario.env.clone(),
+        cwd,
+        scenario.seed_files.clone(),
+    )
+    .await;
     let guard = Arc::new(guard);
     await_warmup(&upstream, scenario).await;
 
@@ -838,55 +829,19 @@ fn assert_non_empty(scenario: &Scenario, result: &Value) {
     );
 }
 
-/// Run one differential scenario. With `UPDATE_GOLDENS=1` the Node oracle
-/// result is written to `tests/fixtures/parity/<name>.json`; otherwise Node and
-/// Rust run and every normalized field must match.
-pub async fn run_parity_scenario(scenario: Scenario) {
-    let update = std::env::var("UPDATE_GOLDENS").is_ok_and(|value| value == "1");
-    if update {
-        let node = capture_side(&scenario, GatewayKind::Node).await;
-        assert_non_empty(&scenario, &node);
-        let dir = gateway_dir();
-        std::fs::create_dir_all(&dir).expect("create parity fixture directory");
-        let path = fixture_path(scenario.name);
-        std::fs::write(
-            &path,
-            serde_json::to_string_pretty(&node).expect("serialize golden fixture"),
-        )
-        .expect("write golden fixture");
-        return;
-    }
-
-    let (node, rust) = tokio::join!(
-        capture_side(&scenario, GatewayKind::Node),
-        capture_side(&scenario, GatewayKind::Rust)
-    );
-    assert_non_empty(&scenario, &node);
-    assert_non_empty(&scenario, &rust);
-    if node != rust {
-        let mut differences = Vec::new();
-        collect_differences(&node, &rust, "$", &mut differences, 40);
-        panic!(
-            "parity mismatch in scenario {} (Node oracle vs Rust gateway):\n{}\n\nSet UPDATE_GOLDENS=1 to refresh the oracle fixture only after reviewing a real change.",
-            scenario.name,
-            differences.join("\n")
-        );
-    }
-}
-
 /// Replay a scenario against the Rust gateway and compare with the committed
 /// Node-oracle fixture. No Node process or Node dependency is involved.
 pub async fn run_golden_scenario(scenario: Scenario) {
     let path = fixture_path(scenario.name);
     let raw = std::fs::read_to_string(&path).unwrap_or_else(|error| {
         panic!(
-            "missing golden fixture {}: {error}. Run `UPDATE_GOLDENS=1 cargo test --test parity_*` to capture it.",
+            "missing golden fixture {}: {error}. Fixtures are the committed Node-oracle captures from task 19; restore the file from git.",
             path.display()
         )
     });
     let expected: Value = serde_json::from_str(&raw)
         .unwrap_or_else(|error| panic!("invalid golden fixture {}: {error}", path.display()));
-    let rust = capture_side(&scenario, GatewayKind::Rust).await;
+    let rust = capture_side(&scenario).await;
     assert_non_empty(&scenario, &rust);
     if expected != rust {
         let mut differences = Vec::new();
@@ -899,7 +854,7 @@ pub async fn run_golden_scenario(scenario: Scenario) {
     }
 }
 
-/// Print path-level differences (expected = left/Node, actual = right/Rust).
+/// Print path-level differences (expected = left/fixture, actual = right/Rust).
 pub(crate) fn collect_differences(
     left: &Value,
     right: &Value,
@@ -920,19 +875,22 @@ pub(crate) fn collect_differences(
                     Some(other) => {
                         collect_differences(value, other, &format!("{path}.{key}"), out, limit)
                     }
-                    None => out.push(format!("{path}.{key}: missing in Rust (Node: {value})")),
+                    None => out.push(format!("{path}.{key}: missing in Rust (fixture: {value})")),
                 }
             }
             for key in b.keys() {
                 if !a.contains_key(key) {
-                    out.push(format!("{path}.{key}: missing in Node (Rust: {})", b[key]));
+                    out.push(format!(
+                        "{path}.{key}: missing in fixture (Rust: {})",
+                        b[key]
+                    ));
                 }
             }
         }
         (Value::Array(a), Value::Array(b)) => {
             if a.len() != b.len() {
                 out.push(format!(
-                    "{path}: array length differs (Node {} vs Rust {})",
+                    "{path}: array length differs (fixture {} vs Rust {})",
                     a.len(),
                     b.len()
                 ));
@@ -945,7 +903,7 @@ pub(crate) fn collect_differences(
             }
         }
         _ if left != right => {
-            out.push(format!("{path}: Node {left} != Rust {right}"));
+            out.push(format!("{path}: fixture {left} != Rust {right}"));
         }
         _ => {}
     }

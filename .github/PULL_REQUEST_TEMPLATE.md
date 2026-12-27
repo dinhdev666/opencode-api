@@ -8,12 +8,13 @@
 
 ## Checklist
 
-- [ ] `pnpm typecheck` passes.
-- [ ] `pnpm build` passes.
-- [ ] `pnpm test` passes.
-- [ ] `pnpm smoke:dist` passes (it needs `pnpm build` first).
-- [ ] `pnpm audit --prod` reports no advisory in the shipped dependencies.
-- [ ] Commits pass `pnpm lint:commits` (Conventional Commits).
+- [ ] `cargo fmt --all -- --check` passes.
+- [ ] `cargo clippy --all-targets -- -D warnings` is clean.
+- [ ] `cargo build --release` succeeds.
+- [ ] `cargo test` passes (it includes the release smoke test, so build the release binary first).
+- [ ] `cargo test --test smoke_release` passes.
+- [ ] `cargo audit` reports no advisory in the locked dependencies.
+- [ ] Commits pass `cargo run --quiet --bin lint-commits -- --head HEAD` (Conventional Commits).
 - [ ] New behaviour is covered by a test; a bug fix has a regression test.
 - [ ] `docs/ARCHITECTURE.md` and the relevant reference doc are updated when a
       contract, an environment variable or a wire format changed.

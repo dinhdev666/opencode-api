@@ -11,13 +11,10 @@ existing OpenAI or Anthropic SDK at it by changing only the base URL.
 
 ## Requirements
 
-* **Node.js >= 22** — the supported range is the CI matrix: Linux with Node
-  22.x, 24.x and 26.x, plus Windows with Node 22.x, which exercises the
-  Windows-specific paths (`O_NOFOLLOW` is unavailable there, CLI discovery walks
-  `%APPDATA%`/`%LOCALAPPDATA%`). Node 20.x was dropped when it reached end of
-  life on 2026-04-30. The container image ships Node 22
-  (`node:22-bookworm-slim`), the oldest release the matrix covers.
-* **pnpm** (the repository ships a `pnpm-lock.yaml`)
+* **Rust 1.85 or newer** and Cargo (the manifest declares
+  `rust-version = "1.85"`; CI checks that exact toolchain plus current stable on
+  Linux and Windows). No Node.js runtime is required to build, test or run the
+  gateway.
 * An installed **`opencode` CLI 2.x** on `PATH`, or an explicit path through
   `OPENCODE_BIN` (verified against **2.3.2** and **2.4.3**)
 * Network access for the OpenCode runtime to reach its model providers
@@ -25,11 +22,14 @@ existing OpenAI or Anthropic SDK at it by changing only the base URL.
 ## Quick start
 
 ```bash
-# 1. Install dependencies
-pnpm install
+# 1. Build the release binary (binary: target/release/opencode-api)
+cargo build --release
 
 # 2. Start the gateway (works with no configuration: the default key is sk-dummy-123)
-pnpm dev            # production: pnpm build && pnpm start
+./target/release/opencode-api
+
+# During development, run an unoptimised build instead:
+cargo run
 ```
 
 Authentication is on by default with the built-in key **`sk-dummy-123`**, so the
@@ -46,18 +46,19 @@ That key ships with the project and is therefore public: anyone who can reach th
 port can use it. Before exposing the gateway beyond localhost, set your own:
 
 ```bash
-pnpm setup                   # writes .env (keeps sk-dummy-123)
-pnpm setup -- --random       # writes .env with a strong random key instead
+./target/release/opencode-api setup                 # writes .env (keeps sk-dummy-123)
+./target/release/opencode-api setup --random        # writes .env with a strong random key instead
 ```
 
 Both print the resulting key; edit `.env` directly to set a specific value. Run
-`pnpm setup -- --random --force` to rotate an existing custom key. Unknown flags
-are rejected (exit 2), and `--force` alone refuses to overwrite a custom key with
-the published default.
+`opencode-api setup --random --force` to rotate an existing custom key. Unknown
+flags are rejected (exit 2), and `--force` alone refuses to overwrite a custom
+key with the published default. `cargo run -- setup --random` works the same way
+from a source checkout.
 
 With no `.env` at all the gateway still starts and logs a warning that the default
 key is in use. The same warning is logged when `.env` lists the published key
-explicitly, which is what `.env.example` and `pnpm setup` do — `GET /admin/config`
+explicitly, which is what `.env.example` and `opencode-api setup` do — `GET /admin/config`
 reports `auth.usingDefaultApiKey: true` in both cases.
 `OPENCODE_ALLOW_NO_AUTH=true` disables authentication entirely on a
 trusted loopback host.
@@ -378,7 +379,7 @@ Discover a model's ladder through `GET /v1/models`:
 
 ```bash
 curl http://127.0.0.1:20123/v1/models -H "Authorization: Bearer $OPENCODE_API_KEY" |
-  node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{for(const m of JSON.parse(s).data)console.log(m.id, JSON.stringify(m.reasoning))})"
+  jq -r '.data[] | "\(.id) \(.reasoning | tojson)"'
 ```
 
 ```text
@@ -564,7 +565,7 @@ Query `GET /v1/models` instead of guessing.
 | `OPENCODE_TOOL_BRIDGE_DENY_NATIVE_TOOLS` | `true` | Deny built-in agent tools when client tools are bridged. |
 | `OPENCODE_EXPOSE_NATIVE_TOOLS` | `false` | Stream `opencode.tool_call` events. |
 | `OPENCODE_NATIVE_TOOL_EVENT` | `opencode.tool_call` | SSE event name for native tool activity. |
-| `OPENCODE_LOG_LEVEL` | `info` | Pino log level. |
+| `OPENCODE_LOG_LEVEL` | `info` | Log level: `silent`, `fatal`, `error`, `warn`, `info`, `debug`, `trace`. |
 | `OPENCODE_LOG_PRETTY` | `true` on a TTY | Pretty-print logs instead of JSON lines. |
 | `OPENCODE_METRICS_ENABLED` | `true` | Prometheus collection; `false` makes `GET /metrics` answer `404`. |
 | `OPENCODE_INSTANCE_ID` | `opencode-api-<pid>` | Instance identifier, and the fingerprint of the persisted session cache. |
@@ -582,8 +583,9 @@ Every variable, with types, defaults and security notes:
   calls upstream, so an anonymous probe cannot trigger work: force a refresh with
   the authenticated `POST /admin/models/refresh`. Use it for container readiness
   and load-balancer gating.
-* **`GET /metrics`** — Prometheus text format from `prom-client`, prefix
-  `opencode_api_`: `http_requests_total`, `http_request_duration_seconds`,
+* **`GET /metrics`** — Prometheus text format from the gateway's built-in
+  registry (the same metric names, types and labels as the last Node release),
+  prefix `opencode_api_`: `http_requests_total`, `http_request_duration_seconds`,
   `upstream_requests_total`, `upstream_request_duration_seconds`,
   `tokens_total` (directions `input`, `output`, `reasoning`, `cache_read`, `cache_write`),
   `cost_total`, `completions_total`, `active_streams`, `active_completions`,
@@ -769,12 +771,12 @@ Two traps come from passing a **host** `.env` to `docker run --env-file .env`:
   in the container (the compose file sets it explicitly, which is why compose is
   the supported file-based flow).
 * `.env.example` also ships `OPENCODE_API_KEYS=sk-dummy-123`, so the guard below
-  applies to it as well. Run `pnpm setup -- --random` before copying it.
+  applies to it as well. Run `opencode-api setup --random` before copying it.
 
 ### Deploying to Railway, Fly.io or a VPS
 
 1. Deploy `opencode-api:latest` as a Docker-image service. The image entry point
-   is `node dist/index.js`; nothing else has to be installed or mounted.
+   is the `opencode-api` Rust binary; nothing else has to be installed or mounted.
 2. Decide the caller credential. Setting `OPENCODE_API_KEYS` to a secret of your
    own is the safe default; leaving it unset serves on the published key
    `sk-dummy-123` (reported in the deploy log, never blocked), which is only
@@ -785,7 +787,7 @@ Two traps come from passing a **host** `.env` to `docker run --env-file .env`:
    model catalogue comes from the bundled CLI rather than from the network.
 4. Attach a volume at `/data` (gateway state, upstream logs, optional session
    cache) and, if agent state should survive a redeploy, one at `/workspace`.
-   Both directories are owned by uid/gid 1000 (`node`) in the image, and a
+   Both directories are owned by uid/gid 1000 (`opencode`) in the image, and a
    platform volume created for them inherits that ownership. A **bind mount** from
    the host does not: make it writable by UID 1000 first, or the gateway cannot
    create `<dataDir>/logs` and stays unready —
@@ -805,12 +807,13 @@ Two traps come from passing a **host** `.env` to `docker run --env-file .env`:
    `provider` error — for example `429` with `code: provider.free-limit`.
    Credentials given as environment variables survive a redeploy; state written
    by `opencode auth login` lives in the container's `HOME` and does not, so
-   mount a volume at `/home/node` too if you authenticate that way.
+   mount a volume at `/home/opencode` too if you authenticate that way.
 
 `docker compose` is preconfigured:
 
 ```bash
-pnpm setup -- --random   # writes .env with a strong OPENCODE_API_KEYS value
+cargo build --release
+./target/release/opencode-api setup --random   # writes .env with a strong OPENCODE_API_KEYS value
 mkdir -p .opencode-api workspace && sudo chown -R 1000:1000 .opencode-api workspace
 docker compose up --build
 ```
@@ -850,16 +853,20 @@ docker buildx build --platform linux/amd64,linux/arm64 -t opencode-api .
 ```
 
 The default CLI version is the release the upstream contract was verified
-against (see `docs/ARCHITECTURE.md` §2). The `cli` stage installs the wrapper and
-keeps only the platform binary the postinstall selected, dropping npm's glibc,
-musl and non-AVX2 "baseline" duplicates — about 250 MB each.
+against (see `docs/ARCHITECTURE.md` §2). The `opencode-cli` stage uses Node only
+as the `@opencode/cli` package installer and keeps only the platform binary the
+postinstall selected, dropping npm's glibc, musl and non-AVX2 "baseline"
+duplicates — about 250 MB each. The final runtime stage is Debian slim with the
+Rust binary, CA certificates and that CLI; it contains no Node.js runtime.
 
 ### What the image guarantees
 
-The image is built from `node:22-bookworm-slim`, declares `/data` and`/workspace` as volumes, defaults `HOST=0.0.0.0` and `PORT=20123`, ships a
-`HEALTHCHECK` that probes `/ready` (readiness, not liveness) with the bundled
-Node runtime, and runs as the non-root `node` user (uid/gid 1000) — so the
-mounted directories must be writable by UID 1000.
+The image is built from `rust:1.85-bookworm` and `debian:bookworm-slim`,
+declares `/data` and `/workspace` as volumes, defaults `HOST=0.0.0.0` and
+`PORT=20123`, ships a `HEALTHCHECK` that runs `opencode-api healthcheck` to probe
+`/ready` (readiness, not liveness) with the gateway's own port rules, and runs as
+the non-root `opencode` user (uid/gid 1000) — so the mounted directories must be
+writable by UID 1000.
 
 The probe normalises `PORT` exactly as the gateway does (trim, strict integer,
 fallback `20123`, clamp to `1`–`65535`), so `PORT=70000` or a typo cannot leave a
@@ -913,7 +920,7 @@ git tag --force v1.0.0 <fixed-commit> && git push origin refs/tags/v1.0.0 --forc
 
 The workflow rebuilds from that commit and replaces `1.0.0` and `latest` in
 place, so an existing `docker pull` of either tag gets the fixed image. The
-version constants in `package.json` and `src/version.ts` must still match the
+version constants in `Cargo.toml` and `src/version.rs` must still match the
 tag (the workflow refuses a mismatch), and this is the only reason to move a
 published tag: the verification above is what makes the replacement safe.
 
@@ -927,73 +934,65 @@ Actions), because the workflow pushes to an account it authenticates as:
 
 ## Development
 
-| Script | What it does |
+| Command | What it does |
 | --- | --- |
-| `pnpm setup` | Write `.env` (keeps `sk-dummy-123`; `-- --random` generates a strong key instead). |
-| `pnpm dev` | Start with `tsx watch` and reload on change. |
-| `pnpm clean` | Remove `dist/`. |
-| `pnpm build` | Remove `dist/` first, then type-check and emit `src/` into it with `tsc -p tsconfig.build.json`, so a removed or renamed source cannot leave stale output behind. |
-| `pnpm start` | Run the built `dist/index.js` (run `pnpm build` first). |
-| `pnpm typecheck` | `tsc -p tsconfig.json --noEmit`. |
-| `pnpm test` | Unit tests (excludes `test/integration/**`). |
-| `pnpm test:watch` | The same unit suite in watch mode. |
-| `pnpm test:integration` | Integration tests against a live gateway/upstream. |
-| `pnpm test:all` | Unit **and** integration tests. Refuses to start (exit 1) unless `OPENCODE_API_URL` and `OPENCODE_API_KEY` are set, because the integration suite skips itself without them. `OPENCODE_INTEGRATION_MODEL` selects the model the live suite exercises. |
-| `pnpm lint:commits` | Lint the latest commit's raw message against `commitlint.config.mjs` with commitlint's default ignores disabled, so a `Merge branch …` subject that CI rejects also fails locally. |
-| `pnpm lint:commits:range` | Lint every commit message in a range (`pnpm lint:commits:range main HEAD`), **including merge commits** — `commitlint`'s built-in default ignores skip a `Merge branch …` subject, so the CI gate uses this instead. |
-| `pnpm verify` | The whole merge gate in one command: `typecheck`, `build`, `test`, `smoke:dist`, `audit --prod`. |
-| `pnpm verify:ci` | The same gate without the production audit; CI runs the audit once on Node 22.x instead of repeating it on every matrix entry. |
-| `pnpm bench:perf` | Run the hard wall-clock performance budgets that are deliberately outside the unit gate. |
-| `pnpm smoke` | Run `scripts/smoke.mjs` against a running gateway. |
-| `pnpm smoke:dist` | Start the already-built `dist/index.js` on a scratch port, probe `/health` and shut it down again (run `pnpm build` first). This is the only check that exercises the emitted output as it ships, and the step the CI `Verify` job runs. |
+| `cargo build --release` | Build the optimised gateway at `target/release/opencode-api`. |
+| `cargo run` | Build and start a development binary on `http://127.0.0.1:20123`. |
+| `./target/release/opencode-api setup` | Write `.env` (keeps `sk-dummy-123`; `--random` generates a strong key instead). |
+| `cargo fmt --all -- --check` | Check Rust formatting. |
+| `cargo clippy --all-targets -- -D warnings` | Lint all targets; warnings are errors. |
+| `cargo test` | Unit, component, process, golden-fixture and release-smoke tests. Needs no Node, no network and no OpenCode CLI; run `cargo build --release` first because the default suite includes `tests/smoke_release.rs`. |
+| `cargo test --test golden_fixtures` | Replay the committed Node-oracle fixtures against the Rust binary only. |
+| `cargo build --release && cargo test --test smoke_release` | Boot the actual release binary, assert `/health` returns `200` with `status: ok`, and require a clean SIGTERM shutdown. |
+| `cargo run --quiet --bin lint-commits -- --head HEAD` | Lint the latest commit's raw message against the rules in `CONTRIBUTING.md`; there is no default-ignore exemption for merge or revert subjects. |
+| `cargo run --quiet --bin lint-commits -- main HEAD` | Lint every commit message in a range, **including merge commits**. |
+| `cargo run --quiet --bin lint-commits -- --message "<subject>"` | Lint one raw subject (used for pull request titles in CI). |
+| `cargo install cargo-audit --locked && cargo audit` | Check `Cargo.lock` against the RustSec advisory database. |
 
-`pnpm test:all` means what it says: instead of silently running the unit suite
-only, it prints the missing variables and exits 1. Use `pnpm test` for the unit
-suite alone and `pnpm test:integration` for the live suite alone.
-
-The live suite also runs from `.github/workflows/live-integration.yml` on a
-weekly schedule or manual dispatch. Set the repository secrets
-`OPENCODE_API_URL` and `OPENCODE_API_KEY` to a gateway that has real upstream
-credentials; without them the workflow reports a notice and skips. A provider
-free-tier `429` skips the affected model call (the integration test already does
-this) instead of failing the run for an environment limit.
-
-`pnpm smoke` reads `OPENCODE_API_URL` (default `http://127.0.0.1:20123`) and
-`OPENCODE_API_KEY` (defaults to `sk-dummy-123`) and checks health, models, non-streaming chat,
-streaming chat and Anthropic messages:
+The local merge gate is:
 
 ```bash
-OPENCODE_API_KEY=$(grep '^OPENCODE_API_KEYS=' .env | cut -d= -f2) pnpm smoke
-node scripts/smoke.mjs --model opencode/deepseek-v4.1-flash-free --embedding-501
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo build --release
+cargo test
+cargo test --test smoke_release
+cargo audit
+cargo run --quiet --bin lint-commits -- --head HEAD
 ```
+
+The live gateway smoke script from the Node era is gone with the Node runtime;
+use the release smoke test plus the golden fixtures for repeatable verification.
+`docs/VERIFICATION.md` records the migration verification evidence and the
+residual coverage limits.
 
 Project layout:
 
 ```text
-opencode-api/                 # package name; the project is "OpenCode API"
+opencode-api/                 # Cargo package; the project is "OpenCode API"
 ├── src/
 │   ├── adapter/
 │   │   ├── anthropic/       # /v1/messages, /v1/messages/count_tokens
 │   │   ├── common/          # request/media helpers, reasoning, tool bridge, stop filters, usage maths
 │   │   └── openai/          # OpenAI routes plus their shared wire-shaping helpers
-│   ├── http/                # SSE, rate limiting, request timeouts and shutdown
-│   ├── media/               # data URI, remote fetch, local path resolution
+│   ├── bin/lint-commits.rs  # Node-free Conventional Commit gate
+│   ├── http/                # SSE, rate limiting, idempotency, timeouts, drain and shutdown
+│   ├── media/               # data URI, remote fetch, local path resolution, MIME checks
 │   ├── metrics/             # Prometheus registry
 │   ├── routes/              # health, metrics, admin
 │   ├── types/               # internal + OpenCode wire types
-│   ├── upstream/            # discovery, process supervision, client, events, models, sessions, completion
-│   ├── auth.ts              # API-key authentication
-│   ├── config.ts            # every environment variable
-│   ├── context.ts           # shared application context
-│   ├── errors.ts            # error taxonomy and wire shapes
-│   ├── index.ts             # entry point
-│   ├── logger.ts            # pino logger and secret redaction
-│   ├── server.ts            # Fastify assembly
-│   ├── startup.ts           # operator-facing startup guards and notes
-│   └── version.ts           # service name and version
-├── test/                    # vitest unit and integration tests
+│   ├── upstream/            # discovery, process supervision, client, events, models, sessions, completion, TLS
+│   ├── auth.rs              # API-key authentication
+│   ├── config.rs            # every environment variable
+│   ├── context.rs           # shared application context
+│   ├── errors.rs            # error taxonomy and wire shapes
+│   ├── logger.rs            # Pino-shaped structured logger and secret redaction
+│   ├── main.rs              # entry point, `setup` and `healthcheck` subcommands
+│   ├── server.rs            # HTTP pipeline assembly
+│   ├── startup.rs           # operator-facing startup guards and notes
+│   └── version.rs           # service name and version
+├── tests/                   # Rust unit/component/golden/process tests + fixtures
 ├── docs/                    # API.md, CONFIGURATION.md, ARCHITECTURE.md, VERIFICATION.md
-├── scripts/                 # env setup, clean, smoke, smoke:dist, test:all, commit-lint ranges
 ├── AGENTS.md                # instructions for AI coding agents
 ├── CONTRIBUTING.md          # workflow + commit message convention
 ├── LICENSE                  # MIT
@@ -1006,7 +1005,7 @@ opencode-api/                 # package name; the project is "OpenCode API"
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| Startup logs "using the built-in default API key" | No `.env`, or `OPENCODE_API_KEYS` is unset | Expected. The gateway accepts `sk-dummy-123`. Run `pnpm setup` to write `.env`, or set `OPENCODE_API_KEYS` to your own secret. |
+| Startup logs "using the built-in default API key" | No `.env`, or `OPENCODE_API_KEYS` is unset | Expected. The gateway accepts `sk-dummy-123`. Run `opencode-api setup` to write `.env`, or set `OPENCODE_API_KEYS` to your own secret. |
 | The log says `the published default API key is accepted on a network-reachable host` | `OPENCODE_API_KEYS` is unset (or still `sk-dummy-123` from `.env.example`) while `HOST=0.0.0.0` | Expected, and not fatal: the container serves on the key published with the project. Anyone who can reach the port can use it, so set `OPENCODE_API_KEYS` (Railway: service → Variables) or `OPENCODE_ALLOW_NO_AUTH=true` on a network you trust. |
 | Requests answer `401` while `OPENCODE_API_KEYS` is unset | Callers must still authenticate — the built-in key is in use | Send `Authorization: Bearer sk-dummy-123`, or set `OPENCODE_API_KEYS` and use that value. |
 | The container runs but every request answers `503 upstream_unavailable`, and `docker ps` shows `(unhealthy)` | The gateway has no usable OpenCode upstream: `OPENCODE_BIN` points at a binary that is not there, or `OPENCODE_SERVER_URL` is unreachable | Images built from this `Dockerfile` bundle the CLI, so check `GET /admin/status` → `upstream.binary` and `upstream.stderrTail`, and `<$OPENCODE_DATA_DIR>/logs/opencode-*.log`. For an external server, verify `OPENCODE_SERVER_URL`/`OPENCODE_SERVER_PASSWORD`. |
@@ -1035,13 +1034,18 @@ directly.
 Start with
 [CONTRIBUTING.md](CONTRIBUTING.md) — it covers the development workflow, the
 coding standards and the **commit message convention** (Conventional Commits,
-enforced by `commitlint.config.mjs` in CI). [AGENTS.md](AGENTS.md) is the
+enforced by the Rust `lint-commits` binary in CI). [AGENTS.md](AGENTS.md) is the
 condensed version for AI coding agents.
 
 Before opening a pull request:
 
 ```bash
-pnpm verify && pnpm lint:commits
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo build --release
+cargo test
+cargo test --test smoke_release
+cargo run --quiet --bin lint-commits -- --head HEAD
 ```
 
 ## Author

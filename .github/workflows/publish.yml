@@ -6,7 +6,7 @@ name: Publish image
 # image. Nothing else triggers a publish — no branch push can overwrite a
 # published release. A tag moved to a fixed commit re-publishes that version and
 # replaces its image tags in place, which is how an unusable release is repaired;
-# `package.json` must still carry the same version or the check below fails.
+# `Cargo.toml` must still carry the same version or the check below fails.
 #
 # Required repository secrets (Settings -> Secrets and variables -> Actions):
 #   DOCKERHUB_USERNAME  Docker Hub account; it is also the image namespace
@@ -91,41 +91,43 @@ jobs:
       # tag; nothing compared it to the version the image reports about itself,
       # so a `v2.0.0` tag published an image whose /health still answered
       # 1.0.0. Fail here, before the registry is touched.
-      - name: Check the tag against package.json
+      - name: Check the tag against Cargo.toml
         env:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          version="$(node -p "require('./package.json').version")"
-          if [ "v$version" != "$TAG" ]; then
-            echo "::error::tag $TAG does not match package.json version $version; bump the version and retag"
+          version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          if [ -z "$version" ]; then
+            echo "::error::could not parse the package version out of Cargo.toml"
             exit 1
           fi
-          echo "$TAG matches package.json version $version"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::tag $TAG does not match Cargo.toml version $version; bump the version and retag"
+            exit 1
+          fi
+          echo "$TAG matches Cargo.toml version $version"
 
-      # `src/version.ts` is the constant the running gateway actually reports:
+      # `src/version.rs` is the constant the running gateway actually reports:
       # `/health`, `GET /` and the documented example all read it. Comparing the
-      # tag with `package.json` alone let a maintainer bump the manifest, tag
+      # tag with `Cargo.toml` alone let a maintainer bump the manifest, tag
       # the release and publish an image whose /health still answered the
-      # previous version, with every test green — `docs-consistency.test.ts`
-      # compares the documented example with the *live* body, so both drifted
-      # together.
+      # previous version. Keep the manifest, the constant and the tag in step.
       - name: Check the tag against the gateway version constant
         env:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          version="$(node -p "require('./package.json').version")"
-          constant="$(grep -oE 'export const VERSION = "[^"]+"' src/version.ts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          constant="$(grep -oE 'VERSION: &str = "[^"]+"' src/version.rs | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
           if [ -z "$constant" ]; then
-            echo "::error::could not parse VERSION out of src/version.ts"
+            echo "::error::could not parse VERSION out of src/version.rs"
             exit 1
           fi
           if [ "$constant" != "$version" ]; then
-            echo "::error::src/version.ts reports $constant but package.json says $version; bump both"
+            echo "::error::src/version.rs reports $constant but Cargo.toml says $version; bump both"
             exit 1
           fi
-          echo "src/version.ts reports $constant, matching package.json and the tag"
+          echo "src/version.rs reports $constant, matching Cargo.toml and the tag"
 
       # `linux/arm64` is built under emulation on the amd64 runner, so QEMU has
       # to be registered before Buildx creates the builder.

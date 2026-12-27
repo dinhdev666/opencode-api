@@ -1,17 +1,20 @@
 # OpenCode API — single-service compose file.
 #
-#   pnpm setup -- --random   # writes .env with a strong OPENCODE_API_KEYS value
+#   cargo build --release
+#   ./target/release/opencode-api setup --random   # writes .env with a strong OPENCODE_API_KEYS value
 #   docker compose up --build
 #
-# The image is self-contained: it bundles the OpenCode CLI 2.x that the gateway
-# supervises, so nothing has to be mounted into the container. Set
-# OPENCODE_SERVER_URL (plus OPENCODE_SERVER_PASSWORD) in .env instead to use an
-# `opencode serve` that runs elsewhere; that path ignores the bundled CLI.
+# The image is self-contained: it bundles the Rust gateway binary and the
+# OpenCode CLI 2.x that the gateway supervises, so nothing has to be mounted
+# into the container. Set OPENCODE_SERVER_URL (plus OPENCODE_SERVER_PASSWORD) in
+# .env instead to use an `opencode serve` that runs elsewhere; that path ignores
+# the bundled CLI. The runtime image contains no Node.js.
 #
 # OPENCODE_API_KEYS is optional: without it the image serves on the development
 # key `sk-dummy-123` that `.env.example` ships and logs a warning that a
 # network-reachable port accepts a published credential. Set your own secret in
-# .env (`pnpm setup -- --random` does it) before anyone untrusted can reach it.
+# .env (`opencode-api setup --random` does it) before anyone untrusted can
+# reach it.
 
 services:
   opencode-api:
@@ -43,7 +46,7 @@ services:
       # Directory OpenCode hands to its agents. This is the sandbox root; do not
       # point it at a source checkout you care about.
       - ${OPENCODE_WORKDIR:-./workspace}:/workspace
-    # The container runs as uid/gid 1000 (`node`). Make sure the two host
+    # The container runs as uid/gid 1000 (`opencode`). Make sure the two host
     # directories above are writable by that user:
     #   mkdir -p .opencode-api workspace && sudo chown -R 1000:1000 .opencode-api workspace
     # Readiness, not liveness: /health answers 200 without an upstream, so a
@@ -52,15 +55,15 @@ services:
     # the default configuration; only an unreachable OPENCODE_SERVER_URL leaves
     # the container `unhealthy`.
     #
-    # The probe script normalises the container's PORT with the same rules as
-    # the gateway (trim, strict integer, fallback 20123, clamp to 1-65535), so an
-    # invalid or out-of-range value cannot make a healthy container look
-    # unhealthy. No compose interpolation is involved.
+    # `opencode-api healthcheck` normalises the container's PORT with the same
+    # rules as the gateway (trim, strict integer, fallback 20123, clamp to
+    # 1-65535) and probes /ready, so an invalid or out-of-range value cannot make
+    # a healthy container look unhealthy. No compose interpolation is involved.
     healthcheck:
       test:
         - CMD
-        - node
-        - scripts/docker-healthcheck.mjs
+        - opencode-api
+        - healthcheck
       interval: 30s
       timeout: 5s
       start_period: 20s

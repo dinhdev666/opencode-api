@@ -1,10 +1,10 @@
-//! Node-oracle and Rust-gateway child-process helpers for parity tests.
+//! Gateway child-process helpers for golden fixture replay and process tests.
 //!
-//! Both wrappers apply the same fixed parity environment against a
-//! [`FakeUpstream`], allocate a fresh loopback port, wait for `GET /health` and
-//! kill/reap the child process tree on drop. Nothing here skips silently: a
-//! missing Node toolchain, missing dependencies or an early exit is a test
-//! failure with the captured logs attached.
+//! The helper applies the fixed golden-replay environment against a
+//! [`FakeUpstream`], allocates a fresh loopback port, waits for `GET /health`
+//! and kills/reaps the child process tree on drop. Nothing here skips
+//! silently: a missing binary or an early exit is a test failure with the
+//! captured logs attached.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -31,37 +31,11 @@ pub fn parity_request(builder: reqwest::RequestBuilder) -> reqwest::RequestBuild
         .header("x-request-id", PARITY_REQUEST_ID)
 }
 
-/// Which implementation a [`ChildGuard`] is supervising.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GatewayKind {
-    /// The untouched TypeScript/Node oracle (`pnpm exec tsx src/index.ts`).
-    Node,
-    /// The Rust binary (`target/.../opencode-api`).
-    Rust,
-}
+const GATEWAY_LABEL: &str = "Rust gateway";
 
-impl GatewayKind {
-    /// Human-readable label used in harness diagnostics.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Node => "Node oracle",
-            Self::Rust => "Rust gateway",
-        }
-    }
-
-    fn failure_hint(self) -> &'static str {
-        match self {
-            Self::Node => {
-                "The parity harness never skips the oracle: install Node.js >= 22.12 and pnpm, \
-                 run `pnpm install` in the repository root and keep the Node implementation \
-                 working until the migration switchover."
-            }
-            Self::Rust => {
-                "The Rust gateway binary must boot with the parity environment and listen on \
-                 the allocated HOST/PORT; it is first exercised once the server tasks land."
-            }
-        }
-    }
+fn failure_hint() -> &'static str {
+    "The Rust gateway binary (`CARGO_BIN_EXE_opencode-api`) must boot with the golden-replay \
+     environment and listen on the allocated HOST/PORT."
 }
 
 /// Environment overrides merged on top of the fixed parity environment.
@@ -128,7 +102,6 @@ impl From<&[(&str, &str)]> for EnvOverrides {
 /// A running gateway child process. Dropping the guard kills the process group
 /// and reaps the child.
 pub struct ChildGuard {
-    kind: GatewayKind,
     port: u16,
     base_url: String,
     api_key: String,
@@ -141,11 +114,6 @@ pub struct ChildGuard {
 }
 
 impl ChildGuard {
-    /// Which implementation is running.
-    pub fn kind(&self) -> GatewayKind {
-        self.kind
-    }
-
     /// Base URL, for example `http://127.0.0.1:41234`.
     pub fn url(&self) -> &str {
         &self.base_url
@@ -278,104 +246,9 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Starts the untouched Node oracle (`pnpm exec tsx src/index.ts`) against a
-/// fake upstream and waits for `/health`.
-pub struct NodeGateway;
-
-impl NodeGateway {
-    /// Spawn the Node oracle with the fixed parity environment plus `env`, wait
-    /// for `/health` and return the guard. Panics with captured logs when the
-    /// toolchain, dependencies or process itself are unavailable.
-    pub async fn start(upstream: &FakeUpstream, env: impl Into<EnvOverrides>) -> ChildGuard {
-        Self::start_with(upstream, env, None, Vec::new()).await
-    }
-
-    /// Spawn the Node oracle with an optional working directory (for `.env`
-    /// loading tests) and files seeded into the isolated data directory before
-    /// the child boots.
-    pub async fn start_with(
-        upstream: &FakeUpstream,
-        env: impl Into<EnvOverrides>,
-        cwd: Option<PathBuf>,
-        seed_files: Vec<(String, String)>,
-    ) -> ChildGuard {
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let entry = manifest_dir.join("src").join("index.ts");
-        assert!(
-            entry.is_file(),
-            "Node oracle entry point is missing at {}. The parity harness never skips the oracle.",
-            entry.display()
-        );
-        let node_modules = manifest_dir.join("node_modules");
-        assert!(
-            node_modules.exists(),
-            "Node oracle dependencies are missing at {}. Run `pnpm install` in the worktree; \
-             the parity harness never skips the oracle.",
-            node_modules.display()
-        );
-        let loader = manifest_dir
-            .join("node_modules")
-            .join("tsx")
-            .join("dist")
-            .join("loader.mjs");
-        assert!(
-            loader.is_file(),
-            "tsx loader is missing at {}",
-            loader.display()
-        );
-
-        // Run Node directly with the tsx loader so a SIGTERM reaches the
-        // gateway process itself (no package-manager wrapper in between). With
-        // a custom cwd the loader and entry are absolute, so `--import tsx`
-        // does not depend on the cwd's node_modules.
-        let env = env.into();
-        let command_cwd = cwd.clone();
-        launch(
-            GatewayKind::Node,
-            move || {
-                let mut command = Command::new("node");
-                if let Some(cwd) = &command_cwd {
-                    command.current_dir(cwd);
-                    command.args(["--import", loader.to_string_lossy().as_ref()]);
-                    command.arg(entry.to_string_lossy().as_ref());
-                } else {
-                    command.current_dir(manifest_dir);
-                    command.args(["--import", "tsx", "src/index.ts"]);
-                }
-                command
-            },
-            Some(upstream),
-            env,
-            cwd,
-            seed_files,
-        )
-        .await
-    }
-
-    /// Start the Node oracle without a configured upstream URL: the gateway
-    /// spawns its own child CLI (`OPENCODE_BIN` etc. come from the environment).
-    pub async fn start_process(env: impl Into<EnvOverrides>) -> ChildGuard {
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        launch(
-            GatewayKind::Node,
-            || {
-                let mut command = Command::new("node");
-                command.current_dir(manifest_dir);
-                command.args(["--import", "tsx", "src/index.ts"]);
-                command
-            },
-            None,
-            env.into(),
-            None,
-            Vec::new(),
-        )
-        .await
-    }
-}
-
 /// Starts the Rust gateway binary against a fake upstream and waits for
-/// `/health`. First exercised once the server tasks land; the scaffold compiles
-/// and fails clearly if the binary exits before becoming healthy.
+/// `/health`. Fails clearly, with captured logs, if the binary exits before
+/// becoming healthy.
 pub struct RustGateway;
 
 impl RustGateway {
@@ -395,7 +268,6 @@ impl RustGateway {
         let env = env.into();
         let command_cwd = cwd.clone();
         launch(
-            GatewayKind::Rust,
             move || {
                 let mut command = Command::new(env!("CARGO_BIN_EXE_opencode-api"));
                 command.current_dir(command_cwd.as_deref().unwrap_or(manifest_dir));
@@ -403,7 +275,6 @@ impl RustGateway {
             },
             Some(upstream),
             env,
-            cwd,
             seed_files,
         )
         .await
@@ -413,7 +284,6 @@ impl RustGateway {
     /// its own child CLI.
     pub async fn start_process(env: impl Into<EnvOverrides>) -> ChildGuard {
         launch(
-            GatewayKind::Rust,
             || {
                 let mut command = Command::new(env!("CARGO_BIN_EXE_opencode-api"));
                 command.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")));
@@ -421,7 +291,6 @@ impl RustGateway {
             },
             None,
             env.into(),
-            None,
             Vec::new(),
         )
         .await
@@ -440,11 +309,9 @@ fn allocate_loopback_port() -> u16 {
 }
 
 async fn launch(
-    kind: GatewayKind,
     make_command: impl Fn() -> Command,
     upstream: Option<&FakeUpstream>,
     env: EnvOverrides,
-    _cwd: Option<PathBuf>,
     seed_files: Vec<(String, String)>,
 ) -> ChildGuard {
     // Allocating an ephemeral port and then letting the child bind it has a
@@ -531,15 +398,14 @@ async fn launch(
         let child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
-                let hint = kind.failure_hint();
+                let hint = failure_hint();
                 let logs = format_logs(&stdout_path, &stderr_path);
                 drop(root);
-                panic!("failed to spawn {}: {error}\n{hint}\n{logs}", kind.as_str());
+                panic!("failed to spawn {GATEWAY_LABEL}: {error}\n{hint}\n{logs}");
             }
         };
         let pid = child.id();
         let guard = ChildGuard {
-            kind,
             port,
             base_url,
             api_key: PARITY_API_KEY.to_owned(),
@@ -564,10 +430,7 @@ async fn launch(
             }
         }
     }
-    panic!(
-        "{} failed to start after port-collision retries",
-        kind.as_str()
-    );
+    panic!("{GATEWAY_LABEL} failed to start after port-collision retries");
 }
 
 async fn wait_until_healthy(
@@ -590,18 +453,16 @@ async fn wait_until_healthy(
             Ok(Some(status)) => {
                 guard.child = None;
                 let message = format!(
-                    "{} exited before GET /health answered ({status}).\n{}\n{}",
-                    guard.kind.as_str(),
-                    guard.kind.failure_hint(),
+                    "{GATEWAY_LABEL} exited before GET /health answered ({status}).\n{}\n{}",
+                    failure_hint(),
                     guard.logs()
                 );
                 return Err(Box::new((guard, message)));
             }
             Err(error) => {
                 let message = format!(
-                    "failed to poll the {} child process: {error}\n{}\n{}",
-                    guard.kind.as_str(),
-                    guard.kind.failure_hint(),
+                    "failed to poll the {GATEWAY_LABEL} child process: {error}\n{}\n{}",
+                    failure_hint(),
                     guard.logs()
                 );
                 return Err(Box::new((guard, message)));
@@ -631,10 +492,9 @@ async fn wait_until_healthy(
 
         if tokio::time::Instant::now() >= deadline {
             let message = format!(
-                "{} did not answer GET /health within 30s at {}.\n{}\n{}",
-                guard.kind.as_str(),
+                "{GATEWAY_LABEL} did not answer GET /health within 30s at {}.\n{}\n{}",
                 guard.health_url(),
-                guard.kind.failure_hint(),
+                failure_hint(),
                 guard.logs()
             );
             return Err(Box::new((guard, message)));

@@ -1,24 +1,25 @@
-//! Process-supervision differential scenarios.
+//! Process-supervision golden scenarios.
 //!
-//! Each side runs a real gateway binary with `OPENCODE_AUTOSTART=true` against
-//! its own scripted fake `opencode` CLI fixture, while a fake OpenCode HTTP
-//! server listens on the internal port the CLI announces. The observable
-//! results are the same normalized client responses, persisted data-directory
-//! files (including the redacted upstream log), the fake CLI's recorded
-//! invocations/signals and the gateway's graceful-shutdown exit code.
+//! The Rust gateway binary runs with `OPENCODE_AUTOSTART=true` against a
+//! scripted fake `opencode` CLI fixture, while a fake OpenCode HTTP server
+//! listens on the internal port the CLI announces. The observable result is
+//! compared with the committed Node-oracle fixture: normalized client
+//! responses, persisted data-directory files (including the redacted upstream
+//! log), the fake CLI's recorded invocations/signals and the gateway's
+//! graceful-shutdown exit code.
 
 use std::cmp::Reverse;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::dual_gateway::{EnvOverrides, GatewayKind, NodeGateway, RustGateway};
 use super::fake_cli::{FakeCli, FakeCliConfig, DEFAULT_CLI_PASSWORD};
 use super::fake_upstream::{FakeUpstream, UpstreamScript};
 use super::parity::{
     build_replacements, capture_files, collect_differences, execute_request,
     normalize_upstream_requests, now_secs, replace_in_value, RequestSpec,
 };
+use super::rust_gateway::{EnvOverrides, RustGateway};
 
 const FIXTURE_DIR: &str = "tests/fixtures/parity";
 
@@ -39,12 +40,7 @@ fn allocate_port() -> u16 {
     listener.local_addr().expect("read port").port()
 }
 
-async fn run_side(
-    scenario: &ProcessScenario,
-    kind: GatewayKind,
-    upstream: &FakeUpstream,
-    port: u16,
-) -> Value {
+async fn run_side(scenario: &ProcessScenario, upstream: &FakeUpstream, port: u16) -> Value {
     upstream.clear_requests();
     let fake = FakeCli::with_config(scenario.cli.clone());
     let mut env = scenario.env.clone();
@@ -60,10 +56,7 @@ async fn run_side(
     }
     env.insert("OPENCODE_INTERNAL_PORT", port.to_string());
     env.insert("OPENCODE_START_TIMEOUT_MS", "10000");
-    let mut guard = match kind {
-        GatewayKind::Node => NodeGateway::start_process(env).await,
-        GatewayKind::Rust => RustGateway::start_process(env).await,
-    };
+    let mut guard = RustGateway::start_process(env).await;
 
     for path in ["/api/model", "/api/provider", "/api/agent", "/api/event"] {
         let seen = upstream
@@ -74,8 +67,7 @@ async fn run_side(
             .await;
         assert!(
             seen.is_some(),
-            "{}: gateway never completed boot request {path}; recorded: {}",
-            kind.as_str(),
+            "Rust gateway never completed boot request {path}; recorded: {}",
             upstream.request_summary()
         );
     }
@@ -202,39 +194,11 @@ fn fixture_path(name: &str) -> std::path::PathBuf {
         .join(format!("{name}.json"))
 }
 
-pub async fn run_process_scenario(scenario: ProcessScenario) {
-    let update = std::env::var("UPDATE_GOLDENS").is_ok_and(|value| value == "1");
-    let port = allocate_port();
-    let upstream = start_upstream(port).await;
-    if update {
-        let node = run_side(&scenario, GatewayKind::Node, &upstream, port).await;
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIR);
-        std::fs::create_dir_all(&dir).expect("create parity fixture directory");
-        std::fs::write(
-            fixture_path(scenario.name),
-            serde_json::to_string_pretty(&node).expect("serialize process fixture"),
-        )
-        .expect("write process golden fixture");
-        return;
-    }
-    let node = run_side(&scenario, GatewayKind::Node, &upstream, port).await;
-    let rust = run_side(&scenario, GatewayKind::Rust, &upstream, port).await;
-    if node != rust {
-        let mut differences = Vec::new();
-        collect_differences(&node, &rust, "$", &mut differences, 40);
-        panic!(
-            "process parity mismatch in scenario {} (Node oracle vs Rust gateway):\n{}",
-            scenario.name,
-            differences.join("\n")
-        );
-    }
-}
-
 pub async fn run_process_golden(scenario: ProcessScenario) {
     let path = fixture_path(scenario.name);
     let raw = std::fs::read_to_string(&path).unwrap_or_else(|error| {
         panic!(
-            "missing process golden fixture {}: {error}. Run UPDATE_GOLDENS=1 cargo test --test parity_process.",
+            "missing process golden fixture {}: {error}. Fixtures are the committed Node-oracle captures from task 19; restore the file from git.",
             path.display()
         )
     });
@@ -242,7 +206,7 @@ pub async fn run_process_golden(scenario: ProcessScenario) {
         .unwrap_or_else(|error| panic!("invalid process fixture {}: {error}", path.display()));
     let port = allocate_port();
     let upstream = start_upstream(port).await;
-    let rust = run_side(&scenario, GatewayKind::Rust, &upstream, port).await;
+    let rust = run_side(&scenario, &upstream, port).await;
     if expected != rust {
         let mut differences = Vec::new();
         collect_differences(&expected, &rust, "$", &mut differences, 40);

@@ -15,6 +15,27 @@ use serde::{Deserialize, Serialize};
 
 use crate::errors::ApiError;
 
+/// Probe `GET http://127.0.0.1:<port>/ready` for the container healthcheck.
+///
+/// Lives in the upstream module because it is the only non-media place that may
+/// build a `reqwest` client (the architecture guard enforces that allowlist).
+pub async fn probe_local_ready(port: u16, timeout: std::time::Duration) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return false;
+    };
+    matches!(
+        client
+            .get(format!("http://127.0.0.1:{port}/ready"))
+            .send()
+            .await,
+        Ok(response) if response.status().is_success()
+    )
+}
+
 /// Cooldown used when a retryable failure carries no usable retry hint.
 pub const DEFAULT_MODEL_COOLDOWN_MS: u64 = 30_000;
 

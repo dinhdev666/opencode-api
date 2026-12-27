@@ -3,8 +3,9 @@
 //! No arguments boots the gateway (`.env` loading, configuration, startup
 //! notes, logger, media logger, upstream warm-up, signal handlers before
 //! warm-up, serving and bounded graceful shutdown). `setup [--random] [--force]`
-//! ports `scripts/init-env.mjs`: flags, exit codes, output and owner-only `.env`
-//! writes.
+//! creates or rotates `.env` with owner-only writes. `healthcheck` is the
+//! container readiness probe: it reads `PORT` with the same rules as the
+//! gateway and exits 0 when `GET /ready` answers 2xx.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -41,6 +42,7 @@ async fn main() {
     }
     match args[0].as_str() {
         "setup" => exit(run_setup(&args[1..])),
+        "healthcheck" => exit(run_healthcheck().await),
         "--help" | "-h" | "help" => {
             println!("{USAGE}");
             exit(0);
@@ -58,6 +60,37 @@ async fn main() {
 }
 
 // -------------------------------------------------------------------- gateway ---
+
+/// Normalise `PORT` exactly as `load_config` does: trim, require a strict
+/// decimal integer, clamp to 1-65535 and fall back to 20123 otherwise.
+fn normalize_healthcheck_port(raw: Option<&str>) -> u16 {
+    let Some(value) = raw.map(str::trim) else {
+        return 20_123;
+    };
+    if value.is_empty() {
+        return 20_123;
+    }
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return 20_123;
+    }
+    match value.parse::<i128>() {
+        Ok(port) => port.clamp(1, 65_535) as u16,
+        Err(_) if value.starts_with('-') => 1,
+        Err(_) => 65_535,
+    }
+}
+
+async fn run_healthcheck() -> i32 {
+    let port = normalize_healthcheck_port(std::env::var("PORT").ok().as_deref());
+    if opencode_api::upstream::health::probe_local_ready(port, std::time::Duration::from_secs(4))
+        .await
+    {
+        0
+    } else {
+        1
+    }
+}
 
 async fn run_gateway() -> i32 {
     // Anchor uptime at process start, like Node's `process.uptime()`.
@@ -405,7 +438,7 @@ fn run_setup(args: &[String]) -> i32 {
         .collect();
     if !unknown.is_empty() {
         eprintln!("Unknown option(s): {}", unknown.join(", "));
-        eprintln!("Usage: pnpm setup -- [--random] [--force]");
+        eprintln!("Usage: opencode-api setup [--random] [--force]");
         return 2;
     }
     let use_random = args.iter().any(|arg| arg == "--random");
@@ -453,7 +486,7 @@ fn run_setup(args: &[String]) -> i32 {
             env_path.display(),
             configured_names.join(" / ")
         );
-        println!("Leaving it untouched. Use `pnpm setup -- --random --force` to replace it.");
+        println!("Leaving it untouched. Use `opencode-api setup --random --force` to replace it.");
         return 0;
     }
     if existing.is_some() && !is_default && force && !use_random {
@@ -462,7 +495,7 @@ fn run_setup(args: &[String]) -> i32 {
             env_path.display(),
             configured_names.join(" / ")
         );
-        eprintln!("Use `pnpm setup -- --random --force` to rotate it to a strong random key.");
+        eprintln!("Use `opencode-api setup --random --force` to rotate it to a strong random key.");
         return 2;
     }
 
@@ -510,10 +543,31 @@ fn run_setup(args: &[String]) -> i32 {
     println!("API key: {key}");
     if !use_random {
         println!("That is the built-in development key — fine on localhost, replace it before exposing the port.");
-        println!("For a strong random key instead:  pnpm setup -- --random --force");
+        println!("For a strong random key instead:  opencode-api setup --random --force");
     }
     println!();
-    println!("Start the gateway with:  pnpm dev      (or: pnpm build && pnpm start)");
+    println!("Start the gateway with:  cargo run --release");
     println!("Then call it with:       Authorization: Bearer {key}");
     0
+}
+
+#[cfg(test)]
+mod healthcheck_port_tests {
+    use super::normalize_healthcheck_port;
+
+    #[test]
+    fn normalizes_port_like_the_gateway_config() {
+        assert_eq!(normalize_healthcheck_port(None), 20_123);
+        assert_eq!(normalize_healthcheck_port(Some("")), 20_123);
+        assert_eq!(normalize_healthcheck_port(Some("abc")), 20_123);
+        assert_eq!(normalize_healthcheck_port(Some("9000.5")), 20_123);
+        assert_eq!(normalize_healthcheck_port(Some(" 8080 ")), 8080);
+        assert_eq!(normalize_healthcheck_port(Some("0")), 1);
+        assert_eq!(normalize_healthcheck_port(Some("70000")), 65_535);
+        assert_eq!(normalize_healthcheck_port(Some("-5")), 1);
+        assert_eq!(
+            normalize_healthcheck_port(Some("999999999999999999999999999999")),
+            65_535
+        );
+    }
 }
