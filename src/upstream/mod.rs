@@ -3,6 +3,7 @@
 //! completion orchestration.
 
 pub mod client;
+pub mod completion;
 pub mod discovery;
 pub mod events;
 pub mod health;
@@ -15,6 +16,12 @@ pub mod turns;
 pub use client::{
     GenerateOptions, GenerateResult, GetMessagesOptions, HttpMethod, OpencodeClient,
     OpencodeClientOptions, PromptAcknowledgement, RequestOptions, CATALOGUE_TIMEOUT_MS,
+};
+pub use completion::{
+    aggregate_completion_events, build_prompt, collect_completion_core, estimate_prompt_tokens,
+    render_prompt_preamble, render_prompt_sections, run_completion_core, CompletionAggregator,
+    CompletionDeps, CompletionOptions, EventStream, BRIDGE_DENIED_ACTIONS,
+    DEFAULT_STREAM_GAP_GRACE_MS, MAX_QUEUED_EVENTS, RECONCILE_MIN_TIMEOUT_MS, RECONCILE_TIMEOUT_MS,
 };
 pub use discovery::{
     find_opencode_binary, is_process_alive, read_service_descriptor, service_descriptor_paths,
