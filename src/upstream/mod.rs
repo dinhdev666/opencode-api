@@ -1,12 +1,15 @@
-//! Upstream OpenCode server discovery, supervision, HTTP client, TLS roots and
-//! (in later tasks) event hub, model registry and completion orchestration.
+//! Upstream OpenCode server discovery, supervision, HTTP client, TLS roots,
+//! sticky session cache, turn registry and (in later tasks) event hub and
+//! completion orchestration.
 
 pub mod client;
 pub mod discovery;
 pub mod health;
 pub mod models;
 pub mod process;
+pub mod sessions;
 pub mod tls;
+pub mod turns;
 
 pub use client::{
     GenerateOptions, GenerateResult, GetMessagesOptions, HttpMethod, OpencodeClient,
@@ -32,7 +35,18 @@ pub use process::{
     UpstreamProcess, UpstreamProcessOptions, UpstreamStatus, MAX_LOG_PARTIAL_LINE_CHARS,
     PROBE_TIMEOUT_MS, START_BACKOFF_BASE_MS, START_BACKOFF_MAX_MS, STDERR_TAIL_LINES,
 };
+pub use sessions::{
+    derive_key, hash_messages, hash_tools, session_hash_stats, AcquireInput, AcquireReason,
+    AcquireResult, SessionClock, SessionEvictionSink, SessionHashStats, SessionRecord,
+    SessionStore, SessionStoreOptions, DEFAULT_SAVE_DEBOUNCE_MS, DEFAULT_SWEEP_INTERVAL_MS,
+    MAX_CANDIDATES_PER_ROOT, PERSIST_VERSION, SESSION_HASH_STATS, UNKNOWN_PERMISSION_PROFILE,
+    UNKNOWN_TOOLS_HASH,
+};
 pub use tls::{
     apply_env_tls, apply_tls, build_client, extra_ca_certs_path, load_extra_ca_certs,
     TlsConfigError, NODE_EXTRA_CA_CERTS_ENV,
+};
+pub use turns::{
+    operator_cancellation_error, ActiveTurnInfo, RegisterTurnInput, RegisteredTurn, TurnListFilter,
+    TurnPatch, TurnPhase, TurnRegistry,
 };
