@@ -1,0 +1,92 @@
+{
+  "scenario": "anthropic_response_format_buffered",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "content": [
+          {
+            "text": "{\"hello\":\"world\"}",
+            "type": "text"
+          }
+        ],
+        "id": "<msg#1>",
+        "model": "opencode/big-pickle",
+        "role": "assistant",
+        "stop_reason": "end_turn",
+        "stop_sequence": null,
+        "type": "message",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "input_tokens": 12,
+          "output_tokens": 9
+        },
+        "x_opencode": {
+          "agent": "build",
+          "interrupted": false,
+          "native_tool_calls": 0,
+          "reasoning": {
+            "enabled": false,
+            "note": "no thinking effort requested",
+            "requested": false
+          },
+          "reused_session": false,
+          "session_id": "ses_test",
+          "unapplied": [
+            "max_tokens"
+          ],
+          "variant": null
+        }
+      }
+    }
+  ],
+  "upstream_requests": [
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "agent": "build",
+        "location": {
+          "directory": "<DATA_DIR>/workspace"
+        },
+        "metadata": {
+          "gateway": "opencode-api",
+          "surface": "anthropic.messages"
+        },
+        "model": {
+          "id": "big-pickle",
+          "providerID": "opencode"
+        },
+        "title": "Return JSON."
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/ses_test/prompt",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "text": "# Response format\n\nReply with a single valid JSON value and nothing else: no prose before or after it,\nno Markdown code fence and no commentary. The calling application parses the whole\nreply as JSON.\n\nThe value must validate against this JSON Schema:\n\nSchema name: (unnamed)\n\n{\n  \"type\": \"object\",\n  \"properties\": {\n    \"hello\": {\n      \"type\": \"string\"\n    }\n  },\n  \"required\": [\n    \"hello\"\n  ]\n}\n\nReturn JSON."
+      }
+    }
+  ],
+  "files": {},
+  "metrics": null
+}

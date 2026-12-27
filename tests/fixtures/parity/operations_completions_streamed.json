@@ -38,7 +38,7 @@
               }
             ],
             "created": "<dynamic-number>",
-            "id": "<cmpl#2>",
+            "id": "<cmpl#1>",
             "model": "opencode/big-pickle",
             "object": "text_completion",
             "usage": null
@@ -55,7 +55,7 @@
               }
             ],
             "created": "<dynamic-number>",
-            "id": "<cmpl#3>",
+            "id": "<cmpl#1>",
             "model": "opencode/big-pickle",
             "object": "text_completion",
             "usage": null
@@ -65,7 +65,7 @@
           "data": {
             "choices": [],
             "created": "<dynamic-number>",
-            "id": "<cmpl#4>",
+            "id": "<cmpl#1>",
             "model": "opencode/big-pickle",
             "object": "text_completion",
             "usage": {

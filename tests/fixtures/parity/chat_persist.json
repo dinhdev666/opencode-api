@@ -91,6 +91,31 @@
       }
     }
   ],
-  "files": {},
+  "files": {
+    "sessions.json": {
+      "fingerprint": "parity-test",
+      "records": {
+        "b6842129b33e315d0aa2e969a1ba58c3:ses_test": {
+          "agent": "build",
+          "busy": false,
+          "createdAt": "<dynamic-number>",
+          "deliveredCount": 1,
+          "key": "b6842129b33e315d0aa2e969a1ba58c3",
+          "lastMessageIds": [
+            "msg_a1"
+          ],
+          "lastUsedAt": "<dynamic-number>",
+          "model": "opencode/big-pickle",
+          "permissionProfile": "default",
+          "possibleLeftovers": false,
+          "prefixHash": "22d1492f6e7e37dea20ca6fc611e39cdde80d0a8ed0abbc3a08224f18c7e97a2",
+          "reusedCount": 0,
+          "sessionId": "ses_test",
+          "toolsHash": "none"
+        }
+      },
+      "version": 1
+    }
+  },
   "metrics": null
 }

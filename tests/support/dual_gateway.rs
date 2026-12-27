@@ -230,6 +230,21 @@ impl ChildGuard {
             _ => None,
         }
     }
+
+    /// Non-Unix fallback so test targets compile without the POSIX fake-CLI
+    /// runtime; process parity tests are cfg-gated with a logged skip there.
+    #[cfg(not(unix))]
+    pub async fn terminate_and_wait(&mut self, timeout: Duration) -> Option<i32> {
+        let child = self.child.as_mut()?;
+        let _ = child.start_kill();
+        match tokio::time::timeout(timeout, child.wait()).await {
+            Ok(Ok(status)) => {
+                self.child = None;
+                status.code()
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Drop for ChildGuard {
@@ -272,6 +287,18 @@ impl NodeGateway {
     /// for `/health` and return the guard. Panics with captured logs when the
     /// toolchain, dependencies or process itself are unavailable.
     pub async fn start(upstream: &FakeUpstream, env: impl Into<EnvOverrides>) -> ChildGuard {
+        Self::start_with(upstream, env, None, Vec::new()).await
+    }
+
+    /// Spawn the Node oracle with an optional working directory (for `.env`
+    /// loading tests) and files seeded into the isolated data directory before
+    /// the child boots.
+    pub async fn start_with(
+        upstream: &FakeUpstream,
+        env: impl Into<EnvOverrides>,
+        cwd: Option<PathBuf>,
+        seed_files: Vec<(String, String)>,
+    ) -> ChildGuard {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let entry = manifest_dir.join("src").join("index.ts");
         assert!(
@@ -286,19 +313,41 @@ impl NodeGateway {
              the parity harness never skips the oracle.",
             node_modules.display()
         );
+        let loader = manifest_dir
+            .join("node_modules")
+            .join("tsx")
+            .join("dist")
+            .join("loader.mjs");
+        assert!(
+            loader.is_file(),
+            "tsx loader is missing at {}",
+            loader.display()
+        );
 
         // Run Node directly with the tsx loader so a SIGTERM reaches the
-        // gateway process itself (no package-manager wrapper in between).
+        // gateway process itself (no package-manager wrapper in between). With
+        // a custom cwd the loader and entry are absolute, so `--import tsx`
+        // does not depend on the cwd's node_modules.
+        let env = env.into();
+        let command_cwd = cwd.clone();
         launch(
             GatewayKind::Node,
-            || {
+            move || {
                 let mut command = Command::new("node");
-                command.current_dir(manifest_dir);
-                command.args(["--import", "tsx", "src/index.ts"]);
+                if let Some(cwd) = &command_cwd {
+                    command.current_dir(cwd);
+                    command.args(["--import", loader.to_string_lossy().as_ref()]);
+                    command.arg(entry.to_string_lossy().as_ref());
+                } else {
+                    command.current_dir(manifest_dir);
+                    command.args(["--import", "tsx", "src/index.ts"]);
+                }
                 command
             },
             Some(upstream),
-            env.into(),
+            env,
+            cwd,
+            seed_files,
         )
         .await
     }
@@ -317,6 +366,8 @@ impl NodeGateway {
             },
             None,
             env.into(),
+            None,
+            Vec::new(),
         )
         .await
     }
@@ -331,15 +382,29 @@ impl RustGateway {
     /// Spawn the Rust binary with the fixed parity environment plus `env`, wait
     /// for `/health` and return the guard.
     pub async fn start(upstream: &FakeUpstream, env: impl Into<EnvOverrides>) -> ChildGuard {
+        Self::start_with(upstream, env, None, Vec::new()).await
+    }
+
+    pub async fn start_with(
+        upstream: &FakeUpstream,
+        env: impl Into<EnvOverrides>,
+        cwd: Option<PathBuf>,
+        seed_files: Vec<(String, String)>,
+    ) -> ChildGuard {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let env = env.into();
+        let command_cwd = cwd.clone();
         launch(
             GatewayKind::Rust,
-            || {
+            move || {
                 let mut command = Command::new(env!("CARGO_BIN_EXE_opencode-api"));
-                command.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")));
+                command.current_dir(command_cwd.as_deref().unwrap_or(manifest_dir));
                 command
             },
             Some(upstream),
-            env.into(),
+            env,
+            cwd,
+            seed_files,
         )
         .await
     }
@@ -356,6 +421,8 @@ impl RustGateway {
             },
             None,
             env.into(),
+            None,
+            Vec::new(),
         )
         .await
     }
@@ -377,6 +444,8 @@ async fn launch(
     make_command: impl Fn() -> Command,
     upstream: Option<&FakeUpstream>,
     env: EnvOverrides,
+    _cwd: Option<PathBuf>,
+    seed_files: Vec<(String, String)>,
 ) -> ChildGuard {
     // Allocating an ephemeral port and then letting the child bind it has a
     // small race with other parallel tests/processes. Retry a collision with a
@@ -385,6 +454,13 @@ async fn launch(
         let root = tempfile::tempdir().expect("create gateway temp directory");
         let data_dir = root.path().join("data");
         std::fs::create_dir_all(&data_dir).expect("create gateway data directory");
+        for (relative, content) in &seed_files {
+            let path = data_dir.join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create seeded file parent directory");
+            }
+            std::fs::write(&path, content).expect("write seeded data file");
+        }
         let stdout_path = root.path().join("stdout.log");
         let stderr_path = root.path().join("stderr.log");
         let stdout_file = std::fs::File::create(&stdout_path).expect("create gateway stdout log");
@@ -478,10 +554,11 @@ async fn launch(
             Ok(guard) => return guard,
             Err(failure) => {
                 let (guard, message) = *failure;
-                let port_collision =
-                    message.contains("EADDRINUSE") || message.contains("address already in use");
+                let retryable = message.contains("EADDRINUSE")
+                    || message.contains("address already in use")
+                    || message.contains("exited before GET /health answered");
                 drop(guard);
-                if port_collision && attempt < 5 {
+                if retryable && attempt < 5 {
                     continue;
                 }
                 panic!("{message}");
@@ -541,7 +618,12 @@ async fn wait_until_healthy(
         .await
         .is_ok_and(|result| result.is_ok());
         if connected {
-            if let Ok(response) = client.get(guard.health_url()).send().await {
+            if let Ok(response) = client
+                .get(guard.health_url())
+                .header("x-request-id", PARITY_REQUEST_ID)
+                .send()
+                .await
+            {
                 if response.status().is_success() {
                     return Ok(guard);
                 }

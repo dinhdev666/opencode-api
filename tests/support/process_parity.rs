@@ -16,8 +16,8 @@ use super::dual_gateway::{EnvOverrides, GatewayKind, NodeGateway, RustGateway};
 use super::fake_cli::{FakeCli, FakeCliConfig, DEFAULT_CLI_PASSWORD};
 use super::fake_upstream::{FakeUpstream, UpstreamScript};
 use super::parity::{
-    build_replacements, capture_files, collect_differences, execute_request, now_secs,
-    replace_in_value, RequestSpec,
+    build_replacements, capture_files, collect_differences, execute_request,
+    normalize_upstream_requests, now_secs, replace_in_value, RequestSpec,
 };
 
 const FIXTURE_DIR: &str = "tests/fixtures/parity";
@@ -29,6 +29,8 @@ pub struct ProcessScenario {
     pub env: EnvOverrides,
     pub requests: Vec<RequestSpec>,
     pub settle_ms: u64,
+    /// Resolve the fake CLI through PATH instead of setting OPENCODE_BIN.
+    pub discover_via_path: bool,
 }
 
 fn allocate_port() -> u16 {
@@ -46,7 +48,16 @@ async fn run_side(
     upstream.clear_requests();
     let fake = FakeCli::with_config(scenario.cli.clone());
     let mut env = scenario.env.clone();
-    env.insert("OPENCODE_BIN", fake.path().to_string_lossy().into_owned());
+    if scenario.discover_via_path {
+        let separator = if cfg!(windows) { ';' } else { ':' };
+        let existing = std::env::var("PATH").unwrap_or_default();
+        env.insert(
+            "PATH",
+            format!("{}{separator}{existing}", fake.dir().to_string_lossy()),
+        );
+    } else {
+        env.insert("OPENCODE_BIN", fake.path().to_string_lossy().into_owned());
+    }
     env.insert("OPENCODE_INTERNAL_PORT", port.to_string());
     env.insert("OPENCODE_START_TIMEOUT_MS", "10000");
     let mut guard = match kind {
@@ -54,19 +65,24 @@ async fn run_side(
         GatewayKind::Rust => RustGateway::start_process(env).await,
     };
 
-    let model_seen = upstream
-        .wait_for_request_matching(
-            |request| request.path == "/api/model" && request.authorized,
-            Duration::from_secs(10),
-        )
-        .await;
-    assert!(
-        model_seen.is_some(),
-        "{}: gateway never probed the fake CLI endpoint; recorded: {}",
-        kind.as_str(),
-        upstream.request_summary()
-    );
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    for path in ["/api/model", "/api/provider", "/api/agent", "/api/event"] {
+        let seen = upstream
+            .wait_for_request_matching(
+                |request| request.path == path && request.authorized,
+                Duration::from_secs(10),
+            )
+            .await;
+        assert!(
+            seen.is_some(),
+            "{}: gateway never completed boot request {path}; recorded: {}",
+            kind.as_str(),
+            upstream.request_summary()
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Compare requests triggered by the scenario, not the scheduling-dependent
+    // interleaving of concurrent boot catalogue reads and the event stream.
+    upstream.clear_requests();
 
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -94,10 +110,6 @@ async fn run_side(
         tokio::time::sleep(Duration::from_millis(scenario.settle_ms)).await;
     }
 
-    let exit_code = guard.terminate_and_wait(Duration::from_secs(8)).await;
-    // Give the fake CLI time to handle TERM and the gateway time to flush logs.
-    tokio::time::sleep(Duration::from_millis(250)).await;
-
     let mut replacements = build_replacements(&guard, upstream);
     replacements.extend([
         (
@@ -110,6 +122,16 @@ async fn run_side(
         ),
     ]);
     replacements.sort_by_key(|pair| Reverse(pair.0.len()));
+    let mut upstream_requests =
+        normalize_upstream_requests(&upstream.requests(), &replacements, now_secs());
+    for request in &mut upstream_requests {
+        normalize_internal_port(request, port);
+    }
+
+    let exit_code = guard.terminate_and_wait(Duration::from_secs(8)).await;
+    // Give the fake CLI time to handle TERM and the gateway time to flush logs.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
     let mut files = capture_files(guard.data_dir(), &replacements, now_secs());
     normalize_port_in_files(&mut files, port);
 
@@ -120,6 +142,7 @@ async fn run_side(
     let result = json!({
         "scenario": scenario.name,
         "responses": responses,
+        "upstream_requests": upstream_requests,
         "files": files,
         "cli_invocations": invocations,
         "cli_pid_count": fake.pids().len(),
@@ -247,6 +270,7 @@ pub fn process_autostart_lifecycle() -> ProcessScenario {
             RequestSpec::get("/admin/config"),
         ],
         settle_ms: 150,
+        discover_via_path: false,
     }
 }
 
@@ -262,6 +286,7 @@ pub fn process_admin_restart() -> ProcessScenario {
             RequestSpec::get("/health"),
         ],
         settle_ms: 200,
+        discover_via_path: false,
     }
 }
 
@@ -285,6 +310,21 @@ pub fn process_log_rotation() -> ProcessScenario {
             RequestSpec::get("/admin/status"),
         ],
         settle_ms: 300,
+        discover_via_path: false,
+    }
+}
+
+pub fn process_discovery_path() -> ProcessScenario {
+    ProcessScenario {
+        name: "process_discovery_path",
+        cli: FakeCliConfig::default(),
+        env: EnvOverrides::new(),
+        requests: vec![
+            RequestSpec::get("/health"),
+            RequestSpec::get("/admin/status"),
+        ],
+        settle_ms: 150,
+        discover_via_path: true,
     }
 }
 
@@ -293,5 +333,6 @@ pub fn process_scenarios() -> Vec<ProcessScenario> {
         process_autostart_lifecycle(),
         process_admin_restart(),
         process_log_rotation(),
+        process_discovery_path(),
     ]
 }

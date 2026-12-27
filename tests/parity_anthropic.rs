@@ -29,4 +29,5 @@ parity_tests!(
     parity_anthropic_tools_buffered => anthropic_tools_buffered,
     parity_anthropic_stop_buffered => anthropic_stop_buffered,
     parity_anthropic_thinking_streamed => anthropic_thinking_streamed,
+    parity_anthropic_response_format_buffered => anthropic_response_format_buffered,
 );

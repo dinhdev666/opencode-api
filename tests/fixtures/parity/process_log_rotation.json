@@ -69,6 +69,7 @@
       }
     }
   ],
+  "upstream_requests": [],
   "files": {
     "logs/opencode-<INTERNAL_PORT>.log": "third output line repeats server password [redacted]\nstderr line carries Authorization: Basic [redacted]\n"
   },

@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use base64::Engine as _;
 
-use super::dual_gateway::PARITY_API_KEY;
+use super::dual_gateway::{PARITY_API_KEY, PARITY_INSTANCE_ID};
 use super::fake_upstream::{
     ScriptBody, ScriptedResponse, ScriptedRoute, SseAction, UpstreamScript,
 };
@@ -357,6 +357,7 @@ pub fn chat_persist() -> Scenario {
         vec![RequestSpec::post("/v1/chat/completions").json(chat_body(false))],
     )
     .env_set("OPENCODE_SESSION_PERSIST", "true")
+    .settle_ms(1500)
 }
 
 pub fn chat_stateless() -> Scenario {
@@ -1593,7 +1594,7 @@ pub fn security_local_files_allowed() -> Scenario {
             "role": "user",
             "content": [
                 { "type": "text", "text": "Read this file." },
-                { "type": "document", "document": { "path": "/etc/hosts" } }
+                { "type": "document", "document": { "path": "{{DATA_DIR}}/workspace/allowed.txt" } }
             ]
         }]
     });
@@ -1603,7 +1604,7 @@ pub fn security_local_files_allowed() -> Scenario {
         vec![RequestSpec::post("/v1/chat/completions").json(body)],
     )
     .env_set("OPENCODE_ALLOW_LOCAL_FILES", "true")
-    .env_set("OPENCODE_ALLOWED_FILE_ROOTS", "/etc")
+    .seed_file("workspace/allowed.txt", "hello local file\n")
 }
 
 pub fn security_local_file_outside_root() -> Scenario {
@@ -1613,7 +1614,7 @@ pub fn security_local_file_outside_root() -> Scenario {
             "role": "user",
             "content": [
                 { "type": "text", "text": "Read this file." },
-                { "type": "document", "document": { "path": "/etc/hosts" } }
+                { "type": "document", "document": { "path": "{{DATA_DIR}}/../outside.txt" } }
             ]
         }]
     });
@@ -1623,6 +1624,256 @@ pub fn security_local_file_outside_root() -> Scenario {
         vec![RequestSpec::post("/v1/chat/completions").json(body)],
     )
     .env_set("OPENCODE_ALLOW_LOCAL_FILES", "true")
+    .seed_file("../outside.txt", "outside the allowed root\n")
+}
+
+pub fn operations_gateway_logging() -> Scenario {
+    Scenario::new(
+        "operations_gateway_logging",
+        simple_turn_script(&["Hello", " world"]),
+        vec![
+            RequestSpec::get("/health"),
+            RequestSpec::post("/v1/chat/completions").json(chat_body(false)),
+            RequestSpec::post("/v1/chat/completions").json(json!({
+                "model": "nope",
+                "messages": [{ "role": "user", "content": "hi" }]
+            })),
+        ],
+    )
+    .env_set("OPENCODE_LOG_LEVEL", "info")
+    .env_set("OPENCODE_LOG_PRETTY", "false")
+    .capture_logs()
+    .no_files()
+}
+
+pub fn operations_dotenv_loading() -> Scenario {
+    Scenario::new(
+        "operations_dotenv_loading",
+        UpstreamScript::default(),
+        vec![
+            RequestSpec::get("/health").header("origin", "https://dotenv.example"),
+            RequestSpec::get("/admin/config"),
+        ],
+    )
+    .env_file(
+        "OPENCODE_AGENT=plan\nOPENCODE_CORS_ORIGINS=https://dotenv.example\nOPENCODE_API_KEY=sk-dotenv-should-not-win\n",
+    )
+}
+
+pub fn operations_admin_cooldown() -> Scenario {
+    Scenario::new(
+        "operations_admin_cooldown",
+        UpstreamScript::default(),
+        vec![
+            RequestSpec::post("/admin/upstream/restart"),
+            RequestSpec::post("/admin/upstream/restart"),
+        ],
+    )
+    .env_set("OPENCODE_UPSTREAM_RESTART_COOLDOWN_MS", "3600000")
+    .warmup_ms(150)
+}
+
+pub fn session_seeded_foreign_fingerprint() -> Scenario {
+    let seeded = json!({
+        "version": 1,
+        "fingerprint": "foreign-instance",
+        "records": {
+            "seed-conversation:ses_seed": {
+                "key": "seed-conversation",
+                "sessionId": "ses_seed",
+                "model": CHAT_MODEL,
+                "agent": "build",
+                "variant": null,
+                "permissionProfile": "default",
+                "toolsHash": "none",
+                "deliveredCount": 1,
+                "prefixHash": "0000000000000000000000000000000000000000000000000000000000000000",
+                "createdAt": 1,
+                "lastUsedAt": 1,
+                "busy": false,
+                "possibleLeftovers": true,
+                "lastMessageIds": [],
+                "reusedCount": 0
+            }
+        }
+    });
+    Scenario::new(
+        "session_seeded_foreign_fingerprint",
+        simple_turn_script(&["Hello", " world"]),
+        vec![
+            RequestSpec::post("/v1/chat/completions")
+                .header("x-conversation-id", "seed-conversation")
+                .json(chat_body(false)),
+            RequestSpec::get("/admin/sessions"),
+        ],
+    )
+    .env_set("OPENCODE_SESSION_PERSIST", "true")
+    .seed_file(
+        "sessions.json",
+        serde_json::to_string(&seeded).expect("seed json"),
+    )
+    .settle_ms(1500)
+}
+
+pub fn session_seeded_expired_eviction() -> Scenario {
+    let seeded = json!({
+        "version": 1,
+        "fingerprint": PARITY_INSTANCE_ID,
+        "records": {
+            "seed-conversation:ses_seed": {
+                "key": "seed-conversation",
+                "sessionId": "ses_seed",
+                "model": CHAT_MODEL,
+                "agent": "build",
+                "variant": null,
+                "permissionProfile": "default",
+                "toolsHash": "none",
+                "deliveredCount": 1,
+                "prefixHash": "0000000000000000000000000000000000000000000000000000000000000000",
+                "createdAt": 1,
+                "lastUsedAt": 1,
+                "busy": false,
+                "possibleLeftovers": true,
+                "lastMessageIds": [],
+                "reusedCount": 0
+            }
+        }
+    });
+    let script = simple_turn_script(&["Hello", " world"]).route(
+        ScriptedRoute::exact("DELETE", "/api/session/ses_seed").respond(ScriptedResponse::ok(
+            json!({ "data": { "id": "ses_seed" } }),
+        )),
+    );
+    Scenario::new(
+        "session_seeded_expired_eviction",
+        script,
+        vec![
+            RequestSpec::post("/v1/chat/completions")
+                .header("x-conversation-id", "seed-conversation")
+                .json(chat_body(false)),
+            RequestSpec::get("/admin/sessions"),
+        ],
+    )
+    .env_set("OPENCODE_SESSION_PERSIST", "true")
+    .seed_file(
+        "sessions.json",
+        serde_json::to_string(&seeded).expect("seed json"),
+    )
+    .settle_ms(1600)
+}
+
+pub fn chat_operator_cancel() -> Scenario {
+    let mut actions = vec![
+        event("server.connected", json!({})),
+        await_prompt(SESSION_ID, 1),
+        event(
+            "session.step.started",
+            json!({
+                "sessionID": SESSION_ID,
+                "assistantMessageID": "msg_a1",
+                "agent": "build",
+                "model": { "providerID": "opencode", "id": "big-pickle" }
+            }),
+        ),
+        event(
+            "session.text.started",
+            json!({ "sessionID": SESSION_ID, "assistantMessageID": "msg_a1", "ordinal": 0 }),
+        ),
+        event(
+            "session.text.delta",
+            json!({
+                "sessionID": SESSION_ID,
+                "assistantMessageID": "msg_a1",
+                "ordinal": 0,
+                "delta": "Partial"
+            }),
+        ),
+        SseAction::HoldOpen,
+    ];
+    actions.push(SseAction::Close);
+    Scenario::new(
+        "chat_operator_cancel",
+        session_script(actions),
+        vec![
+            RequestSpec::post("/v1/chat/completions")
+                .json(chat_body(true))
+                .request_id("turn-cancel-0001")
+                .spawn(),
+            RequestSpec::get("/admin/turns").delay_before(Duration::from_millis(250)),
+            RequestSpec::delete("/admin/turns/by-request/turn-cancel-0001"),
+            RequestSpec::get("/admin/sessions").delay_before(Duration::from_millis(300)),
+        ],
+    )
+    .settle_ms(500)
+    .capture_metrics()
+}
+
+pub fn responses_response_format_buffered() -> Scenario {
+    let body = json!({
+        "model": CHAT_MODEL,
+        "input": "Return JSON.",
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": "greeting",
+                "schema": {
+                    "type": "object",
+                    "properties": { "hello": { "type": "string" } },
+                    "required": ["hello"]
+                }
+            }
+        }
+    });
+    Scenario::new(
+        "responses_response_format_buffered",
+        simple_turn_script(&["{\"hello\":\"world\"}"]),
+        vec![RequestSpec::post("/v1/responses").json(body)],
+    )
+}
+
+pub fn anthropic_response_format_buffered() -> Scenario {
+    let body = json!({
+        "model": CHAT_MODEL,
+        "max_tokens": 64,
+        "messages": [{ "role": "user", "content": "Return JSON." }],
+        "output_config": {
+            "format": {
+                "type": "json_schema",
+                "schema": {
+                    "type": "object",
+                    "properties": { "hello": { "type": "string" } },
+                    "required": ["hello"]
+                }
+            }
+        }
+    });
+    Scenario::new(
+        "anthropic_response_format_buffered",
+        simple_turn_script(&["{\"hello\":\"world\"}"]),
+        vec![RequestSpec::post("/v1/messages").json(body)],
+    )
+}
+
+pub fn security_idempotency_anthropic() -> Scenario {
+    Scenario::new(
+        "security_idempotency_anthropic",
+        simple_turn_script(&["Hello", " world"]),
+        vec![
+            RequestSpec::post("/v1/messages")
+                .header("idempotency-key", "idem-messages")
+                .request_id("parity-request-0201")
+                .json(anthropic_body(false)),
+            RequestSpec::post("/v1/messages")
+                .header("idempotency-key", "idem-messages")
+                .request_id("parity-request-0202")
+                .json(anthropic_body(false)),
+        ],
+    )
+    .env_set(
+        "OPENCODE_IDEMPOTENCY_PATH",
+        "{{DATA_DIR}}/idempotency.jsonl",
+    )
+    .settle_ms(300)
 }
 
 // ---------------------------------------------------------------------------
@@ -1651,6 +1902,9 @@ pub fn chat_scenarios() -> Vec<Scenario> {
         chat_attachment_count_cap(),
         chat_attachment_bytes_cap(),
         chat_sse_heartbeat(),
+        chat_operator_cancel(),
+        session_seeded_foreign_fingerprint(),
+        session_seeded_expired_eviction(),
     ]
 }
 
@@ -1660,6 +1914,7 @@ pub fn responses_scenarios() -> Vec<Scenario> {
         responses_streamed(),
         responses_input_tokens(),
         responses_tools_buffered(),
+        responses_response_format_buffered(),
     ]
 }
 
@@ -1671,6 +1926,7 @@ pub fn anthropic_scenarios() -> Vec<Scenario> {
         anthropic_tools_buffered(),
         anthropic_stop_buffered(),
         anthropic_thinking_streamed(),
+        anthropic_response_format_buffered(),
     ]
 }
 
@@ -1688,6 +1944,9 @@ pub fn operations_scenarios() -> Vec<Scenario> {
         operations_admin_actions(),
         operations_usage_ledger(),
         operations_metrics_disabled(),
+        operations_gateway_logging(),
+        operations_dotenv_loading(),
+        operations_admin_cooldown(),
     ]
 }
 
@@ -1713,6 +1972,7 @@ pub fn security_scenarios() -> Vec<Scenario> {
         security_remote_media_disabled(),
         security_idempotency(),
         security_idempotency_stream(),
+        security_idempotency_anthropic(),
         security_local_files_allowed(),
         security_local_file_outside_root(),
         security_prototype_poisoning(),

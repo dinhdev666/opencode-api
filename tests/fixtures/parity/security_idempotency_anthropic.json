@@ -1,0 +1,184 @@
+{
+  "scenario": "security_idempotency_anthropic",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0201"
+      },
+      "body": {
+        "content": [
+          {
+            "text": "Hello world",
+            "type": "text"
+          }
+        ],
+        "id": "<msg#1>",
+        "model": "opencode/big-pickle",
+        "role": "assistant",
+        "stop_reason": "end_turn",
+        "stop_sequence": null,
+        "type": "message",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "input_tokens": 12,
+          "output_tokens": 9
+        },
+        "x_opencode": {
+          "agent": "build",
+          "interrupted": false,
+          "native_tool_calls": 0,
+          "reasoning": {
+            "enabled": false,
+            "note": "no thinking effort requested",
+            "requested": false
+          },
+          "reused_session": false,
+          "session_id": "ses_test",
+          "unapplied": [
+            "max_tokens"
+          ],
+          "variant": null
+        }
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/octet-stream",
+        "idempotency-replayed": "true",
+        "x-request-id": "parity-request-0202"
+      },
+      "body": {
+        "content": [
+          {
+            "text": "Hello world",
+            "type": "text"
+          }
+        ],
+        "id": "<msg#1>",
+        "model": "opencode/big-pickle",
+        "role": "assistant",
+        "stop_reason": "end_turn",
+        "stop_sequence": null,
+        "type": "message",
+        "usage": {
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0,
+          "input_tokens": 12,
+          "output_tokens": 9
+        },
+        "x_opencode": {
+          "agent": "build",
+          "interrupted": false,
+          "native_tool_calls": 0,
+          "reasoning": {
+            "enabled": false,
+            "note": "no thinking effort requested",
+            "requested": false
+          },
+          "reused_session": false,
+          "session_id": "ses_test",
+          "unapplied": [
+            "max_tokens"
+          ],
+          "variant": null
+        }
+      }
+    }
+  ],
+  "upstream_requests": [
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "agent": "build",
+        "location": {
+          "directory": "<DATA_DIR>/workspace"
+        },
+        "metadata": {
+          "gateway": "opencode-api",
+          "surface": "anthropic.messages"
+        },
+        "model": {
+          "id": "big-pickle",
+          "providerID": "opencode"
+        },
+        "title": "Say hello."
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/ses_test/prompt",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "text": "Say hello."
+      }
+    }
+  ],
+  "files": {
+    "idempotency.jsonl": [
+      {
+        "bodyBase64": {
+          "decoded": {
+            "content": [
+              {
+                "text": "Hello world",
+                "type": "text"
+              }
+            ],
+            "id": "<msg#1>",
+            "model": "opencode/big-pickle",
+            "role": "assistant",
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "type": "message",
+            "usage": {
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0,
+              "input_tokens": 12,
+              "output_tokens": 9
+            },
+            "x_opencode": {
+              "agent": "build",
+              "interrupted": false,
+              "native_tool_calls": 0,
+              "reasoning": {
+                "enabled": false,
+                "note": "no thinking effort requested",
+                "requested": false
+              },
+              "reused_session": false,
+              "session_id": "ses_test",
+              "unapplied": [
+                "max_tokens"
+              ],
+              "variant": null
+            }
+          }
+        },
+        "bodyHash": "326721ce65f24795eaa06a9ec4da9dd5674fb3b82acc333d74a1d596f11ef918",
+        "expiresAt": "<dynamic-number>",
+        "headers": {},
+        "scope": "key:eea3ce2bab71eada\u0000/v1/messages\u0000idem-messages",
+        "statusCode": 200
+      }
+    ]
+  },
+  "metrics": null
+}

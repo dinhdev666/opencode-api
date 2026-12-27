@@ -27,4 +27,5 @@ parity_tests!(
     parity_responses_streamed => responses_streamed,
     parity_responses_input_tokens => responses_input_tokens,
     parity_responses_tools_buffered => responses_tools_buffered,
+    parity_responses_response_format_buffered => responses_response_format_buffered,
 );

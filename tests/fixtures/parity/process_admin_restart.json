@@ -127,6 +127,7 @@
       }
     }
   ],
+  "upstream_requests": [],
   "files": {
     "logs/opencode-<INTERNAL_PORT>.log": "server listening on <UPSTREAM_URL>\nserver password [redacted]\nserver listening on <UPSTREAM_URL>\nserver password [redacted]\n"
   },

@@ -1,0 +1,298 @@
+{
+  "scenario": "operations_gateway_logging",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "service": "opencode-api",
+        "status": "ok",
+        "upstream": {
+          "ready": true,
+          "source": "env"
+        },
+        "uptimeSeconds": "<dynamic-number>",
+        "version": "1.0.0"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "content": "Hello world",
+              "refusal": null,
+              "role": "assistant"
+            }
+          }
+        ],
+        "created": "<dynamic-number>",
+        "id": "<chatcmpl#1>",
+        "model": "opencode/big-pickle",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 9,
+          "completion_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "prompt_tokens": 12,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "total_tokens": 21
+        },
+        "x_opencode": {
+          "agent": "build",
+          "interrupted": false,
+          "native_tool_calls": [],
+          "reasoning": {
+            "enabled": false,
+            "note": "no thinking effort requested"
+          },
+          "reused_session": false,
+          "session_id": "ses_test",
+          "variant": null
+        }
+      }
+    },
+    {
+      "status": 404,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "model_not_found",
+          "message": "Model 'nope' was not found. Call GET /v1/models for the list of available models.",
+          "param": "model",
+          "type": "invalid_request_error"
+        }
+      }
+    }
+  ],
+  "upstream_requests": [
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "agent": "build",
+        "location": {
+          "directory": "<DATA_DIR>/workspace"
+        },
+        "metadata": {
+          "gateway": "opencode-api",
+          "surface": "openai.chat"
+        },
+        "model": {
+          "id": "big-pickle",
+          "providerID": "opencode"
+        },
+        "title": "Say hello."
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/ses_test/prompt",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "text": "Say hello."
+      }
+    }
+  ],
+  "files": {},
+  "metrics": null,
+  "gateway_logs": {
+    "startup": [
+      {
+        "agent": "build",
+        "authRequired": true,
+        "instance": "parity-test",
+        "level": 30,
+        "msg": "opencode-api listening",
+        "service": "opencode-api",
+        "time": "<dynamic-string>",
+        "url": "<GATEWAY_URL>",
+        "version": "1.0.0",
+        "workdir": "<DATA_DIR>/workspace"
+      },
+      {
+        "agents": [
+          "build",
+          "plan"
+        ],
+        "instance": "parity-test",
+        "level": 30,
+        "models": 2,
+        "msg": "OpenCode upstream ready",
+        "service": "opencode-api",
+        "time": "<dynamic-string>"
+      },
+      {
+        "instance": "parity-test",
+        "level": 30,
+        "msg": "Server listening at <GATEWAY_URL>",
+        "service": "opencode-api",
+        "time": "<dynamic-string>"
+      }
+    ],
+    "events": [
+      {
+        "instance": "parity-test",
+        "level": 30,
+        "msg": "incoming request",
+        "req": {
+          "host": "<GATEWAY_HOST>",
+          "method": "GET",
+          "remoteAddress": "127.0.0.1",
+          "remotePort": "<dynamic-number>",
+          "url": "/health"
+        },
+        "reqId": "parity-request-0001",
+        "service": "opencode-api",
+        "time": "<dynamic-string>"
+      },
+      {
+        "instance": "parity-test",
+        "level": 30,
+        "msg": "request completed",
+        "reqId": "parity-request-0001",
+        "res": {
+          "statusCode": 200
+        },
+        "responseTime": "<dynamic-number>",
+        "service": "opencode-api",
+        "time": "<dynamic-string>"
+      },
+      {
+        "instance": "parity-test",
+        "level": 30,
+        "msg": "incoming request",
+        "req": {
+          "host": "<GATEWAY_HOST>",
+          "method": "GET",
+          "remoteAddress": "127.0.0.1",
+          "remotePort": "<dynamic-number>",
+          "url": "/health"
+        },
+        "reqId": "parity-request-0001",
+        "service": "opencode-api",
+        "time": "<dynamic-string>"
+      },
+      {
+        "instance": "parity-test",
+        "level": 30,
+        "msg": "request completed",
+        "reqId": "parity-request-0001",
+        "res": {
+          "statusCode": 200
+        },
+        "responseTime": "<dynamic-number>",
+        "service": "opencode-api",
+        "time": "<dynamic-string>"
+      },
+      {
+        "instance": "parity-test",
+        "level": 30,
+        "msg": "incoming request",
+        "req": {
+          "host": "<GATEWAY_HOST>",
+          "method": "POST",
+          "remoteAddress": "127.0.0.1",
+          "remotePort": "<dynamic-number>",
+          "url": "/v1/chat/completions"
+        },
+        "reqId": "parity-request-0001",
+        "service": "opencode-api",
+        "time": "<dynamic-string>"
+      },
+      {
+        "attempts": 1,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0,
+        "durationMs": "<dynamic-number>",
+        "errorCode": "",
+        "finishReason": "stop",
+        "firstTokenMs": "<dynamic-number>",
+        "inputTokens": 12,
+        "instance": "parity-test",
+        "level": 30,
+        "model": "opencode/big-pickle",
+        "msg": "completion finished",
+        "outcome": "success",
+        "outputTokens": 9,
+        "reasoningTokens": 0,
+        "requestId": "parity-request-0001",
+        "reusedSession": false,
+        "service": "opencode-api",
+        "sessionId": "ses_test",
+        "stream": false,
+        "surface": "openai.chat",
+        "time": "<dynamic-string>"
+      },
+      {
+        "instance": "parity-test",
+        "level": 30,
+        "msg": "request completed",
+        "reqId": "parity-request-0001",
+        "res": {
+          "statusCode": 200
+        },
+        "responseTime": "<dynamic-number>",
+        "service": "opencode-api",
+        "time": "<dynamic-string>"
+      },
+      {
+        "instance": "parity-test",
+        "level": 30,
+        "msg": "incoming request",
+        "req": {
+          "host": "<GATEWAY_HOST>",
+          "method": "POST",
+          "remoteAddress": "127.0.0.1",
+          "remotePort": "<dynamic-number>",
+          "url": "/v1/chat/completions"
+        },
+        "reqId": "parity-request-0001",
+        "service": "opencode-api",
+        "time": "<dynamic-string>"
+      },
+      {
+        "instance": "parity-test",
+        "level": 30,
+        "msg": "request completed",
+        "reqId": "parity-request-0001",
+        "res": {
+          "statusCode": 404
+        },
+        "responseTime": "<dynamic-number>",
+        "service": "opencode-api",
+        "time": "<dynamic-string>"
+      }
+    ],
+    "stderr": []
+  }
+}

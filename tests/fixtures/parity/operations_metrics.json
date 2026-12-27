@@ -218,18 +218,34 @@
         },
         "opencode_api_nodejs_heap_space_size_available_bytes": {
           "help": "Process heap space size available from Node.js in bytes.",
+          "label_keys": [
+            "space"
+          ],
+          "sample_count": 13,
           "type": "gauge"
         },
         "opencode_api_nodejs_heap_space_size_total_bytes": {
           "help": "Process heap space size total from Node.js in bytes.",
+          "label_keys": [
+            "space"
+          ],
+          "sample_count": 13,
           "type": "gauge"
         },
         "opencode_api_nodejs_heap_space_size_used_bytes": {
           "help": "Process heap space size used from Node.js in bytes.",
+          "label_keys": [
+            "space"
+          ],
+          "sample_count": 13,
           "type": "gauge"
         },
         "opencode_api_nodejs_version_info": {
           "help": "Node.js version info.",
+          "label_keys": [
+            "major,minor,patch,version"
+          ],
+          "sample_count": 1,
           "type": "gauge"
         },
         "opencode_api_process_cpu_seconds_total": {
@@ -637,18 +653,34 @@
         },
         "opencode_api_nodejs_heap_space_size_available_bytes": {
           "help": "Process heap space size available from Node.js in bytes.",
+          "label_keys": [
+            "space"
+          ],
+          "sample_count": 13,
           "type": "gauge"
         },
         "opencode_api_nodejs_heap_space_size_total_bytes": {
           "help": "Process heap space size total from Node.js in bytes.",
+          "label_keys": [
+            "space"
+          ],
+          "sample_count": 13,
           "type": "gauge"
         },
         "opencode_api_nodejs_heap_space_size_used_bytes": {
           "help": "Process heap space size used from Node.js in bytes.",
+          "label_keys": [
+            "space"
+          ],
+          "sample_count": 13,
           "type": "gauge"
         },
         "opencode_api_nodejs_version_info": {
           "help": "Node.js version info.",
+          "label_keys": [
+            "major,minor,patch,version"
+          ],
+          "sample_count": 1,
           "type": "gauge"
         },
         "opencode_api_process_cpu_seconds_total": {

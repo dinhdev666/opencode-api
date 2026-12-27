@@ -89,17 +89,19 @@
       "body": {
         "files": [
           {
-            "name": "hosts",
+            "name": "allowed.txt",
             "source": {
               "type": "inline"
             },
-            "uri": "data:application/octet-stream;base64,IyMKIyBIb3N0IERhdGFiYXNlCiMKIyBsb2NhbGhvc3QgaXMgdXNlZCB0byBjb25maWd1cmUgdGhlIGxvb3BiYWNrIGludGVyZmFjZQojIHdoZW4gdGhlIHN5c3RlbSBpcyBib290aW5nLiAgRG8gbm90IGNoYW5nZSB0aGlzIGVudHJ5LgojIwoxMjcuMC4wLjEJbG9jYWxob3N0CjI1NS4yNTUuMjU1LjI1NQlicm9hZGNhc3Rob3N0Cjo6MSAgICAgICAgICAgICBsb2NhbGhvc3QK"
+            "uri": "data:text/plain;base64,aGVsbG8gbG9jYWwgZmlsZQo="
           }
         ],
         "text": "Read this file."
       }
     }
   ],
-  "files": {},
+  "files": {
+    "workspace/allowed.txt": "hello local file\n"
+  },
   "metrics": null
 }

@@ -40,7 +40,7 @@
               }
             ],
             "created": "<dynamic-number>",
-            "id": "<chatcmpl#2>",
+            "id": "<chatcmpl#1>",
             "model": "opencode/deepseek-v4.1-flash-free",
             "object": "chat.completion.chunk"
           }
@@ -57,7 +57,7 @@
               }
             ],
             "created": "<dynamic-number>",
-            "id": "<chatcmpl#3>",
+            "id": "<chatcmpl#1>",
             "model": "opencode/deepseek-v4.1-flash-free",
             "object": "chat.completion.chunk"
           }
@@ -74,7 +74,7 @@
               }
             ],
             "created": "<dynamic-number>",
-            "id": "<chatcmpl#4>",
+            "id": "<chatcmpl#1>",
             "model": "opencode/deepseek-v4.1-flash-free",
             "object": "chat.completion.chunk"
           }
@@ -91,7 +91,7 @@
               }
             ],
             "created": "<dynamic-number>",
-            "id": "<chatcmpl#5>",
+            "id": "<chatcmpl#1>",
             "model": "opencode/deepseek-v4.1-flash-free",
             "object": "chat.completion.chunk"
           }
@@ -106,7 +106,7 @@
               }
             ],
             "created": "<dynamic-number>",
-            "id": "<chatcmpl#6>",
+            "id": "<chatcmpl#1>",
             "model": "opencode/deepseek-v4.1-flash-free",
             "object": "chat.completion.chunk"
           }

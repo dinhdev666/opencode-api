@@ -16,15 +16,59 @@
 //! * Per-run environment values: the allocated gateway/upstream ports, temp
 //!   data-directory paths, the upstream password, and the API key are replaced
 //!   with fixed placeholders.
-//! * Documented dynamic fields: uptime/clock fields, generated response ids
-//!   (mapped per prefix in traversal order so repeated references must still
-//!   agree), the epoch-second `created`/`created_at` fields when they are near
-//!   the test clock, and `pid`.
-//! * Metrics: names/types/help of the default `prom-client` `process_*` and
-//!   `nodejs_*` families are compared, but their runtime-dependent sample
-//!   values/labels are normalized away. For application duration histograms the
-//!   `_bucket` and `_sum` values are timing-dependent and normalized; `_count`
-//!   and every counter/gauge value stay exact.
+//! * Documented dynamic fields: uptime/clock fields (`uptimeSeconds`, `uptime`,
+//!   `startedAt`, `startedAtMs`, `lastStartedAt`, `since`, `drainingSince`,
+//!   `sinceMs`, `untilMs`, `fetchedAt`, `refreshedAt`, `ageMs`,
+//!   `models_age_ms`, `modelsAgeMs`, `checkedAt`, `lastFailureAt`,
+//!   `lastSuccessAt`, `cooldownUntil`, `lastConnectedAt`, `lastFrameAt`,
+//!   `lastReconnectAt`, `at`, `atMs`, `createdAt`, `lastUsedAt`, `expiresAt`,
+//!   `pid`, top-level `port`), gateway-log dynamic fields (`time`,
+//!   `responseTime`, `durationMs`, `firstTokenMs`, `elapsedMs`, `remotePort`),
+//!   and the epoch-second `created`/`created_at` fields when they are near the
+//!   test clock. Null stays null; numbers/strings become typed placeholders.
+//! * Generated response ids (`chatcmpl-<32hex>`, `cmpl-<32hex>`,
+//!   `resp_/msg_/rs_/fc_/call_/turn_<24|32hex>`) are identity-mapped: one raw
+//!   id maps to one stable `<prefix#n>` placeholder for the whole response/file
+//!   normalizer, so repeated occurrences of the same id stay equal and
+//!   distinct ids stay distinct (a gateway that re-ids every chunk now fails).
+//!   The Anthropic thinking `signature` is base64-decoded and
+//!   `opencode-api:<id>` becomes `<signature:<mapped-id>>` using the same map,
+//!   proving the signature names the same message id (and a different id would
+//!   produce a distinct placeholder).
+//! * Gateway logs (stdout/stderr captured for `capture_logs` scenarios): each
+//!   non-empty JSON line is parsed and normalized with the same dynamic-field
+//!   and generated-id rules (timestamps, ports/paths, request timings, remote
+//!   port). Every request/error/completion event keeps its exact order; the
+//!   three concurrent-boot records (`Server listening at ...`,
+//!   `opencode-api listening`, `OpenCode upstream ready`) are compared as a
+//!   sorted startup multiset because boot tasks interleave nondeterministically.
+//!   Non-JSON stderr lines only get environment-string replacement. Every
+//!   message, level, field, serializer and redaction marker is compared.
+//! * Upstream requests: method, path, query (pairs sorted because query
+//!   parameter order is not semantic in HTTP), `authorized`, body (JSON
+//!   canonicalized with prompt strings exact) and headers are compared after
+//!   dropping only client-library/transport headers that carry no application
+//!   semantics: `host`, `connection`, `content-length`, `user-agent`,
+//!   `accept-encoding`, `accept-language`, `sec-fetch-mode`, `priority`, `te`.
+//!   `authorization`, `content-type`, `accept` and every other header are
+//!   compared exactly (the upstream is our fake, not a generic server).
+//! * Metrics: Prometheus families are parsed with labels sorted (label order is
+//!   exposition formatting) and numeric spelling canonicalized.
+//!   - Application `opencode_api_*` metrics keep exact labels and values, except
+//!     duration histograms (`http_request_duration_seconds`,
+//!     `upstream_request_duration_seconds`, `time_to_first_token_seconds`)
+//!     whose `_bucket`/`_sum` timing values are normalized; `_count` and all
+//!     counters/gauges stay exact.
+//!   - Default `opencode_api_process_*`/`opencode_api_nodejs_*` families compare
+//!     name/type/help only; runtime values/labels are dropped because they are
+//!     runtime-specific. The four Linux-only prom-client procfs families
+//!     (`process_virtual_memory_bytes`, `process_heap_bytes`,
+//!     `process_open_fds`, `process_max_fds`) are excluded entirely so fixtures
+//!     are portable between macOS and Linux. For the stable labeled default
+//!     families (`nodejs_version_info`, the three `nodejs_heap_space_size_*`
+//!     families) the sample count and sorted label KEY set are compared (values
+//!     remain runtime-dependent); libuv/V8-internal handle/GC/event-loop sample
+//!     sets are not compared.
 //! * Persisted files: JSON/JSONL are canonicalized; idempotency `bodyBase64`
 //!   payloads are decoded and normalized with the response normalizer. Files
 //!   whose replay body has no declared JSON/SSE content type (Node/Fastify
@@ -36,6 +80,9 @@
 //!   (`DELETE /api/session/{id}`) requests are compared as a path-sorted set at
 //!   the end. Their arrival order is scheduling-dependent in both runtimes and
 //!   carries no contract; every request and its body/headers is still compared.
+//!   Process scenarios clear the fake-upstream log after all boot warm-up
+//!   requests (catalogue + event stream) settle, then compare only the
+//!   requests triggered by the scenario.
 //! * Process scenarios additionally replace the per-run fake-CLI path/directory
 //!   and the allocated internal CLI port (`upstream.port` and the
 //!   `logs/opencode-<port>.log` filename) with fixed placeholders.
@@ -43,8 +90,9 @@
 //! Anything else that differs is a semantic mismatch and fails the gate.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -90,6 +138,9 @@ pub struct RequestSpec {
     /// Sleep before sending this request (for state that settles asynchronously,
     /// such as a reconnected event stream).
     pub delay_before: Option<Duration>,
+    /// Run this request concurrently while later scenario requests execute
+    /// (operator cancellation scenarios); its response stays at its index.
+    pub spawn: bool,
     pub timeout: Duration,
 }
 
@@ -111,6 +162,7 @@ impl RequestSpec {
             request_id: Some(PARITY_REQUEST_ID.to_owned()),
             drop_after: None,
             delay_before: None,
+            spawn: false,
             timeout: Duration::from_secs(60),
         }
     }
@@ -172,6 +224,11 @@ impl RequestSpec {
         self
     }
 
+    pub fn spawn(mut self) -> Self {
+        self.spawn = true;
+        self
+    }
+
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -191,6 +248,14 @@ pub struct Scenario {
     pub settle_ms: u64,
     pub capture_metrics: bool,
     pub capture_files: bool,
+    pub capture_logs: bool,
+    /// Contents of a `.env` file written to a temporary working directory the
+    /// gateway is started from (exercises dotenv loading without touching the
+    /// repository root).
+    pub env_file: Option<String>,
+    /// Files written into the isolated data directory before the gateway boots
+    /// (relative path -> content), e.g. a seeded `sessions.json`.
+    pub seed_files: Vec<(String, String)>,
 }
 
 impl Scenario {
@@ -204,6 +269,9 @@ impl Scenario {
             settle_ms: 150,
             capture_metrics: false,
             capture_files: true,
+            capture_logs: false,
+            env_file: None,
+            seed_files: Vec::new(),
         }
     }
 
@@ -234,6 +302,26 @@ impl Scenario {
 
     pub fn no_files(mut self) -> Self {
         self.capture_files = false;
+        self
+    }
+
+    pub fn capture_logs(mut self) -> Self {
+        self.capture_logs = true;
+        self
+    }
+
+    pub fn env_file(mut self, contents: impl Into<String>) -> Self {
+        self.env_file = Some(contents.into());
+        self
+    }
+
+    pub fn seed_file(
+        mut self,
+        relative_path: impl Into<String>,
+        contents: impl Into<String>,
+    ) -> Self {
+        self.seed_files
+            .push((relative_path.into(), contents.into()));
         self
     }
 }
@@ -454,11 +542,37 @@ async fn await_warmup(upstream: &FakeUpstream, scenario: &Scenario) {
 
 /// Capture one implementation's normalized observable result.
 async fn capture_side(scenario: &Scenario, kind: GatewayKind) -> Value {
-    let upstream = FakeUpstream::start(scenario.script.clone()).await;
-    let guard = match kind {
-        GatewayKind::Node => NodeGateway::start(&upstream, scenario.env.clone()).await,
-        GatewayKind::Rust => RustGateway::start(&upstream, scenario.env.clone()).await,
+    let upstream = Arc::new(FakeUpstream::start(scenario.script.clone()).await);
+    let env_dir = match &scenario.env_file {
+        Some(contents) => {
+            let dir = tempfile::tempdir().expect("create .env scenario working directory");
+            std::fs::write(dir.path().join(".env"), contents).expect("write scenario .env");
+            Some(dir)
+        }
+        None => None,
     };
+    let cwd = env_dir.as_ref().map(|dir| dir.path().to_path_buf());
+    let guard = match kind {
+        GatewayKind::Node => {
+            NodeGateway::start_with(
+                &upstream,
+                scenario.env.clone(),
+                cwd,
+                scenario.seed_files.clone(),
+            )
+            .await
+        }
+        GatewayKind::Rust => {
+            RustGateway::start_with(
+                &upstream,
+                scenario.env.clone(),
+                cwd,
+                scenario.seed_files.clone(),
+            )
+            .await
+        }
+    };
+    let guard = Arc::new(guard);
     await_warmup(&upstream, scenario).await;
 
     let client = reqwest::Client::builder()
@@ -466,30 +580,38 @@ async fn capture_side(scenario: &Scenario, kind: GatewayKind) -> Value {
         .build()
         .expect("build scenario HTTP client");
 
-    let mut responses = Vec::new();
-    for spec in &scenario.requests {
-        responses.push(execute_request(&client, &guard, &upstream, spec).await);
+    let mut responses: Vec<Option<Value>> = vec![None; scenario.requests.len()];
+    let mut spawned = Vec::new();
+    for (index, spec) in scenario.requests.iter().enumerate() {
+        if spec.spawn {
+            let client = client.clone();
+            let guard = Arc::clone(&guard);
+            let upstream = Arc::clone(&upstream);
+            let spec = spec.clone();
+            spawned.push((
+                index,
+                tokio::spawn(
+                    async move { execute_request(&client, &guard, &upstream, &spec).await },
+                ),
+            ));
+        } else {
+            responses[index] = Some(execute_request(&client, &guard, &upstream, spec).await);
+        }
     }
+    for (index, handle) in spawned {
+        responses[index] = Some(handle.await.expect("spawned scenario request panicked"));
+    }
+    let responses: Vec<Value> = responses
+        .into_iter()
+        .map(|response| response.expect("every scenario request has a response"))
+        .collect();
     if scenario.settle_ms > 0 {
         tokio::time::sleep(Duration::from_millis(scenario.settle_ms)).await;
     }
 
     let replacements = build_replacements(&guard, &upstream);
     let now = now_secs();
-    let mut upstream_requests = Vec::new();
-    for request in upstream.requests() {
-        upstream_requests.push(normalize_recorded_request(&request, &replacements, now));
-    }
-    // The catalogue refresh issues /api/model, /api/provider and /api/agent
-    // concurrently (`Promise.all` / `join!`); their arrival order at the fake is
-    // scheduling-dependent and carries no contract. Sort each contiguous group
-    // of those independent reads by path; every other request keeps its order.
-    sort_catalogue_groups(&mut upstream_requests);
-    // Best-effort session cleanup (`DELETE /api/session/{id}`) is fire-and-forget
-    // in both implementations; its position relative to the next session
-    // create/prompt is scheduling-dependent. Keep every cleanup request in the
-    // comparison, sorted by path at the end.
-    sort_session_cleanup_deletes(&mut upstream_requests);
+    let upstream_requests = normalize_upstream_requests(&upstream.requests(), &replacements, now);
 
     let metrics = if scenario.capture_metrics {
         let response = client
@@ -514,12 +636,71 @@ async fn capture_side(scenario: &Scenario, kind: GatewayKind) -> Value {
         Value::Object(Map::new())
     };
 
-    json!({
+    let mut result = json!({
         "scenario": scenario.name,
         "responses": responses,
         "upstream_requests": upstream_requests,
         "files": files,
         "metrics": metrics,
+    });
+    if scenario.capture_logs {
+        let logs = normalize_gateway_logs(&guard.stdout(), &guard.stderr(), &replacements, now);
+        result
+            .as_object_mut()
+            .expect("result object")
+            .insert("gateway_logs".to_owned(), logs);
+    }
+    result
+}
+
+/// Normalize the gateway's own stdout/stderr. JSON lines are parsed and run
+/// through the same dynamic-field/id normalizer (timestamps, ports/paths,
+/// timing fields, generated ids); non-JSON lines have environment strings
+/// replaced. Line order is preserved.
+fn normalize_gateway_logs(
+    stdout: &str,
+    stderr: &str,
+    replacements: &[(String, String)],
+    now: i64,
+) -> Value {
+    let mut startup = Vec::new();
+    let mut events = Vec::new();
+    for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
+        let normalized = match serde_json::from_str::<Value>(line) {
+            Ok(value) => {
+                let mut normalizer = JsonNormalizer::new(replacements, now);
+                canonical_json(&normalizer.normalize(&value, &mut Vec::new()))
+            }
+            Err(_) => Value::String(replace_text(line, replacements)),
+        };
+        let is_startup = normalized
+            .get("msg")
+            .and_then(Value::as_str)
+            .is_some_and(|msg| {
+                msg.starts_with("Server listening at ")
+                    || msg == "opencode-api listening"
+                    || msg == "OpenCode upstream ready"
+            });
+        if is_startup {
+            startup.push(normalized);
+        } else {
+            events.push(normalized);
+        }
+    }
+    // Concurrent boot tasks (listen log, warm-up catalog log, readiness probe's
+    // access lines) can interleave in either order. Startup records are compared
+    // as a sorted multiset; every request/error/completion event keeps its
+    // exact order.
+    startup.sort_by_key(|left| left.to_string());
+    let stderr_lines: Vec<Value> = stderr
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| Value::String(replace_text(line, replacements)))
+        .collect();
+    json!({
+        "startup": startup,
+        "events": events,
+        "stderr": stderr_lines,
     })
 }
 
@@ -700,6 +881,11 @@ pub(crate) fn collect_differences(
 // Normalization helpers
 // ---------------------------------------------------------------------------
 
+pub(crate) fn normalize_json_for_test(value: &Value, now: i64) -> Value {
+    let mut normalizer = JsonNormalizer::new(&[], now);
+    canonical_json(&normalizer.normalize(value, &mut Vec::new()))
+}
+
 pub(crate) fn replace_in_value(value: &mut Value, replacements: &[(String, String)]) {
     match value {
         Value::String(text) => {
@@ -877,6 +1063,22 @@ fn normalize_sse(raw: &str, normalizer: &mut JsonNormalizer<'_>) -> Value {
     Value::Array(frames)
 }
 
+/// Normalize the fake upstream's recorded requests and apply the reviewed
+/// ordering rules (concurrent catalogue reads, best-effort session deletes).
+pub(crate) fn normalize_upstream_requests(
+    requests: &[RecordedRequest],
+    replacements: &[(String, String)],
+    now: i64,
+) -> Vec<Value> {
+    let mut values: Vec<Value> = requests
+        .iter()
+        .map(|request| normalize_recorded_request(request, replacements, now))
+        .collect();
+    sort_catalogue_groups(&mut values);
+    sort_session_cleanup_deletes(&mut values);
+    values
+}
+
 fn normalize_recorded_request(
     request: &RecordedRequest,
     replacements: &[(String, String)],
@@ -992,12 +1194,24 @@ const DYNAMIC_KEYS: &[&str] = &[
     "lastUsedAt",
     "expiresAt",
     "pid",
+    // Gateway structured-log dynamic fields (timestamps are ISO strings,
+    // response timings and the TCP peer port are per-run numbers).
+    "time",
+    "responseTime",
+    "durationMs",
+    "firstTokenMs",
+    "elapsedMs",
+    "remotePort",
 ];
 
 struct JsonNormalizer<'a> {
     replacements: &'a [(String, String)],
     now: i64,
     next_id: BTreeMap<String, usize>,
+    /// Raw generated id -> stable placeholder. Repeated occurrences of the same
+    /// raw id (across chunks/frames/items and inside signatures) must map to the
+    /// same placeholder; distinct raw ids must map to distinct placeholders.
+    id_map: HashMap<String, String>,
 }
 
 impl<'a> JsonNormalizer<'a> {
@@ -1006,6 +1220,7 @@ impl<'a> JsonNormalizer<'a> {
             replacements,
             now,
             next_id: BTreeMap::new(),
+            id_map: HashMap::new(),
         }
     }
 
@@ -1075,11 +1290,16 @@ impl<'a> JsonNormalizer<'a> {
     }
 
     fn map_generated_id(&mut self, text: &str) -> String {
+        if let Some(existing) = self.id_map.get(text) {
+            return existing.clone();
+        }
         if let Some((prefix, hex)) = split_generated_id(text) {
             if hex.chars().all(|c| c.is_ascii_hexdigit()) {
                 let counter = self.next_id.entry(prefix.to_owned()).or_insert(0);
                 *counter += 1;
-                return format!("<{prefix}#{counter}>");
+                let placeholder = format!("<{prefix}#{counter}>");
+                self.id_map.insert(text.to_owned(), placeholder.clone());
+                return placeholder;
             }
         }
         text.to_owned()
@@ -1094,7 +1314,7 @@ fn split_generated_id(text: &str) -> Option<(&str, &str)> {
             }
         }
     }
-    for prefix in ["resp", "msg", "rs", "fc", "call"] {
+    for prefix in ["resp", "msg", "rs", "fc", "call", "turn"] {
         if let Some(rest) = text.strip_prefix(prefix) {
             if let Some(hex) = rest.strip_prefix('_') {
                 if hex.len() == 32 || hex.len() == 24 {
@@ -1117,6 +1337,24 @@ fn is_near_now(value: &Value, now: i64) -> bool {
 // ---------------------------------------------------------------------------
 
 const DEFAULT_METRIC_PREFIXES: &[&str] = &["opencode_api_process_", "opencode_api_nodejs_"];
+/// Default `prom-client` families that only exist on Linux (prom-client adds
+/// procfs memory/FD collectors there). They are excluded from the cross-platform
+/// fixture so a macOS-captured golden replays on Linux CI and vice versa.
+const PLATFORM_DEFAULT_FAMILIES: &[&str] = &[
+    "opencode_api_process_virtual_memory_bytes",
+    "opencode_api_process_heap_bytes",
+    "opencode_api_process_open_fds",
+    "opencode_api_process_max_fds",
+];
+/// Default families whose label key set and sample count are stable across
+/// runtimes (heap-space names are fixed and version info has the same four
+/// keys); only the label values and sample values are runtime-dependent.
+const LABELED_DEFAULT_FAMILIES: &[&str] = &[
+    "opencode_api_nodejs_version_info",
+    "opencode_api_nodejs_heap_space_size_total_bytes",
+    "opencode_api_nodejs_heap_space_size_used_bytes",
+    "opencode_api_nodejs_heap_space_size_available_bytes",
+];
 const DURATION_HISTOGRAMS: &[&str] = &[
     "opencode_api_http_request_duration_seconds",
     "opencode_api_upstream_request_duration_seconds",
@@ -1146,6 +1384,8 @@ fn normalize_metrics(raw: &str) -> Value {
         help: Option<String>,
         kind: Option<String>,
         samples: BTreeMap<String, Value>,
+        default_sample_count: usize,
+        default_label_keys: BTreeSet<String>,
     }
     let mut families: BTreeMap<String, Family> = BTreeMap::new();
     for line in raw.lines() {
@@ -1207,7 +1447,16 @@ fn normalize_metrics(raw: &str) -> Value {
             .iter()
             .any(|prefix| base.starts_with(prefix));
         if is_default {
-            // Default collector sample values/labels are runtime-dependent.
+            // Default collector sample values are runtime-dependent. For the
+            // stable labeled families, keep comparing the label KEY sets and
+            // sample count; for libuv/V8-internal families (handles, GC, event
+            // loop) the sample sets themselves are runtime-dependent.
+            if LABELED_DEFAULT_FAMILIES.contains(&base) {
+                family.default_sample_count += 1;
+                family
+                    .default_label_keys
+                    .insert(label_key_signature(&labels));
+            }
             continue;
         }
         let is_duration = DURATION_HISTOGRAMS.contains(&base);
@@ -1225,6 +1474,9 @@ fn normalize_metrics(raw: &str) -> Value {
     }
     let mut out = Map::new();
     for (name, family) in families {
+        if PLATFORM_DEFAULT_FAMILIES.contains(&name.as_str()) {
+            continue;
+        }
         let mut entry = Map::new();
         if let Some(help) = family.help {
             entry.insert("help".to_owned(), Value::String(help));
@@ -1232,13 +1484,60 @@ fn normalize_metrics(raw: &str) -> Value {
         if let Some(kind) = family.kind {
             entry.insert("type".to_owned(), Value::String(kind));
         }
-        if !family.samples.is_empty() {
+        if LABELED_DEFAULT_FAMILIES.contains(&name.as_str()) && family.default_sample_count > 0 {
+            entry.insert(
+                "sample_count".to_owned(),
+                json!(family.default_sample_count),
+            );
+            entry.insert(
+                "label_keys".to_owned(),
+                json!(family.default_label_keys.into_iter().collect::<Vec<_>>()),
+            );
+        } else if !family.samples.is_empty() {
             let samples: Map<String, Value> = family.samples.into_iter().collect();
             entry.insert("samples".to_owned(), Value::Object(samples));
         }
         out.insert(name, Value::Object(entry));
     }
     canonical_json(&Value::Object(out))
+}
+
+/// Extract the sorted label key names from a canonical labels string, e.g.
+/// `space="new"` -> `space`; `major="24",version="v24"` -> `major,version`.
+fn label_key_signature(labels: &str) -> String {
+    let mut keys = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for character in labels.chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' if in_quotes => {
+                current.push(character);
+                escaped = true;
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+                current.push(character);
+            }
+            ',' if !in_quotes => {
+                if let Some((key, _)) = current.split_once('=') {
+                    keys.push(key.trim().to_owned());
+                }
+                current.clear();
+            }
+            _ => current.push(character),
+        }
+    }
+    if let Some((key, _)) = current.split_once('=') {
+        keys.push(key.trim().to_owned());
+    }
+    keys.sort();
+    keys.join(",")
 }
 
 /// Label order is exposition formatting, not contract: sort labels so the

@@ -33,6 +33,7 @@ parity_tests!(
     parity_security_remote_media_disabled => security_remote_media_disabled,
     parity_security_idempotency => security_idempotency,
     parity_security_idempotency_stream => security_idempotency_stream,
+    parity_security_idempotency_anthropic => security_idempotency_anthropic,
     parity_security_local_files_allowed => security_local_files_allowed,
     parity_security_local_file_outside_root => security_local_file_outside_root,
     parity_security_prototype_poisoning => security_prototype_poisoning,

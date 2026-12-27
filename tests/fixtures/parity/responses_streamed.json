@@ -63,7 +63,7 @@
             "response": {
               "created_at": "<dynamic-number>",
               "error": null,
-              "id": "<resp#2>",
+              "id": "<resp#1>",
               "incomplete_details": null,
               "instructions": "Be concise.",
               "max_output_tokens": null,
@@ -123,7 +123,7 @@
           "event": "response.content_part.added",
           "data": {
             "content_index": 0,
-            "item_id": "<msg#2>",
+            "item_id": "<msg#1>",
             "output_index": 0,
             "part": {
               "annotations": [],
@@ -139,7 +139,7 @@
           "data": {
             "content_index": 0,
             "delta": "Hello",
-            "item_id": "<msg#3>",
+            "item_id": "<msg#1>",
             "output_index": 0,
             "sequence_number": 4,
             "type": "response.output_text.delta"
@@ -150,7 +150,7 @@
           "data": {
             "content_index": 0,
             "delta": " world",
-            "item_id": "<msg#4>",
+            "item_id": "<msg#1>",
             "output_index": 0,
             "sequence_number": 5,
             "type": "response.output_text.delta"
@@ -160,7 +160,7 @@
           "event": "response.output_text.done",
           "data": {
             "content_index": 0,
-            "item_id": "<msg#5>",
+            "item_id": "<msg#1>",
             "output_index": 0,
             "sequence_number": 6,
             "text": "Hello world",
@@ -171,7 +171,7 @@
           "event": "response.content_part.done",
           "data": {
             "content_index": 0,
-            "item_id": "<msg#6>",
+            "item_id": "<msg#1>",
             "output_index": 0,
             "part": {
               "annotations": [],
@@ -193,7 +193,7 @@
                   "type": "output_text"
                 }
               ],
-              "id": "<msg#7>",
+              "id": "<msg#1>",
               "role": "assistant",
               "status": "completed",
               "type": "message"
@@ -209,7 +209,7 @@
             "response": {
               "created_at": "<dynamic-number>",
               "error": null,
-              "id": "<resp#3>",
+              "id": "<resp#1>",
               "incomplete_details": null,
               "instructions": "Be concise.",
               "max_output_tokens": null,
@@ -225,7 +225,7 @@
                       "type": "output_text"
                     }
                   ],
-                  "id": "<msg#8>",
+                  "id": "<msg#1>",
                   "role": "assistant",
                   "status": "completed",
                   "type": "message"

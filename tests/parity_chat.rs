@@ -43,4 +43,7 @@ parity_tests!(
     parity_chat_attachment_count_cap => chat_attachment_count_cap,
     parity_chat_attachment_bytes_cap => chat_attachment_bytes_cap,
     parity_chat_sse_heartbeat => chat_sse_heartbeat,
+    parity_chat_operator_cancel => chat_operator_cancel,
+    parity_session_seeded_foreign_fingerprint => session_seeded_foreign_fingerprint,
+    parity_session_seeded_expired_eviction => session_seeded_expired_eviction,
 );

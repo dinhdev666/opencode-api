@@ -35,4 +35,7 @@ parity_tests!(
     parity_operations_admin_actions => operations_admin_actions,
     parity_operations_usage_ledger => operations_usage_ledger,
     parity_operations_metrics_disabled => operations_metrics_disabled,
+    parity_operations_gateway_logging => operations_gateway_logging,
+    parity_operations_dotenv_loading => operations_dotenv_loading,
+    parity_operations_admin_cooldown => operations_admin_cooldown,
 );

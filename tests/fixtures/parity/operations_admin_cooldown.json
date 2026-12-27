@@ -1,0 +1,48 @@
+{
+  "scenario": "operations_admin_cooldown",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "pid": null,
+        "source": "env",
+        "url": "<UPSTREAM_URL>"
+      }
+    },
+    {
+      "status": 429,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "retry-after": "3600",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "rate_limit_exceeded",
+          "message": "The upstream was restarted 0s ago; retry in 3600s.",
+          "param": null,
+          "type": "rate_limit_error"
+        }
+      }
+    }
+  ],
+  "upstream_requests": [
+    {
+      "method": "GET",
+      "path": "/api/model",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "*/*",
+        "authorization": "<UPSTREAM_AUTHORIZATION>"
+      },
+      "body": null
+    }
+  ],
+  "files": {},
+  "metrics": null
+}

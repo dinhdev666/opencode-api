@@ -41,7 +41,7 @@
               }
             ],
             "created": "<dynamic-number>",
-            "id": "<chatcmpl#2>",
+            "id": "<chatcmpl#1>",
             "model": "opencode/big-pickle",
             "object": "chat.completion.chunk",
             "usage": null
@@ -59,7 +59,7 @@
               }
             ],
             "created": "<dynamic-number>",
-            "id": "<chatcmpl#3>",
+            "id": "<chatcmpl#1>",
             "model": "opencode/big-pickle",
             "object": "chat.completion.chunk",
             "usage": null
@@ -75,7 +75,7 @@
               }
             ],
             "created": "<dynamic-number>",
-            "id": "<chatcmpl#4>",
+            "id": "<chatcmpl#1>",
             "model": "opencode/big-pickle",
             "object": "chat.completion.chunk",
             "usage": null
@@ -85,7 +85,7 @@
           "data": {
             "choices": [],
             "created": "<dynamic-number>",
-            "id": "<chatcmpl#5>",
+            "id": "<chatcmpl#1>",
             "model": "opencode/big-pickle",
             "object": "chat.completion.chunk",
             "usage": {
@@ -145,7 +145,7 @@
               }
             ],
             "created": "<dynamic-number>",
-            "id": "<chatcmpl#2>",
+            "id": "<chatcmpl#1>",
             "model": "opencode/big-pickle",
             "object": "chat.completion.chunk",
             "usage": null
@@ -163,7 +163,7 @@
               }
             ],
             "created": "<dynamic-number>",
-            "id": "<chatcmpl#3>",
+            "id": "<chatcmpl#1>",
             "model": "opencode/big-pickle",
             "object": "chat.completion.chunk",
             "usage": null
@@ -179,7 +179,7 @@
               }
             ],
             "created": "<dynamic-number>",
-            "id": "<chatcmpl#4>",
+            "id": "<chatcmpl#1>",
             "model": "opencode/big-pickle",
             "object": "chat.completion.chunk",
             "usage": null
@@ -189,7 +189,7 @@
           "data": {
             "choices": [],
             "created": "<dynamic-number>",
-            "id": "<chatcmpl#5>",
+            "id": "<chatcmpl#1>",
             "model": "opencode/big-pickle",
             "object": "chat.completion.chunk",
             "usage": {
@@ -289,7 +289,7 @@
                   }
                 ],
                 "created": "<dynamic-number>",
-                "id": "<chatcmpl#2>",
+                "id": "<chatcmpl#1>",
                 "model": "opencode/big-pickle",
                 "object": "chat.completion.chunk",
                 "usage": null
@@ -307,7 +307,7 @@
                   }
                 ],
                 "created": "<dynamic-number>",
-                "id": "<chatcmpl#3>",
+                "id": "<chatcmpl#1>",
                 "model": "opencode/big-pickle",
                 "object": "chat.completion.chunk",
                 "usage": null
@@ -323,7 +323,7 @@
                   }
                 ],
                 "created": "<dynamic-number>",
-                "id": "<chatcmpl#4>",
+                "id": "<chatcmpl#1>",
                 "model": "opencode/big-pickle",
                 "object": "chat.completion.chunk",
                 "usage": null
@@ -333,7 +333,7 @@
               "data": {
                 "choices": [],
                 "created": "<dynamic-number>",
-                "id": "<chatcmpl#5>",
+                "id": "<chatcmpl#1>",
                 "model": "opencode/big-pickle",
                 "object": "chat.completion.chunk",
                 "usage": {

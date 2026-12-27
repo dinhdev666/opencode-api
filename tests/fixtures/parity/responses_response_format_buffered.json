@@ -1,0 +1,132 @@
+{
+  "scenario": "responses_response_format_buffered",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "created_at": "<dynamic-number>",
+        "error": null,
+        "id": "<resp#1>",
+        "incomplete_details": null,
+        "instructions": null,
+        "max_output_tokens": null,
+        "metadata": {},
+        "model": "opencode/big-pickle",
+        "object": "response",
+        "output": [
+          {
+            "content": [
+              {
+                "annotations": [],
+                "text": "{\"hello\":\"world\"}",
+                "type": "output_text"
+              }
+            ],
+            "id": "<msg#1>",
+            "role": "assistant",
+            "status": "completed",
+            "type": "message"
+          }
+        ],
+        "output_text": "{\"hello\":\"world\"}",
+        "parallel_tool_calls": true,
+        "previous_response_id": null,
+        "reasoning": {
+          "effort": null,
+          "summary": null
+        },
+        "status": "completed",
+        "store": false,
+        "temperature": null,
+        "text": {
+          "format": {
+            "name": "greeting",
+            "schema": {
+              "properties": {
+                "hello": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "hello"
+              ],
+              "type": "object"
+            },
+            "type": "json_schema"
+          }
+        },
+        "tool_choice": "auto",
+        "tools": [],
+        "top_p": null,
+        "truncation": "disabled",
+        "usage": {
+          "input_tokens": 12,
+          "input_tokens_details": {
+            "cached_tokens": 0
+          },
+          "output_tokens": 9,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 21
+        },
+        "x_opencode": {
+          "agent": "build",
+          "interrupted": false,
+          "native_tool_calls": [],
+          "reused_session": false,
+          "session_id": "ses_test",
+          "variant": null
+        }
+      }
+    }
+  ],
+  "upstream_requests": [
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "agent": "build",
+        "location": {
+          "directory": "<DATA_DIR>/workspace"
+        },
+        "metadata": {
+          "gateway": "opencode-api",
+          "surface": "openai.responses"
+        },
+        "model": {
+          "id": "big-pickle",
+          "providerID": "opencode"
+        },
+        "title": "Return JSON."
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/ses_test/prompt",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "text": "# Response format\n\nReply with a single valid JSON value and nothing else: no prose before or after it,\nno Markdown code fence and no commentary. The calling application parses the whole\nreply as JSON.\n\nThe value must validate against this JSON Schema:\n\nSchema name: greeting\n\n{\n  \"type\": \"object\",\n  \"properties\": {\n    \"hello\": {\n      \"type\": \"string\"\n    }\n  },\n  \"required\": [\n    \"hello\"\n  ]\n}\n\nReturn JSON."
+      }
+    }
+  ],
+  "files": {},
+  "metrics": null
+}
