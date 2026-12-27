@@ -7,6 +7,7 @@
 pub mod adapter;
 pub mod auth;
 pub mod config;
+pub mod context;
 pub mod errors;
 pub mod http;
 pub mod logger;

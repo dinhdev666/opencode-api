@@ -4,3 +4,4 @@
 //! messages) and their shared helpers live under this module.
 
 pub mod common;
+pub mod openai;
