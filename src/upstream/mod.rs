@@ -1,10 +1,15 @@
-//! Upstream OpenCode server discovery, supervision and (in later tasks) HTTP
-//! client, event hub, model registry and completion orchestration.
+//! Upstream OpenCode server discovery, supervision, HTTP client, TLS roots and
+//! (in later tasks) event hub, model registry and completion orchestration.
 
+pub mod client;
 pub mod discovery;
 pub mod process;
 pub mod tls;
 
+pub use client::{
+    GenerateOptions, GenerateResult, GetMessagesOptions, HttpMethod, OpencodeClient,
+    OpencodeClientOptions, PromptAcknowledgement, RequestOptions, CATALOGUE_TIMEOUT_MS,
+};
 pub use discovery::{
     find_opencode_binary, is_process_alive, read_service_descriptor, service_descriptor_paths,
     DiscoveryContext, Platform, ServiceDescriptor,
