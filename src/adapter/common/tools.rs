@@ -1073,6 +1073,43 @@ fn stringify_ordered(value: &OrderedValue) -> String {
     }
 }
 
+/// Render a JSON value with JavaScript `JSON.stringify(value, null, 2)`
+/// semantics: integer-index object keys first, JS number spelling and raw
+/// UTF-8 strings. Used for prompt sections that embed a caller schema.
+pub(crate) fn stringify_js_pretty(value: &Value) -> String {
+    stringify_pretty(&ordered_from_serde(value), 0)
+}
+
+fn stringify_pretty(value: &OrderedValue, depth: usize) -> String {
+    let indent = "  ".repeat(depth);
+    let child_indent = "  ".repeat(depth + 1);
+    match value {
+        OrderedValue::Array(items) if items.is_empty() => "[]".to_string(),
+        OrderedValue::Array(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .map(|item| format!("{child_indent}{}", stringify_pretty(item, depth + 1)))
+                .collect();
+            format!("[\n{}\n{indent}]", parts.join(",\n"))
+        }
+        OrderedValue::Object(entries) if entries.is_empty() => "{}".to_string(),
+        OrderedValue::Object(entries) => {
+            let parts: Vec<String> = js_object_entries(entries)
+                .into_iter()
+                .map(|(key, value)| {
+                    format!(
+                        "{child_indent}{}: {}",
+                        json_quote(key),
+                        stringify_pretty(value, depth + 1)
+                    )
+                })
+                .collect();
+            format!("{{\n{}\n{indent}}}", parts.join(",\n"))
+        }
+        other => stringify_ordered(other),
+    }
+}
+
 fn parse_json_value(text: &str) -> Option<OrderedValue> {
     match serde_json::from_str::<OrderedValue>(text) {
         Ok(value) => Some(value),

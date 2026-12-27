@@ -1086,7 +1086,10 @@ fn parse_finish(value: &str) -> Option<OpencodeFinish> {
         "content-filter" => Some(OpencodeFinish::ContentFilter),
         "error" => Some(OpencodeFinish::Error),
         "unknown" => Some(OpencodeFinish::Unknown),
-        _ => None,
+        "" => None,
+        // The oracle keeps any non-empty finish string on a recovered message;
+        // unknown spellings still prove the assistant message is terminal.
+        _ => Some(OpencodeFinish::Unknown),
     }
 }
 

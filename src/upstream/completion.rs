@@ -454,10 +454,7 @@ fn render_response_format(format: Option<&ResponseFormat>) -> String {
             .schema
             .clone()
             .unwrap_or_else(|| serde_json::json!({ "type": "object" }));
-        lines.push(
-            serde_json::to_string_pretty(&schema)
-                .unwrap_or_else(|_| "{\"type\":\"object\"}".to_string()),
-        );
+        lines.push(crate::adapter::common::tools::stringify_js_pretty(&schema));
     }
     lines.join("\n")
 }
@@ -541,7 +538,7 @@ fn collect_attachments(
 }
 
 /// Estimate the prompt size of a normalised request.
-pub fn estimate_prompt_tokens(request: &InternalRequest) -> u64 {
+pub fn estimate_prompt_tokens(request: &InternalRequest) -> Result<u64, ApiError> {
     let mut parts: Vec<String> = Vec::new();
     for message in &request.messages {
         let mut fragments: Vec<String> = Vec::new();
@@ -560,8 +557,7 @@ pub fn estimate_prompt_tokens(request: &InternalRequest) -> u64 {
         &request.tools,
         request.tool_choice.as_ref(),
         request.parallel_tool_calls,
-    )
-    .unwrap_or_else(|_| create_tool_bridge(&[], None, None).expect("an empty bridge cannot fail"));
+    )?;
     let overhead_tokens = if bridge.active {
         (request.tools.len() as u64) * 4
     } else {
@@ -572,7 +568,7 @@ pub fn estimate_prompt_tokens(request: &InternalRequest) -> u64 {
             .iter()
             .map(|section| estimate_tokens(section))
             .sum();
-    (conversation_tokens + overhead_tokens + preamble_tokens).max(1)
+    Ok((conversation_tokens + overhead_tokens + preamble_tokens).max(1))
 }
 
 #[derive(Clone)]
@@ -680,6 +676,21 @@ fn abort_error(options: &CompletionOptions) -> ApiError {
         "Client disconnected.",
         ApiErrorOptions::default(),
     )
+}
+
+/// Preserve a pre-built operator cancellation reason when an upstream call
+/// reports a cancellation after the turn signal was aborted.
+fn normalize_cancellation(
+    signal: Option<&CancelToken>,
+    abort_reason: Option<&ApiError>,
+    error: ApiError,
+) -> ApiError {
+    if signal.is_some_and(CancelToken::is_cancelled) {
+        if let Some(reason) = abort_reason {
+            return reason.clone();
+        }
+    }
+    error
 }
 
 fn map_finish(finish: Option<&str>) -> FinishReason {
@@ -813,6 +824,7 @@ async fn prepare(
     agent: &str,
     force_fresh: bool,
     signal: Option<&CancelToken>,
+    abort_reason: Option<&ApiError>,
 ) -> Result<Prepared, ApiError> {
     let config = &deps.config;
     let model_info = resolved.info.as_ref();
@@ -919,10 +931,16 @@ async fn prepare(
                     .collect();
                 payload.insert("permissions".to_string(), Value::Array(values));
             }
-            let created = deps
+            let created = match deps
                 .client
                 .create_session(&Value::Object(payload), signal.cloned())
-                .await?;
+                .await
+            {
+                Ok(created) => created,
+                Err(error) => {
+                    return Err(normalize_cancellation(signal, abort_reason, error));
+                }
+            };
             session_id = Some(created.id);
             reused = false;
         }
@@ -1175,19 +1193,20 @@ impl TurnCleanup {
                 .await;
         }
         if snapshot.delete {
-            let client = self.inner.deps.client.clone();
-            let log = self.inner.deps.log.clone();
-            let session_id = self.inner.session_id.clone();
-            tokio::spawn(async move {
-                if let Err(error) = client.delete_session(&session_id).await {
-                    log.debug(
-                        LogFields::new()
-                            .string("sessionId", session_id.clone())
-                            .string("err", error.message),
-                        "could not delete the upstream session of a failed turn",
-                    );
-                }
-            });
+            if let Err(error) = self
+                .inner
+                .deps
+                .client
+                .delete_session(&self.inner.session_id)
+                .await
+            {
+                self.inner.deps.log.debug(
+                    LogFields::new()
+                        .string("sessionId", self.inner.session_id.clone())
+                        .string("err", error.message),
+                    "could not delete the upstream session of a failed turn",
+                );
+            }
         }
     }
 }
@@ -1377,9 +1396,12 @@ impl Execute {
             self.safe_interrupt().await;
         }
         self.cleanup.record_token_usage_then_error(&error);
+        // Release the sticky slot (and delete a fresh session) before the
+        // terminal error event becomes visible: a consumer that stops on the
+        // error must observe an already-clean session store.
+        self.cleanup.cleanup().await;
         let event = self.terminal_error_event(&error);
         let sent = self.sink.send(event).await.is_ok();
-        self.cleanup.cleanup().await;
         if sent {
             ExecuteOutcome::Done
         } else {
@@ -1449,6 +1471,11 @@ impl Execute {
             result = &mut prompt_future => result,
         };
         if let Err(error) = prompt_result {
+            let error = normalize_cancellation(
+                self.options.signal.as_ref(),
+                self.options.abort_error.as_ref(),
+                error,
+            );
             self.cleanup.mark_threw();
             self.cleanup.cleanup().await;
             return ExecuteOutcome::Thrown(error);
@@ -1501,22 +1528,28 @@ impl Execute {
                 if now >= grace_expiry && self.subscription.pending() == 0 {
                     if !self.gap_reconcile_attempted {
                         self.gap_reconcile_attempted = true;
-                        if let Some(recovered) = self.recover_from_gap().await {
-                            if self.send_all(recovered.events).await.is_err() {
-                                return ExecuteOutcome::ConsumerGone;
+                        match self.recover_from_gap().await {
+                            Err(error) => {
+                                return self.finish_with_error(error, true).await;
                             }
-                            if let Some(error) = recovered.error {
-                                self.cleanup.record_token_usage_then_error(&error);
-                                let event = self.terminal_error_event(&error);
-                                let sent = self.sink.send(event).await.is_ok();
-                                self.cleanup.cleanup().await;
-                                return if sent {
-                                    ExecuteOutcome::Done
-                                } else {
-                                    ExecuteOutcome::ConsumerGone
-                                };
+                            Ok(Some(recovered)) => {
+                                if self.send_all(recovered.events).await.is_err() {
+                                    return ExecuteOutcome::ConsumerGone;
+                                }
+                                if let Some(error) = recovered.error {
+                                    self.cleanup.record_token_usage_then_error(&error);
+                                    self.cleanup.cleanup().await;
+                                    let event = self.terminal_error_event(&error);
+                                    let sent = self.sink.send(event).await.is_ok();
+                                    return if sent {
+                                        ExecuteOutcome::Done
+                                    } else {
+                                        ExecuteOutcome::ConsumerGone
+                                    };
+                                }
+                                return self.finish_via_finalise().await;
                             }
-                            return self.finish_via_finalise().await;
+                            Ok(None) => {}
                         }
                         if self.subscription.pending() > 0 {
                             continue;
@@ -2114,21 +2147,22 @@ impl Execute {
                 .commit(&self.prepared.key, &self.prepared.session_id, &input)
                 .await;
         } else {
-            let client = self.deps.client.clone();
-            let log = self.deps.log.clone();
-            let session_id = self.prepared.session_id.clone();
-            tokio::spawn(async move {
-                if let Err(error) = client.delete_session(&session_id).await {
-                    log.debug(
-                        LogFields::new()
-                            .string("sessionId", session_id.clone())
-                            .string("err", error.message),
-                        "could not delete the upstream session of a cache-disabled turn",
-                    );
-                }
-            });
+            if let Err(error) = self
+                .deps
+                .client
+                .delete_session(&self.prepared.session_id)
+                .await
+            {
+                self.deps.log.debug(
+                    LogFields::new()
+                        .string("sessionId", self.prepared.session_id.clone())
+                        .string("err", error.message),
+                    "could not delete the upstream session of a cache-disabled turn",
+                );
+            }
         }
         self.cleanup.set_session_settled(true);
+        self.cleanup.cleanup().await;
         let end = CompletionEvent::End {
             finish_reason: self.finish_reason,
             usage: self.cleanup.usage(),
@@ -2143,7 +2177,7 @@ impl Execute {
         self.emit(end).await
     }
 
-    async fn recover_from_gap(&mut self) -> Option<Recovered> {
+    async fn recover_from_gap(&mut self) -> Result<Option<Recovered>, ApiError> {
         let remaining = self.deadline.saturating_sub(now_ms());
         let timeout_ms = 1i64
             .max((RECONCILE_TIMEOUT_MS as i64).min(remaining.max(RECONCILE_MIN_TIMEOUT_MS as i64)));
@@ -2158,13 +2192,23 @@ impl Execute {
             match tokio::time::timeout(Duration::from_millis(timeout_ms as u64), request).await {
                 Ok(Ok(messages)) => messages,
                 Ok(Err(error)) => {
+                    if self
+                        .options
+                        .signal
+                        .as_ref()
+                        .is_some_and(CancelToken::is_cancelled)
+                    {
+                        if let Some(reason) = &self.options.abort_error {
+                            return Err(reason.clone());
+                        }
+                    }
                     self.deps.log.debug(
                         LogFields::new()
                             .string("sessionId", self.prepared.session_id.clone())
                             .string("err", error.message),
                         "could not reconcile a gapped turn from session messages",
                     );
-                    return None;
+                    return Ok(None);
                 }
                 Err(_) => {
                     self.deps.log.debug(
@@ -2178,7 +2222,7 @@ impl Execute {
                             ),
                         "could not reconcile a gapped turn from session messages",
                     );
-                    return None;
+                    return Ok(None);
                 }
             };
 
@@ -2199,11 +2243,13 @@ impl Execute {
             }
             belonging.push(*message);
         }
-        let message = belonging.pop()?;
+        let Some(message) = belonging.pop() else {
+            return Ok(None);
+        };
         let terminal =
             message.finish.is_some() || message.time.completed.is_some() || message.error.is_some();
         if !terminal {
-            return None;
+            return Ok(None);
         }
 
         let mut raw_text = String::new();
@@ -2388,15 +2434,15 @@ impl Execute {
             "recovered terminal turn from session messages after an event-stream gap",
         );
         if let Some(error) = &message.error {
-            return Some(Recovered {
+            return Ok(Some(Recovered {
                 events,
                 error: Some(structured_error_from_struct(error)),
-            });
+            }));
         }
-        Some(Recovered {
+        Ok(Some(Recovered {
             events,
             error: None,
-        })
+        }))
     }
 }
 
@@ -2502,6 +2548,7 @@ async fn run_core(
         &agent,
         false,
         options.signal.as_ref(),
+        options.abort_error.as_ref(),
     )
     .await
     {
@@ -2545,6 +2592,7 @@ async fn run_core(
                     &agent,
                     true,
                     options.signal.as_ref(),
+                    options.abort_error.as_ref(),
                 )
                 .await
                 {

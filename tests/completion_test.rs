@@ -107,6 +107,7 @@ struct HarnessState {
     session_ids: Mutex<VecDeque<String>>,
     create_delay_ms: AtomicU64,
     prompt_delay_ms: AtomicU64,
+    messages_delay_ms: AtomicU64,
     event_unavailable: AtomicBool,
     create_payloads: Mutex<Vec<Value>>,
     prompt_calls: Mutex<Vec<PromptCall>>,
@@ -127,6 +128,7 @@ impl HarnessState {
             session_ids: Mutex::new(VecDeque::new()),
             create_delay_ms: AtomicU64::new(0),
             prompt_delay_ms: AtomicU64::new(0),
+            messages_delay_ms: AtomicU64::new(0),
             event_unavailable: AtomicBool::new(false),
             create_payloads: Mutex::new(Vec::new()),
             prompt_calls: Mutex::new(Vec::new()),
@@ -363,6 +365,10 @@ async fn messages_handler(
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .push(session_id);
+    let delay = state.messages_delay_ms.load(Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
     let (status, body) = state
         .messages_response
         .lock()
@@ -613,6 +619,12 @@ impl Harness {
             .unwrap_or_else(|error| error.into_inner()) = (status, body);
     }
 
+    fn set_messages_delay(&self, delay_ms: u64) {
+        self.state
+            .messages_delay_ms
+            .store(delay_ms, Ordering::SeqCst);
+    }
+
     fn push_prompt_error(&self, status: u16, body: Value) {
         self.state
             .prompt_responses
@@ -691,6 +703,15 @@ impl Harness {
             || self.deleted().len() >= count,
             Duration::from_secs(3),
             "session delete",
+        )
+        .await;
+    }
+
+    async fn wait_for_messages(&self, count: usize) {
+        wait_until(
+            || self.message_requests().len() >= count,
+            Duration::from_secs(4),
+            "message reconciliation call",
         )
         .await;
     }
@@ -1406,8 +1427,8 @@ async fn stale_replay_failure_surfaces_an_error_event() {
     }
     assert_eq!(harness.create_payloads().len(), 2);
     assert_eq!(harness.prompt_calls().len(), 3);
-    harness.wait_for_deleted(1).await;
     assert!(harness.deleted().contains(&"ses_test".to_string()));
+    assert_eq!(harness.deps.sessions.size().await, 0);
 }
 
 #[tokio::test]
@@ -2407,8 +2428,10 @@ async fn reconnect_gap_recovers_a_provably_terminal_message() {
         json!({ "data": [{
             "type": "assistant",
             "id": "msg_a1",
-            "time": { "created": 0, "completed": 1 },
-            "finish": "stop",
+            // Any non-empty finish string proves terminality, including a
+            // spelling the typed enum does not know.
+            "time": { "created": 0 },
+            "finish": "custom-finish",
             "cost": 0.5,
             "tokens": { "input": 20, "output": 10, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
             "content": [{ "type": "text", "text": "Hello world" }]
@@ -2665,6 +2688,44 @@ async fn caller_abort_during_create_session_cancels_the_request() {
         .expect_err("aborted create");
     assert!(started.elapsed() < Duration::from_millis(600));
     assert_eq!(error.status, 499);
+    assert_eq!(error.code, "timeout_error");
+    assert_eq!(error.message, "Client closed the request.");
+    assert_eq!(harness.prompt_calls().len(), 0);
+}
+
+#[tokio::test]
+async fn operator_cancel_during_create_session_preserves_the_abort_reason() {
+    let harness = Harness::start(HarnessOptions::default()).await;
+    harness.state.create_delay_ms.store(800, Ordering::SeqCst);
+    let token = CancelToken::new();
+    let deps = harness.deps.clone();
+    let signal = token.clone();
+    let operator = ApiError::unavailable("The request was cancelled by an operator.")
+        .with_code("request_cancelled");
+    let task = tokio::spawn(async move {
+        collect_completion_core(
+            request(),
+            deps,
+            CompletionOptions {
+                signal: Some(signal),
+                abort_error: Some(operator),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+    harness.wait_for_create(1).await;
+    let started = Instant::now();
+    token.cancel();
+    let error = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("operator cancel should not wait for the slow create")
+        .expect("join")
+        .expect_err("operator-cancelled create");
+    assert!(started.elapsed() < Duration::from_millis(600));
+    assert_eq!(error.status, 503);
+    assert_eq!(error.code, "request_cancelled");
+    assert_eq!(error.message, "The request was cancelled by an operator.");
     assert_eq!(harness.prompt_calls().len(), 0);
 }
 
@@ -2696,8 +2757,47 @@ async fn caller_abort_during_prompt_cancels_and_cleans_up() {
         .expect_err("aborted prompt");
     assert!(started.elapsed() < Duration::from_millis(600));
     assert_eq!(error.status, 499);
+    assert_eq!(error.code, "timeout_error");
+    assert_eq!(error.message, "Client closed the request.");
     assert_eq!(harness.prompt_calls().len(), 1);
-    harness.wait_for_deleted(1).await;
+    assert_eq!(harness.deleted(), vec!["ses_test".to_string()]);
+    assert_eq!(harness.deps.sessions.size().await, 0);
+}
+
+#[tokio::test]
+async fn operator_cancel_during_prompt_preserves_the_abort_reason() {
+    let harness = Harness::start(HarnessOptions::default()).await;
+    harness.state.prompt_delay_ms.store(800, Ordering::SeqCst);
+    let token = CancelToken::new();
+    let deps = harness.deps.clone();
+    let signal = token.clone();
+    let operator = ApiError::unavailable("The request was cancelled by an operator.")
+        .with_code("request_cancelled");
+    let task = tokio::spawn(async move {
+        collect_completion_core(
+            request(),
+            deps,
+            CompletionOptions {
+                signal: Some(signal),
+                abort_error: Some(operator),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+    harness.wait_for_prompt(1).await;
+    let started = Instant::now();
+    token.cancel();
+    let error = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("operator cancel should not wait for the slow prompt")
+        .expect("join")
+        .expect_err("operator-cancelled prompt");
+    assert!(started.elapsed() < Duration::from_millis(600));
+    assert_eq!(error.status, 503);
+    assert_eq!(error.code, "request_cancelled");
+    assert_eq!(error.message, "The request was cancelled by an operator.");
+    assert_eq!(harness.deleted(), vec!["ses_test".to_string()]);
     assert_eq!(harness.deps.sessions.size().await, 0);
 }
 
@@ -2746,7 +2846,68 @@ async fn caller_abort_mid_stream_reports_499_with_usage() {
         other => panic!("expected error event, got {other:?}"),
     }
     assert_eq!(harness.interrupted(), vec!["ses_test".to_string()]);
-    harness.wait_for_deleted(1).await;
+    assert_eq!(harness.deleted(), vec!["ses_test".to_string()]);
+    assert_eq!(harness.deps.sessions.size().await, 0);
+}
+
+#[tokio::test]
+async fn operator_cancel_during_reconciliation_preserves_abort_reason() {
+    let harness = Harness::start(HarnessOptions {
+        event_grace_ms: 50,
+        request_timeout_ms: 5_000,
+        first_token_timeout_ms: 5_000,
+        ..Default::default()
+    })
+    .await;
+    harness.set_messages_delay(800);
+    let token = CancelToken::new();
+    let options = CompletionOptions {
+        signal: Some(token.clone()),
+        abort_error: Some(
+            ApiError::unavailable("The request was cancelled by an operator.")
+                .with_code("request_cancelled"),
+        ),
+        ..Default::default()
+    };
+    let mut stream = run_completion_core(request(), harness.deps.clone(), options);
+    start_event(&mut stream).await;
+    harness.push_event(
+        "ses_test",
+        "session.step.started",
+        json!({ "assistantMessageID": "msg_a1" }),
+    );
+    harness.push_event(
+        "ses_test",
+        "session.text.delta",
+        json!({ "assistantMessageID": "msg_a1", "ordinal": 0, "delta": "partial" }),
+    );
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("event timeout")
+            .expect("stream ended early");
+        if matches!(event, CompletionEvent::TextDelta { .. }) {
+            break;
+        }
+    }
+    harness.close_event_stream();
+    let drain_task = tokio::spawn(async move { drain(&mut stream).await });
+    harness.wait_for_messages(1).await;
+    token.cancel();
+    let rest = tokio::time::timeout(Duration::from_secs(5), drain_task)
+        .await
+        .expect("drain timeout")
+        .expect("join");
+    let error = error_of(&rest);
+    assert_eq!(error.status, 503);
+    assert_eq!(error.code, "request_cancelled");
+    assert_eq!(error.message, "The request was cancelled by an operator.");
+    assert!(matches!(
+        rest.last(),
+        Some(CompletionEvent::Error { usage: Some(_), .. })
+    ));
+    assert_eq!(harness.interrupted(), vec!["ses_test".to_string()]);
+    assert_eq!(harness.deleted(), vec!["ses_test".to_string()]);
     assert_eq!(harness.deps.sessions.size().await, 0);
 }
 
@@ -2884,10 +3045,54 @@ async fn failed_fresh_turn_deletes_its_upstream_session_once() {
     ]]);
     let error = harness.collect(request()).await.expect_err("failed turn");
     assert_eq!(error.status, 502);
-    harness.wait_for_deleted(1).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(harness.deleted(), vec!["ses_test".to_string()]);
+    // Collect returned only after cleanup released the slot and awaited the
+    // fresh-session delete: no polling or settle delay is needed.
     assert_eq!(harness.deps.sessions.size().await, 0);
+    assert_eq!(harness.deleted(), vec!["ses_test".to_string()]);
+}
+
+#[tokio::test]
+async fn streaming_consumer_breaking_on_terminal_error_observes_cleanup() {
+    let harness = Harness::start(HarnessOptions::default()).await;
+    harness.set_scripts(vec![vec![
+        event(
+            "session.step.started",
+            json!({ "assistantMessageID": "msg_a1" }),
+        ),
+        event(
+            "session.execution.failed",
+            json!({ "error": { "type": "provider.error", "message": "boom" } }),
+        ),
+    ]]);
+    let mut stream = run_completion_core(
+        request(),
+        harness.deps.clone(),
+        CompletionOptions::default(),
+    );
+    let error = loop {
+        let event = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("event timeout")
+            .expect("stream ended early");
+        if let CompletionEvent::Error { error, .. } = event {
+            break error;
+        }
+    };
+    assert_eq!(error.status, 502);
+    // Cleanup was awaited before the terminal error event: a consumer that
+    // breaks immediately on the error already observes a clean store and the
+    // issued fresh-session delete.
+    assert_eq!(harness.deps.sessions.size().await, 0);
+    assert_eq!(harness.deleted(), vec!["ses_test".to_string()]);
+    let labels = [
+        ("surface", "openai.chat"),
+        ("model", "opencode/seaglass-alpha-free"),
+        ("stream", "false"),
+        ("finish_reason", "error"),
+        ("error_code", "provider.error"),
+    ];
+    assert_eq!(harness.metrics.completions.get(&labels), 1.0);
+    drop(stream);
 }
 
 #[tokio::test]
@@ -2935,9 +3140,9 @@ async fn stateless_mode_deletes_the_completed_session_and_never_persists() {
     let collected = harness.collect(request()).await.expect("collect");
     assert_eq!(collected.text, "ok");
     assert!(!collected.reused_session);
-    harness.wait_for_deleted(1).await;
-    assert_eq!(harness.deleted(), vec!["ses_test".to_string()]);
+    // The completed stateless turn deletes before its end event is visible.
     assert_eq!(harness.deps.sessions.size().await, 0);
+    assert_eq!(harness.deleted(), vec!["ses_test".to_string()]);
     let labels = [
         ("surface", "openai.chat"),
         ("model", "opencode/seaglass-alpha-free"),
@@ -3122,10 +3327,65 @@ async fn prompt_renderers_and_token_estimate_include_preamble_and_transcript() {
     let mut req = request();
     req.messages = messages;
     req.tools = vec![weather_tool()];
-    let estimate = estimate_prompt_tokens(&req);
-    let baseline = estimate_prompt_tokens(&request());
+    let estimate = estimate_prompt_tokens(&req).expect("estimate");
+    let baseline = estimate_prompt_tokens(&request()).expect("baseline estimate");
     assert!(estimate > baseline);
     assert!(estimate >= 1);
+}
+
+#[tokio::test]
+async fn estimate_prompt_tokens_propagates_tool_choice_validation_errors() {
+    let mut invalid = request();
+    invalid.tool_choice = Some(ToolChoice::Required);
+    let error = estimate_prompt_tokens(&invalid).expect_err("required without tools");
+    assert_eq!(error.status, 400);
+    assert_eq!(error.code, "invalid_request");
+    assert_eq!(error.param.as_deref(), Some("tool_choice"));
+
+    let mut unknown = request();
+    unknown.tools = vec![weather_tool()];
+    unknown.tool_choice = Some(ToolChoice::Named("missing".to_string()));
+    let error = estimate_prompt_tokens(&unknown).expect_err("unknown named tool");
+    assert_eq!(error.status, 400);
+    assert_eq!(error.code, "invalid_request");
+    assert_eq!(error.param.as_deref(), Some("tool_choice"));
+}
+
+#[tokio::test]
+async fn response_format_schema_uses_js_json_stringify_semantics() {
+    use opencode_api::adapter::common::usage::estimate_tokens;
+
+    let harness = Harness::start(HarnessOptions::default()).await;
+    harness.set_scripts(vec![simple_turn("ok", "stop")]);
+    let mut req = request();
+    req.response_format = Some(ResponseFormat {
+        r#type: ResponseFormatType::JsonSchema,
+        name: Some("answer".to_string()),
+        schema: Some(json!({
+            "2": 1.0,
+            "1": 1e21,
+            "a": { "b": 1.5, "big": 1e-7 }
+        })),
+    });
+    let expected_schema =
+        "{\n  \"1\": 1e+21,\n  \"2\": 1,\n  \"a\": {\n    \"b\": 1.5,\n    \"big\": 1e-7\n  }\n}";
+    let expected_format = format!(
+        "# Response format\n\nReply with a single valid JSON value and nothing else: no prose before or after it,\nno Markdown code fence and no commentary. The calling application parses the whole\nreply as JSON.\n\nThe value must validate against this JSON Schema:\n\nSchema name: answer\n\n{expected_schema}"
+    );
+    let estimate = estimate_prompt_tokens(&req).expect("estimate");
+    // One conversation message ("Hello": 5 ASCII chars -> 2 tokens + 4
+    // per-message overhead) plus the rendered response-format preamble.
+    let expected_tokens = 6 + estimate_tokens(&expected_format);
+    assert_eq!(estimate, expected_tokens);
+
+    harness.collect(req).await.expect("collect");
+    let prompt = &harness.prompt_calls()[0].text;
+    assert!(
+        prompt.contains(expected_format.as_str()),
+        "prompt: {prompt}"
+    );
+    assert!(!prompt.contains("1.0"));
+    assert!(!prompt.contains("1e21"));
 }
 
 #[tokio::test]
