@@ -2082,6 +2082,33 @@ async fn corrupt_unexpected_and_wrong_version_files_are_preserved_while_foreign_
     assert!(wrong_logs.contains("persisted sessions file has an unsupported version; preserving it and disabling persistence"));
     assert!(!wrong_logs.contains("another gateway instance"));
 
+    // A foreign fingerprint is only replaceable when the envelope is a valid
+    // v1 shape with a records container.
+    for malformed_foreign in [
+        json!({"version": 1, "fingerprint": "elsewhere"}),
+        json!({"version": 1, "fingerprint": "elsewhere", "records": 5}),
+    ] {
+        let bytes = serde_json::to_vec(&malformed_foreign).unwrap();
+        std::fs::write(&target, &bytes).unwrap();
+        let preserved = SessionStore::new(
+            config.clone(),
+            sink.clone(),
+            create_metrics(false),
+            logger.clone(),
+        );
+        assert_eq!(preserved.size().await, 0);
+        preserved.commit("key", "ses_new", &input).await;
+        preserved.stop().await;
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            bytes,
+            "malformed foreign envelope must be preserved, not overwritten"
+        );
+    }
+    assert!(logs.lock().unwrap().join("\n").contains(
+        "persisted sessions file has an unexpected shape; preserving it and disabling persistence"
+    ));
+
     // A valid v1 file from another fingerprint keeps the existing replacement
     // behavior for the pid-scoped default instance id.
     let foreign = json!({"version": 1, "fingerprint": "elsewhere", "records": {}});

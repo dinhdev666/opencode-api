@@ -1359,10 +1359,6 @@ fn load_persisted(
         );
         return true;
     };
-    if persisted_fingerprint != config.instance_id {
-        lock_info_persisted_by(log, fingerprint);
-        return false;
-    }
     let values: Vec<&Value> = match envelope.get("records") {
         Some(Value::Object(records)) => records.values().collect(),
         Some(Value::Array(records)) => records.iter().collect(),
@@ -1374,6 +1370,10 @@ fn load_persisted(
             return true;
         }
     };
+    if persisted_fingerprint != config.instance_id {
+        lock_info_persisted_by(log, fingerprint);
+        return false;
+    }
     let mut restored = 0usize;
     for value in values {
         let Some(stored) = restore_record(value) else {

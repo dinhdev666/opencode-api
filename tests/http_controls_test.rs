@@ -3560,6 +3560,38 @@ async fn idempotency_persists_only_completed_entries_and_keeps_safe_headers() {
 }
 
 #[tokio::test]
+async fn idempotency_tail_starting_on_a_complete_invalid_line_locks_persistence() {
+    let dir = tempdir().expect("tempdir");
+    let file = dir.path().join("idempotency.jsonl");
+    let original = b"valid\nnot-json\n";
+    fs::write(&file, original).expect("write idempotency file");
+    let (_, clock) = fixed_clock(1_000);
+    let store = IdempotencyStore::new(IdempotencyStoreOptions {
+        persist_path: Some(file.clone()),
+        max_file_bytes: Some(b"not-json\n".len()),
+        now: Some(clock),
+        ..Default::default()
+    });
+    assert_eq!(store.size(), 0);
+    let body = json!({"tail": "boundary-body"});
+    let capture = handle_capture(
+        &store,
+        "POST",
+        "/v1/chat/completions",
+        "tail-boundary",
+        &body,
+        "anonymous",
+    )
+    .await;
+    finish_json(&capture, 200, b"new");
+    assert_eq!(
+        fs::read(&file).expect("idempotency file"),
+        original,
+        "a complete invalid first tail line must lock persistence"
+    );
+}
+
+#[tokio::test]
 async fn idempotency_read_errors_lock_persistence_and_preserve_the_path() {
     let dir = tempdir().expect("tempdir");
     let target = dir.path().join("idempotency-dir");

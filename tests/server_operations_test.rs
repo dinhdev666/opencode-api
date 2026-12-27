@@ -2559,6 +2559,17 @@ async fn idle_timeout_does_not_kill_active_buffered_requests_or_streaming_bodies
                     .body(Body::from_stream(stream))
                     .expect("response")
             }),
+        )
+        .route(
+            "/large",
+            get(|| async {
+                let payload = vec![b'z'; 2 * 1024 * 1024];
+                axum::response::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/octet-stream")
+                    .body(Body::from(payload))
+                    .expect("response")
+            }),
         );
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -2610,6 +2621,34 @@ async fn idle_timeout_does_not_kill_active_buffered_requests_or_streaming_bodies
         text.contains("second\n"),
         "active streaming body was cut off by the idle timeout: {text}"
     );
+
+    // A slow client draining a large buffered response stays active until the
+    // socket write buffer is actually flushed, even well past the idle window.
+    let mut slow = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    slow.write_all(b"GET /large HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write large request");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let started = std::time::Instant::now();
+    let response = read_until_close(&mut slow).await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let header_end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| index + 4)
+        .expect("response headers");
+    assert!(
+        response.starts_with(b"HTTP/1.1 200 OK\r\n"),
+        "{}",
+        String::from_utf8_lossy(&response[..header_end])
+    );
+    let body = &response[header_end..];
+    assert_eq!(
+        body.len(),
+        2 * 1024 * 1024,
+        "slow buffered response was truncated by the idle timer"
+    );
+    assert!(body.iter().all(|byte| *byte == b'z'));
     let _ = ShutdownServer::close(&handle).await;
 }
 

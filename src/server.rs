@@ -172,6 +172,7 @@ struct ConnectionIdle {
 struct IdleState {
     active: usize,
     idle_since: Option<Instant>,
+    pending_finish: usize,
 }
 
 impl ConnectionIdle {
@@ -193,12 +194,25 @@ impl ConnectionIdle {
         self.notify.notify_waiters();
     }
 
-    fn response_finished(&self) {
+    fn body_complete(&self) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        state.active = state.active.saturating_sub(1);
+        state.pending_finish = state.pending_finish.saturating_add(1);
+    }
+
+    fn flush_completed(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if state.pending_finish == 0 {
+            return;
+        }
+        let finished = state.pending_finish;
+        state.pending_finish = 0;
+        state.active = state.active.saturating_sub(finished);
         if state.active == 0 {
             state.idle_since = Some(Instant::now());
         }
@@ -261,10 +275,10 @@ async fn wait_idle_expired(idle: Arc<ConnectionIdle>, timeout: Duration) {
     }
 }
 
-/// Response-body wrapper that marks the connection idle once hyper has
-/// consumed the complete body (or dropped it). This keeps the idle timer off
-/// active buffered requests and long-lived SSE streams, matching Node's
-/// keep-alive semantics.
+/// Response-body wrapper that records when hyper has consumed the complete
+/// body (or dropped it). The connection becomes idle only after the socket
+/// write buffer has also been flushed, so a slow client draining a large
+/// buffered response is never cut off by the keep-alive idle timer.
 struct IdleBody {
     inner: Body,
     idle: Arc<ConnectionIdle>,
@@ -279,7 +293,7 @@ impl IdleBody {
             return;
         }
         self.finished = true;
-        self.idle.response_finished();
+        self.idle.body_complete();
     }
 }
 
@@ -437,6 +451,8 @@ impl AsyncWrite for ObservedStream {
         };
         if matches!(result, Poll::Ready(Err(_))) {
             this.state.notify_transport_closed();
+        } else if matches!(result, Poll::Ready(Ok(()))) {
+            this.idle.flush_completed();
         }
         result
     }

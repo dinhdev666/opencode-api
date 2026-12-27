@@ -779,7 +779,27 @@ fn read_tail_bounded(path: &Path, max_bytes: usize) -> TailRead {
     let max_bytes = max_bytes as u64;
     let start = size.saturating_sub(max_bytes);
     let length = (size - start) as usize;
+    let mut truncated_prefix = false;
     if start > 0 {
+        if let Err(error) = file.seek(SeekFrom::Start(start - 1)) {
+            return TailRead::Error(error);
+        }
+        let mut previous = [0u8; 1];
+        let mut read = 0usize;
+        while read == 0 {
+            match file.read(&mut previous) {
+                Ok(0) => {
+                    return TailRead::Error(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "file ended before the bounded tail offset",
+                    ));
+                }
+                Ok(_) => read = 1,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return TailRead::Error(error),
+            }
+        }
+        truncated_prefix = previous[0] != b'\n';
         if let Err(error) = file.seek(SeekFrom::Start(start)) {
             return TailRead::Error(error);
         }
@@ -796,7 +816,7 @@ fn read_tail_bounded(path: &Path, max_bytes: usize) -> TailRead {
     }
     TailRead::Ok(TailContent {
         text: String::from_utf8_lossy(&buffer[..offset]).into_owned(),
-        truncated_prefix: start > 0,
+        truncated_prefix,
     })
 }
 

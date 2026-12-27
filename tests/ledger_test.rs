@@ -1051,6 +1051,33 @@ fn malformed_and_foreign_persisted_lines_lock_persistence_and_keep_memory() {
 }
 
 #[test]
+fn bounded_tail_starting_on_a_complete_invalid_line_locks_persistence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = temp_file(&dir, "usage.jsonl");
+    let original = b"valid\nnot-json\n";
+    fs::write(&file, original).expect("write ledger");
+    let (lines, logger, _) = log_lines();
+    let ledger = UsageLedger::with_options(UsageLedgerOptions {
+        now: Some(ManualClock::new(6_000).clock()),
+        persist_path: Some(file.clone()),
+        max_file_bytes: Some(b"not-json\n".len()),
+        logger: Some(logger),
+        ..UsageLedgerOptions::default()
+    });
+    assert_eq!(ledger.snapshot().totals.turns, 0);
+    ledger.record(bounded_entry(0));
+    assert_eq!(ledger.reset(), 1);
+    assert_eq!(
+        fs::read(&file).expect("persisted file"),
+        original,
+        "a complete invalid first tail line must lock persistence"
+    );
+    let logged = lines.lock().expect("log lines").join("\n");
+    assert!(logged.contains("invalid or unknown records"));
+    assert!(logged.contains("preserving it and disabling persistence"));
+}
+
+#[test]
 fn rejects_persisted_lines_with_invalid_fields_and_accepts_node_boundaries() {
     let dir = tempfile::tempdir().expect("tempdir");
     let file = temp_file(&dir, "usage.jsonl");
