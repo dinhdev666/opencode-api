@@ -126,6 +126,7 @@ fn memory_ledger(clock: &ManualClock, max_recent_entries: Option<usize>) -> Usag
         max_recent_entries,
         persist_path: None,
         max_file_bytes: None,
+        logger: None,
     })
 }
 
@@ -803,6 +804,7 @@ fn persists_bounded_jsonl_with_fingerprints_only_and_reloads_it() {
         max_recent_entries: Some(3),
         persist_path: Some(file.clone()),
         max_file_bytes: None,
+        logger: None,
     });
     for index in 0..5 {
         clock.set(10_000 + index as i64 * 1_000);
@@ -847,6 +849,7 @@ fn persists_bounded_jsonl_with_fingerprints_only_and_reloads_it() {
         max_recent_entries: Some(3),
         persist_path: Some(file.clone()),
         max_file_bytes: None,
+        logger: None,
     });
     let snapshot = restarted.snapshot();
     assert_eq!(snapshot.started_at_ms, 12_000);
@@ -988,7 +991,7 @@ fn node_fixture_round_trips_and_restores_lifetime_and_breakdown_totals() {
 }
 
 #[test]
-fn ignores_malformed_and_foreign_persisted_lines_and_recomputes_at() {
+fn malformed_and_foreign_persisted_lines_lock_persistence_and_keep_memory() {
     let dir = tempfile::tempdir().expect("tempdir");
     let file = temp_file(&dir, "usage.jsonl");
     let valid = r#"{"outcome":"success","keyFingerprint":"key:aaaaaaaaaaaaaaaa","surface":"openai.chat","model":"model-a","at":"1999-01-01T00:00:00.000Z","atMs":5000}"#;
@@ -1008,12 +1011,15 @@ fn ignores_malformed_and_foreign_persisted_lines_and_recomputes_at() {
         with_extra,
     ]
     .join("\n");
-    fs::write(&file, format!("{contents}\n")).expect("write corrupt ledger");
+    let original = format!("{contents}\n");
+    fs::write(&file, &original).expect("write corrupt ledger");
 
     let clock = ManualClock::new(6_000);
+    let (lines, logger, _) = log_lines();
     let ledger = UsageLedger::with_options(UsageLedgerOptions {
         now: Some(clock.clock()),
-        persist_path: Some(file),
+        persist_path: Some(file.clone()),
+        logger: Some(logger),
         ..UsageLedgerOptions::default()
     });
     let snapshot = ledger.snapshot();
@@ -1030,6 +1036,18 @@ fn ignores_malformed_and_foreign_persisted_lines_and_recomputes_at() {
     assert!(!serialized.contains("sk-raw"));
     assert!(!serialized.contains("prompt"));
     assert!(!serialized.contains("rawCredential"));
+
+    // Mutation and reset keep working in memory, but the original bytes are
+    // preserved verbatim because the file contains records v1 cannot read.
+    ledger.record(bounded_entry(0));
+    assert_eq!(ledger.reset(), 3);
+    assert_eq!(
+        fs::read(&file).expect("persisted file"),
+        original.as_bytes()
+    );
+    let logged = lines.lock().expect("log lines").join("\n");
+    assert!(logged.contains("invalid or unknown records"));
+    assert!(logged.contains("preserving it and disabling persistence"));
 }
 
 #[test]
@@ -1137,11 +1155,14 @@ fn rejects_persisted_lines_with_invalid_fields_and_accepts_node_boundaries() {
         item["extra"] = serde_json::json!({"prompt": "never stored"});
     });
 
-    fs::write(&file, format!("{}\n", lines.join("\n"))).expect("write lines");
+    let original = format!("{}\n", lines.join("\n"));
+    fs::write(&file, &original).expect("write lines");
     let clock = ManualClock::new(6_000);
+    let (logs, logger, _) = log_lines();
     let ledger = UsageLedger::with_options(UsageLedgerOptions {
         now: Some(clock.clock()),
-        persist_path: Some(file),
+        persist_path: Some(file.clone()),
+        logger: Some(logger),
         ..UsageLedgerOptions::default()
     });
     let snapshot = ledger.snapshot();
@@ -1160,6 +1181,15 @@ fn rejects_persisted_lines_with_invalid_fields_and_accepts_node_boundaries() {
     let serialized = serde_json::to_string(&snapshot).expect("snapshot JSON");
     assert!(!serialized.contains("never stored"));
     assert!(!serialized.contains("extra"));
+    ledger.record(bounded_entry(0));
+    assert_eq!(ledger.reset(), 8);
+    assert_eq!(
+        fs::read(&file).expect("persisted file"),
+        original.as_bytes()
+    );
+    let logged = logs.lock().expect("log lines").join("\n");
+    assert!(logged.contains("invalid or unknown records"));
+    assert!(logged.contains("preserving it and disabling persistence"));
 }
 
 #[test]
@@ -1271,12 +1301,14 @@ fn reads_only_the_bounded_tail_of_an_oversized_file() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let file = temp_file(&dir, "oversized.jsonl");
-    fs::write(&file, full).expect("write oversized ledger");
+    fs::write(&file, &full).expect("write oversized ledger");
     let clock = ManualClock::new(20_000);
+    let (lines, logger, _) = log_lines();
     let ledger = UsageLedger::with_options(UsageLedgerOptions {
         now: Some(clock.clock()),
-        persist_path: Some(file),
+        persist_path: Some(file.clone()),
         max_file_bytes: Some(max_file_bytes),
+        logger: Some(logger),
         ..UsageLedgerOptions::default()
     });
     let snapshot = ledger.snapshot();
@@ -1294,6 +1326,13 @@ fn reads_only_the_bounded_tail_of_an_oversized_file() {
     assert_eq!(snapshot.started_at_ms, 12_000);
     assert_eq!(snapshot.recent[0].model, "model-a");
     assert_eq!(snapshot.recent[1].model, "model-α");
+    // The partial first line cut by the bounded tail read is not corruption:
+    // persistence stays enabled and the next mutation rewrites the file.
+    clock.set(30_000);
+    ledger.record(bounded_entry(0));
+    let rewritten = fs::read_to_string(&file).expect("rewritten ledger");
+    assert!(rewritten.contains("\"atMs\":30000"));
+    assert!(lines.lock().expect("log lines").is_empty());
 }
 
 #[test]
@@ -1507,7 +1546,7 @@ fn concurrent_records_are_serialized_into_memory_and_the_persisted_file() {
 }
 
 #[test]
-fn persistence_failures_are_silent_and_keep_memory_accurate() {
+fn persistence_failures_preserve_the_path_keep_memory_accurate_and_warn() {
     let dir = tempfile::tempdir().expect("tempdir");
     let target = temp_file(&dir, "target");
     fs::create_dir(&target).expect("create target directory");
@@ -1539,7 +1578,10 @@ fn persistence_failures_are_silent_and_keep_memory_accurate() {
     from_config.record(bounded_entry(1));
     assert_eq!(from_config.snapshot().totals.turns, 1);
     assert_eq!(from_config.reset(), 1);
-    assert!(lines.lock().expect("log lines").is_empty());
+    let logged = lines.lock().expect("log lines").join("\n");
+    assert!(logged.contains("could not read usage ledger file"));
+    assert!(logged.contains("preserving it and disabling persistence"));
+    assert!(target.is_dir());
 }
 
 #[test]

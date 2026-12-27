@@ -26,6 +26,7 @@ use tokio::sync::watch;
 
 use crate::config::Config;
 use crate::errors::{ApiError, ApiErrorOptions, ErrorKind};
+use crate::logger::Logger;
 
 /// Entry lifetime in milliseconds (10 minutes).
 pub const IDEMPOTENCY_TTL_MS: u64 = 10 * 60_000;
@@ -72,6 +73,8 @@ pub struct IdempotencyStoreOptions {
     pub max_file_bytes: Option<usize>,
     /// Injectable clock for tests; defaults to `Date.now`.
     pub now: Option<IdempotencyClock>,
+    /// Optional logger for persistence-lock warnings.
+    pub logger: Option<Logger>,
 }
 
 fn is_representation_header(name: &str) -> bool {
@@ -373,6 +376,10 @@ impl Entry {
 struct StoreState {
     entries: Vec<(String, Arc<Entry>)>,
     total_bytes: usize,
+    /// True when the existing file could not be read or contains records the
+    /// v1 format does not understand. Writes are skipped so the original
+    /// bytes survive for rollback or manual repair.
+    persistence_locked: bool,
 }
 
 struct StoreInner {
@@ -384,6 +391,7 @@ struct StoreInner {
     persist_path: Option<PathBuf>,
     max_file_bytes: usize,
     now: IdempotencyClock,
+    logger: Option<Logger>,
 }
 
 impl StoreInner {
@@ -449,6 +457,9 @@ impl StoreInner {
     }
 
     fn persist_locked(&self, state: &mut StoreState) {
+        if state.persistence_locked {
+            return;
+        }
         let Some(file_path) = &self.persist_path else {
             return;
         };
@@ -512,18 +523,46 @@ impl StoreInner {
         let Some(file_path) = &self.persist_path else {
             return;
         };
-        let Some(raw) = read_tail_bounded(file_path, self.max_file_bytes) else {
-            return;
+        let raw = match read_tail_bounded(file_path, self.max_file_bytes) {
+            TailRead::Missing => return,
+            TailRead::Error(error) => {
+                if let Some(logger) = &self.logger {
+                    logger.warn(
+                        crate::logger::LogFields::new().string("err", error.to_string()),
+                        "could not read idempotency store file; preserving it and disabling persistence",
+                    );
+                }
+                self.lock().persistence_locked = true;
+                return;
+            }
+            TailRead::Ok(raw) => raw,
         };
         let now = (self.now)() as f64;
-        let mut state = self.lock();
-        for line in raw.split('\n') {
+        let mut parsed_entries = Vec::new();
+        let mut invalid = false;
+        let mut first_line = true;
+        for line in raw.text.split('\n') {
+            let is_first_line = first_line;
+            first_line = false;
             if line.trim().is_empty() {
                 continue;
             }
-            let Some(parsed) = parse_persisted_line(line) else {
-                continue;
-            };
+            match parse_persisted_line(line) {
+                Some(parsed) => parsed_entries.push(parsed),
+                None => {
+                    // A bounded tail read can start mid-line; that deliberately
+                    // truncated first fragment is not evidence of corruption.
+                    if !(is_first_line && raw.truncated_prefix) {
+                        invalid = true;
+                    }
+                }
+            }
+        }
+        let mut state = self.lock();
+        if invalid {
+            state.persistence_locked = true;
+        }
+        for parsed in parsed_entries {
             if parsed.expires_at <= now || parsed.body.len() > self.max_bytes {
                 continue;
             }
@@ -552,6 +591,15 @@ impl StoreInner {
                 }
                 let (_, removed) = state.entries.remove(0);
                 self.forget_locked(&mut state, &removed);
+            }
+        }
+        drop(state);
+        if invalid {
+            if let Some(logger) = &self.logger {
+                logger.warn(
+                    crate::logger::LogFields::new(),
+                    "idempotency store file contains invalid or unknown records; preserving it and disabling persistence",
+                );
             }
         }
     }
@@ -705,15 +753,37 @@ fn parse_persisted_line(line: &str) -> Option<PersistedEntry> {
     })
 }
 
-fn read_tail_bounded(path: &Path, max_bytes: usize) -> Option<String> {
-    let mut file = File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
+struct TailContent {
+    text: String,
+    /// The file was larger than the cap, so the first line of `text` may be a
+    /// fragment cut by the seek offset.
+    truncated_prefix: bool,
+}
+
+enum TailRead {
+    Missing,
+    Error(std::io::Error),
+    Ok(TailContent),
+}
+
+fn read_tail_bounded(path: &Path, max_bytes: usize) -> TailRead {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return TailRead::Missing,
+        Err(error) => return TailRead::Error(error),
+    };
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => return TailRead::Error(error),
+    };
     let size = metadata.len();
     let max_bytes = max_bytes as u64;
     let start = size.saturating_sub(max_bytes);
     let length = (size - start) as usize;
     if start > 0 {
-        file.seek(SeekFrom::Start(start)).ok()?;
+        if let Err(error) = file.seek(SeekFrom::Start(start)) {
+            return TailRead::Error(error);
+        }
     }
     let mut buffer = vec![0u8; length];
     let mut offset = 0usize;
@@ -721,10 +791,14 @@ fn read_tail_bounded(path: &Path, max_bytes: usize) -> Option<String> {
         match file.read(&mut buffer[offset..]) {
             Ok(0) => break,
             Ok(read) => offset += read,
-            Err(_) => return None,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return TailRead::Error(error),
         }
     }
-    Some(String::from_utf8_lossy(&buffer[..offset]).into_owned())
+    TailRead::Ok(TailContent {
+        text: String::from_utf8_lossy(&buffer[..offset]).into_owned(),
+        truncated_prefix: start > 0,
+    })
 }
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -801,6 +875,7 @@ impl IdempotencyStore {
                 persist_path: options.persist_path,
                 max_file_bytes,
                 now,
+                logger: options.logger,
             }),
         };
         store.inner.load_persisted();
@@ -808,9 +883,10 @@ impl IdempotencyStore {
     }
 
     /// Build the process-local store, wiring `config.idempotency_path`.
-    pub fn from_config(config: &Config) -> Self {
+    pub fn from_config(config: &Config, logger: Logger) -> Self {
         Self::new(IdempotencyStoreOptions {
             persist_path: config.idempotency_path.clone(),
+            logger: Some(logger),
             ..Default::default()
         })
     }

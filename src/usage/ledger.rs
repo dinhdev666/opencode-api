@@ -195,6 +195,8 @@ pub struct UsageLedgerOptions {
     /// Maximum persisted file size in bytes; defaults to
     /// [`USAGE_LEDGER_MAX_FILE_BYTES`].
     pub max_file_bytes: Option<usize>,
+    /// Optional logger for persistence-lock warnings.
+    pub logger: Option<Logger>,
 }
 
 /// Default bound on the recent-entry ring.
@@ -251,6 +253,10 @@ struct UsageLedgerInner {
     max_recent_entries: usize,
     max_file_bytes: usize,
     persist_path: Option<PathBuf>,
+    /// True when the existing file could not be read or contains records the
+    /// v1 format does not understand. Writes/resets are skipped so the
+    /// original bytes survive for rollback or manual repair.
+    persistence_locked: bool,
 }
 
 /// Bounded usage and cost ledger.
@@ -285,9 +291,10 @@ impl UsageLedger {
     /// clock is the wall clock and the ring/file bounds are the defaults. The
     /// oracle ledger logs nothing, so `_logger` is accepted for wiring symmetry
     /// and never written to.
-    pub fn new(config: impl Borrow<Config>, _logger: Logger) -> Self {
+    pub fn new(config: impl Borrow<Config>, logger: Logger) -> Self {
         Self::with_options(UsageLedgerOptions {
             persist_path: config.borrow().usage_ledger_path.clone(),
+            logger: Some(logger),
             ..UsageLedgerOptions::default()
         })
     }
@@ -304,10 +311,20 @@ impl UsageLedger {
             .unwrap_or(USAGE_LEDGER_MAX_FILE_BYTES)
             .max(1);
         let persist_path = options.persist_path;
+        let logger = options.logger;
         let mut state = LedgerState::new(now());
-        if let Some(path) = &persist_path {
-            load_persisted(path, max_file_bytes, max_recent_entries, &mut state);
-        }
+        let persistence_locked = persist_path
+            .as_ref()
+            .map(|path| {
+                load_persisted(
+                    path,
+                    max_file_bytes,
+                    max_recent_entries,
+                    &mut state,
+                    logger.as_ref(),
+                )
+            })
+            .unwrap_or(false);
         if let Some(oldest) = state.recent.front() {
             state.started_at_ms = oldest.at_ms;
         }
@@ -318,6 +335,7 @@ impl UsageLedger {
                 max_recent_entries,
                 max_file_bytes,
                 persist_path,
+                persistence_locked,
             }),
         }
     }
@@ -449,6 +467,9 @@ impl UsageLedger {
     }
 
     fn persist_locked(&self, state: &LedgerState) {
+        if self.inner.persistence_locked {
+            return;
+        }
         let Some(path) = &self.inner.persist_path else {
             return;
         };
@@ -651,22 +672,53 @@ fn load_persisted(
     max_file_bytes: usize,
     max_recent_entries: usize,
     state: &mut LedgerState,
-) {
-    let Some(raw) = read_tail_bounded(path, max_file_bytes) else {
-        return;
+    logger: Option<&Logger>,
+) -> bool {
+    let raw = match read_tail_bounded(path, max_file_bytes) {
+        TailRead::Missing => return false,
+        TailRead::Error(error) => {
+            if let Some(logger) = logger {
+                logger.warn(
+                    crate::logger::LogFields::new().string("err", error.to_string()),
+                    "could not read usage ledger file; preserving it and disabling persistence",
+                );
+            }
+            return true;
+        }
+        TailRead::Ok(raw) => raw,
     };
-    for line in raw.split('\n') {
+    let mut invalid = false;
+    let mut first_line = true;
+    for line in raw.text.split('\n') {
+        let is_first_line = first_line;
+        first_line = false;
         if is_blank_line(line) {
             continue;
         }
-        let Ok(parsed) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let Some(entry) = parse_persisted_entry(&parsed) else {
-            continue;
-        };
-        apply_entry(state, entry, max_recent_entries);
+        match serde_json::from_str::<Value>(line)
+            .ok()
+            .and_then(|parsed| parse_persisted_entry(&parsed))
+        {
+            Some(entry) => apply_entry(state, entry, max_recent_entries),
+            None => {
+                // A bounded tail read can start mid-line; that deliberately
+                // truncated first fragment is not evidence of corruption.
+                if !(is_first_line && raw.truncated_prefix) {
+                    invalid = true;
+                }
+            }
+        }
     }
+    if invalid {
+        if let Some(logger) = logger {
+            logger.warn(
+                crate::logger::LogFields::new(),
+                "usage ledger file contains invalid or unknown records; preserving it and disabling persistence",
+            );
+        }
+        return true;
+    }
+    false
 }
 
 fn serialize_recent(recent: &VecDeque<UsageLedgerRecentEntry>, max_file_bytes: usize) -> String {
@@ -698,17 +750,39 @@ fn serialize_recent(recent: &VecDeque<UsageLedgerRecentEntry>, max_file_bytes: u
     }
 }
 
-/// Read at most the last `max_bytes` of a file, returning `None` when absent or
-/// unreadable (the oracle swallows all read errors).
-fn read_tail_bounded(path: &Path, max_bytes: usize) -> Option<String> {
-    let mut file = File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
+struct TailContent {
+    text: String,
+    /// The file was larger than the cap, so the first line of `text` may be a
+    /// fragment cut by the seek offset.
+    truncated_prefix: bool,
+}
+
+enum TailRead {
+    Missing,
+    Error(std::io::Error),
+    Ok(TailContent),
+}
+
+/// Read at most the last `max_bytes` of a file, distinguishing an absent file
+/// from an unreadable one.
+fn read_tail_bounded(path: &Path, max_bytes: usize) -> TailRead {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return TailRead::Missing,
+        Err(error) => return TailRead::Error(error),
+    };
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => return TailRead::Error(error),
+    };
     let size = metadata.len();
     let max_bytes = max_bytes as u64;
     let start = size.saturating_sub(max_bytes);
     let length = (size - start) as usize;
     if start > 0 {
-        file.seek(SeekFrom::Start(start)).ok()?;
+        if let Err(error) = file.seek(SeekFrom::Start(start)) {
+            return TailRead::Error(error);
+        }
     }
     let mut buffer = vec![0u8; length];
     let mut offset = 0usize;
@@ -716,10 +790,14 @@ fn read_tail_bounded(path: &Path, max_bytes: usize) -> Option<String> {
         match file.read(&mut buffer[offset..]) {
             Ok(0) => break,
             Ok(read) => offset += read,
-            Err(_) => return None,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return TailRead::Error(error),
         }
     }
-    Some(String::from_utf8_lossy(&buffer[..offset]).into_owned())
+    TailRead::Ok(TailContent {
+        text: String::from_utf8_lossy(&buffer[..offset]).into_owned(),
+        truncated_prefix: start > 0,
+    })
 }
 
 /// Write a file atomically: temp file in the same directory, fsync, rename.

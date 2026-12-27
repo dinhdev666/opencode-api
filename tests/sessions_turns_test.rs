@@ -2007,7 +2007,7 @@ async fn load_time_trim_queues_evictions_for_a_later_handler() {
 }
 
 #[tokio::test]
-async fn corrupt_unexpected_and_foreign_files_warn_or_info_and_are_ignored() {
+async fn corrupt_unexpected_and_wrong_version_files_are_preserved_while_foreign_v1_is_replaced() {
     let dir = tempfile::tempdir().unwrap();
     let logs = Arc::new(Mutex::new(Vec::<String>::new()));
     let captured = logs.clone();
@@ -2023,8 +2023,11 @@ async fn corrupt_unexpected_and_foreign_files_warn_or_info_and_are_ignored() {
             .push(line.to_string());
     });
     let sink = RecordingSink::default();
+    let target = dir.path().join("sessions.json");
+    let input = base_input(vec![user("hello")]);
 
-    std::fs::write(dir.path().join("sessions.json"), "{not json").unwrap();
+    let corrupt = b"{not json".to_vec();
+    std::fs::write(&target, &corrupt).unwrap();
     let sessions = SessionStore::new(
         config.clone(),
         sink.clone(),
@@ -2032,12 +2035,20 @@ async fn corrupt_unexpected_and_foreign_files_warn_or_info_and_are_ignored() {
         logger.clone(),
     );
     assert_eq!(sessions.size().await, 0);
+    sessions.commit("key", "ses_new", &input).await;
     sessions.stop().await;
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        corrupt,
+        "corrupt sessions file must be preserved across mutation and stop"
+    );
     let corrupt_logs = logs.lock().unwrap().join("\n");
-    assert!(corrupt_logs.contains("persisted sessions file is corrupt; ignoring it"));
+    assert!(corrupt_logs
+        .contains("persisted sessions file is corrupt; preserving it and disabling persistence"));
+    assert!(!corrupt_logs.contains("another gateway instance"));
 
-    // `stop()` flushed an empty envelope over the corrupt file.
-    std::fs::write(dir.path().join("sessions.json"), "\"unexpected\"").unwrap();
+    let unexpected_bytes = b"\"unexpected\"".to_vec();
+    std::fs::write(&target, &unexpected_bytes).unwrap();
     let unexpected = SessionStore::new(
         config.clone(),
         sink.clone(),
@@ -2045,19 +2056,50 @@ async fn corrupt_unexpected_and_foreign_files_warn_or_info_and_are_ignored() {
         logger.clone(),
     );
     assert_eq!(unexpected.size().await, 0);
-    assert!(logs
-        .lock()
-        .unwrap()
-        .join("\n")
-        .contains("persisted sessions file has an unexpected shape; ignoring it"));
+    unexpected.commit("key", "ses_new", &input).await;
+    unexpected.stop().await;
+    assert_eq!(std::fs::read(&target).unwrap(), unexpected_bytes);
+    assert!(logs.lock().unwrap().join("\n").contains(
+        "persisted sessions file has an unexpected shape; preserving it and disabling persistence"
+    ));
 
+    // A wrong version is not a foreign fingerprint: it must never be reported
+    // as another gateway instance and its bytes must stay untouched.
+    let wrong = json!({"version": 2, "fingerprint": "fixture-instance", "records": {}});
+    let wrong_bytes = serde_json::to_vec(&wrong).unwrap();
+    std::fs::write(&target, &wrong_bytes).unwrap();
+    let wrong_store = SessionStore::new(
+        config.clone(),
+        sink.clone(),
+        create_metrics(false),
+        logger.clone(),
+    );
+    assert_eq!(wrong_store.size().await, 0);
+    wrong_store.commit("key", "ses_new", &input).await;
+    wrong_store.stop().await;
+    assert_eq!(std::fs::read(&target).unwrap(), wrong_bytes);
+    let wrong_logs = logs.lock().unwrap().join("\n");
+    assert!(wrong_logs.contains("persisted sessions file has an unsupported version; preserving it and disabling persistence"));
+    assert!(!wrong_logs.contains("another gateway instance"));
+
+    // A valid v1 file from another fingerprint keeps the existing replacement
+    // behavior for the pid-scoped default instance id.
     let foreign = json!({"version": 1, "fingerprint": "elsewhere", "records": {}});
     write_sessions(dir.path(), &foreign);
     let ignored = SessionStore::new(config, sink, create_metrics(false), logger);
     assert_eq!(ignored.size().await, 0);
+    ignored.commit("key", "ses_foreign_replaced", &input).await;
+    ignored.stop().await;
     let all_logs = logs.lock().unwrap().join("\n");
     assert!(all_logs.contains("ignoring sticky sessions persisted by another gateway instance"));
     assert!(all_logs.contains("\"persistedBy\":\"elsewhere\""));
+    let replaced: Value = serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+    assert_eq!(replaced["version"], json!(1));
+    assert_eq!(replaced["fingerprint"], json!("fixture-instance"));
+    assert!(replaced["records"]
+        .as_object()
+        .unwrap()
+        .contains_key("key:ses_foreign_replaced"));
 }
 
 #[tokio::test]

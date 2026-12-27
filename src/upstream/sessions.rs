@@ -525,6 +525,10 @@ struct Inner {
     save_sequence: AtomicU64,
     save_lock: tokio::sync::Mutex<()>,
     save_debounce_ms: u64,
+    /// Set when the existing persisted file cannot be read or is not a known
+    /// v1 envelope. Writes are skipped for the store's lifetime so the
+    /// original bytes stay available for rollback/inspection.
+    persist_locked: bool,
 }
 
 /// Sticky session cache with an async, cloneable handle.
@@ -568,9 +572,10 @@ impl SessionStore {
         let clock = options.now.unwrap_or_else(system_clock);
         let save_debounce_ms = options.save_debounce_ms.unwrap_or(DEFAULT_SAVE_DEBOUNCE_MS);
         let mut state = StoreState::default();
+        let mut persist_locked = false;
         if config.session_persist {
             notifier.set_pre_registration(true);
-            load_persisted(&config, &logger, (clock)(), &notifier, &mut state);
+            persist_locked = load_persisted(&config, &logger, (clock)(), &notifier, &mut state);
             notifier.set_pre_registration(false);
         }
         state.publish_gauges(&metrics);
@@ -587,6 +592,7 @@ impl SessionStore {
                 save_sequence: AtomicU64::new(0),
                 save_lock: tokio::sync::Mutex::new(()),
                 save_debounce_ms,
+                persist_locked,
             }),
         }
     }
@@ -1100,7 +1106,7 @@ impl SessionStore {
 
     fn schedule_save(&self) {
         let inner = &*self.inner;
-        if !inner.config.session_persist {
+        if !inner.config.session_persist || inner.persist_locked {
             return;
         }
         let mut scheduler = inner
@@ -1133,7 +1139,7 @@ impl SessionStore {
 
     async fn save_internal(&self) {
         let inner = &*self.inner;
-        if !inner.config.session_persist {
+        if !inner.config.session_persist || inner.persist_locked {
             return;
         }
         let _save_guard = inner.save_lock.lock().await;
@@ -1298,18 +1304,19 @@ fn load_persisted(
     now: i64,
     notifier: &EvictionNotifier,
     state: &mut StoreState,
-) {
+) -> bool {
     let path = config.data_dir.join("sessions.json");
     let raw = match fs::read_to_string(&path) {
         Ok(raw) => raw,
         Err(error) => {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                log.warn(
-                    LogFields::new().string("err", error.to_string()),
-                    "could not read persisted sessions",
-                );
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return false;
             }
-            return;
+            log.warn(
+                LogFields::new().string("err", error.to_string()),
+                "could not read persisted sessions; preserving it and disabling persistence",
+            );
+            return true;
         }
     };
     let parsed: Value = match serde_json::from_str(&raw) {
@@ -1317,23 +1324,19 @@ fn load_persisted(
         Err(error) => {
             log.warn(
                 LogFields::new().string("err", error.to_string()),
-                "persisted sessions file is corrupt; ignoring it",
+                "persisted sessions file is corrupt; preserving it and disabling persistence",
             );
-            return;
+            return true;
         }
     };
     let envelope = match parsed {
         Value::Object(envelope) => envelope,
-        Value::Array(_) => {
-            lock_info_persisted_by(log, None);
-            return;
-        }
         _ => {
             log.warn(
                 LogFields::new(),
-                "persisted sessions file has an unexpected shape; ignoring it",
+                "persisted sessions file has an unexpected shape; preserving it and disabling persistence",
             );
-            return;
+            return true;
         }
     };
     let fingerprint = envelope.get("fingerprint");
@@ -1342,18 +1345,34 @@ fn load_persisted(
         .and_then(Value::as_f64)
         .map(|version| version == PERSIST_VERSION as f64)
         .unwrap_or(false);
-    let fingerprint_matches = fingerprint
-        .and_then(Value::as_str)
-        .map(|value| value == config.instance_id)
-        .unwrap_or(false);
-    if !version_matches || !fingerprint_matches {
+    if !version_matches {
+        log.warn(
+            LogFields::new(),
+            "persisted sessions file has an unsupported version; preserving it and disabling persistence",
+        );
+        return true;
+    }
+    let Some(persisted_fingerprint) = fingerprint.and_then(Value::as_str) else {
+        log.warn(
+            LogFields::new(),
+            "persisted sessions file has an unexpected shape; preserving it and disabling persistence",
+        );
+        return true;
+    };
+    if persisted_fingerprint != config.instance_id {
         lock_info_persisted_by(log, fingerprint);
-        return;
+        return false;
     }
     let values: Vec<&Value> = match envelope.get("records") {
         Some(Value::Object(records)) => records.values().collect(),
         Some(Value::Array(records)) => records.iter().collect(),
-        _ => return,
+        _ => {
+            log.warn(
+                LogFields::new(),
+                "persisted sessions file has an unexpected shape; preserving it and disabling persistence",
+            );
+            return true;
+        }
     };
     let mut restored = 0usize;
     for value in values {
@@ -1378,6 +1397,7 @@ fn load_persisted(
         );
     }
     state.evict_if_needed(config.session_max_entries, notifier);
+    false
 }
 
 fn non_empty_string(value: Option<&Value>) -> Option<&str> {

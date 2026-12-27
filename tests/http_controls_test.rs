@@ -34,6 +34,7 @@ use opencode_api::http::{
     resolve_request_id, CORS_ALLOWED_METHODS, CORS_ALLOWED_REQUEST_HEADERS, CORS_EXPOSE_HEADERS,
     CORS_MAX_AGE,
 };
+use opencode_api::logger::Logger;
 use opencode_api::types::Usage;
 use opencode_api::usage::{LedgerOutcome, UsageLedger, UsageLedgerEntry};
 use opencode_api::util::OrderedMap;
@@ -3499,9 +3500,19 @@ async fn idempotency_persists_only_completed_entries_and_keeps_safe_headers() {
         ),
     )
     .unwrap();
+    let corrupt_bytes = fs::read(&file).unwrap();
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured = logs.clone();
+    let logger = Logger::with_sink(&base_config(), move |line| {
+        captured
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(line.to_string());
+    });
     let loaded = IdempotencyStore::new(IdempotencyStoreOptions {
         persist_path: Some(file.clone()),
         now: Some(Arc::new(|| 500)),
+        logger: Some(logger),
         ..Default::default()
     });
     assert_eq!(loaded.size(), 1);
@@ -3528,7 +3539,77 @@ async fn idempotency_persists_only_completed_entries_and_keeps_safe_headers() {
         .collect();
     assert_eq!(values, vec!["application/json", "application/problem+json"]);
     assert_eq!(replay.body, b"hello");
+    // Persistence is locked by the unreadable records: memory keeps working
+    // but the original file bytes are never overwritten.
+    let capture = handle_capture(
+        &loaded,
+        "POST",
+        "/v1/chat/completions",
+        "after-lock",
+        &body,
+        "anonymous",
+    )
+    .await;
+    finish_json(&capture, 200, b"new");
+    assert_eq!(loaded.size(), 2);
+    assert_eq!(fs::read(&file).unwrap(), corrupt_bytes);
+    let logged = logs.lock().unwrap().join("\n");
+    assert!(logged.contains("invalid or unknown records"));
+    assert!(logged.contains("preserving it and disabling persistence"));
     let _ = now;
+}
+
+#[tokio::test]
+async fn idempotency_read_errors_lock_persistence_and_preserve_the_path() {
+    let dir = tempdir().expect("tempdir");
+    let target = dir.path().join("idempotency-dir");
+    fs::create_dir(&target).expect("create directory at persist path");
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured = logs.clone();
+    let logger = Logger::with_sink(&base_config(), move |line| {
+        captured
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(line.to_string());
+    });
+    let (_, clock) = fixed_clock(1_000);
+    let store = IdempotencyStore::new(IdempotencyStoreOptions {
+        persist_path: Some(target.clone()),
+        now: Some(clock),
+        logger: Some(logger),
+        ..Default::default()
+    });
+    let body = json_body();
+    let capture = handle_capture(
+        &store,
+        "POST",
+        "/v1/chat/completions",
+        "in-memory",
+        &body,
+        "anonymous",
+    )
+    .await;
+    finish_json(&capture, 200, b"still works");
+    assert_eq!(store.size(), 1);
+    let replay = match store
+        .handle(
+            "POST",
+            Some("/v1/chat/completions"),
+            &headers(&[("idempotency-key", "in-memory")]),
+            &body,
+            "anonymous",
+        )
+        .await
+        .unwrap()
+    {
+        IdempotencyDecision::Replay(replay) => replay,
+        other => panic!("expected replay, got {other:?}"),
+    };
+    assert_eq!(replay.body, b"still works");
+    assert!(target.is_dir(), "read error must not replace the path");
+    let logged = logs.lock().unwrap().join("\n");
+    assert!(logged.contains("could not read idempotency store file"));
+    assert!(logged.contains("preserving it and disabling persistence"));
 }
 
 #[tokio::test]
