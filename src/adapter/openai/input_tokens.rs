@@ -24,7 +24,9 @@ use crate::errors::ApiError;
 use crate::media::resolve::{create_media_budget, MediaBudgetLimits};
 
 async fn handle_input_tokens(ctx: Arc<AppContext>, request: Request) -> Result<Response, ApiError> {
-    let raw = read_json_body(request, ctx.config.body_limit_bytes).await?;
+    let raw = read_json_body(request, ctx.config.body_limit_bytes)
+        .await?
+        .unwrap_or(Value::Null);
     let body = parse_responses_request(raw)?;
     if let ResponsesInput::Items(items) = &body.input {
         plan_responses_input(items)?;

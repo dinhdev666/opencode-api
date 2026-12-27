@@ -2190,7 +2190,8 @@ async fn handle_responses(
         .map(|events| create_disconnect_signal(events.clone()));
     let caller_signal = disconnect.as_ref().map(|signal| signal.signal());
     let raw = crate::adapter::openai::shared::read_json_body(request, ctx.config.body_limit_bytes)
-        .await?;
+        .await?
+        .unwrap_or(Value::Null);
     let body = parse_responses_request(raw)?;
     let created_at = unix_seconds();
     if let ResponsesInput::Items(items) = &body.input {

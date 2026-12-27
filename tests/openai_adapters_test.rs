@@ -4157,3 +4157,96 @@ async fn request_id_extension_is_shared_with_runner_and_logs() {
         .expect("header rejected log");
     assert_eq!(rejected["reqId"], "req-header-2");
 }
+
+#[tokio::test]
+async fn explicit_json_null_and_empty_content_type_match_oracle() {
+    let h = boot(Arc::new(default_script)).await;
+
+    // An explicit JSON null is not the same as an absent body: chat and legacy
+    // completions report `received null` instead of `received undefined`.
+    let (status, body, _) = post_raw(
+        &h,
+        "/v1/chat/completions",
+        b"null",
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(error_of(&body)["code"], "invalid_request");
+    assert_eq!(error_of(&body)["param"], Value::Null);
+    assert_eq!(
+        error_of(&body)["message"],
+        "Invalid input: expected object, received null"
+    );
+    let (status, body, _) =
+        post_raw(&h, "/v1/completions", b"null", Some("application/json")).await;
+    assert_eq!(status, 400);
+    assert_eq!(error_of(&body)["code"], "invalid_request");
+    assert_eq!(error_of(&body)["param"], Value::Null);
+    assert_eq!(
+        error_of(&body)["message"],
+        "Invalid input: expected object, received null"
+    );
+
+    // Responses/input_tokens coerce null like absent (`request.body ?? {}`), so
+    // the missing model is reported.
+    for path in ["/v1/responses", "/v1/responses/input_tokens"] {
+        let (status, body, _) = post_raw(&h, path, b"null", Some("application/json")).await;
+        assert_eq!(status, 400, "{path}");
+        assert_eq!(error_of(&body)["code"], "invalid_request", "{path}");
+        assert_eq!(error_of(&body)["param"], "model", "{path}");
+        assert_eq!(
+            error_of(&body)["message"],
+            "Invalid input: expected string, received undefined",
+            "{path}"
+        );
+    }
+    let (status, body, _) = post_raw(&h, "/v1/embeddings", b"null", Some("application/json")).await;
+    assert_eq!(status, 501);
+    assert_eq!(error_of(&body)["code"], "not_implemented_error");
+
+    // Absent body remains `undefined` on chat/completions.
+    let (status, body, _) = post_raw(&h, "/v1/chat/completions", b"", None).await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        error_of(&body)["message"],
+        "Invalid input: expected object, received undefined"
+    );
+    let (status, body, _) = post_raw(&h, "/v1/completions", b"", None).await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        error_of(&body)["message"],
+        "Invalid input: expected object, received undefined"
+    );
+
+    // A present-but-empty Content-Type header is unsupported media type even
+    // when the body is empty; it is not the same as a missing header.
+    for path in [
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/responses",
+        "/v1/responses/input_tokens",
+        "/v1/embeddings",
+    ] {
+        let (status, body, _) = post_raw(&h, path, b"", Some("")).await;
+        assert_eq!(status, 415, "{path}");
+        assert_eq!(
+            error_of(&body)["code"],
+            "FST_ERR_CTP_INVALID_MEDIA_TYPE",
+            "{path}"
+        );
+        assert_eq!(
+            error_of(&body)["message"],
+            "The request could not be processed.",
+            "{path}"
+        );
+    }
+    let (status, body, _) = post_raw(&h, "/v1/chat/completions", b"{}", Some("")).await;
+    assert_eq!(status, 415);
+    assert_eq!(error_of(&body)["code"], "FST_ERR_CTP_INVALID_MEDIA_TYPE");
+    // Whitespace/semicolon-only media types are unsupported too.
+    let (status, body, _) =
+        post_raw(&h, "/v1/chat/completions", b"", Some("; charset=utf-8")).await;
+    assert_eq!(status, 415);
+    assert_eq!(error_of(&body)["code"], "FST_ERR_CTP_INVALID_MEDIA_TYPE");
+}

@@ -565,13 +565,22 @@ fn framework_error(code: &str, status: u16) -> ApiError {
 /// - `text/plain` yields a string (possibly empty);
 /// - any other content type, or a body sent without one, is
 ///   `415 FST_ERR_CTP_INVALID_MEDIA_TYPE`;
-/// - no content type and no bytes is an absent body (`Value::Null`);
+/// - no content type and no bytes is `None` (an absent body), distinct from an
+///   explicit JSON `null` which is `Some(Value::Null)`;
+/// - a present but empty/whitespace `Content-Type` header is unsupported media
+///   type even for an empty body;
 /// - a body-stream/connection error becomes an internal error instead of being
 ///   misreported as an oversized body.
 ///
 /// Task 18 can reuse this helper for any route that parses a JSON body, so the
 /// framework error codes and messages stay identical across the binary.
-pub async fn read_json_body(request: Request, limit: u64) -> Result<Value, ApiError> {
+pub async fn read_json_body(request: Request, limit: u64) -> Result<Option<Value>, ApiError> {
+    let has_content_type = request
+        .headers()
+        .get_all("content-type")
+        .iter()
+        .next()
+        .is_some();
     let content_type = header_value(request.headers(), "content-type");
     let media_type = content_type
         .as_deref()
@@ -582,11 +591,14 @@ pub async fn read_json_body(request: Request, limit: u64) -> Result<Value, ApiEr
         Json,
         Text,
     }
-    let parser = match media_type.as_str() {
-        "" => Parser::None,
-        "application/json" => Parser::Json,
-        "text/plain" => Parser::Text,
-        _ => return Err(framework_error(INVALID_MEDIA_TYPE_CODE, 415)),
+    let parser = if !has_content_type {
+        Parser::None
+    } else {
+        match media_type.as_str() {
+            "application/json" => Parser::Json,
+            "text/plain" => Parser::Text,
+            _ => return Err(framework_error(INVALID_MEDIA_TYPE_CODE, 415)),
+        }
     };
 
     let mut stream = request.into_body().into_data_stream();
@@ -614,14 +626,18 @@ pub async fn read_json_body(request: Request, limit: u64) -> Result<Value, ApiEr
         buffer.extend_from_slice(&bytes);
     }
     match parser {
-        Parser::None => Ok(Value::Null),
-        Parser::Text => Ok(Value::String(String::from_utf8_lossy(&buffer).into_owned())),
+        Parser::None => Ok(None),
+        Parser::Text => Ok(Some(Value::String(
+            String::from_utf8_lossy(&buffer).into_owned(),
+        ))),
         Parser::Json => {
             if buffer.is_empty() {
                 return Err(framework_error(EMPTY_JSON_BODY_CODE, 400));
             }
             let slice = buffer.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buffer);
-            serde_json::from_slice(slice).map_err(|_| framework_error(INVALID_JSON_CODE, 400))
+            serde_json::from_slice(slice)
+                .map(Some)
+                .map_err(|_| framework_error(INVALID_JSON_CODE, 400))
         }
     }
 }

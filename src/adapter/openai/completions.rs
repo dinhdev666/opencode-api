@@ -136,12 +136,15 @@ fn opt_number(
     }
 }
 
-fn parse_completion_request(raw: Value) -> Result<Map<String, Value>, ApiError> {
-    let stripped = strip_null_fields(raw, NULLABLE_TOP_LEVEL_FIELDS);
+fn parse_completion_request(raw: Option<Value>) -> Result<Map<String, Value>, ApiError> {
+    let absent = raw.is_none();
+    let stripped = raw
+        .map(|value| strip_null_fields(value, NULLABLE_TOP_LEVEL_FIELDS))
+        .unwrap_or(Value::Null);
     let mut object = match stripped {
         Value::Object(object) => object,
         other => {
-            let actual = if other.is_null() {
+            let actual = if absent {
                 "undefined"
             } else {
                 actual_type(&other)
