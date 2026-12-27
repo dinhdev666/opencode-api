@@ -3,6 +3,8 @@
 
 pub mod client;
 pub mod discovery;
+pub mod health;
+pub mod models;
 pub mod process;
 pub mod tls;
 
@@ -13,6 +15,15 @@ pub use client::{
 pub use discovery::{
     find_opencode_binary, is_process_alive, read_service_descriptor, service_descriptor_paths,
     DiscoveryContext, Platform, ServiceDescriptor,
+};
+pub use health::{
+    is_retryable_model_failure, system_clock, Clock, ModelFailureLike, ModelHealthEntry,
+    ModelHealthOptions, ModelHealthRegistry, ModelHealthSnapshot, DEFAULT_MODEL_COOLDOWN_MS,
+    DEFAULT_MODEL_HEALTH_MAX_ENTRIES,
+};
+pub use models::{
+    modality_for_attachment_kind, order_candidates_by_health, CatalogueSource, ModelCatalog,
+    ModelRegistry, ModelRegistryOptions, ResolvedModel, DEFAULT_VARIANT,
 };
 pub use process::{
     basic_auth_header, display_upstream_url, probe_endpoint, probe_endpoint_with_extra_ca,
