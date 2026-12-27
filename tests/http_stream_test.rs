@@ -630,6 +630,135 @@ async fn dropping_the_last_writer_clone_still_closes_the_stream() {
     assert_eq!(closes.load(Ordering::SeqCst), 1);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParkedBodyPoll {
+    Pending,
+    CleanEof,
+    Error(std::io::ErrorKind),
+    Chunk,
+}
+
+/// Body stream parked inside `poll_next` with a waker that polls the stream
+/// inline on wake. Dropping the channel sender wakes that waker synchronously,
+/// so the poll runs at the exact instant `write`/`destroy` drops the sender.
+struct ParkedBodyProbe {
+    body: Mutex<Option<std::pin::Pin<Box<SseBodyStream>>>>,
+    wake_poll: Mutex<Option<ParkedBodyPoll>>,
+    wakes: AtomicUsize,
+}
+
+impl ParkedBodyProbe {
+    fn new(body: SseBodyStream) -> Arc<Self> {
+        Arc::new(Self {
+            body: Mutex::new(Some(Box::pin(body))),
+            wake_poll: Mutex::new(None),
+            wakes: AtomicUsize::new(0),
+        })
+    }
+
+    fn poll_once(self: &Arc<Self>, waker: std::task::Waker) -> ParkedBodyPoll {
+        let mut body = self
+            .body
+            .lock()
+            .expect("probe body lock")
+            .take()
+            .expect("parked body");
+        let mut context = std::task::Context::from_waker(&waker);
+        let outcome = match futures_util::Stream::poll_next(body.as_mut(), &mut context) {
+            std::task::Poll::Ready(Some(Ok(_))) => ParkedBodyPoll::Chunk,
+            std::task::Poll::Ready(Some(Err(error))) => ParkedBodyPoll::Error(error.kind()),
+            std::task::Poll::Ready(None) => ParkedBodyPoll::CleanEof,
+            std::task::Poll::Pending => ParkedBodyPoll::Pending,
+        };
+        *self.body.lock().expect("probe body lock") = Some(body);
+        outcome
+    }
+
+    fn first_wake_poll(&self) -> Option<ParkedBodyPoll> {
+        *self.wake_poll.lock().expect("probe wake lock")
+    }
+}
+
+impl futures_util::task::ArcWake for ParkedBodyProbe {
+    fn wake_by_ref(probe: &Arc<Self>) {
+        probe.wakes.fetch_add(1, Ordering::SeqCst);
+        let outcome = probe.poll_once(futures_util::task::noop_waker());
+        let mut slot = probe.wake_poll.lock().expect("probe wake lock");
+        if slot.is_none() {
+            *slot = Some(outcome);
+        }
+    }
+}
+
+#[test]
+fn hard_cap_overflow_wakes_a_parked_body_with_broken_pipe_not_clean_eof() {
+    let (transport, body) = ChannelSseTransport::new(ChannelSseTransportOptions {
+        high_water_bytes: 8,
+        max_buffered_bytes: 4,
+    });
+    let probe = ParkedBodyProbe::new(body);
+    let waker = futures_util::task::waker(Arc::clone(&probe));
+    assert_eq!(probe.poll_once(waker), ParkedBodyPoll::Pending);
+    assert_eq!(probe.wakes.load(Ordering::SeqCst), 0);
+    let writer = SseWriter::new(
+        transport.clone(),
+        SseWriterOptions {
+            heartbeat_ms: Some(0),
+            ..SseWriterOptions::default()
+        },
+    );
+    assert!(writer.head());
+    // One frame is larger than the hard cap: the write drops the sender while
+    // the body poller is parked and must wake it with a broken pipe, not EOF.
+    assert!(!writer.frame("x", None));
+    assert_eq!(probe.wakes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        probe.first_wake_poll(),
+        Some(ParkedBodyPoll::Error(std::io::ErrorKind::BrokenPipe))
+    );
+    assert!(writer.closed());
+    assert_eq!(transport.buffered_bytes(), 0);
+}
+
+#[test]
+fn destroy_wakes_a_parked_body_with_broken_pipe_not_clean_eof() {
+    let (transport, body) = ChannelSseTransport::new(ChannelSseTransportOptions::default());
+    let probe = ParkedBodyProbe::new(body);
+    let waker = futures_util::task::waker(Arc::clone(&probe));
+    assert_eq!(probe.poll_once(waker), ParkedBodyPoll::Pending);
+    transport.destroy();
+    assert_eq!(probe.wakes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        probe.first_wake_poll(),
+        Some(ParkedBodyPoll::Error(std::io::ErrorKind::BrokenPipe))
+    );
+    assert_eq!(transport.buffered_bytes(), 0);
+}
+
+#[tokio::test]
+async fn wait_writable_is_false_after_destroy_clears_a_full_queue() {
+    let (transport, mut body) = ChannelSseTransport::new(ChannelSseTransportOptions {
+        high_water_bytes: 8,
+        max_buffered_bytes: 64,
+    });
+    assert_eq!(
+        transport.write(Bytes::from_static(b"12345678")),
+        SseWrite::Backpressure
+    );
+    let waiter_transport = transport.clone();
+    let waiter = tokio::spawn(async move { waiter_transport.wait_writable().await });
+    tokio::task::yield_now().await;
+    transport.destroy();
+    assert!(!waiter.await.expect("waiter task"));
+    assert_eq!(transport.buffered_bytes(), 0);
+    let first = body.next().await.expect("broken pipe item");
+    assert_eq!(
+        first.expect_err("destroyed transport errors").kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert!(body.next().await.is_none());
+}
+
 #[tokio::test]
 async fn channel_transport_hard_cap_destroys_and_never_grows_the_queue() {
     let (transport, mut body) = ChannelSseTransport::new(ChannelSseTransportOptions {

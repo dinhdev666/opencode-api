@@ -321,10 +321,13 @@ impl SseTransport for ChannelSseTransport {
             // body stream aborts the connection instead. Every queue mutation
             // happens under the one lock, so the count and watch value cannot
             // drift from the bytes actually queued.
-            queue.sender = None;
             queue.queued = 0;
             self.inner.queued_tx.send_replace(0);
+            // Publish the abort before dropping the sender: dropping it wakes a
+            // parked body stream, which must observe `destroyed` and fail with
+            // `BrokenPipe` instead of a clean EOF.
             self.inner.destroyed.store(true, Ordering::SeqCst);
+            queue.sender = None;
             drop(queue);
             self.inner.closed.cancel();
             return SseWrite::Closed;
@@ -333,9 +336,10 @@ impl SseTransport for ChannelSseTransport {
             return SseWrite::Closed;
         };
         if sender.send(chunk.clone()).is_err() {
-            queue.sender = None;
             queue.queued = 0;
             self.inner.queued_tx.send_replace(0);
+            self.inner.destroyed.store(true, Ordering::SeqCst);
+            queue.sender = None;
             drop(queue);
             self.inner.closed.cancel();
             return SseWrite::Closed;
@@ -354,14 +358,16 @@ impl SseTransport for ChannelSseTransport {
     async fn wait_writable(&self) -> bool {
         let mut wake = self.inner.queued_tx.subscribe();
         loop {
-            if self.inner.destroyed.load(Ordering::SeqCst) || self.inner.closed.is_cancelled() {
-                return false;
-            }
             // The watch channel is only a wake-up hint; the byte count guarded
-            // by the queue mutex is authoritative. Never decide from a
-            // potentially stale notification value.
+            // by the queue mutex is authoritative, and the destroyed/closed
+            // flags are checked under that same lock so a racing destroy that
+            // clears the count cannot let the waiter report a writable queue.
+            // Never decide from a potentially stale notification value.
             {
                 let queue = self.inner.lock_queue();
+                if self.inner.destroyed.load(Ordering::SeqCst) || self.inner.closed.is_cancelled() {
+                    return false;
+                }
                 if queue.queued < self.inner.high_water_bytes {
                     return true;
                 }
@@ -383,10 +389,12 @@ impl SseTransport for ChannelSseTransport {
 
     fn destroy(&self) {
         let mut queue = self.inner.lock_queue();
-        queue.sender = None;
         queue.queued = 0;
         self.inner.queued_tx.send_replace(0);
         self.inner.destroyed.store(true, Ordering::SeqCst);
+        // Drop the sender only after `destroyed` is visible: the drop wakes a
+        // parked body stream, which must yield `BrokenPipe`, not clean EOF.
+        queue.sender = None;
         drop(queue);
         self.inner.closed.cancel();
     }
