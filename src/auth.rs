@@ -554,7 +554,15 @@ pub fn require_api_key(
     let presented = extract_api_key(headers);
     if class.admin {
         if is_admin_authorized(config, presented.as_deref()) {
-            return Ok(AuthOutcome::anonymous());
+            if config.allow_no_auth {
+                return Ok(AuthOutcome::anonymous());
+            }
+            return Ok(match presented.filter(|value| !value.is_empty()) {
+                Some(presented) => AuthOutcome {
+                    fingerprint: credential_fingerprint(&presented),
+                },
+                None => AuthOutcome::anonymous(),
+            });
         }
         return reject_with_limiter(limiters, client_ip, ADMIN_UNAUTHORIZED);
     }

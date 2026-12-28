@@ -69,9 +69,6 @@ impl Drop for DisconnectSignal {
 /// Create a disconnect signal from a response/socket close source.
 pub fn create_disconnect_signal(events: Arc<dyn DisconnectEvents>) -> DisconnectSignal {
     let token = CancelToken::new();
-    if events.is_destroyed() {
-        token.cancel();
-    }
     let listener_token = token.clone();
     let listener_events = Arc::clone(&events);
     let listener: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -82,6 +79,11 @@ pub fn create_disconnect_signal(events: Arc<dyn DisconnectEvents>) -> Disconnect
         }
     });
     let id = events.subscribe_close(listener);
+    // Subscribe first and re-check afterwards so a close racing the
+    // subscription (either side of it) is always observed.
+    if events.is_destroyed() {
+        token.cancel();
+    }
     DisconnectSignal {
         token,
         subscription: Mutex::new(Some((events, id))),
@@ -92,6 +94,7 @@ pub fn create_disconnect_signal(events: Arc<dyn DisconnectEvents>) -> Disconnect
 struct LifecycleInner {
     response_finished: AtomicBool,
     destroyed: AtomicBool,
+    headers_sent: AtomicBool,
     transport_closed: CancelToken,
     listeners: Mutex<HashMap<u64, Arc<dyn Fn() + Send + Sync>>>,
     next_listener_id: AtomicU64,
@@ -113,6 +116,7 @@ impl Default for LifecycleInner {
         Self {
             response_finished: AtomicBool::new(false),
             destroyed: AtomicBool::new(false),
+            headers_sent: AtomicBool::new(false),
             transport_closed: CancelToken::new(),
             listeners: Mutex::new(HashMap::new()),
             next_listener_id: AtomicU64::new(1),
@@ -128,6 +132,16 @@ impl ConnectionLifecycle {
     /// Mark the response as finished normally.
     pub fn mark_response_finished(&self) {
         self.inner.response_finished.store(true, Ordering::SeqCst);
+    }
+
+    /// Record that the transport wrote the response head to the peer.
+    pub fn mark_headers_sent(&self) {
+        self.inner.headers_sent.store(true, Ordering::SeqCst);
+    }
+
+    /// True once the response head was accepted by the transport.
+    pub fn headers_sent(&self) -> bool {
+        self.inner.headers_sent.load(Ordering::SeqCst)
     }
 
     /// Notify listeners that the response object closed.

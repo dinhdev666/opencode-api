@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,7 +17,9 @@ use axum::Router;
 use futures_util::StreamExt;
 use opencode_api::config::{load_config_from, Config};
 use opencode_api::errors::{ApiError, ApiErrorOptions, ErrorKind};
-use opencode_api::http::disconnect::{create_disconnect_signal, ConnectionLifecycle};
+use opencode_api::http::disconnect::{
+    create_disconnect_signal, ConnectionLifecycle, DisconnectEvents,
+};
 use opencode_api::http::rate_limit::create_rate_limiters;
 use opencode_api::http::shutdown::{
     shutdown, ShutdownDeps, ShutdownDrain, ShutdownEvents, ShutdownServer, ShutdownSessions,
@@ -1219,6 +1221,72 @@ async fn disconnect_signal_cancels_a_producer_and_combines_with_sse_writer() {
     let _ = &lifecycle;
 }
 
+struct CloseDuringSubscribeEvents {
+    destroyed: AtomicBool,
+    listeners: Mutex<HashMap<u64, Arc<dyn Fn() + Send + Sync>>>,
+    next_id: AtomicU64,
+}
+
+impl DisconnectEvents for CloseDuringSubscribeEvents {
+    fn response_finished(&self) -> bool {
+        false
+    }
+
+    fn is_destroyed(&self) -> bool {
+        self.destroyed.load(Ordering::SeqCst)
+    }
+
+    fn subscribe_close(&self, listener: Arc<dyn Fn() + Send + Sync>) -> u64 {
+        // The close happens between the old pre-check and listener registration:
+        // the event source is destroyed before the listener is attached, and the
+        // missed close is not replayed to it.
+        self.destroyed.store(true, Ordering::SeqCst);
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        self.listeners.lock().unwrap().insert(id, listener);
+        id
+    }
+
+    fn unsubscribe_close(&self, id: u64) {
+        self.listeners.lock().unwrap().remove(&id);
+    }
+}
+
+#[test]
+fn disconnect_signal_subscribes_before_rechecking_destroyed() {
+    let events = Arc::new(CloseDuringSubscribeEvents {
+        destroyed: AtomicBool::new(false),
+        listeners: Mutex::new(HashMap::new()),
+        next_id: AtomicU64::new(1),
+    });
+    let signal = create_disconnect_signal(events);
+    assert!(
+        signal.is_disconnected(),
+        "a close racing the subscription must still cancel the signal"
+    );
+    assert!(signal.signal().is_cancelled());
+}
+
+#[test]
+fn disconnect_signal_never_misses_a_concurrent_transport_close() {
+    for _ in 0..200 {
+        let lifecycle = ConnectionLifecycle::new();
+        let closer_lifecycle = lifecycle.clone();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let closer_barrier = Arc::clone(&barrier);
+        let closer = std::thread::spawn(move || {
+            closer_barrier.wait();
+            closer_lifecycle.emit_transport_close();
+        });
+        barrier.wait();
+        let signal = create_disconnect_signal(Arc::new(lifecycle.clone()));
+        closer.join().expect("closer thread");
+        assert!(
+            signal.is_disconnected(),
+            "a transport close racing create_disconnect_signal must be observed"
+        );
+    }
+}
+
 #[tokio::test]
 async fn disconnect_signal_fires_on_real_tcp_close_and_cancels_the_turn() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -2052,11 +2120,9 @@ fn http_metrics_fold_unknown_methods_into_other() {
     let second = HttpMetricsRecorder::new(&metrics);
     assert!(second.record("BAR", "/health", 200, 0.1));
     assert_eq!(
-        metrics.http_requests.get(&[
-            ("method", "other"),
-            ("route", "/health"),
-            ("status", "200"),
-        ]),
+        metrics
+            .http_requests
+            .get(&[("method", "other"), ("route", "/health"), ("status", "200"),]),
         2.0
     );
     let rendered = metrics.render();

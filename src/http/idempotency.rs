@@ -14,7 +14,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use base64::Engine as _;
@@ -27,6 +27,7 @@ use tokio::sync::watch;
 use crate::config::Config;
 use crate::errors::{ApiError, ApiErrorOptions, ErrorKind};
 use crate::logger::Logger;
+use crate::CancelToken;
 
 /// Entry lifetime in milliseconds (10 minutes).
 pub const IDEMPOTENCY_TTL_MS: u64 = 10 * 60_000;
@@ -308,6 +309,7 @@ struct EntryInner {
     status_code: u16,
     headers: IdempotencyHeaders,
     chunks: Vec<Vec<u8>>,
+    done_body: Option<Arc<[u8]>>,
     bytes: usize,
     oversize: bool,
     expires_at: Option<f64>,
@@ -331,6 +333,7 @@ impl Entry {
                 status_code: 200,
                 headers: IdempotencyHeaders::new(),
                 chunks: Vec::new(),
+                done_body: None,
                 bytes: 0,
                 oversize: false,
                 expires_at: None,
@@ -348,7 +351,7 @@ impl Entry {
     ) -> Self {
         let (settled, _) = watch::channel(true);
         let bytes = body.len();
-        let chunks = if bytes > 0 { vec![body] } else { Vec::new() };
+        let done_body = Some(Arc::from(body.into_boxed_slice()));
         Self {
             body_hash,
             settled,
@@ -356,7 +359,8 @@ impl Entry {
                 state: EntryState::Done,
                 status_code,
                 headers,
-                chunks,
+                chunks: Vec::new(),
+                done_body,
                 bytes,
                 oversize: false,
                 expires_at: Some(expires_at),
@@ -382,6 +386,208 @@ struct StoreState {
     persistence_locked: bool,
 }
 
+struct PersistEntry {
+    scope: String,
+    body_hash: String,
+    status_code: u16,
+    headers: IdempotencyHeaders,
+    body: Arc<[u8]>,
+    expires_at: f64,
+}
+
+struct PersistSnapshot {
+    now: f64,
+    max_bytes: usize,
+    max_file_bytes: usize,
+    entries: Vec<PersistEntry>,
+    sequence: u64,
+}
+
+type PersistWriteFn = Arc<dyn Fn(&Path, &str) -> std::io::Result<()> + Send + Sync>;
+
+#[derive(Default)]
+struct PersistQueue {
+    pending: Option<PersistSnapshot>,
+    writing: bool,
+    next_sequence: u64,
+    written_sequence: u64,
+    shutdown: bool,
+    failed: bool,
+}
+
+struct PersistShared {
+    queue: Mutex<PersistQueue>,
+    ready: Condvar,
+    path: PathBuf,
+    write_file: PersistWriteFn,
+}
+
+/// Dedicated single-writer thread for idempotency JSONL persistence.
+///
+/// State-lock holders only enqueue a cheap snapshot of completed entries
+/// (bodies are shared `Arc` buffers); base64 encoding, JSONL serialization and
+/// the atomic file write happen here, off the Tokio worker and without holding
+/// the store lock. Only the newest queued snapshot is kept, so bursts coalesce
+/// while the final file still reflects the latest committed store state.
+struct PersistenceWriter {
+    shared: Arc<PersistShared>,
+}
+
+impl PersistenceWriter {
+    fn start(path: PathBuf, write_file: PersistWriteFn) -> Option<Self> {
+        let shared = Arc::new(PersistShared {
+            queue: Mutex::new(PersistQueue::default()),
+            ready: Condvar::new(),
+            path,
+            write_file,
+        });
+        let worker_shared = Arc::clone(&shared);
+        let spawned = std::thread::Builder::new()
+            .name("idempotency-persist".to_string())
+            .spawn(move || persistence_worker_loop(worker_shared));
+        if spawned.is_err() {
+            return None;
+        }
+        Some(Self { shared })
+    }
+
+    fn enqueue(&self, mut snapshot: PersistSnapshot) {
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if queue.shutdown || queue.failed {
+            return;
+        }
+        queue.next_sequence = queue.next_sequence.saturating_add(1);
+        snapshot.sequence = queue.next_sequence;
+        queue.pending = Some(snapshot);
+        drop(queue);
+        self.shared.ready.notify_one();
+    }
+
+    fn flush(&self) -> bool {
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let target = queue.next_sequence;
+        loop {
+            if queue.failed {
+                return false;
+            }
+            if !queue.writing && queue.pending.is_none() && queue.written_sequence >= target {
+                return true;
+            }
+            queue = self
+                .shared
+                .ready
+                .wait(queue)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+    }
+}
+
+impl Drop for PersistenceWriter {
+    fn drop(&mut self) {
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        queue.shutdown = true;
+        drop(queue);
+        self.shared.ready.notify_all();
+    }
+}
+
+fn persistence_worker_loop(shared: Arc<PersistShared>) {
+    loop {
+        let snapshot = {
+            let mut queue = shared
+                .queue
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            loop {
+                if queue.shutdown && queue.pending.is_none() {
+                    return;
+                }
+                if let Some(snapshot) = queue.pending.take() {
+                    queue.writing = true;
+                    break snapshot;
+                }
+                queue = shared
+                    .ready
+                    .wait(queue)
+                    .unwrap_or_else(|poison| poison.into_inner());
+            }
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(contents) = build_persisted_contents(&shared.path, &snapshot) {
+                // Persistence is best effort: the in-memory response must still
+                // return when the filesystem write fails.
+                let _ = (shared.write_file)(&shared.path, &contents);
+            }
+        }));
+        let mut queue = shared
+            .queue
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        queue.writing = false;
+        queue.written_sequence = queue.written_sequence.max(snapshot.sequence);
+        if result.is_err() {
+            queue.failed = true;
+        }
+        drop(queue);
+        shared.ready.notify_all();
+    }
+}
+
+fn build_persisted_contents(path: &Path, snapshot: &PersistSnapshot) -> Option<String> {
+    let mut lines: Vec<(String, usize)> = Vec::new();
+    for entry in &snapshot.entries {
+        if entry.expires_at <= snapshot.now || entry.body.len() > snapshot.max_bytes {
+            continue;
+        }
+        let record = PersistedRecord {
+            scope: &entry.scope,
+            body_hash: &entry.body_hash,
+            status_code: entry.status_code,
+            headers: &entry.headers,
+            body_base64: base64::engine::general_purpose::STANDARD.encode(&entry.body),
+            expires_at: entry.expires_at,
+        };
+        let Ok(line) = serde_json::to_string(&record) else {
+            continue;
+        };
+        let bytes = line.len() + 1;
+        lines.push((line, bytes));
+    }
+    let mut selected: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for (line, bytes) in lines.iter().rev() {
+        if *bytes > snapshot.max_file_bytes.saturating_sub(total) {
+            continue;
+        }
+        selected.push(line.clone());
+        total += *bytes;
+    }
+    selected.reverse();
+    if selected.is_empty() && !path.exists() {
+        return None;
+    }
+    let contents = if selected.is_empty() {
+        String::new()
+    } else {
+        let mut text = selected.join("\n");
+        text.push('\n');
+        text
+    };
+    Some(contents)
+}
+
 struct StoreInner {
     state: Mutex<StoreState>,
     ttl_ms: u64,
@@ -392,6 +598,7 @@ struct StoreInner {
     max_file_bytes: usize,
     now: IdempotencyClock,
     logger: Option<Logger>,
+    writer: Option<PersistenceWriter>,
 }
 
 impl StoreInner {
@@ -409,6 +616,7 @@ impl StoreInner {
         state.total_bytes = state.total_bytes.saturating_sub(inner.bytes);
         inner.bytes = 0;
         inner.chunks.clear();
+        inner.done_body = None;
     }
 
     fn prune_locked(&self, state: &mut StoreState, now: i64) -> bool {
@@ -456,15 +664,15 @@ impl StoreInner {
         false
     }
 
-    fn persist_locked(&self, state: &mut StoreState) {
+    fn persist_locked(&self, state: &StoreState) {
         if state.persistence_locked {
             return;
         }
-        let Some(file_path) = &self.persist_path else {
+        let Some(writer) = &self.writer else {
             return;
         };
         let now = (self.now)() as f64;
-        let mut lines: Vec<(String, usize)> = Vec::new();
+        let mut entries = Vec::new();
         for (scope, entry) in &state.entries {
             let inner = entry.lock();
             if inner.state != EntryState::Done
@@ -477,46 +685,32 @@ impl StoreInner {
             let Some(expires_at) = inner.expires_at else {
                 continue;
             };
-            let mut body = Vec::with_capacity(inner.bytes);
-            for chunk in &inner.chunks {
-                body.extend_from_slice(chunk);
-            }
-            let record = PersistedRecord {
-                scope,
-                body_hash: &entry.body_hash,
+            let Some(body) = &inner.done_body else {
+                continue;
+            };
+            entries.push(PersistEntry {
+                scope: scope.clone(),
+                body_hash: entry.body_hash.clone(),
                 status_code: inner.status_code,
-                headers: &inner.headers,
-                body_base64: base64::engine::general_purpose::STANDARD.encode(&body),
+                headers: inner.headers.clone(),
+                body: Arc::clone(body),
                 expires_at,
-            };
-            let Ok(line) = serde_json::to_string(&record) else {
-                continue;
-            };
-            let bytes = line.len() + 1;
-            lines.push((line, bytes));
+            });
         }
-        let mut selected: Vec<String> = Vec::new();
-        let mut total = 0usize;
-        for (line, bytes) in lines.iter().rev() {
-            if *bytes > self.max_file_bytes.saturating_sub(total) {
-                continue;
-            }
-            selected.push(line.clone());
-            total += *bytes;
+        writer.enqueue(PersistSnapshot {
+            now,
+            max_bytes: self.max_bytes,
+            max_file_bytes: self.max_file_bytes,
+            entries,
+            sequence: 0,
+        });
+    }
+
+    fn flush_persistence(&self) -> bool {
+        match &self.writer {
+            Some(writer) => writer.flush(),
+            None => true,
         }
-        selected.reverse();
-        if selected.is_empty() && !file_path.exists() {
-            return;
-        }
-        let contents = if selected.is_empty() {
-            String::new()
-        } else {
-            let mut text = selected.join("\n");
-            text.push('\n');
-            text
-        };
-        // Persistence is best effort: the in-memory response must still return.
-        let _ = write_file_atomic(file_path, &contents);
     }
 
     fn load_persisted(&self) {
@@ -874,6 +1068,10 @@ pub struct IdempotencyStore {
 impl IdempotencyStore {
     /// Build a store from explicit options (memory-only unless `persist_path`).
     pub fn new(options: IdempotencyStoreOptions) -> Self {
+        Self::with_write_fn(options, Arc::new(write_file_atomic))
+    }
+
+    fn with_write_fn(options: IdempotencyStoreOptions, write_file: PersistWriteFn) -> Self {
         let ttl_ms = options.ttl_ms.unwrap_or(IDEMPOTENCY_TTL_MS);
         let max_entries = options.max_entries.unwrap_or(IDEMPOTENCY_MAX_ENTRIES);
         let max_bytes = options.max_bytes.unwrap_or(IDEMPOTENCY_MAX_RESPONSE_BYTES);
@@ -885,6 +1083,18 @@ impl IdempotencyStore {
             .max_file_bytes
             .unwrap_or_else(|| ((max_total_bytes as f64) * 1.5).ceil() as usize + 1024 * 1024)
             .max(1);
+        let writer = options
+            .persist_path
+            .as_ref()
+            .and_then(|path| PersistenceWriter::start(path.clone(), Arc::clone(&write_file)));
+        if options.persist_path.is_some() && writer.is_none() {
+            if let Some(logger) = &options.logger {
+                logger.warn(
+                    crate::logger::LogFields::new(),
+                    "could not start idempotency persistence writer; continuing without persistence",
+                );
+            }
+        }
         let store = Self {
             inner: Arc::new(StoreInner {
                 state: Mutex::new(StoreState::default()),
@@ -896,6 +1106,7 @@ impl IdempotencyStore {
                 max_file_bytes,
                 now,
                 logger: options.logger,
+                writer,
             }),
         };
         store.inner.load_persisted();
@@ -917,9 +1128,18 @@ impl IdempotencyStore {
         let now = (self.inner.now)();
         let removed = self.inner.prune_locked(&mut state, now);
         if removed {
-            self.inner.persist_locked(&mut state);
+            self.inner.persist_locked(&state);
         }
         state.entries.len()
+    }
+
+    /// Wait until every persistence snapshot queued so far has been written.
+    ///
+    /// Returns true when the writer is idle or was not started (memory-only
+    /// store), false when the writer failed. Normal request handling never
+    /// waits on persistence; this is for explicit shutdown and tests.
+    pub fn flush_persistence(&self) -> bool {
+        self.inner.flush_persistence()
     }
 
     /// Handle idempotency for one request.
@@ -941,6 +1161,31 @@ impl IdempotencyStore {
         headers: &HeaderMap,
         body: &Value,
         caller_fingerprint: &str,
+    ) -> Result<IdempotencyDecision, ApiError> {
+        self.handle_with_cancel(
+            method,
+            matched_route,
+            headers,
+            body,
+            caller_fingerprint,
+            None,
+        )
+        .await
+    }
+
+    /// Cancellable variant of [`Self::handle`].
+    ///
+    /// While a duplicate request waits for the pending owner, cancelling
+    /// `cancel` resolves the wait with the documented 499 abort error instead
+    /// of leaving the waiter parked after the caller disconnected.
+    pub async fn handle_with_cancel(
+        &self,
+        method: &str,
+        matched_route: Option<&str>,
+        headers: &HeaderMap,
+        body: &Value,
+        caller_fingerprint: &str,
+        cancel: Option<&CancelToken>,
     ) -> Result<IdempotencyDecision, ApiError> {
         if method != "POST" {
             return Ok(IdempotencyDecision::Bypass);
@@ -977,7 +1222,7 @@ impl IdempotencyStore {
                 let mut state = self.inner.lock();
                 let now = (self.inner.now)();
                 if self.inner.prune_locked(&mut state, now) {
-                    self.inner.persist_locked(&mut state);
+                    self.inner.persist_locked(&state);
                 }
                 if let Some(position) = state
                     .entries
@@ -1013,7 +1258,7 @@ impl IdempotencyStore {
                     // Capacity eviction can remove completed entries from disk
                     // even though this new request is still pending and not
                     // itself persisted.
-                    self.inner.persist_locked(&mut state);
+                    self.inner.persist_locked(&state);
                     if !had_capacity {
                         Action::Uncached
                     } else {
@@ -1040,7 +1285,20 @@ impl IdempotencyStore {
                         if *receiver.borrow() {
                             break;
                         }
-                        if receiver.changed().await.is_err() {
+                        if let Some(token) = cancel {
+                            if token.is_cancelled() {
+                                return Err(aborted_error());
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = token.cancelled() => return Err(aborted_error()),
+                                changed = receiver.changed() => {
+                                    if changed.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        } else if receiver.changed().await.is_err() {
                             break;
                         }
                     }
@@ -1110,6 +1368,9 @@ impl Default for IdempotencyStore {
 }
 
 fn build_body(inner: &EntryInner) -> Vec<u8> {
+    if let Some(body) = &inner.done_body {
+        return body.to_vec();
+    }
     let mut body = Vec::with_capacity(inner.bytes);
     for chunk in &inner.chunks {
         body.extend_from_slice(chunk);
@@ -1127,6 +1388,15 @@ fn conflict_error() -> ApiError {
             param: Some("Idempotency-Key".to_string()),
             ..Default::default()
         },
+    )
+}
+
+fn aborted_error() -> ApiError {
+    ApiError::new(
+        499,
+        ErrorKind::TimeoutError,
+        "Request was aborted.",
+        ApiErrorOptions::default(),
     )
 }
 
@@ -1277,6 +1547,7 @@ impl IdempotencyCapture {
                 // Nothing to subtract: the entry was already removed.
                 inner.bytes = 0;
                 inner.chunks.clear();
+                inner.done_body = None;
             }
             drop(inner);
             drop(state);
@@ -1286,8 +1557,14 @@ impl IdempotencyCapture {
         inner.state = EntryState::Done;
         inner.finished = true;
         inner.expires_at = Some(now + self.store.inner.ttl_ms as f64);
+        let mut body = Vec::with_capacity(inner.bytes);
+        for chunk in &inner.chunks {
+            body.extend_from_slice(chunk);
+        }
+        inner.chunks.clear();
+        inner.done_body = Some(Arc::from(body));
         drop(inner);
-        self.store.inner.persist_locked(&mut state);
+        self.store.inner.persist_locked(&state);
         drop(state);
         self.entry.settled.send_replace(true);
         true
@@ -1367,4 +1644,149 @@ fn stable_stringify(value: &Value) -> String {
 fn body_hash(body: &Value) -> String {
     let digest = Sha256::digest(stable_stringify(body).as_bytes());
     hex::encode(digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn request_headers(key: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("idempotency-key"),
+            HeaderValue::from_str(key).expect("header value"),
+        );
+        headers
+    }
+
+    #[test]
+    fn persistence_runs_on_background_writer_without_blocking_finish_or_store_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("idempotency.jsonl");
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let first_write = Arc::new(AtomicBool::new(true));
+        let write_fn: PersistWriteFn = Arc::new(move |target: &Path, contents: &str| {
+            if first_write.swap(false, AtomicOrdering::SeqCst) {
+                entered_tx.send(()).expect("signal writer entered");
+                release_rx.lock().unwrap().recv().expect("release writer");
+            }
+            std::fs::write(target, contents)
+        });
+        let store = IdempotencyStore::with_write_fn(
+            IdempotencyStoreOptions {
+                persist_path: Some(path.clone()),
+                max_total_bytes: Some(512),
+                now: Some(Arc::new(|| 1_000)),
+                ..Default::default()
+            },
+            write_fn,
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let body = serde_json::json!({"model":"m","messages":[]});
+
+        let first = match runtime
+            .block_on(store.handle(
+                "POST",
+                Some("/v1/chat/completions"),
+                &request_headers("first"),
+                &body,
+                "anonymous",
+            ))
+            .expect("first handle")
+        {
+            IdempotencyDecision::Capture(capture) => capture,
+            other => panic!("expected capture, got {other:?}"),
+        };
+        assert!(first.record_head_ordered(
+            200,
+            &IdempotencyHeaders::from_pairs([("content-type", "application/json")])
+        ));
+        assert!(first.record_chunk(b"first-body"));
+
+        let (result_tx, result_rx) = mpsc::channel();
+        let finisher = std::thread::spawn(move || {
+            let started = Instant::now();
+            let finished = first.finish();
+            let _ = result_tx.send((finished, started.elapsed()));
+        });
+        let (finished, elapsed) = match result_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(result) => result,
+            Err(_) => {
+                let _ = release_tx.send(());
+                let _ = finisher.join();
+                panic!("finish() blocked on persistence I/O");
+            }
+        };
+        finisher.join().expect("finisher thread");
+        assert!(finished);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "finish() blocked for {elapsed:?}"
+        );
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("writer entered blocked write");
+
+        // The store lock is free while the writer is blocked on I/O.
+        let (size_tx, size_rx) = mpsc::channel();
+        let store_for_size = store.clone();
+        let sizer = std::thread::spawn(move || {
+            let _ = size_tx.send(store_for_size.size());
+        });
+        let size = size_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("size() must not block on the persistence writer");
+        sizer.join().expect("sizer thread");
+        assert_eq!(size, 1);
+
+        let second = match runtime
+            .block_on(store.handle(
+                "POST",
+                Some("/v1/chat/completions"),
+                &request_headers("second"),
+                &body,
+                "anonymous",
+            ))
+            .expect("second handle")
+        {
+            IdempotencyDecision::Capture(capture) => capture,
+            other => panic!("expected capture, got {other:?}"),
+        };
+        assert!(second.record_head_ordered(
+            200,
+            &IdempotencyHeaders::from_pairs([("content-type", "application/json")])
+        ));
+        assert!(second.record_chunk(b"second-body"));
+        let started = Instant::now();
+        assert!(second.finish());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "second finish() blocked on the blocked persistence writer"
+        );
+
+        release_tx.send(()).expect("release writer");
+        assert!(store.flush_persistence());
+        let contents = std::fs::read_to_string(&path).expect("persisted file");
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 2, "latest coalesced snapshot wins");
+        let scopes: Vec<String> = lines
+            .iter()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).expect("persisted line")["scope"]
+                    .as_str()
+                    .expect("scope")
+                    .to_string()
+            })
+            .collect();
+        assert!(scopes.iter().any(|scope| scope.ends_with("\u{0}first")));
+        assert!(scopes.iter().any(|scope| scope.ends_with("\u{0}second")));
+    }
 }
