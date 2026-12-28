@@ -420,8 +420,12 @@ async fn launch(
             Ok(guard) => return guard,
             Err(failure) => {
                 let (guard, message) = *failure;
-                let retryable =
-                    message.contains("EADDRINUSE") || message.contains("address already in use");
+                let lower = message.to_ascii_lowercase();
+                let retryable = lower.contains("eaddrinuse")
+                    || lower.contains("address already in use")
+                    || lower.contains("only one usage of each socket address")
+                    || lower.contains("os error 98")
+                    || lower.contains("os error 10048");
                 drop(guard);
                 if retryable && attempt < 5 {
                     continue;
