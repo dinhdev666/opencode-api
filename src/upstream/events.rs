@@ -902,6 +902,16 @@ impl EventHub {
 
     /// Resolve once the stream is established, or after `timeout`.
     pub async fn ensure_connected(&self, timeout: Duration) -> bool {
+        self.ensure_connected_with_cancel(timeout, None).await
+    }
+
+    /// Resolve once the stream is established, after `timeout`, or when
+    /// `cancel` fires. Dropping the returned future also removes its waiter.
+    pub async fn ensure_connected_with_cancel(
+        &self,
+        timeout: Duration,
+        cancel: Option<CancelToken>,
+    ) -> bool {
         self.start();
         if let Some(hook) = &self.inner.after_ensure_start {
             hook();
@@ -922,17 +932,26 @@ impl EventHub {
             state.waiters.push((id, sender));
             (id, receiver)
         };
-        let result = match tokio::time::timeout(timeout, receiver).await {
-            Ok(Ok(connected)) => connected,
-            // The timeout firing after the connection was established still
-            // reports the current state, like the Node oracle.
-            Ok(Err(_)) => false,
-            Err(_) => self.connected(),
+        let _waiter = EnsureWaiter { hub: self, id };
+        let wait = async {
+            match tokio::time::timeout(timeout, receiver).await {
+                Ok(Ok(connected)) => connected,
+                // The timeout firing after the connection was established still
+                // reports the current state, like the Node oracle.
+                Ok(Err(_)) => false,
+                Err(_) => self.connected(),
+            }
         };
-        self.state()
-            .waiters
-            .retain(|(waiter_id, _)| *waiter_id != id);
-        result
+        match cancel {
+            Some(token) => {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => self.connected(),
+                    result = wait => result,
+                }
+            }
+            None => wait.await,
+        }
     }
 
     /// Register a listener for events belonging to `session_id`.
@@ -1011,6 +1030,20 @@ impl EventHub {
             _subscription: subscription,
             _reconnect: reconnect,
         }
+    }
+}
+
+struct EnsureWaiter<'a> {
+    hub: &'a EventHub,
+    id: u64,
+}
+
+impl Drop for EnsureWaiter<'_> {
+    fn drop(&mut self) {
+        self.hub
+            .state()
+            .waiters
+            .retain(|(waiter_id, _)| *waiter_id != self.id);
     }
 }
 
@@ -1268,4 +1301,112 @@ fn find_boundary(buffer: &str) -> Option<(usize, usize)> {
         index += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use async_trait::async_trait;
+    use url::Url;
+
+    use crate::config::{load_config_from, LogLevel};
+    use crate::errors::ApiError;
+    use crate::upstream::process::{
+        EndpointSource, UpstreamControl, UpstreamEndpoint, UpstreamStatus,
+    };
+
+    struct UnreachableUpstream {
+        url: Url,
+    }
+
+    #[async_trait]
+    impl UpstreamControl for UnreachableUpstream {
+        async fn resolve(&self) -> Result<UpstreamEndpoint, ApiError> {
+            Ok(UpstreamEndpoint {
+                url: self.url.clone(),
+                password: None,
+                source: EndpointSource::Env,
+                binary: None,
+                pid: None,
+                version: None,
+                generation: 1,
+            })
+        }
+
+        fn mark_stale(&self, _reason: &str, _generation: Option<u64>) {}
+
+        fn reprobe(&self, _reason: &str, _generation: Option<u64>) {}
+
+        fn status(&self) -> UpstreamStatus {
+            UpstreamStatus {
+                ready: true,
+                source: Some(EndpointSource::Env),
+                url: Some(self.url.to_string()),
+                pid: None,
+                binary: None,
+                last_error: None,
+                last_started_at: None,
+                stderr_tail: Vec::new(),
+            }
+        }
+    }
+
+    fn test_hub() -> (EventHub, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env: HashMap<String, String> = HashMap::new();
+        let mut config: Config =
+            load_config_from(&env, dir.path(), false, |_| {}).expect("test config");
+        config.log_level = LogLevel::Silent;
+        config.log_pretty = false;
+        let metrics = Metrics::new(false);
+        let logger = Logger::new(&config);
+        let upstream = Arc::new(UnreachableUpstream {
+            url: Url::parse("http://127.0.0.1:9").expect("url"),
+        });
+        let client = OpencodeClient::new(config.clone(), upstream, metrics.clone(), logger.clone());
+        let hub = EventHub::new(client, config, metrics, logger);
+        (hub, dir)
+    }
+
+    #[tokio::test]
+    async fn dropping_ensure_connected_future_removes_its_waiter() {
+        let (hub, _dir) = test_hub();
+        let mut future = Box::pin(hub.ensure_connected(Duration::from_secs(5)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), future.as_mut())
+                .await
+                .is_err()
+        );
+        assert_eq!(hub.state().waiters.len(), 1);
+        drop(future);
+        assert!(
+            hub.state().waiters.is_empty(),
+            "dropping a pending ensure_connected future must remove its waiter"
+        );
+        hub.stop().await;
+    }
+
+    #[tokio::test]
+    async fn ensure_connected_with_cancel_removes_waiter_on_cancel() {
+        let (hub, _dir) = test_hub();
+        let token = CancelToken::new();
+        let cancel = token.clone();
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            token.cancel();
+        });
+        let started = Instant::now();
+        let connected = hub
+            .ensure_connected_with_cancel(Duration::from_secs(5), Some(cancel))
+            .await;
+        canceller.await.expect("canceller task");
+        assert!(!connected);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(hub.state().waiters.is_empty());
+        hub.stop().await;
+    }
 }

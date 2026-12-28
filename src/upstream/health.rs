@@ -295,6 +295,31 @@ impl ModelHealthRegistry {
             .map(|record| view(record, now))
     }
 
+    /// Remove one tracked model and return its previous health state.
+    pub fn reset(&self, model: &str) -> Option<ModelHealthEntry> {
+        let now = (self.now)();
+        let mut state = lock(&self.state);
+        let index = state
+            .entries
+            .iter()
+            .position(|record| record.model == model)?;
+        let record = state.entries.remove(index);
+        Some(view(&record, now))
+    }
+
+    /// Remove every tracked model and return the cleared health entries.
+    pub fn reset_all(&self) -> Vec<ModelHealthEntry> {
+        let now = (self.now)();
+        let mut state = lock(&self.state);
+        let mut entries: Vec<ModelHealthEntry> = state
+            .entries
+            .drain(..)
+            .map(|record| view(&record, now))
+            .collect();
+        sort_entries(&mut entries);
+        entries
+    }
+
     /// Read-only snapshot of every tracked model, sorted by model id.
     pub fn snapshot(&self) -> ModelHealthSnapshot {
         let now = (self.now)();
@@ -304,9 +329,7 @@ impl ModelHealthRegistry {
             .iter()
             .map(|record| view(record, now))
             .collect();
-        entries.sort_by(|left, right| {
-            COLLATOR.with(|collator| collator.compare(&left.model, &right.model))
-        });
+        sort_entries(&mut entries);
         ModelHealthSnapshot {
             checked_at: now,
             default_cooldown_ms: self.default_cooldown_ms,
@@ -330,11 +353,22 @@ thread_local! {
     };
 }
 
+fn sort_entries(entries: &mut [ModelHealthEntry]) {
+    entries.sort_by(|left, right| {
+        COLLATOR.with(|collator| collator.compare(&left.model, &right.model))
+    });
+}
+
 /// True for provider/model overload and rate-limit failures worth remembering.
 pub fn is_retryable_model_failure(error: &ModelFailureLike) -> bool {
     if matches!(
         error.code.as_deref(),
-        Some("request_cancelled" | "upstream_unauthorized")
+        Some(
+            "request_cancelled"
+                | "upstream_unauthorized"
+                | "event_stream_unavailable"
+                | "event_stream_lost"
+        )
     ) {
         return false;
     }

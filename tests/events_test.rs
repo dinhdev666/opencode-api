@@ -36,6 +36,7 @@ use opencode_api::upstream::events::{
 use opencode_api::upstream::process::{
     basic_auth_header, EndpointSource, UpstreamControl, UpstreamEndpoint, UpstreamStatus,
 };
+use opencode_api::CancelToken;
 
 // ------------------------------------------------------------- fake upstream ---
 
@@ -1860,6 +1861,35 @@ async fn ensure_connected_concurrent_with_stop_returns_false_promptly() {
     assert!(stopped_at.elapsed() < Duration::from_millis(500));
     assert!(!fixture.hub.connected());
     assert_eq!(fixture.gauge(), 0.0);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn ensure_connected_with_cancel_returns_promptly_when_cancelled() {
+    let fixture = Fixture::start(
+        |mut socket, _connection| async move {
+            hold_until_closed(&mut socket).await;
+        },
+        FixtureOptions::default(),
+    )
+    .await;
+    let token = CancelToken::new();
+    let cancel = token.clone();
+    let hub = fixture.hub.clone();
+    let task = tokio::spawn(async move {
+        hub.ensure_connected_with_cancel(Duration::from_secs(5), Some(cancel))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started = Instant::now();
+    token.cancel();
+    let result = tokio::time::timeout(Duration::from_millis(500), task)
+        .await
+        .expect("cancellation must not wait for the five second timeout")
+        .expect("join ensure_connected task");
+    assert!(!result);
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(!fixture.hub.connected());
     fixture.close().await;
 }
 

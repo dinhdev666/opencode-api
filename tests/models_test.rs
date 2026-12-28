@@ -1278,6 +1278,12 @@ fn retryable_failure_classification_matches_the_oracle() {
         Some(429),
         Some("request_cancelled")
     )));
+    for code in ["event_stream_unavailable", "event_stream_lost"] {
+        assert!(
+            !is_retryable_model_failure(&failure(Some(503), Some(code))),
+            "{code} is a gateway-local event-stream failure, not a model failure"
+        );
+    }
 }
 
 #[test]
@@ -1716,6 +1722,192 @@ fn model_registry_exposes_the_health_circuit_breaker() {
     assert_eq!(success.consecutive_failures, 0);
     assert_eq!(success.last_success_at, Some(1_060_000));
     assert!(registry.model_health("unknown/model").is_none());
+}
+
+#[test]
+fn health_registry_reset_clears_one_entry_or_all_entries() {
+    let clock = ManualClock::new(1_000);
+    let registry = ModelHealthRegistry::new(ModelHealthOptions {
+        now: Some(clock.clock()),
+        ..ModelHealthOptions::default()
+    });
+    let failure = ApiError::unavailable("busy").with_code("overloaded_error");
+    assert!(registry.record_failure("model/a", &failure));
+    assert!(registry.record_failure("model/b", &failure));
+
+    let previous = registry.reset("model/a").expect("previous entry");
+    assert_eq!(previous.model, "model/a");
+    assert_eq!(previous.state, "open");
+    assert!(!previous.healthy);
+    assert!(registry.entry("model/a").is_none());
+    assert!(registry.is_healthy("model/a"));
+    assert!(registry.reset("model/a").is_none());
+    assert_eq!(
+        registry
+            .snapshot()
+            .entries
+            .iter()
+            .map(|entry| entry.model.as_str())
+            .collect::<Vec<_>>(),
+        vec!["model/b"]
+    );
+
+    let cleared = registry.reset_all();
+    assert_eq!(
+        cleared
+            .iter()
+            .map(|entry| entry.model.as_str())
+            .collect::<Vec<_>>(),
+        vec!["model/b"]
+    );
+    assert!(registry.snapshot().entries.is_empty());
+    assert!(registry.is_healthy("model/b"));
+    assert!(registry.reset_all().is_empty());
+}
+
+#[tokio::test]
+async fn model_registry_health_reset_wrappers_normalize_and_clear() {
+    let clock = ManualClock::new(1_000_000);
+    let source = ScriptedSource::new();
+    let config = config_with(|config| {
+        config.model_cache_ttl_ms = 60_000;
+        config.model_aliases = aliases(&[
+            ("fast", "opencode/seaglass-alpha-free#high"),
+            ("friendly", "opencode/seaglass-alpha-free"),
+        ]);
+    });
+    let registry = registry_with(
+        &source,
+        config.clone(),
+        Logger::new(&config),
+        ModelRegistryOptions {
+            now: Some(clock.clock()),
+            health: ModelHealthOptions::default(),
+            retry_delays_ms: Some(Vec::new()),
+        },
+    );
+    registry.list().await.expect("load catalogue");
+    let failure = ApiError::new(
+        429,
+        opencode_api::errors::ErrorKind::RateLimitError,
+        "limited",
+        opencode_api::errors::ApiErrorOptions {
+            code: Some("provider.free-limit".to_string()),
+            retry_after_ms: Some(60_000),
+            ..opencode_api::errors::ApiErrorOptions::default()
+        },
+    );
+    let primary = "opencode/seaglass-alpha-free";
+    let fallback = "opencode/big-pickle";
+    assert!(registry.record_model_failure("fast", &failure));
+    assert!(registry.record_model_failure(fallback, &failure));
+
+    let previous = registry
+        .reset_model_health("Seaglass Alpha Free")
+        .expect("alias-resolved previous entry");
+    assert_eq!(previous.model, primary);
+    assert_eq!(previous.state, "open");
+    assert!(registry.is_model_healthy("fast"));
+    assert!(registry.model_health(primary).is_none());
+    assert!(registry.reset_model_health(primary).is_none());
+
+    let cleared = registry.reset_all_model_health();
+    assert_eq!(
+        cleared
+            .iter()
+            .map(|entry| entry.model.as_str())
+            .collect::<Vec<_>>(),
+        vec!["opencode/big-pickle"]
+    );
+    assert!(registry.health_snapshot().entries.is_empty());
+    assert!(registry.is_model_healthy(fallback));
+}
+
+#[tokio::test]
+async fn model_health_keys_normalize_aliases_variants_bare_and_display_names() {
+    let clock = ManualClock::new(1_000_000);
+    let source = ScriptedSource::new();
+    let config = config_with(|config| {
+        config.model_cache_ttl_ms = 60_000;
+        config.model_aliases = aliases(&[
+            ("fast", "opencode/seaglass-alpha-free#high"),
+            ("friendly", "opencode/seaglass-alpha-free"),
+        ]);
+    });
+    let registry = registry_with(
+        &source,
+        config.clone(),
+        Logger::new(&config),
+        ModelRegistryOptions {
+            now: Some(clock.clock()),
+            health: ModelHealthOptions::default(),
+            retry_delays_ms: Some(Vec::new()),
+        },
+    );
+    registry.list().await.expect("load catalogue");
+    let failure = ApiError::new(
+        429,
+        opencode_api::errors::ErrorKind::RateLimitError,
+        "limited",
+        opencode_api::errors::ApiErrorOptions {
+            code: Some("provider.free-limit".to_string()),
+            retry_after_ms: Some(60_000),
+            ..opencode_api::errors::ApiErrorOptions::default()
+        },
+    );
+    let canonical = "opencode/seaglass-alpha-free";
+    let spellings = [
+        canonical,
+        "seaglass-alpha-free",
+        "Seaglass Alpha Free",
+        "opencode/seaglass-alpha-free#high",
+        "fast",
+        "friendly",
+    ];
+
+    assert!(registry.record_model_failure("fast", &failure));
+    for spelling in spellings {
+        assert!(
+            !registry.is_model_healthy(spelling),
+            "{spelling} must share the canonical cooldown"
+        );
+    }
+    let snapshot = registry.health_snapshot();
+    assert_eq!(snapshot.entries.len(), 1);
+    assert_eq!(snapshot.entries[0].model, canonical);
+    assert_eq!(snapshot.entries[0].consecutive_failures, 1);
+
+    assert!(registry.record_model_failure("Seaglass Alpha Free", &failure));
+    assert_eq!(registry.health_snapshot().entries.len(), 1);
+    assert_eq!(
+        registry
+            .model_health("seaglass-alpha-free")
+            .expect("canonical entry")
+            .consecutive_failures,
+        2
+    );
+    assert_eq!(
+        registry
+            .model_health("opencode/seaglass-alpha-free#low")
+            .expect("variant-spelled lookup")
+            .model,
+        canonical
+    );
+
+    registry.record_model_success("opencode/seaglass-alpha-free#low");
+    for spelling in spellings {
+        assert!(
+            registry.is_model_healthy(spelling),
+            "{spelling} must see the canonical success"
+        );
+    }
+    assert_eq!(
+        registry
+            .model_health("friendly")
+            .expect("alias lookup after success")
+            .consecutive_failures,
+        0
+    );
 }
 
 #[test]

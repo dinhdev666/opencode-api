@@ -886,6 +886,13 @@ fn error_of(events: &[CompletionEvent]) -> &ApiError {
     }
 }
 
+fn epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 // ------------------------------------------------------------------ tests ---
 
 #[tokio::test]
@@ -1540,6 +1547,92 @@ async fn unorderable_leftover_terminal_frame_is_held_and_discarded() {
     let second = harness.collect(second_request).await.expect("second");
     assert_eq!(second.text, "Second");
     assert_eq!(second.finish_reason, FinishReason::Stop);
+    assert!(
+        harness
+            .metrics
+            .event_frames_dropped
+            .get(&[("reason", "stale")])
+            >= 1.0
+    );
+}
+
+#[tokio::test]
+async fn timed_terminal_only_first_frame_is_processed_instead_of_held() {
+    let harness = Harness::start(HarnessOptions::default()).await;
+    let deps = harness.deps.clone();
+    let task = tokio::spawn(async move {
+        collect_completion_core(request(), deps, CompletionOptions::default()).await
+    });
+    harness.wait_for_prompt(1).await;
+    let now = epoch_ms();
+    harness.push_event_created(
+        "ses_test",
+        "session.step.ended",
+        now,
+        json!({ "assistantMessageID": "msg_a1", "finish": "stop" }),
+    );
+    harness.push_event_created(
+        "ses_test",
+        "session.execution.succeeded",
+        now,
+        json!({ "assistantMessageID": "msg_a1" }),
+    );
+    let collected = tokio::time::timeout(Duration::from_millis(1_000), task)
+        .await
+        .expect("a timed terminal-first frame must not be held until the request timeout")
+        .expect("join")
+        .expect("collect");
+    assert_eq!(collected.finish_reason, FinishReason::Stop);
+    assert_eq!(collected.message_id, "msg_a1");
+    assert_eq!(
+        harness
+            .metrics
+            .event_frames_dropped
+            .get(&[("reason", "stale")]),
+        0.0
+    );
+}
+
+#[tokio::test]
+async fn untimed_terminal_only_first_frame_is_held_until_a_turn_frame_arrives() {
+    let harness = Harness::start(HarnessOptions::default()).await;
+    let deps = harness.deps.clone();
+    let task = tokio::spawn(async move {
+        collect_completion_core(request(), deps, CompletionOptions::default()).await
+    });
+    harness.wait_for_prompt(1).await;
+    harness.push_event(
+        "ses_test",
+        "session.execution.interrupted",
+        json!({ "assistantMessageID": "msg_old" }),
+    );
+    harness.push_event(
+        "ses_test",
+        "session.step.started",
+        json!({ "assistantMessageID": "msg_a1" }),
+    );
+    harness.push_event(
+        "ses_test",
+        "session.text.delta",
+        json!({ "assistantMessageID": "msg_a1", "ordinal": 0, "delta": "Fresh" }),
+    );
+    harness.push_event(
+        "ses_test",
+        "session.step.ended",
+        json!({ "assistantMessageID": "msg_a1", "finish": "stop" }),
+    );
+    harness.push_event(
+        "ses_test",
+        "session.execution.succeeded",
+        json!({ "assistantMessageID": "msg_a1" }),
+    );
+    let collected = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("turn timeout")
+        .expect("join")
+        .expect("collect");
+    assert_eq!(collected.text, "Fresh");
+    assert_eq!(collected.finish_reason, FinishReason::Stop);
     assert!(
         harness
             .metrics
@@ -2558,6 +2651,137 @@ async fn reconnect_gap_without_proof_fails_event_stream_lost() {
 }
 
 #[tokio::test]
+async fn reconnect_gap_rejects_intermediate_tool_calls_step() {
+    let harness = Harness::start(HarnessOptions {
+        event_grace_ms: 50,
+        request_timeout_ms: 5_000,
+        first_token_timeout_ms: 5_000,
+        ..Default::default()
+    })
+    .await;
+    let mut stream = run_completion_core(
+        request(),
+        harness.deps.clone(),
+        CompletionOptions::default(),
+    );
+    start_event(&mut stream).await;
+    let now = epoch_ms();
+    harness.set_messages_response(
+        200,
+        json!({ "data": [
+            {
+                "type": "user",
+                "id": "msg_u1",
+                "time": { "created": now },
+                "text": "Hello"
+            },
+            {
+                "type": "assistant",
+                "id": "msg_a1",
+                "time": { "created": now, "completed": now },
+                "finish": "tool-calls",
+                "content": [{ "type": "text", "text": "step one" }]
+            },
+            {
+                "type": "assistant",
+                "id": "msg_a2",
+                "time": { "created": now, "completed": now },
+                "finish": "tool-calls",
+                "content": [{ "type": "text", "text": "step two" }]
+            }
+        ] }),
+    );
+    harness.push_event(
+        "ses_test",
+        "session.step.started",
+        json!({ "assistantMessageID": "msg_a1" }),
+    );
+    harness.push_event(
+        "ses_test",
+        "session.text.delta",
+        json!({ "assistantMessageID": "msg_a1", "ordinal": 0, "delta": "step one" }),
+    );
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("event timeout")
+            .expect("stream ended early");
+        if matches!(event, CompletionEvent::TextDelta { .. }) {
+            break;
+        }
+    }
+    harness.close_event_stream();
+    let rest = drain(&mut stream).await;
+    let error = error_of(&rest);
+    assert_eq!(error.status, 503);
+    assert_eq!(error.code, "event_stream_lost");
+    assert_eq!(harness.message_requests().len(), 1);
+    assert_eq!(harness.interrupted(), vec!["ses_test".to_string()]);
+    assert_eq!(harness.deps.sessions.size().await, 0);
+}
+
+#[tokio::test]
+async fn reconnect_gap_recovers_final_tool_calls_step_with_execution_idle() {
+    let harness = Harness::start(HarnessOptions {
+        event_grace_ms: 50,
+        request_timeout_ms: 5_000,
+        first_token_timeout_ms: 5_000,
+        ..Default::default()
+    })
+    .await;
+    let mut stream = run_completion_core(
+        request(),
+        harness.deps.clone(),
+        CompletionOptions::default(),
+    );
+    start_event(&mut stream).await;
+    let now = epoch_ms();
+    harness.set_messages_response(
+        200,
+        json!({ "data": [
+            {
+                "type": "assistant",
+                "id": "msg_a1",
+                "time": { "created": now, "completed": now },
+                "finish": "tool-calls",
+                "content": [{ "type": "text", "text": "final step" }]
+            },
+            {
+                "type": "idle",
+                "id": "msg_i1",
+                "outcome": "succeeded",
+                "time": { "created": now, "completed": now }
+            }
+        ] }),
+    );
+    harness.push_event(
+        "ses_test",
+        "session.step.started",
+        json!({ "assistantMessageID": "msg_a1" }),
+    );
+    harness.push_event(
+        "ses_test",
+        "session.text.delta",
+        json!({ "assistantMessageID": "msg_a1", "ordinal": 0, "delta": "final" }),
+    );
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("event timeout")
+            .expect("stream ended early");
+        if matches!(event, CompletionEvent::TextDelta { .. }) {
+            break;
+        }
+    }
+    harness.close_event_stream();
+    let rest = drain(&mut stream).await;
+    let collected = aggregate_completion_events(&request(), rest, "build").expect("recovered");
+    assert_eq!(collected.text, "final step");
+    assert_eq!(collected.finish_reason, FinishReason::Stop);
+    assert_eq!(harness.message_requests().len(), 1);
+}
+
+#[tokio::test]
 async fn reconnect_while_prompt_in_flight_is_not_a_gap() {
     let harness = Harness::start(HarnessOptions {
         event_grace_ms: 50,
@@ -2985,6 +3209,104 @@ async fn operator_cancel_during_reconciliation_preserves_abort_reason() {
     assert_eq!(harness.interrupted(), vec!["ses_test".to_string()]);
     assert_eq!(harness.deleted(), vec!["ses_test".to_string()]);
     assert_eq!(harness.deps.sessions.size().await, 0);
+}
+
+#[tokio::test]
+async fn gap_reconciliation_skips_the_message_call_when_the_budget_is_exhausted() {
+    let harness = Harness::start(HarnessOptions {
+        event_grace_ms: 5_000,
+        request_timeout_ms: 100,
+        first_token_timeout_ms: 5_000,
+        ..Default::default()
+    })
+    .await;
+    let mut stream = run_completion_core(
+        request(),
+        harness.deps.clone(),
+        CompletionOptions::default(),
+    );
+    start_event(&mut stream).await;
+    harness.push_event(
+        "ses_test",
+        "session.step.started",
+        json!({ "assistantMessageID": "msg_a1" }),
+    );
+    harness.push_event(
+        "ses_test",
+        "session.text.delta",
+        json!({ "assistantMessageID": "msg_a1", "ordinal": 0, "delta": "partial" }),
+    );
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("event timeout")
+            .expect("stream ended early");
+        if matches!(event, CompletionEvent::TextDelta { .. }) {
+            break;
+        }
+    }
+    harness.close_event_stream();
+    let rest = tokio::time::timeout(Duration::from_secs(2), drain(&mut stream))
+        .await
+        .expect("budget timeout");
+    let error = error_of(&rest);
+    assert_eq!(error.status, 503);
+    assert_eq!(error.code, "event_stream_lost");
+    assert!(
+        harness.message_requests().is_empty(),
+        "reconciliation must not issue a request after the budget is exhausted"
+    );
+}
+
+#[tokio::test]
+async fn gap_reconciliation_timeout_is_clamped_to_the_remaining_budget() {
+    let harness = Harness::start(HarnessOptions {
+        event_grace_ms: 10,
+        request_timeout_ms: 1_100,
+        first_token_timeout_ms: 5_000,
+        ..Default::default()
+    })
+    .await;
+    harness.set_messages_delay(800);
+    let mut stream = run_completion_core(
+        request(),
+        harness.deps.clone(),
+        CompletionOptions::default(),
+    );
+    start_event(&mut stream).await;
+    harness.push_event(
+        "ses_test",
+        "session.step.started",
+        json!({ "assistantMessageID": "msg_a1" }),
+    );
+    harness.push_event(
+        "ses_test",
+        "session.text.delta",
+        json!({ "assistantMessageID": "msg_a1", "ordinal": 0, "delta": "partial" }),
+    );
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("event timeout")
+            .expect("stream ended early");
+        if matches!(event, CompletionEvent::TextDelta { .. }) {
+            break;
+        }
+    }
+    harness.close_event_stream();
+    let closed_at = Instant::now();
+    let rest = tokio::time::timeout(Duration::from_secs(2), drain(&mut stream))
+        .await
+        .expect("turn must finish inside the request budget");
+    let elapsed = closed_at.elapsed();
+    let error = error_of(&rest);
+    assert_eq!(error.status, 503);
+    assert_eq!(error.code, "event_stream_lost");
+    assert_eq!(harness.message_requests().len(), 1);
+    assert!(
+        elapsed < Duration::from_millis(1_180),
+        "reconciliation exceeded the remaining budget by the old 250 ms floor: {elapsed:?}"
+    );
 }
 
 #[tokio::test]
