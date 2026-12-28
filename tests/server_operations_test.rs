@@ -2088,6 +2088,7 @@ fn startup_config_errors_fail_with_a_clear_message_and_exit_one() {
     assert!(stderr.contains("OPENCODE_SERVER_URL"), "{stderr}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn gateway_boots_answers_probes_and_exits_cleanly_on_signals() {
     let client = reqwest::Client::new();
@@ -2168,6 +2169,7 @@ async fn gateway_boots_answers_probes_and_exits_cleanly_on_signals() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn gateway_startup_notes_report_the_default_key_and_short_credentials() {
     let client = reqwest::Client::new();

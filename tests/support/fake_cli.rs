@@ -376,15 +376,12 @@ fi
                     script.push_str("  sleep 0.2\n");
                     script.push_str("done\n");
                 } else {
-                    script.push_str("child=\"\"\n");
                     script.push_str(
-                        "trap 'printf \"%s\\n\" TERM >> \"$SIGNALLOG\"; if [ -n \"$child\" ]; then kill \"$child\" 2>/dev/null; fi; exit 0' TERM INT\n",
+                        "trap 'printf \"%s\\n\" TERM >> \"$SIGNALLOG\"; exit 0' TERM INT\n",
                     );
                     script.push_str("while true; do\n");
                     script.push_str(&crash_check);
-                    script.push_str("  sleep 0.2 &\n");
-                    script.push_str("  child=$!\n");
-                    script.push_str("  wait \"$child\" || true\n");
+                    script.push_str("  sleep 0.2\n");
                     script.push_str("done\n");
                 }
             }

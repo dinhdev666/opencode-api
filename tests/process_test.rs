@@ -726,15 +726,21 @@ async fn immediate_exit_after_readiness_is_not_published_as_healthy() {
         ..Default::default()
     });
     let options = UpstreamProcessOptions {
-        after_child_adopted: Some(Arc::new(|pid: u32| {
-            // Hold publication open until the child has exited and the driver
-            // has observed it, deterministically reproducing the race.
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline && is_process_alive(Some(pid)) {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        })),
+        after_child_adopted: Some(Arc::new(
+            |_pid: u32, exited: Arc<std::sync::atomic::AtomicBool>| {
+                // Hold publication open until the child has exited and the driver
+                // has observed it, deterministically reproducing the race.
+                Box::pin(async move {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    while !exited.load(std::sync::atomic::Ordering::Acquire)
+                        && tokio::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                })
+            },
+        )),
         ..no_discovery()
     };
     let fixture = fixture(Some(&fake), |_| {}, options);

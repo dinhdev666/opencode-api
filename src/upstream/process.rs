@@ -135,6 +135,11 @@ pub type DiscoverFuture =
 pub type DiscoverFn = Arc<dyn Fn() -> DiscoverFuture + Send + Sync>;
 /// Injectable CLI binary lookup.
 pub type FindBinaryFn = Arc<dyn Fn(Option<&str>) -> Option<PathBuf> + Send + Sync>;
+/// Future returned by the async child-adoption test seam.
+pub type AfterChildAdoptedFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+/// Async child-adoption test seam; receives the child PID and its exited flag.
+pub type AfterChildAdoptedFn =
+    Arc<dyn Fn(u32, Arc<AtomicBool>) -> AfterChildAdoptedFuture + Send + Sync>;
 
 /// Test seams and bounded-time overrides for [`UpstreamProcess`].
 #[derive(Clone, Default)]
@@ -154,7 +159,7 @@ pub struct UpstreamProcessOptions {
     /// Test seam invoked with the child PID after it is adopted and before its
     /// start is published. Production leaves this unset; concurrency tests use
     /// it to hold the publication open until the child has exited.
-    pub after_child_adopted: Option<Arc<dyn Fn(u32) + Send + Sync>>,
+    pub after_child_adopted: Option<AfterChildAdoptedFn>,
 }
 
 /// Bounded tail of a child stream.
@@ -1389,10 +1394,9 @@ impl Shared {
         if state.stop_generation != stop_generation {
             return PublishOutcome::Rejected(stopped_while_starting_error());
         }
-        let adopted_alive = state
-            .child
-            .as_ref()
-            .is_some_and(|adopted| adopted.id == child.id && !adopted.is_exited());
+        let adopted_alive = state.child.as_ref().is_some_and(|adopted| {
+            adopted.id == child.id && !adopted.is_exited() && is_process_alive(Some(child.pid))
+        });
         if !adopted_alive {
             let exit = child.exit_rx.borrow().clone();
             return PublishOutcome::ChildExited {
@@ -1482,7 +1486,7 @@ impl Shared {
                     }
                     self.adopt(&spawned.child);
                     if let Some(hook) = &self.options.after_child_adopted {
-                        hook(spawned.child.pid);
+                        hook(spawned.child.pid, spawned.child.exited.clone()).await;
                     }
                     return Ok(spawned);
                 }
