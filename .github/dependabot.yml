@@ -16,6 +16,22 @@ updates:
     open-pull-requests-limit: 10
     commit-message:
       prefix: "build(deps)"
+    ignore:
+      # Keep automated Cargo updates compatible with the Rust 1.85 MSRV and
+      # the deliberate exact pins:
+      # * uuid 1.30 requires rustc 1.89 (Cargo.toml pins =1.18.1).
+      # * sha2 0.11 requires rustc 1.88.
+      # * icu_locale_core 2.4 requires rustc 1.88 (pinned =2.1.1 with
+      #   icu_collator =2.1.2).
+      # * base64 0.23 is a breaking 0.x upgrade whose Dependabot PR body
+      #   exceeds the 72-column commit-message limit.
+      # Revisit this list only when the MSRV or the pins are deliberately
+      # changed.
+      - dependency-name: "uuid"
+      - dependency-name: "sha2"
+      - dependency-name: "icu_collator"
+      - dependency-name: "icu_locale_core"
+      - dependency-name: "base64"
     groups:
       # Routine dev-tool bumps land as one pull request instead of one per
       # crate. Runtime dependencies keep individual pull requests because they
