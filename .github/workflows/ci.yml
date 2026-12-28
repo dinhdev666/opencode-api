@@ -287,6 +287,9 @@ jobs:
               docker logs "$container_id" 2>&1 || true
               exit 1
             fi
+            curl --silent --max-time 2 \
+              -H "Authorization: Bearer ci-docker-smoke-key" \
+              "http://127.0.0.1:${port}/v1/models" >/dev/null || true
             if curl --fail --silent --show-error --max-time 2 \
               "http://127.0.0.1:${port}/ready" >/dev/null; then
               ready="true"
@@ -350,6 +353,9 @@ jobs:
               docker logs "$container_id" 2>&1 || true
               exit 1
             fi
+            curl --silent --max-time 2 \
+              -H "Authorization: Bearer sk-dummy-123" \
+              "http://127.0.0.1:${port}/v1/models" >/dev/null || true
             if curl --fail --silent --show-error --max-time 2 \
               "http://127.0.0.1:${port}/ready" >/dev/null; then
               ready="true"

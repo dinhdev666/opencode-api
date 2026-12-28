@@ -1919,7 +1919,7 @@ fn explicit_path_and_path_lookup_follow_the_documented_order() {
         env,
         home: root.path().to_path_buf(),
         cwd: root.path().to_path_buf(),
-        platform: Platform::Unix,
+        platform: Platform::current(),
     };
     assert_eq!(context.find_opencode_binary(None), Some(path_binary));
 }

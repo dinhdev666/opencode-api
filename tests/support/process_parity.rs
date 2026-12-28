@@ -268,6 +268,7 @@ pub fn process_log_rotation() -> ProcessScenario {
             post_ready_stderr: vec![
                 "stderr line carries Authorization: Basic c2VjcmV0\n".to_owned()
             ],
+            stderr_delay_ms: 60,
             ..Default::default()
         },
         env: EnvOverrides::from([("OPENCODE_UPSTREAM_LOG_MAX_BYTES", "140")]),

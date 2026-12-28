@@ -54,6 +54,8 @@ pub struct FakeCliConfig {
     pub post_ready_stdout: Vec<String>,
     /// Output written to stderr after the readiness lines.
     pub post_ready_stderr: Vec<String>,
+    /// Delay between post-ready stdout and stderr output.
+    pub stderr_delay_ms: u64,
     /// Delay between scripted output chunks, so the parent reads them as
     /// separate pipe chunks.
     pub chunk_delay_ms: u64,
@@ -78,6 +80,7 @@ impl Default for FakeCliConfig {
             stderr_chunks: Vec::new(),
             post_ready_stdout: Vec::new(),
             post_ready_stderr: Vec::new(),
+            stderr_delay_ms: 0,
             chunk_delay_ms: 0,
             crash_file: None,
             crash_signal: None,
@@ -359,6 +362,9 @@ fi
                 script.push_str("printf '%s\\n' \"server password ${password}\"\n");
             }
             emit_chunks(&mut script, &config.post_ready_stdout, false);
+            if config.stderr_delay_ms > 0 {
+                let _ = writeln!(script, "sleep {}", seconds(config.stderr_delay_ms));
+            }
             emit_chunks(&mut script, &config.post_ready_stderr, true);
             if config.ready_mode == ReadyMode::ExitAfterReady {
                 script.push_str("exit 1\n");
