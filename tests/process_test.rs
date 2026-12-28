@@ -1887,7 +1887,7 @@ fn explicit_path_and_path_lookup_follow_the_documented_order() {
         env: HashMap::new(),
         home: root.path().to_path_buf(),
         cwd: root.path().to_path_buf(),
-        platform: Platform::Unix,
+        platform: Platform::current(),
     };
     assert_eq!(
         context.find_opencode_binary(Some(&explicit.to_string_lossy())),
@@ -1908,10 +1908,15 @@ fn explicit_path_and_path_lookup_follow_the_documented_order() {
     );
 
     // PATH wins over every well-known directory.
+    let executable_name = if cfg!(windows) {
+        "opencode.exe"
+    } else {
+        "opencode"
+    };
     let path_dir = root.path().join("path-bin");
-    let path_binary = path_dir.join("opencode");
+    let path_binary = path_dir.join(executable_name);
     write_executable(&path_binary, true);
-    let well_known = root.path().join(".local/bin/opencode");
+    let well_known = root.path().join(".local/bin").join(executable_name);
     write_executable(&well_known, true);
     let mut env = HashMap::new();
     env.insert("PATH".to_string(), path_dir.to_string_lossy().into_owned());
