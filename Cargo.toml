@@ -40,7 +40,7 @@ libc = "0.2"
 # ICU4X collation provides the Node/ICU default `localeCompare` ordering used
 # by the admin health snapshot. 2.1.x keeps the crate's MSRV 1.85.
 icu_collator = "=2.1.2"
-icu_locale_core = "=2.1.1"
+icu_locale_core = "=2.4.0"
 
 [dev-dependencies]
 async-stream = "0.3"
