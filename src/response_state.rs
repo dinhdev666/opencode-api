@@ -14,6 +14,8 @@ use crate::types::InternalMessage;
 pub const DEFAULT_RESPONSE_STATE_MAX_ENTRIES: usize = 1_024;
 /// Default lifetime of a stored snapshot.
 pub const DEFAULT_RESPONSE_STATE_TTL_MS: u64 = 30 * 60 * 1_000;
+/// Default maximum encoded bytes retained across all stored snapshots.
+pub const DEFAULT_RESPONSE_STATE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Injectable clock returning epoch milliseconds.
 pub type ResponseStateClock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -23,6 +25,7 @@ pub type ResponseStateClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 pub struct ResponseStateOptions {
     pub max_entries: Option<usize>,
     pub ttl_ms: Option<u64>,
+    pub max_bytes: Option<usize>,
     pub now: Option<ResponseStateClock>,
 }
 
@@ -33,6 +36,7 @@ struct StoredResponse {
     messages: Vec<InternalMessage>,
     expires_at: i64,
     sequence: u64,
+    bytes: usize,
 }
 
 #[derive(Default)]
@@ -40,11 +44,13 @@ struct State {
     entries: HashMap<String, StoredResponse>,
     by_conversation: HashMap<(String, String), String>,
     next_sequence: u64,
+    total_bytes: usize,
 }
 
 struct Inner {
     state: Mutex<State>,
     max_entries: usize,
+    max_bytes: usize,
     ttl_ms: u64,
     now: ResponseStateClock,
 }
@@ -75,6 +81,10 @@ impl ResponseStateStore {
                     .max_entries
                     .unwrap_or(DEFAULT_RESPONSE_STATE_MAX_ENTRIES)
                     .max(1),
+                max_bytes: options
+                    .max_bytes
+                    .unwrap_or(DEFAULT_RESPONSE_STATE_MAX_BYTES)
+                    .max(1),
                 ttl_ms: options.ttl_ms.unwrap_or(DEFAULT_RESPONSE_STATE_TTL_MS),
                 now,
             }),
@@ -90,6 +100,7 @@ impl ResponseStateStore {
 
     fn prune_locked(&self, state: &mut State, now: i64) {
         state.entries.retain(|_, entry| entry.expires_at > now);
+        state.total_bytes = state.entries.values().map(|entry| entry.bytes).sum();
         let entries = &state.entries;
         state
             .by_conversation
@@ -104,15 +115,26 @@ impl ResponseStateStore {
         conversation_id: Option<&str>,
         messages: Vec<InternalMessage>,
     ) {
+        let bytes = serde_json::to_vec(&messages)
+            .map(|serialized| serialized.len())
+            .unwrap_or(usize::MAX);
+        if bytes > self.inner.max_bytes {
+            return;
+        }
         let now = (self.inner.now)();
         let mut state = self.lock();
         self.prune_locked(&mut state, now);
-        state.by_conversation.remove(&(
-            owner.to_string(),
-            conversation_id.unwrap_or_default().to_string(),
-        ));
-        state.entries.remove(response_id);
-        while state.entries.len() >= self.inner.max_entries {
+        if let Some(removed) = state.entries.remove(response_id) {
+            state.total_bytes = state.total_bytes.saturating_sub(removed.bytes);
+            if let Some(old_conversation) = removed.conversation_id {
+                state
+                    .by_conversation
+                    .remove(&(removed.owner, old_conversation));
+            }
+        }
+        while state.entries.len() >= self.inner.max_entries
+            || state.total_bytes.saturating_add(bytes) > self.inner.max_bytes
+        {
             let Some(oldest) = state
                 .entries
                 .iter()
@@ -122,11 +144,15 @@ impl ResponseStateStore {
                 break;
             };
             if let Some(removed) = state.entries.remove(&oldest) {
+                state.total_bytes = state.total_bytes.saturating_sub(removed.bytes);
                 if let Some(conversation_id) = removed.conversation_id {
                     state
                         .by_conversation
                         .remove(&(removed.owner, conversation_id));
                 }
+            }
+            if state.entries.is_empty() {
+                break;
             }
         }
         let sequence = state.next_sequence;
@@ -140,8 +166,10 @@ impl ResponseStateStore {
                 messages,
                 expires_at,
                 sequence,
+                bytes,
             },
         );
+        state.total_bytes = state.total_bytes.saturating_add(bytes);
         if let Some(conversation_id) = conversation_id {
             state.by_conversation.insert(
                 (owner.to_string(), conversation_id.to_string()),

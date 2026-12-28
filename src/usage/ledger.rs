@@ -250,6 +250,7 @@ impl LedgerState {
 struct UsageLedgerInner {
     state: Mutex<LedgerState>,
     key_budget_resets: Mutex<HashMap<String, i64>>,
+    key_budget_baselines: Mutex<HashMap<String, UsageTotals>>,
     persist_generation: AtomicU64,
     last_persisted_generation: Mutex<u64>,
     now: UsageClock,
@@ -335,6 +336,7 @@ impl UsageLedger {
             inner: Arc::new(UsageLedgerInner {
                 state: Mutex::new(state),
                 key_budget_resets: Mutex::new(HashMap::new()),
+                key_budget_baselines: Mutex::new(HashMap::new()),
                 persist_generation: AtomicU64::new(0),
                 last_persisted_generation: Mutex::new(0),
                 now,
@@ -536,6 +538,11 @@ impl UsageLedger {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clear();
+            self.inner
+                .key_budget_baselines
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
             (cleared, self.snapshot_for_persistence(&state))
         };
         if let Some((generation, recent)) = snapshot {
@@ -553,6 +560,11 @@ impl UsageLedger {
             *state = LedgerState::new(now);
             self.inner
                 .key_budget_resets
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            self.inner
+                .key_budget_baselines
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clear();
@@ -574,17 +586,23 @@ impl UsageLedger {
     /// `key_budget_totals` calls count only entries recorded after this reset.
     pub fn reset_key_budget(&self, key_fingerprint: &str) -> u64 {
         let now = self.now();
-        let turns = self
+        let current = self
             .lock_state()
             .by_key
             .get(key_fingerprint)
-            .map(|totals| totals.turns)
-            .unwrap_or(0);
+            .cloned()
+            .unwrap_or_default();
+        let turns = current.turns;
         self.inner
             .key_budget_resets
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(key_fingerprint.to_string(), now);
+        self.inner
+            .key_budget_baselines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key_fingerprint.to_string(), current);
         turns
     }
 
@@ -603,11 +621,32 @@ impl UsageLedger {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(key_fingerprint)
             .copied();
+        let baseline = self
+            .inner
+            .key_budget_baselines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key_fingerprint)
+            .cloned();
+        let window_cutoff =
+            window_ms.map(|window| now.saturating_sub(window.min(i64::MAX as u64) as i64));
+        let reset_inside_window = reset_at
+            .zip(window_cutoff)
+            .map(|(reset, window)| reset >= window)
+            .unwrap_or(window_cutoff.is_none());
+        if let Some(baseline) = baseline.filter(|_| reset_inside_window) {
+            let state = self.lock_state();
+            let current = state
+                .by_key
+                .get(key_fingerprint)
+                .cloned()
+                .unwrap_or_default();
+            let totals = subtract_totals(&current, &baseline);
+            return (!totals_is_zero(&totals)).then_some(totals);
+        }
         if window_ms.is_none() && reset_at.is_none() {
             return self.snapshot().by_key.get(key_fingerprint).cloned();
         }
-        let window_cutoff =
-            window_ms.map(|window| now.saturating_sub(window.min(i64::MAX as u64) as i64));
         let state = self.lock_state();
         let mut totals = UsageTotals::default();
         let mut found = false;
@@ -708,6 +747,44 @@ fn add_to_totals(totals: &mut UsageTotals, entry: &UsageLedgerRecentEntry) {
             totals.cost_reported_turns = totals.cost_reported_turns.saturating_add(1);
         }
     }
+}
+
+fn subtract_totals(current: &UsageTotals, baseline: &UsageTotals) -> UsageTotals {
+    UsageTotals {
+        turns: current.turns.saturating_sub(baseline.turns),
+        succeeded: current.succeeded.saturating_sub(baseline.succeeded),
+        failed: current.failed.saturating_sub(baseline.failed),
+        cancelled: current.cancelled.saturating_sub(baseline.cancelled),
+        input_tokens: current.input_tokens.saturating_sub(baseline.input_tokens),
+        output_tokens: current.output_tokens.saturating_sub(baseline.output_tokens),
+        reasoning_tokens: current
+            .reasoning_tokens
+            .saturating_sub(baseline.reasoning_tokens),
+        cache_read_tokens: current
+            .cache_read_tokens
+            .saturating_sub(baseline.cache_read_tokens),
+        cache_write_tokens: current
+            .cache_write_tokens
+            .saturating_sub(baseline.cache_write_tokens),
+        cost: (current.cost - baseline.cost).max(0.0),
+        cost_reported_turns: current
+            .cost_reported_turns
+            .saturating_sub(baseline.cost_reported_turns),
+    }
+}
+
+fn totals_is_zero(totals: &UsageTotals) -> bool {
+    totals.turns == 0
+        && totals.succeeded == 0
+        && totals.failed == 0
+        && totals.cancelled == 0
+        && totals.input_tokens == 0
+        && totals.output_tokens == 0
+        && totals.reasoning_tokens == 0
+        && totals.cache_read_tokens == 0
+        && totals.cache_write_tokens == 0
+        && totals.cost == 0.0
+        && totals.cost_reported_turns == 0
 }
 
 fn bump_bucket(

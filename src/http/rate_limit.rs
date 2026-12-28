@@ -394,6 +394,7 @@ pub fn create_rate_limiters_with_clock(
 
     let mut key_set: HashSet<String> = config.api_keys.iter().cloned().collect();
     key_set.extend(config.admin_api_keys.iter().cloned());
+    key_set.extend(config.admin_read_only_api_keys.iter().cloned());
     if let Some(token) = &config.metrics_token {
         key_set.insert(token.clone());
     }

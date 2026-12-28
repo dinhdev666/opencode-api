@@ -634,7 +634,7 @@ Every variable, with types, defaults and security notes:
   resets one caller's budget counters.
 * **Stateful Responses (opt-in).** With `OPENCODE_RESPONSES_STATE=true`,
   `/v1/responses` keeps a bounded in-memory map of `previous_response_id` and
-  string/object `conversation` histories (1024 entries, `OPENCODE_SESSION_TTL_MS`,
+  string/object `conversation` histories (1024 entries / 16 MiB, `OPENCODE_SESSION_TTL_MS`,
   isolated by caller fingerprint). State is per replica and lost on restart.
 * **Machine-readable contract and diagnostics.** `opencode-api openapi` prints
   the generated OpenAPI 3.1 document committed at `docs/openapi.json`.

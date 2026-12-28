@@ -15,6 +15,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use base64::Engine as _;
@@ -498,8 +499,22 @@ impl Drop for PersistenceWriter {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         queue.shutdown = true;
-        drop(queue);
         self.shared.ready.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while queue.writing || queue.pending.is_some() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (guard, _) = self
+                .shared
+                .ready
+                .wait_timeout(queue, remaining)
+                .unwrap_or_else(|poison| poison.into_inner());
+            queue = guard;
+        }
+        drop(queue);
     }
 }
 

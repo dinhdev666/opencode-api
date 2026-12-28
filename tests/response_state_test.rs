@@ -21,6 +21,7 @@ fn stores_responses_by_owner_with_ttl_and_conversation_lookup() {
     let store = ResponseStateStore::with_options(ResponseStateOptions {
         max_entries: Some(2),
         ttl_ms: Some(100),
+        max_bytes: None,
         now: Some(Arc::new(move || clock.load(Ordering::SeqCst))),
     });
     store.put(
@@ -49,4 +50,20 @@ fn stores_responses_by_owner_with_ttl_and_conversation_lookup() {
     now.store(1_101, Ordering::SeqCst);
     assert!(store.get("resp_3", "owner-a").is_none());
     assert!(store.conversation("owner-a", "conv_1").is_none());
+}
+
+#[test]
+fn enforces_a_byte_cap_and_skips_oversized_snapshots() {
+    let store = ResponseStateStore::with_options(ResponseStateOptions {
+        max_entries: Some(10),
+        ttl_ms: Some(1_000),
+        max_bytes: Some(120),
+        now: None,
+    });
+    store.put("a", "owner", None, vec![user("hello")]);
+    let first = serde_json::to_vec(&vec![user("hello")]).unwrap().len();
+    assert!(first <= 120);
+    store.put("b", "owner", None, vec![user(&"x".repeat(200))]);
+    assert!(store.get("b", "owner").is_none());
+    assert!(store.get("a", "owner").is_some());
 }
