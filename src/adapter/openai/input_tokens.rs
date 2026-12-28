@@ -21,22 +21,45 @@ use crate::adapter::openai::shared::{
 };
 use crate::context::AppContext;
 use crate::errors::ApiError;
-use crate::media::resolve::{create_media_budget, MediaBudgetLimits};
+use crate::media::resolve::{assert_encoded_source_valid, create_media_budget, MediaBudgetLimits};
 
 async fn handle_input_tokens(ctx: Arc<AppContext>, request: Request) -> Result<Response, ApiError> {
     let raw = read_json_body(request, ctx.config.body_limit_bytes)
         .await?
         .unwrap_or(Value::Null);
     let body = parse_responses_request(raw)?;
-    if let ResponsesInput::Items(items) = &body.input {
-        plan_responses_input(items)?;
-    }
+    let plan = match &body.input {
+        ResponsesInput::Items(items) => Some(plan_responses_input(items)?),
+        ResponsesInput::Text(_) => None,
+    };
     let model = body
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
     ctx.models.resolve(&model).await?;
+
+    if let Some(plan) = &plan {
+        let validation_budget = create_media_budget(MediaBudgetLimits::new(
+            ctx.config.max_attachments,
+            ctx.config.max_attachment_bytes,
+        ));
+        let limit_bytes = ctx
+            .config
+            .max_attachment_bytes
+            .min(validation_budget.max_bytes);
+        'drafts: for draft in &plan.drafts {
+            for source in &draft.sources {
+                if !validation_budget.claim_slot() {
+                    break 'drafts;
+                }
+                if let Err(error) = assert_encoded_source_valid(source, "input", limit_bytes) {
+                    validation_budget.release_slot();
+                    return Err(error);
+                }
+            }
+        }
+    }
 
     let prompt_tokens = estimate_responses_input_tokens(&body)?;
     let budget = create_media_budget(MediaBudgetLimits::new(

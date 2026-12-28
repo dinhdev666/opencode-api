@@ -31,8 +31,8 @@ use crate::adapter::common::reasoning::{
 use crate::adapter::common::request::strip_null_fields;
 use crate::adapter::common::stop::{normalise_stop_sequences, StopFilter};
 use crate::adapter::openai::shared::{
-    commit_sse, create_sse, json_response, log_error, read_json_body, utf16_len, utf16_suffix,
-    RequestMeta,
+    commit_sse, completion_cost, create_sse, json_response, log_error, read_json_body, utf16_len,
+    utf16_suffix, RequestMeta,
 };
 use crate::context::AppContext;
 use crate::errors::{to_anthropic_error, ApiError, ApiErrorOptions, ErrorKind};
@@ -403,7 +403,7 @@ fn validate_tools(value: &Value) -> Result<(), Issue> {
         let Some(object) = tool.as_object() else {
             return Err(invalid_at(&prefix, "object", Some(tool)));
         };
-        validate_string(object.get("name"), &format!("{prefix}.name"), None)?;
+        validate_string(object.get("name"), &format!("{prefix}.name"), Some(1))?;
         if let Some(description) = object.get("description") {
             validate_string(Some(description), &format!("{prefix}.description"), None)?;
         }
@@ -429,7 +429,7 @@ fn validate_tool_choice(value: &Value) -> Result<(), Issue> {
         }
         Some("none") => Ok(()),
         Some("tool") => {
-            validate_string(object.get("name"), "tool_choice.name", None)?;
+            validate_string(object.get("name"), "tool_choice.name", Some(1))?;
             if let Some(flag) = object.get("disable_parallel_tool_use") {
                 validate_bool(Some(flag), "tool_choice.disable_parallel_tool_use")?;
             }
@@ -1865,7 +1865,7 @@ fn render_anthropic_message(
     if !unapplied.is_empty() {
         extension.insert("unapplied".to_string(), json!(unapplied));
     }
-    if let Some(cost) = collected.cost {
+    if let Some(cost) = completion_cost(collected.cost) {
         extension.insert("cost".to_string(), json!(cost));
     }
 
@@ -2106,7 +2106,7 @@ impl AnthropicStreamState {
         if !self.unapplied.is_empty() {
             extension.insert("unapplied".to_string(), json!(self.unapplied));
         }
-        if let Some(cost) = self.cost {
+        if let Some(cost) = completion_cost(self.cost) {
             extension.insert("cost".to_string(), json!(cost));
         }
         json!({
@@ -2194,7 +2194,7 @@ async fn run_anthropic_stream(
             } => {
                 state.finish_reason = finish_reason;
                 state.usage = usage;
-                if let Some(cost) = cost {
+                if let Some(cost) = completion_cost(cost) {
                     state.cost = Some(cost);
                 }
             }

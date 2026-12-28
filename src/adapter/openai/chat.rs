@@ -336,10 +336,8 @@ fn validate_tool_choice(choice: &Value) -> Result<(), ApiError> {
     match choice {
         Value::String(value) if matches!(value.as_str(), "auto" | "none" | "required") => Ok(()),
         Value::Object(object) => {
-            if let Some(kind) = object.get("type") {
-                if !kind.is_string() {
-                    return Err(invalid_root("tool_choice"));
-                }
+            if object.get("type").and_then(Value::as_str) != Some("function") {
+                return Err(invalid_root("tool_choice"));
             }
             let Some(function) = object.get("function").and_then(Value::as_object) else {
                 return Err(invalid_root("tool_choice"));
@@ -736,12 +734,17 @@ fn to_tool_choice(choice: Option<&Value>) -> Option<ToolChoice> {
             "required" => Some(ToolChoice::Required),
             _ => None,
         },
-        Value::Object(object) => object
-            .get("function")
-            .and_then(Value::as_object)
-            .and_then(|function| function.get("name"))
-            .and_then(Value::as_str)
-            .map(|name| ToolChoice::Named(name.to_string())),
+        Value::Object(object) => {
+            if object.get("type").and_then(Value::as_str) != Some("function") {
+                return None;
+            }
+            object
+                .get("function")
+                .and_then(Value::as_object)
+                .and_then(|function| function.get("name"))
+                .and_then(Value::as_str)
+                .map(|name| ToolChoice::Named(name.to_string()))
+        }
         _ => None,
     }
 }
@@ -1716,7 +1719,9 @@ async fn run_chat_stream(
                     state.failure = Some(failed_turn_error());
                 }
                 state.usage = usage;
-                state.saw_usage = true;
+                if finish_reason != FinishReason::Error || state.saw_usage || usage != EMPTY_USAGE {
+                    state.saw_usage = true;
+                }
                 state.cost = completion_cost(cost);
             }
             CompletionEvent::Error { error, usage, cost } => {

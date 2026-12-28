@@ -22,7 +22,7 @@ use crate::adapter::common::media::{
 use crate::adapter::common::reasoning::reasoning_from_effort;
 use crate::adapter::common::request::strip_null_fields;
 use crate::adapter::common::tools::normalise_arguments;
-use crate::adapter::common::usage::{estimate_conversation_tokens, openai_token_totals};
+use crate::adapter::common::usage::{estimate_tokens, openai_token_totals};
 use crate::adapter::openai::shared::{
     assert_honoured_parameters, assert_media_role, audio_mime, commit_sse, completion_cost,
     create_sse, error_response_with_log, has_renderable_content, invalid_request, json_response,
@@ -417,6 +417,9 @@ fn validate_responses_tools(tools: &Value) -> Result<(), ApiError> {
             _ => return Err(top_literal(&format!("{path}.type"), "\"function\"")),
         }
         match object.get("name") {
+            Some(Value::String(name)) if name.is_empty() => {
+                return Err(top_min_str(&format!("{path}.name")));
+            }
             Some(Value::String(_)) => {}
             Some(other) => return Err(top_type(&format!("{path}.name"), "string", other)),
             None => return Err(top_missing(&format!("{path}.name"), "string")),
@@ -1474,20 +1477,28 @@ fn prompt_token_estimate(
     system_text: &str,
     tools: &[ToolDefinition],
 ) -> u64 {
-    let mut parts: Vec<String> = Vec::new();
-    if !system_text.is_empty() {
-        parts.push(system_text.to_string());
+    fixed_prompt_token_estimate(system_text, tools)
+        + messages.iter().map(message_token_cost).sum::<u64>()
+}
+
+fn message_token_cost(message: &InternalMessage) -> u64 {
+    let text = message_prompt_text(message);
+    if text.is_empty() {
+        0
+    } else {
+        estimate_tokens(&text) + 4
     }
-    for message in messages {
-        let text = message_prompt_text(message);
-        if !text.is_empty() {
-            parts.push(text);
-        }
+}
+
+fn fixed_prompt_token_estimate(system_text: &str, tools: &[ToolDefinition]) -> u64 {
+    let mut total = 0u64;
+    if !system_text.is_empty() {
+        total += estimate_tokens(system_text) + 4;
     }
     for tool in tools {
-        parts.push(tool_token_text(tool));
+        total += estimate_tokens(&tool_token_text(tool)) + 4;
     }
-    estimate_conversation_tokens(&parts)
+    total
 }
 
 fn input_turn_groups(messages: &[InternalMessage]) -> Vec<Vec<InternalMessage>> {
@@ -1532,16 +1543,20 @@ fn trim_oldest_input(
     }
     let reserve = output.min(context / 2);
     let budget = context.saturating_sub(reserve).max(1);
-    let mut groups = input_turn_groups(messages);
+    let groups = input_turn_groups(messages);
+    let group_costs: Vec<u64> = groups
+        .iter()
+        .map(|group| group.iter().map(message_token_cost).sum())
+        .collect();
     let mut dropped = 0usize;
     let mut total = prompt_token_estimate(messages, system_text, tools);
-    while total > budget && groups.len() > 1 {
-        let removed = groups.remove(0);
-        dropped += removed.len();
-        let flat: Vec<InternalMessage> = groups.iter().flatten().cloned().collect();
-        total = prompt_token_estimate(&flat, system_text, tools);
+    let mut start = 0usize;
+    while total > budget && groups.len() - start > 1 {
+        total = total.saturating_sub(group_costs[start]);
+        dropped += groups[start].len();
+        start += 1;
     }
-    (groups.into_iter().flatten().collect(), dropped)
+    (groups.into_iter().skip(start).flatten().collect(), dropped)
 }
 
 struct ResponseEcho {
@@ -2424,8 +2439,10 @@ async fn collect_response_turn(
                 ..
             } => {
                 turn.finish_reason = finish_reason;
-                turn.usage = usage;
-                turn.usage_seen = true;
+                if finish_reason != FinishReason::Error || turn.usage_seen || usage != EMPTY_USAGE {
+                    turn.usage = usage;
+                    turn.usage_seen = true;
+                }
                 if !message_id.is_empty() {
                     turn.message_id = message_id;
                 }
@@ -3194,7 +3211,12 @@ async fn run_responses_stream(
                 ..
             } => {
                 state.finish_reason = finish_reason;
-                state.usage = Some(usage);
+                if finish_reason != FinishReason::Error
+                    || state.usage.is_some()
+                    || usage != EMPTY_USAGE
+                {
+                    state.usage = Some(usage);
+                }
                 state.cost = completion_cost(cost);
             }
             CompletionEvent::Error { error, usage, cost } => {
@@ -3453,7 +3475,14 @@ fn finalise_stream(writer: &SseWriter, prepared: &Prepared, state: &mut StreamSt
             status,
             output,
             output_text: stream_text(state),
-            usage: response_usage(&state.usage.unwrap_or(EMPTY_USAGE)),
+            usage: if failed {
+                state
+                    .usage
+                    .map(|usage| response_usage(&usage))
+                    .unwrap_or(Value::Null)
+            } else {
+                response_usage(&state.usage.unwrap_or(EMPTY_USAGE))
+            },
             finish_reason: Some(state.finish_reason),
             session_id: state.session_id.clone(),
             agent: state.agent.clone(),
@@ -3487,5 +3516,145 @@ fn finalise_stream(writer: &SseWriter, prepared: &Prepared, state: &mut StreamSt
     });
     if failed {
         emit_frame(writer, state, "error", failed_turn_error_frame);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn user_message(text: String) -> InternalMessage {
+        InternalMessage {
+            role: MessageRole::User,
+            text,
+            ..Default::default()
+        }
+    }
+
+    fn assistant_call() -> InternalMessage {
+        InternalMessage {
+            role: MessageRole::Assistant,
+            text: String::new(),
+            tool_calls: Some(vec![ToolCall {
+                id: "call_1".to_string(),
+                name: "lookup".to_string(),
+                arguments: "{\"q\":\"x\"}".to_string(),
+            }]),
+            ..Default::default()
+        }
+    }
+
+    fn tool_message(text: String) -> InternalMessage {
+        InternalMessage {
+            role: MessageRole::Tool,
+            text,
+            tool_call_id: Some("call_1".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn reference_trim(
+        messages: &[InternalMessage],
+        system_text: &str,
+        tools: &[ToolDefinition],
+        limit: Option<(u64, u64)>,
+    ) -> (Vec<InternalMessage>, usize) {
+        let Some((context, output)) = limit else {
+            return (messages.to_vec(), 0);
+        };
+        if context == 0 || messages.len() <= 1 {
+            return (messages.to_vec(), 0);
+        }
+        let reserve = output.min(context / 2);
+        let budget = context.saturating_sub(reserve).max(1);
+        let mut groups = input_turn_groups(messages);
+        let mut dropped = 0usize;
+        let mut total = prompt_token_estimate(messages, system_text, tools);
+        while total > budget && groups.len() > 1 {
+            let removed = groups.remove(0);
+            dropped += removed.len();
+            let flat: Vec<InternalMessage> = groups.iter().flatten().cloned().collect();
+            total = prompt_token_estimate(&flat, system_text, tools);
+        }
+        (groups.into_iter().flatten().collect(), dropped)
+    }
+
+    #[test]
+    fn trim_oldest_input_matches_reference_estimates_and_drops() {
+        let tool = ToolDefinition {
+            name: "lookup".to_string(),
+            description: Some("Look things up".to_string()),
+            parameters: json!({ "type": "object", "properties": { "q": { "type": "string" } } }),
+        };
+        let cases = vec![
+            (
+                vec![
+                    user_message("old ".repeat(120)),
+                    user_message("latest".to_string()),
+                ],
+                String::new(),
+                Vec::new(),
+                Some((100, 20)),
+            ),
+            (
+                vec![
+                    user_message("first question ".repeat(30)),
+                    assistant_call(),
+                    tool_message("tool result ".repeat(40)),
+                    user_message("second question ".repeat(30)),
+                    assistant_call(),
+                    tool_message("second result ".repeat(40)),
+                    user_message("latest".to_string()),
+                ],
+                "system prompt ".repeat(40),
+                vec![tool.clone()],
+                Some((220, 40)),
+            ),
+            (
+                vec![user_message("a".to_string()), user_message("b".to_string())],
+                "sys".to_string(),
+                vec![tool],
+                None,
+            ),
+            (
+                vec![user_message("only".to_string())],
+                String::new(),
+                Vec::new(),
+                Some((1, 0)),
+            ),
+            (
+                vec![
+                    user_message("one ".repeat(20)),
+                    user_message("two ".repeat(20)),
+                ],
+                String::new(),
+                Vec::new(),
+                Some((0, 0)),
+            ),
+        ];
+        for (messages, system_text, tools, limit) in cases {
+            assert_eq!(
+                trim_oldest_input(&messages, &system_text, &tools, limit),
+                reference_trim(&messages, &system_text, &tools, limit)
+            );
+        }
+    }
+
+    #[test]
+    fn trim_oldest_input_is_linear_for_long_histories() {
+        let messages: Vec<InternalMessage> = (0..4000)
+            .map(|index| user_message(format!("message {index} {}", "x".repeat(400))))
+            .collect();
+        let started = Instant::now();
+        let (kept, dropped) = trim_oldest_input(&messages, "", &[], Some((50, 0)));
+        let elapsed = started.elapsed();
+        assert_eq!(dropped, 3999);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].text, messages[3999].text);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "trimming 4000 messages took {elapsed:?}; expected linear time"
+        );
     }
 }

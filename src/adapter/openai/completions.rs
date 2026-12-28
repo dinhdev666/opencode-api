@@ -701,7 +701,9 @@ async fn run_completion_stream(
                     state.failure = Some(failed_turn_error());
                 }
                 state.usage = usage;
-                state.saw_usage = true;
+                if finish_reason != FinishReason::Error || state.saw_usage || usage != EMPTY_USAGE {
+                    state.saw_usage = true;
+                }
                 state.cost = completion_cost(cost);
             }
             CompletionEvent::Error { error, usage, cost } => {
