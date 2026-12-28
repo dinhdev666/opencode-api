@@ -737,138 +737,177 @@ impl SessionStore {
             return fresh_result(key, messages, AcquireReason::ForcedFresh, messages);
         }
 
-        let mut state = inner.state.lock().await;
-        let Some(candidates) = state.buckets.get(&key) else {
-            return fresh_result(key, messages, AcquireReason::NoRecord, messages);
-        };
-        if candidates.is_empty() {
-            return fresh_result(key, messages, AcquireReason::NoRecord, messages);
-        }
+        loop {
+            // Snapshot candidate metadata under the lock, then hash outside it
+            // so a large conversation never blocks unrelated cache operations.
+            let candidates = {
+                let state = inner.state.lock().await;
+                let Some(candidates) = state.buckets.get(&key) else {
+                    return fresh_result(key, messages, AcquireReason::NoRecord, messages);
+                };
+                if candidates.is_empty() {
+                    return fresh_result(key, messages, AcquireReason::NoRecord, messages);
+                }
+                candidates.clone()
+            };
 
-        let mut delivered_counts: Vec<usize> = candidates
-            .iter()
-            .filter(|stored| {
+            let mut delivered_counts: Vec<usize> = candidates
+                .iter()
+                .filter(|stored| {
+                    let record = &stored.record;
+                    !record.busy
+                        && record.model == input.canonical_model
+                        && record.agent == input.agent
+                        && record.variant.as_deref() == input.variant.as_deref()
+                        && record.permission_profile == input.permission_profile
+                        && record.tools_hash == input.tools_hash
+                        && record.delivered_count <= messages.len() as u64
+                })
+                .map(|stored| stored.record.delivered_count as usize)
+                .collect();
+            delivered_counts.sort_unstable();
+            delivered_counts.dedup();
+
+            let mut verified: HashMap<usize, String> = HashMap::new();
+            if !delivered_counts.is_empty() {
+                let mut hash = Sha256::new();
+                hash.update(b"[");
+                let mut serialised = 0usize;
+                for count in delivered_counts {
+                    serialised = hash_feed_range(&mut hash, messages, serialised, count);
+                    let mut copy = hash.clone();
+                    copy.update(b"]");
+                    verified.insert(count, hex::encode(copy.finalize()));
+                }
+            }
+
+            let mut saw_busy = false;
+            let mut saw_model_change = false;
+            let mut saw_permission_change = false;
+            let mut saw_tool_change = false;
+            let mut saw_shrink = false;
+            let mut found: Option<FoundCandidate> = None;
+
+            for (index, stored) in candidates.iter().enumerate() {
                 let record = &stored.record;
-                !record.busy
+                if record.busy {
+                    saw_busy = true;
+                    continue;
+                }
+                if record.model != input.canonical_model
+                    || record.agent != input.agent
+                    || record.variant.as_deref() != input.variant.as_deref()
+                {
+                    saw_model_change = true;
+                    continue;
+                }
+                if record.permission_profile != input.permission_profile {
+                    saw_permission_change = true;
+                    continue;
+                }
+                if record.tools_hash != input.tools_hash {
+                    saw_tool_change = true;
+                    continue;
+                }
+                if record.delivered_count > messages.len() as u64 {
+                    saw_shrink = true;
+                    continue;
+                }
+                let count = record.delivered_count as usize;
+                if verified.get(&count) != Some(&record.prefix_hash) {
+                    continue;
+                }
+                let skip = messages[count..]
+                    .iter()
+                    .take_while(|message| {
+                        message.role == crate::types::internal::MessageRole::Assistant
+                    })
+                    .count();
+                if count + skip >= messages.len() {
+                    continue;
+                }
+                found = Some(FoundCandidate {
+                    index,
+                    count,
+                    skip,
+                    session_id: record.session_id.clone(),
+                    prefix_hash: record.prefix_hash.clone(),
+                });
+                break;
+            }
+
+            let Some(found) = found else {
+                let reason = if saw_busy {
+                    AcquireReason::SessionBusy
+                } else if saw_model_change {
+                    AcquireReason::ModelOrAgentChanged
+                } else if saw_permission_change {
+                    AcquireReason::PermissionProfileChanged
+                } else if saw_tool_change {
+                    AcquireReason::ToolSetChanged
+                } else if saw_shrink {
+                    AcquireReason::ConversationShrank
+                } else {
+                    AcquireReason::PrefixMismatch
+                };
+                return fresh_result(key, messages, reason, messages);
+            };
+
+            // Revalidate under the lock: the bucket may have changed while the
+            // prefix digest ran. Only the winning, still-matching record is
+            // marked busy; all payload cloning happens after the lock is released.
+            let now = (inner.clock)();
+            let marked = {
+                let mut state = inner.state.lock().await;
+                let Some(current) = state.buckets.get_mut(&key) else {
+                    continue;
+                };
+                let Some(stored) = current.get_mut(found.index) else {
+                    continue;
+                };
+                let record = &mut stored.record;
+                let still_matches = record.session_id == found.session_id
+                    && record.delivered_count == found.count as u64
+                    && record.prefix_hash == found.prefix_hash
+                    && !record.busy
                     && record.model == input.canonical_model
                     && record.agent == input.agent
                     && record.variant.as_deref() == input.variant.as_deref()
                     && record.permission_profile == input.permission_profile
                     && record.tools_hash == input.tools_hash
-                    && record.delivered_count <= messages.len() as u64
-            })
-            .map(|stored| stored.record.delivered_count as usize)
-            .collect();
-        delivered_counts.sort_unstable();
-        delivered_counts.dedup();
+                    && record.delivered_count <= messages.len() as u64;
+                if !still_matches {
+                    continue;
+                }
+                record.busy = true;
+                record.last_used_at = now;
+                (
+                    record.session_id.clone(),
+                    record.possible_leftovers,
+                    if record.last_message_ids.is_empty() {
+                        Vec::new()
+                    } else {
+                        record.last_message_ids.clone()
+                    },
+                )
+            };
 
-        let mut verified: HashMap<usize, String> = HashMap::new();
-        if !delivered_counts.is_empty() {
-            let mut hash = Sha256::new();
-            hash.update(b"[");
-            let mut serialised = 0usize;
-            for count in delivered_counts {
-                serialised = hash_feed_range(&mut hash, messages, serialised, count);
-                let mut copy = hash.clone();
-                copy.update(b"]");
-                verified.insert(count, hex::encode(copy.finalize()));
+            let (session_id, possible_leftovers, last_message_ids) = marked;
+            let mut pending: Vec<InternalMessage> = messages[found.count..].to_vec();
+            if found.skip > 0 {
+                pending.drain(..found.skip);
             }
-        }
-
-        let mut saw_busy = false;
-        let mut saw_model_change = false;
-        let mut saw_permission_change = false;
-        let mut saw_tool_change = false;
-        let mut saw_shrink = false;
-        let mut found: Option<(usize, Vec<InternalMessage>)> = None;
-
-        for (index, stored) in candidates.iter().enumerate() {
-            let record = &stored.record;
-            if record.busy {
-                saw_busy = true;
-                continue;
-            }
-            if record.model != input.canonical_model
-                || record.agent != input.agent
-                || record.variant.as_deref() != input.variant.as_deref()
-            {
-                saw_model_change = true;
-                continue;
-            }
-            if record.permission_profile != input.permission_profile {
-                saw_permission_change = true;
-                continue;
-            }
-            if record.tools_hash != input.tools_hash {
-                saw_tool_change = true;
-                continue;
-            }
-            if record.delivered_count > messages.len() as u64 {
-                saw_shrink = true;
-                continue;
-            }
-            let count = record.delivered_count as usize;
-            if verified.get(&count) != Some(&record.prefix_hash) {
-                continue;
-            }
-            let mut pending: Vec<InternalMessage> = messages[count..].to_vec();
-            let mut skip = 0usize;
-            while pending
-                .get(skip)
-                .map(|message| message.role == crate::types::internal::MessageRole::Assistant)
-                .unwrap_or(false)
-            {
-                skip += 1;
-            }
-            if skip > 0 {
-                pending.drain(..skip);
-            }
-            if pending.is_empty() {
-                continue;
-            }
-            found = Some((index, pending));
-            break;
-        }
-
-        if let Some((index, pending)) = found {
-            let now = (inner.clock)();
-            let record = &mut state
-                .buckets
-                .get_mut(&key)
-                .expect("candidate bucket still present")[index]
-                .record;
-            record.busy = true;
-            record.last_used_at = now;
             return AcquireResult {
-                session_id: Some(record.session_id.clone()),
+                session_id: Some(session_id),
                 reused: true,
                 pending,
-                messages: messages.clone(),
+                messages: messages.to_vec(),
                 key,
                 reason: AcquireReason::PrefixMatch,
-                possible_leftovers: record.possible_leftovers,
-                last_message_ids: if record.last_message_ids.is_empty() {
-                    Vec::new()
-                } else {
-                    record.last_message_ids.clone()
-                },
+                possible_leftovers,
+                last_message_ids,
             };
         }
-
-        let reason = if saw_busy {
-            AcquireReason::SessionBusy
-        } else if saw_model_change {
-            AcquireReason::ModelOrAgentChanged
-        } else if saw_permission_change {
-            AcquireReason::PermissionProfileChanged
-        } else if saw_tool_change {
-            AcquireReason::ToolSetChanged
-        } else if saw_shrink {
-            AcquireReason::ConversationShrank
-        } else {
-            AcquireReason::PrefixMismatch
-        };
-        fresh_result(key, messages, reason, messages)
     }
 
     /// Record the upstream session that now holds this conversation.
@@ -876,13 +915,16 @@ impl SessionStore {
         self.inner.notifier.flush_deferred();
         let inner = &*self.inner;
         let now = (inner.clock)();
+        // Digest before taking the store lock so a large history does not
+        // block unrelated session operations.
+        let prefix_hash = hash_messages(&input.messages);
+        let delivered_count = input.messages.len() as u64;
         let mut state = inner.state.lock().await;
         let candidates: Vec<StoredRecord> = state.buckets.get(key).cloned().unwrap_or_default();
         let existing = candidates
             .iter()
             .find(|stored| stored.record.session_id == session_id)
             .map(|stored| &stored.record);
-        let prefix_hash = hash_messages(&input.messages);
         let record = SessionRecord {
             key: key.to_string(),
             session_id: session_id.to_string(),
@@ -891,7 +933,7 @@ impl SessionStore {
             variant: input.variant.clone(),
             permission_profile: input.permission_profile.clone(),
             tools_hash: input.tools_hash.clone(),
-            delivered_count: input.messages.len() as u64,
+            delivered_count,
             prefix_hash,
             created_at: existing.map(|record| record.created_at).unwrap_or(now),
             last_used_at: now,
@@ -1181,6 +1223,14 @@ impl SessionStore {
             "could not persist sessions",
         );
     }
+}
+
+struct FoundCandidate {
+    index: usize,
+    count: usize,
+    skip: usize,
+    session_id: String,
+    prefix_hash: String,
 }
 
 fn fresh_result(

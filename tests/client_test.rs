@@ -1124,9 +1124,12 @@ async fn network_errors_mark_the_endpoint_stale() {
     assert_eq!(outcomes(&fixture, "model.list", "network_error"), 1.0);
     assert_eq!(duration_count(&fixture, "model.list"), 1);
     let stale = fixture.upstream.stale_reasons();
-    assert_eq!(
-        stale,
-        vec!["Upstream request failed: fetch failed".to_string()]
+    assert_eq!(stale.len(), 1);
+    assert!(stale[0].starts_with("Upstream request failed: fetch failed: "));
+    assert!(
+        stale[0].contains("connect") || stale[0].contains("Connect"),
+        "missing transport classification: {}",
+        stale[0]
     );
     assert!(!stale[0].contains("http://"));
     assert!(!stale[0].contains("127.0.0.1"));
@@ -1145,7 +1148,14 @@ async fn network_errors_mark_the_endpoint_stale() {
     assert_eq!(line["level"], 20);
     assert_eq!(line["operation"], "model.list");
     assert_eq!(line["outcome"], "network_error");
-    assert_eq!(line["err"]["message"], "fetch failed");
+    let err_message = line["err"]["message"]
+        .as_str()
+        .expect("debug error message");
+    assert!(err_message.starts_with("fetch failed: "), "{err_message}");
+    assert!(
+        err_message.contains("connect") || err_message.contains("Connect"),
+        "missing transport classification: {err_message}"
+    );
     assert!(!logs.iter().any(|line| line.contains("Authorization")));
     assert!(!logs.iter().any(|line| line.contains("http://")));
     assert!(!logs.iter().any(|line| line.contains("127.0.0.1")));
@@ -1168,9 +1178,13 @@ async fn network_failure_reasons_match_node_messages_without_urls() {
         error.message,
         "Could not reach the OpenCode server: fetch failed"
     );
-    assert_eq!(
-        fixture.upstream.stale_reasons(),
-        vec!["Upstream request failed: fetch failed".to_string()]
+    let stale = fixture.upstream.stale_reasons();
+    assert_eq!(stale.len(), 1);
+    assert!(stale[0].starts_with("Upstream request failed: fetch failed: "));
+    assert!(
+        stale[0].contains("connection closed before message completed"),
+        "missing source chain: {}",
+        stale[0]
     );
     assert_eq!(outcomes(&fixture, "model.list", "network_error"), 1.0);
     let logs = fixture.logs.lock().unwrap().clone();
@@ -1179,7 +1193,14 @@ async fn network_failure_reasons_match_node_messages_without_urls() {
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find(|line| line["msg"] == "upstream request failed")
         .expect("debug log line");
-    assert_eq!(line["err"]["message"], "fetch failed");
+    let err_message = line["err"]["message"]
+        .as_str()
+        .expect("debug error message");
+    assert!(err_message.starts_with("fetch failed: "), "{err_message}");
+    assert!(
+        err_message.contains("SendRequest"),
+        "missing source chain: {err_message}"
+    );
     for line in &logs {
         assert!(!line.contains("http://"), "{line}");
         assert!(!line.contains("127.0.0.1"), "{line}");
@@ -1207,10 +1228,9 @@ async fn network_failure_reasons_match_node_messages_without_urls() {
         error.message,
         "Could not reach the OpenCode server: terminated"
     );
-    assert_eq!(
-        fixture.upstream.stale_reasons(),
-        vec!["Upstream request failed: terminated".to_string()]
-    );
+    let stale = fixture.upstream.stale_reasons();
+    assert_eq!(stale.len(), 1);
+    assert!(stale[0].starts_with("Upstream request failed: terminated: "));
     assert_eq!(outcomes(&fixture, "model.list", "network_error"), 1.0);
     let logs = fixture.logs.lock().unwrap().clone();
     let line = logs
@@ -1218,7 +1238,9 @@ async fn network_failure_reasons_match_node_messages_without_urls() {
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find(|line| line["msg"] == "upstream request failed")
         .expect("debug log line");
-    assert_eq!(line["err"]["message"], "terminated");
+    assert!(line["err"]["message"]
+        .as_str()
+        .is_some_and(|message| message.starts_with("terminated: ")));
     assert!(fixture.upstream.reprobe_reasons().is_empty());
 
     // Malformed chunked framing after the head: also a body-stream failure.
@@ -1242,11 +1264,58 @@ async fn network_failure_reasons_match_node_messages_without_urls() {
         error.message,
         "Could not reach the OpenCode server: terminated"
     );
-    assert_eq!(
-        fixture.upstream.stale_reasons(),
-        vec!["Upstream request failed: terminated".to_string()]
-    );
+    let stale = fixture.upstream.stale_reasons();
+    assert_eq!(stale.len(), 1);
+    assert!(stale[0].starts_with("Upstream request failed: terminated: "));
     assert_eq!(outcomes(&fixture, "model.list", "network_error"), 1.0);
+}
+
+#[tokio::test]
+async fn transport_diagnostics_keep_causes_without_leaking_credentials_or_urls() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind and release port");
+    let address = listener.local_addr().expect("released address");
+    drop(listener);
+    let url = format!("http://url-user:url-secret@{address}");
+    let fixture = fixture_with(&url, Some("upstream-password"), |_| {});
+    let error = fixture
+        .client
+        .list_models()
+        .await
+        .expect_err("refused connection");
+    assert_eq!(
+        error.message,
+        "Could not reach the OpenCode server: fetch failed"
+    );
+    let stale = fixture.upstream.stale_reasons();
+    assert_eq!(stale.len(), 1);
+    assert!(stale[0].starts_with("Upstream request failed: fetch failed: "));
+    assert!(
+        stale[0].contains("Connect") || stale[0].contains("connect"),
+        "missing transport classification: {}",
+        stale[0]
+    );
+    let logs = fixture.logs.lock().unwrap().clone();
+    let line = logs
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|line| line["msg"] == "upstream request failed")
+        .expect("debug log line");
+    let err_message = line["err"]["message"]
+        .as_str()
+        .expect("debug error message");
+    assert!(err_message.starts_with("fetch failed: "), "{err_message}");
+    for text in std::iter::once(stale[0].as_str()).chain(std::iter::once(err_message)) {
+        assert!(!text.contains("http://"), "{text}");
+        assert!(!text.contains("127.0.0.1"), "{text}");
+        assert!(!text.contains("url-user"), "{text}");
+        assert!(!text.contains("url-secret"), "{text}");
+        assert!(!text.contains("upstream-password"), "{text}");
+    }
+    for line in &logs {
+        assert!(!line.contains("url-secret"), "{line}");
+        assert!(!line.contains("upstream-password"), "{line}");
+        assert!(!line.contains("127.0.0.1"), "{line}");
+    }
 }
 
 #[tokio::test]
