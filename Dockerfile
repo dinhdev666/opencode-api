@@ -41,7 +41,7 @@
 # The default version is one of the releases the gateway's upstream contract was
 # verified against. Pin a different 2.x release with
 # `--build-arg OPENCODE_CLI_VERSION=2.x.y`.
-FROM node:22-bookworm-slim AS opencode-cli
+FROM node:26-bookworm-slim AS opencode-cli
 ARG OPENCODE_CLI_VERSION=2.4.3
 RUN set -eux; \
     npm install --global --no-fund --no-audit "@opencode/cli@${OPENCODE_CLI_VERSION}"; \
