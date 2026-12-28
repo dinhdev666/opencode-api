@@ -166,6 +166,80 @@ impl Drop for TestServer {
     }
 }
 
+struct KeepAliveServer {
+    addr: SocketAddr,
+    accepts: Arc<AtomicUsize>,
+    requests: Arc<AtomicUsize>,
+    handle: JoinHandle<()>,
+}
+
+impl KeepAliveServer {
+    async fn start(redirect_first: bool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind keep-alive fixture");
+        let addr = listener.local_addr().expect("keep-alive addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let accepts_for_task = accepts.clone();
+        let requests_for_task = requests.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                accepts_for_task.fetch_add(1, Ordering::SeqCst);
+                let requests = requests_for_task.clone();
+                tokio::spawn(async move {
+                    let body = png_bytes();
+                    let mut pending = Vec::new();
+                    loop {
+                        let mut chunk = [0u8; 1024];
+                        let read = match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => read,
+                        };
+                        pending.extend_from_slice(&chunk[..read]);
+                        while let Some(end) =
+                            pending.windows(4).position(|window| window == b"\r\n\r\n")
+                        {
+                            pending.drain(..end + 4);
+                            let request_index = requests.fetch_add(1, Ordering::SeqCst);
+                            let response = if redirect_first && request_index == 0 {
+                                b"HTTP/1.1 302 Found\r\nLocation: /target\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                                    .to_vec()
+                            } else {
+                                let mut response = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                    body.len()
+                                )
+                                .into_bytes();
+                                response.extend_from_slice(&body);
+                                response
+                            };
+                            if socket.write_all(&response).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            accepts,
+            requests,
+            handle,
+        }
+    }
+}
+
+impl Drop for KeepAliveServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
 #[derive(Default)]
 struct Stats {
     hits: AtomicUsize,
@@ -1932,6 +2006,52 @@ async fn rejected_redirect_drops_hop_body_and_connection() {
         "the rejected hop's body connection stayed open"
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn media_redirect_hops_reuse_one_client_connection() {
+    let server = KeepAliveServer::start(true).await;
+    let attachment = resolve_attachment(
+        &source_with_url(&format!("http://{}/start", server.addr)),
+        &http_config(|_| {}),
+        ResolveOptions::default(),
+    )
+    .await
+    .expect("redirected media");
+    assert_eq!(attachment.mime, "image/png");
+    assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        server.accepts.load(Ordering::SeqCst),
+        1,
+        "redirect hops rebuilt the HTTP client instead of reusing its connection"
+    );
+}
+
+#[tokio::test]
+async fn media_batch_reuses_one_client_connection_across_attachments() {
+    let server = KeepAliveServer::start(false).await;
+    let base = format!("http://{}", server.addr);
+    let sources = vec![
+        source_with_url(&format!("{base}/one.png")),
+        source_with_url(&format!("{base}/two.png")),
+    ];
+    let result = resolve_attachments(
+        &sources,
+        &http_config(|_| {}),
+        ResolveAttachmentsOptions {
+            concurrency: Some(1),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("batch media");
+    assert_eq!(result.attachments.len(), 2);
+    assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        server.accepts.load(Ordering::SeqCst),
+        1,
+        "batch attachments rebuilt the HTTP client instead of reusing its connection"
+    );
 }
 
 #[tokio::test]

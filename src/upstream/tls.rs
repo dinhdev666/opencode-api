@@ -7,8 +7,10 @@
 //! trust the same certificates. `NODE_TLS_REJECT_UNAUTHORIZED` is deliberately
 //! not emulated.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use reqwest::{Certificate, ClientBuilder};
 
@@ -94,11 +96,39 @@ pub fn load_extra_ca_certs(path: &Path) -> Result<Vec<Certificate>, TlsConfigErr
     Ok(certificates)
 }
 
+type ExtraCaCache = Mutex<HashMap<PathBuf, Arc<Vec<Certificate>>>>;
+
+fn extra_ca_cache() -> &'static ExtraCaCache {
+    static CACHE: OnceLock<ExtraCaCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_load<T, E>(
+    cache: &Mutex<HashMap<PathBuf, Arc<T>>>,
+    path: &Path,
+    load: impl FnOnce(&Path) -> Result<T, E>,
+) -> Result<Arc<T>, E> {
+    let mut entries = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cached) = entries.get(path) {
+        return Ok(cached.clone());
+    }
+    let value = Arc::new(load(path)?);
+    entries.insert(path.to_path_buf(), value.clone());
+    Ok(value)
+}
+
+fn cached_extra_ca_certs(path: &Path) -> Result<Arc<Vec<Certificate>>, TlsConfigError> {
+    cached_load(extra_ca_cache(), path, load_extra_ca_certs)
+}
+
 /// Merge extra PEM roots from an explicit path into a reqwest builder.
 ///
 /// Native platform roots stay enabled: reqwest's rustls backend adds the
 /// supplied certificates to its platform verifier. `None` leaves the builder
-/// untouched.
+/// untouched. Parsed bundles are cached per path for the process lifetime, so
+/// repeated client builds do not re-read or re-parse the same file.
 pub fn apply_tls(
     builder: ClientBuilder,
     extra_ca_certs: Option<&Path>,
@@ -106,8 +136,8 @@ pub fn apply_tls(
     let Some(path) = extra_ca_certs else {
         return Ok(builder);
     };
-    let certificates = load_extra_ca_certs(path)?;
-    Ok(builder.tls_certs_merge(certificates))
+    let certificates = cached_extra_ca_certs(path)?;
+    Ok(builder.tls_certs_merge(certificates.iter().cloned()))
 }
 
 /// Merge the live `NODE_EXTRA_CA_CERTS` bundle into a reqwest builder.
@@ -119,8 +149,8 @@ pub fn apply_env_tls(builder: ClientBuilder) -> (ClientBuilder, Option<TlsConfig
     let Some(path) = extra_ca_certs_path() else {
         return (builder, None);
     };
-    match load_extra_ca_certs(&path) {
-        Ok(certificates) => (builder.tls_certs_merge(certificates), None),
+    match cached_extra_ca_certs(&path) {
+        Ok(certificates) => (builder.tls_certs_merge(certificates.iter().cloned()), None),
         Err(error) => (builder, Some(error)),
     }
 }
@@ -132,4 +162,49 @@ pub fn build_client(
 ) -> Result<(reqwest::Client, Option<TlsConfigError>), reqwest::Error> {
     let (builder, ignored) = apply_env_tls(builder);
     Ok((builder.build()?, ignored))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[test]
+    fn cached_bundles_are_loaded_once_per_path() {
+        let cache: Mutex<HashMap<PathBuf, Arc<usize>>> = Mutex::new(HashMap::new());
+        let path = Path::new("/virtual/extra-ca.pem");
+        let calls = std::cell::Cell::new(0);
+        let first = cached_load(&cache, path, |requested| {
+            assert_eq!(requested, path);
+            calls.set(calls.get() + 1);
+            Ok::<_, &'static str>(7)
+        })
+        .expect("first load");
+        let second = cached_load(&cache, path, |_| -> Result<usize, &'static str> {
+            panic!("cached bundle must not be reloaded");
+        })
+        .expect("cached load");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(*second, 7);
+        assert_eq!(calls.get(), 1);
+
+        let other_path = Path::new("/virtual/other-ca.pem");
+        let other =
+            cached_load(&cache, other_path, |_| Ok::<_, &'static str>(9)).expect("other path");
+        assert_eq!(*other, 9);
+        assert!(!Arc::ptr_eq(&first, &other));
+    }
+
+    #[test]
+    fn failed_bundle_loads_are_not_cached() {
+        let cache: Mutex<HashMap<PathBuf, Arc<usize>>> = Mutex::new(HashMap::new());
+        let path = Path::new("/virtual/missing-ca.pem");
+        let failed = cached_load(&cache, path, |_| Err::<usize, &'static str>("missing"));
+        assert!(failed.is_err());
+        let retried =
+            cached_load(&cache, path, |_| Ok::<_, &'static str>(11)).expect("retry after failure");
+        assert_eq!(*retried, 11);
+    }
 }
