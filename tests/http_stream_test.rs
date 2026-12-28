@@ -2044,6 +2044,27 @@ fn metrics_close_fallback_counts_once_and_uses_499_before_headers() {
     );
 }
 
+#[test]
+fn http_metrics_fold_unknown_methods_into_other() {
+    let metrics = Metrics::new(true);
+    let recorder = HttpMetricsRecorder::new(&metrics);
+    assert!(recorder.record("FOO", "/health", 200, 0.1));
+    let second = HttpMetricsRecorder::new(&metrics);
+    assert!(second.record("BAR", "/health", 200, 0.1));
+    assert_eq!(
+        metrics.http_requests.get(&[
+            ("method", "other"),
+            ("route", "/health"),
+            ("status", "200"),
+        ]),
+        2.0
+    );
+    let rendered = metrics.render();
+    assert!(!rendered.contains("method=\"FOO\""));
+    assert!(!rendered.contains("method=\"BAR\""));
+    assert!(rendered.contains("method=\"other\""));
+}
+
 // ---------------------------------------------------------------- shutdown ---
 
 #[derive(Clone)]

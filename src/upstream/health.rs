@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use icu_collator::{options::CollatorOptions, Collator};
+use icu_collator::{options::CollatorOptions, Collator, CollatorBorrowed};
 use icu_locale_core::locale;
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +23,7 @@ pub async fn probe_local_ready(port: u16, timeout: std::time::Duration) -> bool 
     let Ok(client) = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
     else {
         return false;
@@ -303,11 +304,9 @@ impl ModelHealthRegistry {
             .iter()
             .map(|record| view(record, now))
             .collect();
-        // Node's `String.prototype.localeCompare()` uses the default ICU
-        // (en-US) collation; array order is observable through `/admin/models`.
-        let collator = Collator::try_new(locale!("en-US").into(), CollatorOptions::default())
-            .expect("compiled en-US collation data");
-        entries.sort_by(|left, right| collator.compare(&left.model, &right.model));
+        entries.sort_by(|left, right| {
+            COLLATOR.with(|collator| collator.compare(&left.model, &right.model))
+        });
         ModelHealthSnapshot {
             checked_at: now,
             default_cooldown_ms: self.default_cooldown_ms,
@@ -320,6 +319,15 @@ impl ModelHealthRegistry {
             state.entries.remove(0);
         }
     }
+}
+
+thread_local! {
+    static COLLATOR: CollatorBorrowed<'static> = {
+        // Node's `String.prototype.localeCompare()` uses the default ICU
+        // (en-US) collation; array order is observable through `/admin/models`.
+        Collator::try_new(locale!("en-US").into(), CollatorOptions::default())
+            .expect("compiled en-US collation data")
+    };
 }
 
 /// True for provider/model overload and rate-limit failures worth remembering.

@@ -168,7 +168,6 @@ async fn run_gateway() -> i32 {
 
     log.info(
         LogFields::new()
-            .string("service", SERVICE_NAME)
             .string("version", VERSION)
             .string("url", url)
             .string("workdir", config.workdir.to_string_lossy().into_owned())

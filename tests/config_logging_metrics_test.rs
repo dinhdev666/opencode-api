@@ -1829,6 +1829,51 @@ fn error_serializer_allow_lists_safe_fields_and_never_logs_bodies_or_details() {
 }
 
 #[test]
+fn json_logger_emits_unique_reserved_fields() {
+    let dir = tempdir();
+    let cwd = dir.path();
+    let config = logger_config(&[("OPENCODE_LOG_LEVEL", "info")], cwd);
+    let lines = capture(&config, |log| {
+        log.info(
+            LogFields::new()
+                .string("service", "caller-supplied")
+                .string("instance", "caller-supplied")
+                .string("time", "caller-supplied")
+                .string("msg", "caller-supplied")
+                .string("custom", "kept"),
+            "opencode-api listening",
+        );
+    });
+    let line = &lines[0];
+    for key in ["service", "instance", "time", "msg"] {
+        assert_eq!(
+            line.matches(&format!("\"{key}\":")).count(),
+            1,
+            "duplicate {key} in {line}"
+        );
+    }
+    let record = parse_line(line);
+    assert_eq!(record["service"], "opencode-api");
+    assert_eq!(record["msg"], "opencode-api listening");
+    assert_eq!(record["custom"], "kept");
+}
+
+#[test]
+fn error_serializer_uses_opt_in_backtrace_capture() {
+    let error = ApiError::new(502, ErrorKind::UpstreamError, "upstream failed", Default::default());
+    let safe = error_log_value(&error);
+    let expected = {
+        let backtrace = std::backtrace::Backtrace::capture();
+        if backtrace.status() == std::backtrace::BacktraceStatus::Captured {
+            backtrace.to_string()
+        } else {
+            String::new()
+        }
+    };
+    assert_eq!(safe["stack"].as_str().unwrap_or_default(), expected);
+}
+
+#[test]
 fn request_serializer_drops_query_strings_and_headers() {
     let dir = tempdir();
     let cwd = dir.path();
