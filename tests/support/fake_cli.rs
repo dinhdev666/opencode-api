@@ -337,6 +337,15 @@ fi
             } else {
                 script.push_str("url=\"http://${hostname}:${port}\"\n");
             }
+            if config.ready_mode == ReadyMode::Ready {
+                if config.ignore_term {
+                    script.push_str("trap '' TERM INT\n");
+                } else {
+                    script.push_str(
+                        "trap 'printf \"%s\\n\" TERM >> \"$SIGNALLOG\"; exit 0' TERM INT\n",
+                    );
+                }
+            }
             if config.split_readiness {
                 let delay = seconds(25);
                 script.push_str("printf '%s' 'server lis'\n");
@@ -369,21 +378,10 @@ fi
                         ),
                     })
                     .unwrap_or_default();
-                if config.ignore_term {
-                    script.push_str("trap '' TERM INT\n");
-                    script.push_str("while true; do\n");
-                    script.push_str(&crash_check);
-                    script.push_str("  sleep 0.2\n");
-                    script.push_str("done\n");
-                } else {
-                    script.push_str(
-                        "trap 'printf \"%s\\n\" TERM >> \"$SIGNALLOG\"; exit 0' TERM INT\n",
-                    );
-                    script.push_str("while true; do\n");
-                    script.push_str(&crash_check);
-                    script.push_str("  sleep 0.2\n");
-                    script.push_str("done\n");
-                }
+                script.push_str("while true; do\n");
+                script.push_str(&crash_check);
+                script.push_str("  sleep 0.2\n");
+                script.push_str("done\n");
             }
         }
     }

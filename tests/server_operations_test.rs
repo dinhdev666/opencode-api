@@ -2053,6 +2053,7 @@ fn gateway_command(
     command
 }
 
+#[cfg(unix)]
 async fn wait_for_health(client: &reqwest::Client, port: u16) -> bool {
     let url = format!("http://127.0.0.1:{port}/health");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
