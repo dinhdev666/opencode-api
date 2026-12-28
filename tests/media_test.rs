@@ -3083,6 +3083,8 @@ async fn local_files_are_opt_in_rooted_and_sniffed() {
 #[tokio::test]
 async fn local_file_roots_are_canonicalised_and_symlink_escapes_are_blocked() {
     let (workspace, outside) = local_fixture();
+    #[cfg(not(unix))]
+    let _ = (&workspace, &outside);
     let target = tempfile::tempdir().expect("link target");
     std::fs::write(target.path().join("image.png"), png_bytes()).unwrap();
     #[cfg(unix)]

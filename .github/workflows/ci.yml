@@ -283,7 +283,8 @@ jobs:
           for _ in $(seq 1 60); do
             if [ "$(docker inspect --format '{{.State.Running}}' "$container_id")" != "true" ]; then
               echo "::error::the gateway container exited before answering /ready"
-              docker logs "$container_id" || true
+              docker inspect --format '{{json .State}}' "$container_id" || true
+              docker logs "$container_id" 2>&1 || true
               exit 1
             fi
             if curl --fail --silent --show-error --max-time 2 \
@@ -345,7 +346,8 @@ jobs:
           for _ in $(seq 1 60); do
             if [ "$(docker inspect --format '{{.State.Running}}' "$container_id")" != "true" ]; then
               echo "::error::the gateway exited with no environment configured"
-              docker logs "$container_id" || true
+              docker inspect --format '{{json .State}}' "$container_id" || true
+              docker logs "$container_id" 2>&1 || true
               exit 1
             fi
             if curl --fail --silent --show-error --max-time 2 \
