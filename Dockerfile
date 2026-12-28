@@ -80,7 +80,12 @@ RUN set -eux; \
     rm -rf src
 
 COPY src ./src
-RUN cargo build --release --locked --bin opencode-api
+RUN set -eux; \
+    # The dummy dependency-layer build produced an up-to-date-looking empty
+    # `opencode-api` binary; source files copied from the build context can
+    # carry older mtimes, so force this package to rebuild.
+    cargo clean -p opencode-api; \
+    cargo build --release --locked --bin opencode-api
 
 # ------------------------------------------------------------------ runtime ---
 FROM debian:bookworm-slim AS runtime

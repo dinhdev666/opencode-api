@@ -583,9 +583,13 @@ fn invalid_key_sets_refuse_to_start_instead_of_installing_the_default() {
 fn paths_are_resolved_relative_to_the_working_directory_and_home() {
     let dir = tempdir();
     let cwd = dir.path();
+    let home = cwd.join("home");
+    let work = cwd.join("work");
+    let home_str = home.to_string_lossy().into_owned();
+    let work_str = work.to_string_lossy().into_owned();
     let config = load_ok(
         &[
-            ("HOME", "/home/tester"),
+            ("HOME", home_str.as_str()),
             ("OPENCODE_DATA_DIR", "state"),
             ("OPENCODE_USAGE_LEDGER_PATH", "logs/usage.jsonl"),
             ("OPENCODE_IDEMPOTENCY_PATH", "~/idempotency.jsonl"),
@@ -601,27 +605,24 @@ fn paths_are_resolved_relative_to_the_working_directory_and_home() {
     );
     assert_eq!(
         config.idempotency_path,
-        Some(Path::new("/home/tester").join("idempotency.jsonl"))
+        Some(home.join("idempotency.jsonl"))
     );
     assert_eq!(
         config.allowed_file_roots,
-        vec![
-            cwd.join("roots").join("a"),
-            Path::new("/home/tester").join("roots").join("b")
-        ]
+        vec![cwd.join("roots").join("a"), home.join("roots").join("b")]
     );
 
     let config = load_ok(
         &[
-            ("HOME", "/home/tester"),
+            ("HOME", home_str.as_str()),
             ("OPENCODE_DATA_DIR", "~/state"),
-            ("OPENCODE_WORKDIR", "/srv/work"),
+            ("OPENCODE_WORKDIR", work_str.as_str()),
         ],
         cwd,
     );
-    assert_eq!(config.data_dir, Path::new("/home/tester").join("state"));
-    assert_eq!(config.workdir, Path::new("/srv/work"));
-    assert_eq!(config.allowed_file_roots, vec![Path::new("/srv/work")]);
+    assert_eq!(config.data_dir, home.join("state"));
+    assert_eq!(config.workdir, work);
+    assert_eq!(config.allowed_file_roots, vec![work]);
 }
 
 #[test]
@@ -1325,7 +1326,8 @@ fn config_debug_output_redacts_every_credential() {
 fn default_api_key_note_names_the_published_key_and_the_remedy() {
     let note = default_api_key_note("/srv/app");
     assert!(note.contains(DEFAULT_API_KEY));
-    assert!(note.contains("/srv/app/.env"));
+    let env_path = Path::new("/srv/app").join(".env");
+    assert!(note.contains(env_path.to_string_lossy().as_ref()));
     assert!(note.contains("OPENCODE_ALLOW_NO_AUTH"));
     assert!(!note.contains("because OPENCODE_API_KEYS is not set"));
 }

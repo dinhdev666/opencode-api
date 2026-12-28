@@ -263,20 +263,6 @@ jobs:
           docker run --rm opencode-api:ci opencode-api --version
 
           port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
-          echo "Runtime binary diagnostic:"
-          docker run --rm opencode-api:ci sh -c 'ls -l /usr/local/bin/opencode-api; /usr/local/bin/opencode-api --version; echo version_rc=$?'
-          echo "Direct foreground diagnostic (expected to serve until timeout):"
-          direct_log="$(mktemp)"
-          set +e
-          timeout 3 docker run --rm --network host \
-            --env PORT="$port" \
-            --env OPENCODE_API_KEYS=ci-docker-smoke-key \
-            opencode-api:ci /usr/local/bin/opencode-api >"$direct_log" 2>&1
-          direct_rc=$?
-          set -e
-          echo "direct foreground rc=$direct_rc"
-          head -40 "$direct_log" || true
-          rm -f "$direct_log"
           container_id="$(docker run --detach \
             --name opencode-api-ci \
             --network host \
