@@ -40,6 +40,9 @@ fn documented_environment_variables_match_config_and_examples() {
         .join("\n");
     let readme = env_names(&readme_table);
     assert_eq!(example, source, ".env.example env names drifted");
-    assert_eq!(configuration, source, "docs/CONFIGURATION.md env names drifted");
+    assert_eq!(
+        configuration, source,
+        "docs/CONFIGURATION.md env names drifted"
+    );
     assert_eq!(readme, source, "README.md env names drifted");
 }

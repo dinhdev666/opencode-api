@@ -29,10 +29,7 @@ fn stores_responses_by_owner_with_ttl_and_conversation_lookup() {
         Some("conv_1"),
         vec![user("hello"), user("world")],
     );
-    assert_eq!(
-        store.get("resp_1", "owner-a").expect("owned").len(),
-        2
-    );
+    assert_eq!(store.get("resp_1", "owner-a").expect("owned").len(), 2);
     assert!(store.get("resp_1", "owner-b").is_none());
     assert_eq!(
         store

@@ -51,6 +51,11 @@ scoped to `/admin/*`: an admin key is **not** accepted on the model routes, whic
 need a key from `OPENCODE_API_KEYS`. Failed authentication is
 throttled per client address (at least 60 attempts per minute) and answers `429`
 with a `retry-after` header once that budget is spent.
+`OPENCODE_ADMIN_READONLY_API_KEYS` adds read-only admin credentials: they may
+call `GET`/`HEAD` admin routes and answer `403 permission_error` on mutating
+admin routes. Mutating admin operations emit a structured `admin mutation` log
+line carrying `reqId`, route/target, actor fingerprint, status and error code
+(never the raw key or headers).
 
 > **Reading this reference.** Request fields are validated explicitly by the
 > Rust surface adapters; unknown JSON fields are ignored, matching the permissive
@@ -83,7 +88,8 @@ with a `retry-after` header once that budget is spent.
 >   at all is rejected with `400 unsupported_parameter`, naming the field in
 >   `param` (see the individual rows: `logprobs`/`top_logprobs`, non-text
 >   `modalities`, `audio`, `prediction`, `store: true`, `web_search_options`, the
->   legacy `functions`/`function_call`, `previous_response_id`, non-empty
+>   legacy `functions`/`function_call`, stateful Responses fields unless
+>   `OPENCODE_RESPONSES_STATE=true`, non-empty
 >   `include`, `best_of`, `suffix`, and any media `detail` other than `"auto"`).
 >   A 400 with an empty `param` is a malformed body.
 >
@@ -326,7 +332,8 @@ reasoning mapping and tool bridging with the chat endpoint.
 | `max_output_tokens`, `temperature`, `top_p`, `metadata`, `truncation` | — | — | Accepted and echoed back. `truncation` is `"disabled"` (default, no history trimming) or `"auto"`: auto is a best-effort policy that drops the oldest complete input turns until the estimated prompt fits the model context minus an output reserve, always keeps the newest turn, and reports `x_opencode.dropped_input_items` (including `0`). `metadata` is not logged. `max_output_tokens`, `temperature` and `top_p` are named in `x_opencode.unapplied` when supplied. |
 | `service_tier` | string | *(unset)* | Accepted and recorded but **not echoed**; named in `x_opencode.unapplied` when supplied. |
 | `parallel_tool_calls` | boolean | `true` | Echoed; `false` makes the tool bridge ask for at most one bridged tool call per turn. |
-| `previous_response_id` | string | *(unset)* | **Rejected** with `400 unsupported_parameter`: the gateway keeps no response store, so resend the full `input`. The successful response echoes it as `null`. |
+| `previous_response_id` | string | *(unset)* | Rejected with `400 unsupported_parameter` unless `OPENCODE_RESPONSES_STATE=true`. When enabled, the referenced response must belong to the same caller fingerprint and is prepended to the new input; an unknown id answers `404 previous_response_not_found`. The successful response echoes the supplied id (or `null`). |
+| `conversation` | string \| object | *(unset)* | Rejected unless `OPENCODE_RESPONSES_STATE=true`; accepts a non-empty string id or `{ "id": "<non-empty>" }`. The latest stored history for that caller/conversation is prepended to the new input. State is bounded in memory (1024 entries), follows `OPENCODE_SESSION_TTL_MS`, is per replica, and is lost on restart. |
 | `store` | boolean | `false` | `store: false` is accepted and echoed (nothing is persisted); `store: true` is rejected with `400 unsupported_parameter`. |
 | `text` | object | *(unset)* | `format` is `{"type":"text"}`, `{"type":"json_object"}` or `{"type":"json_schema",name,schema}`. It is rendered into the prompt like the chat `response_format`; see "JSON output mode". The effective object is echoed as `text: {format, verbosity?}`, defaulting to `{format:{type:"text"}}`. `verbosity` is `low`, `medium` or `high`; it is a best-effort prompt instruction and is echoed. `strict: true` promises server-enforced conformance the gateway cannot give and is rejected with `400 unsupported_parameter` (`param: "text.format.strict"`). |
 | `include`, `top_logprobs`, `modalities`, `audio`, `prediction`, `web_search_options`, `functions`, `function_call`, `seed`, `presence_penalty`, `frequency_penalty`, `logit_bias` | — | — | The generation knobs (`seed`, penalties, `logit_bias`) are accepted and recorded, and named in `x_opencode.unapplied` when supplied. Everything else in this row is rejected with `400 unsupported_parameter` naming the field: `include` must be empty, `logprobs`/`top_logprobs` cannot be produced, an audio modality cannot be answered, and the legacy `functions`/`function_call` shape is not emulated. `function_call: "none"`, `store: false`, `logprobs: false` and `include: []` are accepted as no-ops. |
@@ -343,6 +350,9 @@ accepts `file_data`/`file_url` (a `data:` URI in `file_url` is treated as the
 inline payload it is); a part with neither is `400 invalid_request` naming
 `input`, and a reference carrying only `file_id` is rejected with
 `400 unsupported_file_reference` instead of being silently dropped.
+Stateful chaining is opt-in because `OPENCODE_RESPONSES_STATE` defaults to
+`false`, preserving the explicit `400` rejection above. `/v1/responses/input_tokens`
+always requires the full input and rejects stateful fields.
 A `function_call_output.output` may itself be an array of content parts: the text
 parts become the tool turn, and `input_image`/`input_file`/`input_audio` parts
 are resolved like any other media and attached to the enclosing user turn,
@@ -509,7 +519,9 @@ data: {"type":"response.completed","sequence_number":8,"response":{"id":"resp_..
   `status: "incomplete"`.
 * A failed turn ends with a terminal `event: response.failed` carrying the final
   response object with `status: "failed"` and its `error` object. Its `usage` is
-  `null` — not zeros — when the turn failed before any usage event arrived. The
+  `null` — not zeros — when the turn failed before producing output or any
+  observed usage event (a turn that produced visible output keeps the
+  zero-accounting extension used by the Node oracle). The
   flat `event: error` frame is also emitted for backwards compatibility:
 
   ```
@@ -1141,6 +1153,7 @@ These are not model surfaces; they report or control gateway state.
 | `GET` | `/admin/config` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | The effective configuration, with `auth.apiKeyCount`, `auth.adminKeyCount`, `auth.keyPolicyCount`, `auth.usingDefaultApiKey`, `auth.metricsTokenConfigured` and `upstream.passwordConfigured` instead of the secrets themselves. `host`/`port`, both body and drain budgets, `rateLimit.rpm`/`burst` (`burst` is the capacity actually enforced, i.e. `max(1, ceil(rpm / 6))` when `OPENCODE_RATE_LIMIT_BURST=0`), `trustProxy`, the upstream url/timeouts/log cap/restart cooldown, the agent settings, the media limits, the session settings and the reasoning defaults are included. `OPENCODE_KEY_POLICIES` targets are reported only as a count, never as keys or fingerprints. |
 | `GET` | `/admin/models` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Read-only model diagnostics: `health` is the bounded per-model circuit-breaker snapshot (`checkedAt`, `defaultCooldownMs`, and entries with `model`, `state`, `healthy`, failure/success timestamps, `cooldownUntil`, `retryAfterMs`), and `cached` is the filtered catalogue or `null`. |
 | `POST` | `/admin/models/refresh` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Forces a catalogue reload and returns `{refreshedAt, models, providers, agents}`. |
+| `POST` | `/admin/models/health/reset` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Clears every tracked model circuit-breaker cooldown and returns `{reset:true, cleared:<count>, models:[<previous health entries>]}`. |
 | `GET` | `/admin/events` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Read-only upstream event-stream diagnostics: `started`, `connected`, `generation`, `reconnectDelayMs`, last connected/frame/reconnect timestamps, `reconnectCount`, `frameCount`, and `droppedFrames` counts by reason. Never forces a reconnect. |
 | `GET` | `/admin/sessions` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Every cached sticky session: key, session id, model, agent, variant, delivered/reused counts, `busy`, timestamps. |
 | `DELETE` | `/admin/sessions` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Drops every cached session; returns `{cleared}`. |
@@ -1151,10 +1164,25 @@ These are not model surfaces; they report or control gateway state.
 | `POST` | `/admin/resume` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Leaves drain mode; returns `{draining:false, since:null}`. |
 | `GET` | `/admin/usage` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Usage ledger since `startedAt`: `totals` (`turns`, `succeeded`, `failed`, `cancelled`, token classes including cache read/write, reported `cost`, `costReportedTurns`), `byModel` / `bySurface` / `byKey` breakdowns, and bounded `recent` entries. `byKey` uses non-reversible credential fingerprints or `anonymous`; no prompts, media, response text or raw keys are stored. `?windowMs=<positive integer>` recomputes totals/breakdowns from retained entries since that window and adds `window: {sinceMs, untilMs, windowMs, entries, retainedEntries, truncated}`; invalid values are `400 invalid_request` (`param: "windowMs"`). With `OPENCODE_USAGE_LEDGER_PATH`, history is restored from and appended to an atomic bounded JSONL file. Per replica; `DELETE /admin/usage` resets it. |
 | `DELETE` | `/admin/usage` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Clears the in-memory and persisted usage ledger, returning `{reset:true, cleared:<lifetime turns>}`. This also refills any per-key token/cost budget, because policy admission reads the same totals. |
+| `DELETE` | `/admin/usage/{key}` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Resets budget accounting for one caller fingerprint without deleting global ledger history; returns `{reset:true, key, cleared:<lifetime turns for that key>}`. Subsequent policy admission counts only entries recorded after the reset. |
 | `GET` | `/admin/turns` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Lists active completion turns: `turnId`, `requestId`, `surface`, `model`, `stream`, `sessionId`, `phase` (`preparing` or `running`), `startedAt`, `startedAtMs`, `cancelledByOperator`. `?requestId=<value>` filters to matching turns; repeated values answer `400 invalid_request` (`param: "requestId"`). |
 | `DELETE` | `/admin/turns` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Aborts every active turn for operator maintenance and returns `{cancelled:<count>}`. |
 | `DELETE` | `/admin/turns/by-request/{requestId}` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Aborts every active turn carrying the caller-supplied request id and returns `{requestId, cancelled:<count>}`; unknown ids are an idempotent `0`. |
 | `DELETE` | `/admin/turns/{turnId}` | key (or `OPENCODE_ADMIN_API_KEYS` when configured) | Aborts only that turn's signal and returns `{turnId, cancelled}` (`false` for an unknown id, idempotent). Buffered requests answer `503 request_cancelled` before headers; streamed requests receive a surface-native terminal error frame with code `request_cancelled`. Other turns are unaffected. |
+
+Mutating admin routes emit a structured `admin mutation` log line with the
+request id, method/route, non-secret target, stable actor fingerprint, outcome,
+HTTP status and error code when failed. Read-only admin routes do not emit that
+audit line. `OPENCODE_ADMIN_READONLY_API_KEYS` keys can call read routes and
+receive `403 permission_error` on mutations.
+
+### OpenAPI and doctor
+
+`opencode-api openapi` prints the OpenAPI 3.1 contract committed at
+`docs/openapi.json`; tests compare the CLI output and file byte-for-value.
+`opencode-api doctor` validates configuration, writable data/workspace paths,
+`NODE_EXTRA_CA_CERTS`, and CLI discovery without starting the gateway or
+contacting an explicit upstream.
 
 When `OPENCODE_RATE_LIMIT_RPM` is non-zero every authenticated request is charged
 against a per-key token bucket (with a separate bucket for `/admin/*`). A

@@ -434,9 +434,9 @@ impl UsageLedger {
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 let ledger = self.clone();
-                let _ = handle.spawn_blocking(move || {
+                drop(handle.spawn_blocking(move || {
                     ledger.write_snapshot(generation, recent);
-                });
+                }));
             }
             Err(_) => self.write_snapshot(generation, recent),
         }
@@ -608,12 +608,6 @@ impl UsageLedger {
         }
         let window_cutoff =
             window_ms.map(|window| now.saturating_sub(window.min(i64::MAX as u64) as i64));
-        let cutoff = match (reset_at, window_cutoff) {
-            (Some(reset), Some(window)) => Some(reset.max(window)),
-            (Some(reset), None) => Some(reset),
-            (None, Some(window)) => Some(window),
-            (None, None) => None,
-        };
         let state = self.lock_state();
         let mut totals = UsageTotals::default();
         let mut found = false;
@@ -621,7 +615,9 @@ impl UsageLedger {
             if entry.key_fingerprint != key_fingerprint {
                 continue;
             }
-            if cutoff.is_some_and(|cutoff| entry.at_ms < cutoff) {
+            if reset_at.is_some_and(|reset| entry.at_ms <= reset)
+                || window_cutoff.is_some_and(|cutoff| entry.at_ms < cutoff)
+            {
                 continue;
             }
             add_to_totals(&mut totals, entry);
@@ -645,11 +641,7 @@ impl UsageLedger {
             return None;
         }
         self.inner.persist_path.as_ref()?;
-        let generation = self
-            .inner
-            .persist_generation
-            .fetch_add(1, Ordering::SeqCst)
-            + 1;
+        let generation = self.inner.persist_generation.fetch_add(1, Ordering::SeqCst) + 1;
         Some((generation, state.recent.iter().cloned().collect()))
     }
 

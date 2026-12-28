@@ -187,27 +187,18 @@ pub fn error_log_value(error: &(dyn std::error::Error + 'static)) -> Value {
             "kind".to_string(),
             Value::String(api.kind.as_str().to_string()),
         );
-        map.insert(
-            "stack".to_string(),
-            Value::String(stack.clone()),
-        );
+        map.insert("stack".to_string(), Value::String(stack.clone()));
     } else if error.downcast_ref::<AbortError>().is_some() {
         map.insert("type".to_string(), Value::String("AbortError".to_string()));
         map.insert(
             "message".to_string(),
             Value::String("AbortError".to_string()),
         );
-        map.insert(
-            "stack".to_string(),
-            Value::String(stack.clone()),
-        );
+        map.insert("stack".to_string(), Value::String(stack.clone()));
     } else {
         map.insert("type".to_string(), Value::String("Error".to_string()));
         map.insert("message".to_string(), Value::String(error.to_string()));
-        map.insert(
-            "stack".to_string(),
-            Value::String(stack),
-        );
+        map.insert("stack".to_string(), Value::String(stack));
     }
     Value::Object(map)
 }

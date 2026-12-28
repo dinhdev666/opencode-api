@@ -203,6 +203,7 @@ When nothing is found the request fails with:
 | `GET` | `/admin/models` | Read-only model health/circuit-breaker snapshot and cached catalogue. |
 | `GET` | `/admin/events` | Read-only upstream event-stream diagnostics. |
 | `POST` | `/admin/models/refresh` | Force a model catalog reload. |
+| `POST` | `/admin/models/health/reset` | Clear all model circuit-breaker cooldowns (`{reset, cleared, models}`). |
 | `GET` | `/admin/sessions` | List sticky sessions. |
 | `DELETE` | `/admin/sessions` | Drop every sticky session. |
 | `DELETE` | `/admin/sessions/{key}` | Drop one sticky session by the `key` the list reports (`{key, cleared}`, idempotent). |
@@ -212,6 +213,7 @@ When nothing is found the request fails with:
 | `POST` | `/admin/resume` | Leave drain mode and accept model-executing requests again (idempotent). |
 | `GET` | `/admin/usage` | Bounded usage ledger with non-reversible caller fingerprints. |
 | `DELETE` | `/admin/usage` | Reset the usage ledger (also refills per-key budgets). |
+| `DELETE` | `/admin/usage/{key}` | Reset one caller's budget accounting without deleting global ledger history. |
 | `GET` | `/admin/turns` | List the in-flight turns tracked by the gateway. |
 | `DELETE` | `/admin/turns` | Cancel every in-flight turn for maintenance. |
 | `DELETE` | `/admin/turns/by-request/{requestId}` | Cancel turns by caller `x-request-id`. |
@@ -618,12 +620,26 @@ Every variable, with types, defaults and security notes:
   ledger plus reset), `/admin/turns` (active-turn inventory, request-id filter,
   targeted/by-request/bulk cancel), `/admin/upstream/restart`, `/admin/drain` and
   `/admin/resume`. Authenticated; restrict them at the proxy if you expose the gateway.
+  `OPENCODE_ADMIN_READONLY_API_KEYS` can be configured for read-only admin
+  dashboards: those keys may call `GET`/`HEAD` admin routes and receive `403`
+  on mutating routes. Mutating admin operations emit structured `admin mutation`
+  audit lines with request id, route/target, actor fingerprint, status and error code.
 * **Key policies.** `OPENCODE_KEY_POLICIES` optionally maps a configured API key
   (or its non-reversible `key:<16-hex>` fingerprint) to per-key RPM/burst, model
   allow-list, concurrent model-request cap and token/cost budget. Model denials
   are `400 key_model_denied`; concurrency/budget rejections are `429` with
   `retry-after`. Budgets read the same lifetime ledger `DELETE /admin/usage`
   resets, and are checked at admission, so an in-flight turn can overshoot.
+  Optional `budgetWindowMs` makes token/cost budgets rolling; `DELETE /admin/usage/{key}`
+  resets one caller's budget counters.
+* **Stateful Responses (opt-in).** With `OPENCODE_RESPONSES_STATE=true`,
+  `/v1/responses` keeps a bounded in-memory map of `previous_response_id` and
+  string/object `conversation` histories (1024 entries, `OPENCODE_SESSION_TTL_MS`,
+  isolated by caller fingerprint). State is per replica and lost on restart.
+* **Machine-readable contract and diagnostics.** `opencode-api openapi` prints
+  the generated OpenAPI 3.1 document committed at `docs/openapi.json`.
+  `opencode-api doctor` validates configuration, writable data/workspace paths,
+  `NODE_EXTRA_CA_CERTS`, and CLI discovery without starting the gateway.
 * **Idempotency.** The four model-executing POST routes accept an
   `Idempotency-Key` header (1–128 characters from `A-Za-z0-9._:-`). Completed JSON
   and SSE responses, including terminal errors, are cached in memory for 10
@@ -943,6 +959,8 @@ Actions), because the workflow pushes to an account it authenticates as:
 | `cargo build --release` | Build the optimised gateway at `target/release/opencode-api`. |
 | `cargo run` | Build and start a development binary on `http://127.0.0.1:20123`. |
 | `./target/release/opencode-api setup` | Write `.env` (keeps `sk-dummy-123`; `--random` generates a strong key instead). |
+| `./target/release/opencode-api doctor` | Validate configuration, writable state paths, TLS bundle and CLI discovery without starting traffic. |
+| `./target/release/opencode-api openapi` | Print the OpenAPI 3.1 contract (committed as `docs/openapi.json`). |
 | `cargo fmt --all -- --check` | Check Rust formatting. |
 | `cargo clippy --all-targets -- -D warnings` | Lint all targets; warnings are errors. |
 | `cargo test` | Unit, component, process and golden-fixture tests. Green on a fresh clone; needs no Node, no network and no OpenCode CLI. The release smoke test is ignored by default. |
@@ -951,7 +969,7 @@ Actions), because the workflow pushes to an account it authenticates as:
 | `cargo run --quiet --bin lint-commits -- --head HEAD` | Lint the latest commit's raw message against the rules in `CONTRIBUTING.md`; there is no default-ignore exemption for merge or revert subjects. |
 | `cargo run --quiet --bin lint-commits -- main HEAD` | Lint every commit message in a range, **including merge commits**. |
 | `cargo run --quiet --bin lint-commits -- --message "<subject>"` | Lint one raw subject (used for pull request titles in CI). |
-| `cargo install cargo-audit --locked && cargo audit` | Check `Cargo.lock` against the RustSec advisory database. |
+| `cargo install cargo-audit --version 0.23.0 --locked && cargo audit` | Check `Cargo.lock` against the RustSec advisory database with the CI-pinned audit tool. |
 
 The local merge gate is:
 
@@ -992,6 +1010,8 @@ opencode-api/                 # Cargo package; the project is "OpenCode API"
 │   ├── errors.rs            # error taxonomy and wire shapes
 │   ├── logger.rs            # Pino-shaped structured logger and secret redaction
 │   ├── main.rs              # entry point, `setup` and `healthcheck` subcommands
+│   ├── openapi.rs           # generated OpenAPI 3.1 contract
+│   ├── response_state.rs    # bounded opt-in Responses chaining state
 │   ├── server.rs            # HTTP pipeline assembly
 │   ├── startup.rs           # operator-facing startup guards and notes
 │   └── version.rs           # service name and version

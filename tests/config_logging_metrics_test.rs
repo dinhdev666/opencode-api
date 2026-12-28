@@ -1882,7 +1882,12 @@ fn json_logger_emits_unique_reserved_fields() {
 
 #[test]
 fn error_serializer_uses_opt_in_backtrace_capture() {
-    let error = ApiError::new(502, ErrorKind::UpstreamError, "upstream failed", Default::default());
+    let error = ApiError::new(
+        502,
+        ErrorKind::UpstreamError,
+        "upstream failed",
+        Default::default(),
+    );
     let safe = error_log_value(&error);
     let expected = {
         let backtrace = std::backtrace::Backtrace::capture();

@@ -3634,7 +3634,7 @@ fn finalise_stream(
         })
     });
     if !failed {
-        let text = stream_text(&state);
+        let text = stream_text(state);
         store_response_state(ctx, prepared, &state.id, &text, &state.calls);
     }
     if failed {

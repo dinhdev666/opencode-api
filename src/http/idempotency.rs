@@ -641,27 +641,29 @@ impl StoreInner {
         removed
     }
 
-    fn has_capacity_locked(&self, state: &mut StoreState) -> bool {
+    fn has_capacity_locked(&self, state: &mut StoreState) -> (bool, bool) {
         let has_room = |state: &StoreState| {
             state.entries.len() < self.max_entries && state.total_bytes < self.max_total_bytes
         };
         if has_room(state) {
-            return true;
+            return (true, false);
         }
         let mut index = 0usize;
+        let mut removed_any = false;
         while index < state.entries.len() {
             let is_done = state.entries[index].1.lock().state == EntryState::Done;
             if is_done {
                 let (_, entry) = state.entries.remove(index);
                 self.forget_locked(state, &entry);
+                removed_any = true;
                 if has_room(state) {
-                    return true;
+                    return (true, removed_any);
                 }
             } else {
                 index += 1;
             }
         }
-        false
+        (false, removed_any)
     }
 
     fn persist_locked(&self, state: &StoreState) {
@@ -1254,11 +1256,17 @@ impl IdempotencyStore {
                         }
                     }
                 } else {
-                    let had_capacity = self.inner.has_capacity_locked(&mut state);
+                    let (had_capacity, removed) = self.inner.has_capacity_locked(&mut state);
                     // Capacity eviction can remove completed entries from disk
                     // even though this new request is still pending and not
                     // itself persisted.
-                    self.inner.persist_locked(&state);
+                    let has_completed = state
+                        .entries
+                        .iter()
+                        .any(|(_, entry)| entry.lock().state == EntryState::Done);
+                    if removed || !has_completed {
+                        self.inner.persist_locked(&state);
+                    }
                     if !had_capacity {
                         Action::Uncached
                     } else {

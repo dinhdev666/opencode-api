@@ -622,10 +622,15 @@ fn key_budget_windows_and_targeted_resets_are_process_local_views() {
     let lifetime = ledger.key_budget_totals(KEY_A, None).expect("lifetime");
     assert_eq!(lifetime.turns, 2);
     assert_eq!(lifetime.input_tokens, 13);
-    let window = ledger.key_budget_totals(KEY_A, Some(1_000)).expect("window");
+    let window = ledger
+        .key_budget_totals(KEY_A, Some(1_000))
+        .expect("window");
     assert_eq!(window.turns, 1);
     assert_eq!(window.input_tokens, 3);
-    assert_eq!(ledger.key_budget_totals(KEY_A, Some(10_000)).unwrap().turns, 2);
+    assert_eq!(
+        ledger.key_budget_totals(KEY_A, Some(10_000)).unwrap().turns,
+        2
+    );
 
     clock.set(5_001);
     assert_eq!(ledger.reset_key_budget(KEY_A), 2);
@@ -665,7 +670,10 @@ async fn async_record_and_reset_persist_without_blocking_the_state_lock() {
     assert!(text.contains(KEY_A));
     assert_eq!(ledger.snapshot().totals.turns, 1);
     ledger.reset_async().await;
-    assert_eq!(fs::read_to_string(&file).expect("persisted async reset"), "");
+    assert_eq!(
+        fs::read_to_string(&file).expect("persisted async reset"),
+        ""
+    );
     assert_eq!(ledger.snapshot().totals.turns, 0);
 }
 

@@ -2032,12 +2032,17 @@ async fn responses_state_chaining_requires_opt_in_and_replays_prior_turns() {
     .await;
     assert_eq!(status, 200);
     assert_eq!(second["previous_response_id"], first_id);
-    let runs = h.runs.lock().unwrap();
-    let messages = &runs[1].messages;
-    let texts: Vec<&str> = messages.iter().map(|message| message.text.as_str()).collect();
-    assert!(texts.contains(&"first"));
-    assert!(texts.contains(&"Hello world"));
-    assert!(texts.contains(&"second"));
+    {
+        let runs = h.runs.lock().unwrap();
+        let messages = &runs[1].messages;
+        let texts: Vec<&str> = messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect();
+        assert!(texts.contains(&"first"));
+        assert!(texts.contains(&"Hello world"));
+        assert!(texts.contains(&"second"));
+    }
 
     let (status, error, _) = post(
         &h,

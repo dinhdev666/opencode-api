@@ -799,6 +799,7 @@ fn match_route(method: &str, path: &str) -> Option<&'static str> {
             "/v1/messages/count_tokens" => Some("/v1/messages/count_tokens"),
             "/v1/embeddings" => Some("/v1/embeddings"),
             "/admin/models/refresh" => Some("/admin/models/refresh"),
+            "/admin/models/health/reset" => Some("/admin/models/health/reset"),
             "/admin/upstream/restart" => Some("/admin/upstream/restart"),
             "/admin/events/reconnect" => Some("/admin/events/reconnect"),
             "/admin/drain" => Some("/admin/drain"),
@@ -815,6 +816,11 @@ fn match_route(method: &str, path: &str) -> Option<&'static str> {
             if let Some(rest) = path.strip_prefix("/admin/turns/by-request/") {
                 if !rest.is_empty() && !rest.contains('/') {
                     return Some("/admin/turns/by-request/:requestId");
+                }
+            }
+            if let Some(rest) = path.strip_prefix("/admin/usage/") {
+                if !rest.is_empty() && !rest.contains('/') {
+                    return Some("/admin/usage/:key");
                 }
             }
             if let Some(rest) = path.strip_prefix("/admin/sessions/") {

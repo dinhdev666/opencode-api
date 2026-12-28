@@ -14,10 +14,10 @@ pub mod timeout;
 
 pub use crate::auth::{
     canonical_path, classify_path, extract_api_key, is_admin_authorized, is_admin_path,
-    is_anthropic_framework_target, is_anthropic_surface, is_anthropic_target, is_authorized,
-    is_metrics_token, is_model_executing_path, is_public_path, percent_decoded_path,
-    request_key_fingerprint, require_api_key, resolve_client_ip, resolve_client_ip_for_config,
-    AuthOutcome, PathClass,
+    is_admin_readonly_authorized, is_anthropic_framework_target, is_anthropic_surface,
+    is_anthropic_target, is_authorized, is_metrics_token, is_model_executing_path, is_public_path,
+    percent_decoded_path, request_key_fingerprint, require_api_key, resolve_client_ip,
+    resolve_client_ip_for_config, AuthOutcome, PathClass,
 };
 pub use disconnect::{
     create_disconnect_signal, ConnectionLifecycle, DisconnectEvents, DisconnectSignal,

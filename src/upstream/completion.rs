@@ -2132,10 +2132,7 @@ impl Execute {
     fn terminal_error_event(&self, error: &ApiError) -> CompletionEvent {
         CompletionEvent::Error {
             error: error.clone(),
-            usage: self
-                .cleanup
-                .usage_observed()
-                .then(|| self.cleanup.usage()),
+            usage: self.cleanup.usage_observed().then(|| self.cleanup.usage()),
             cost: if self.cleanup.cost_reported() {
                 Some(self.cleanup.total_cost())
             } else {

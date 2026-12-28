@@ -753,10 +753,9 @@ impl KeyPolicyTracker {
                 return Err(concurrency_error(max_concurrent));
             }
         }
-        let snapshot = usage.snapshot();
-        let consumed = snapshot.by_key.get(fingerprint);
+        let consumed = usage.key_budget_totals(fingerprint, policy.budget_window_ms);
         if let Some(budget) = policy.token_budget {
-            let used = consumed.map(used_tokens).unwrap_or(0);
+            let used = consumed.as_ref().map(used_tokens).unwrap_or(0);
             if used >= budget {
                 return Err(ApiError::new(
                     429,
@@ -773,7 +772,7 @@ impl KeyPolicyTracker {
             }
         }
         if let Some(budget) = policy.cost_budget {
-            let used = consumed.map(|totals| totals.cost).unwrap_or(0.0);
+            let used = consumed.as_ref().map(|totals| totals.cost).unwrap_or(0.0);
             if used >= budget {
                 return Err(ApiError::new(
                     429,

@@ -16,11 +16,8 @@ async fn healthcheck_ignores_proxy_environment_for_loopback_ready_probe() {
             };
             tokio::spawn(async move {
                 let mut request = [0u8; 2048];
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    socket.read(&mut request),
-                )
-                .await;
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), socket.read(&mut request)).await;
                 let _ = socket
                     .write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}",

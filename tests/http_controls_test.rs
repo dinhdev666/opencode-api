@@ -37,7 +37,9 @@ use opencode_api::http::{
 };
 use opencode_api::logger::Logger;
 use opencode_api::types::Usage;
-use opencode_api::usage::{LedgerOutcome, UsageLedger, UsageLedgerEntry};
+use opencode_api::usage::{
+    LedgerOutcome, UsageClock, UsageLedger, UsageLedgerEntry, UsageLedgerOptions,
+};
 use opencode_api::util::OrderedMap;
 use opencode_api::CancelToken;
 use serde_json::{json, Value};
@@ -4104,4 +4106,108 @@ async fn idempotency_fixture_round_trips_node_v1_records_byte_for_byte() {
     let appended_lines: Vec<&str> = appended_text.lines().collect();
     assert_eq!(appended_lines.len(), 5);
     assert_eq!(&appended_lines[..4], &fixture_lines[..]);
+}
+
+#[test]
+fn read_only_admin_keys_can_read_but_not_mutate() {
+    let mut config = base_config();
+    api_keys(&mut config, &["tenant"]);
+    config.admin_api_keys = vec!["full-admin".to_string()];
+    config.admin_read_only_api_keys = vec!["read-admin".to_string()];
+    let limiters = create_rate_limiters(&config, None);
+    let read = require_api_key(
+        &config,
+        &limiters,
+        "GET",
+        Some("/admin/status"),
+        "/admin/status",
+        &bearer("read-admin"),
+        "203.0.113.10",
+    )
+    .expect("read-only key can read");
+    assert_eq!(read.fingerprint, credential_fingerprint("read-admin"));
+    for (method, route) in [
+        ("POST", "/admin/drain"),
+        ("DELETE", "/admin/usage"),
+        ("POST", "/admin/models/health/reset"),
+    ] {
+        let denied = require_api_key(
+            &config,
+            &limiters,
+            method,
+            Some(route),
+            route,
+            &bearer("read-admin"),
+            "203.0.113.10",
+        )
+        .expect_err("read-only key cannot mutate");
+        assert_eq!(denied.status, 403);
+        assert_eq!(denied.kind, ErrorKind::PermissionError);
+        assert_eq!(denied.code, "permission_error");
+    }
+    let full = require_api_key(
+        &config,
+        &limiters,
+        "POST",
+        Some("/admin/drain"),
+        "/admin/drain",
+        &bearer("full-admin"),
+        "203.0.113.10",
+    )
+    .expect("full admin key mutates");
+    assert_eq!(full.fingerprint, credential_fingerprint("full-admin"));
+    let tenant = require_api_key(
+        &config,
+        &limiters,
+        "GET",
+        Some("/admin/status"),
+        "/admin/status",
+        &bearer("tenant"),
+        "203.0.113.10",
+    )
+    .expect_err("tenant key cannot read admin");
+    assert_eq!(tenant.status, 401);
+}
+
+#[test]
+fn key_budget_windows_and_targeted_reset_control_admission() {
+    let now = Arc::new(AtomicI64::new(1_000));
+    let clock: UsageClock = Arc::new({
+        let now = now.clone();
+        move || now.load(Ordering::SeqCst)
+    });
+    let usage = UsageLedger::with_options(UsageLedgerOptions {
+        now: Some(clock),
+        ..UsageLedgerOptions::default()
+    });
+    let fp = credential_fingerprint("window-key");
+    let mut config = base_config();
+    policies(
+        &mut config,
+        &[(
+            &fp,
+            KeyPolicy {
+                token_budget: Some(10),
+                budget_window_ms: Some(1_000),
+                ..Default::default()
+            },
+        )],
+    );
+    let tracker = KeyPolicyTracker::new();
+    usage.record(
+        UsageLedgerEntry::new(LedgerOutcome::Success, &fp, "openai.chat", "m")
+            .with_usage(usage_of(10, 0, 0, 0, 0)),
+    );
+    assert!(tracker.admit(&config, &usage, &fp, Some("m")).is_err());
+    now.store(2_001, Ordering::SeqCst);
+    assert!(tracker.admit(&config, &usage, &fp, Some("m")).is_ok());
+    now.store(2_100, Ordering::SeqCst);
+    usage.record(
+        UsageLedgerEntry::new(LedgerOutcome::Success, &fp, "openai.chat", "m")
+            .with_usage(usage_of(10, 0, 0, 0, 0)),
+    );
+    assert!(tracker.admit(&config, &usage, &fp, Some("m")).is_err());
+    assert_eq!(usage.reset_key_budget(&fp), 2);
+    now.store(2_200, Ordering::SeqCst);
+    assert!(tracker.admit(&config, &usage, &fp, Some("m")).is_ok());
 }

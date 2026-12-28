@@ -67,9 +67,7 @@ impl ResponseStateStore {
     }
 
     pub fn with_options(options: ResponseStateOptions) -> Self {
-        let now = options
-            .now
-            .unwrap_or_else(|| Arc::new(system_now_ms));
+        let now = options.now.unwrap_or_else(|| Arc::new(system_now_ms));
         Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(State::default()),

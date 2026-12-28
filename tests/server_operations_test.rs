@@ -3691,3 +3691,113 @@ async fn generated_request_ids_are_shared_by_access_error_logs_and_response_head
     }));
     app.shutdown().await;
 }
+
+#[tokio::test]
+async fn read_only_admin_tier_is_enforced_and_mutations_are_audited() {
+    let app = TestApp::boot(&[
+        ("OPENCODE_API_KEYS", "tenant-key"),
+        ("OPENCODE_ADMIN_API_KEYS", "full-admin"),
+        ("OPENCODE_ADMIN_READONLY_API_KEYS", "read-admin"),
+        ("OPENCODE_LOG_LEVEL", "info"),
+    ])
+    .await;
+    let read = [("authorization", "Bearer read-admin")];
+    let full = [("authorization", "Bearer full-admin")];
+    assert_eq!(app.get("/admin/status", &read).await.status, 200);
+    assert_eq!(
+        app.send("POST", "/admin/drain", &read, None).await.status,
+        403
+    );
+    assert_eq!(app.delete("/admin/usage", &read).await.status, 403);
+    assert_eq!(
+        app.send("POST", "/admin/resume", &full, None).await.status,
+        200
+    );
+    let logs = app.logs.lock().unwrap().clone();
+    let audit = logs
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|record| record["msg"] == "admin mutation" && record["route"] == "/admin/resume")
+        .unwrap_or_else(|| panic!("successful admin mutation is audited: {logs:?}"));
+    assert_eq!(audit["status"], 200);
+    assert_eq!(
+        audit["actor"],
+        opencode_api::config::credential_fingerprint("full-admin")
+    );
+    assert!(!logs.join("\n").contains("read-admin"));
+    assert!(!logs.join("\n").contains("full-admin"));
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn admin_usage_reset_for_one_caller_and_model_health_reset_routes() {
+    let fp = opencode_api::config::credential_fingerprint("test-key");
+    let policy = json!({ fp.clone(): { "tokenBudget": 1 } }).to_string();
+    let app = TestApp::boot(&[("OPENCODE_KEY_POLICIES", &policy)]).await;
+    let first = app
+        .post_json(
+            "/v1/chat/completions",
+            AUTH,
+            json!({"model": CHAT_MODEL, "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+    assert_eq!(first.status, 200);
+    app.ctx.usage.record(
+        opencode_api::usage::UsageLedgerEntry::new(
+            opencode_api::usage::LedgerOutcome::Success,
+            fp.clone(),
+            "openai.chat",
+            CHAT_MODEL,
+        )
+        .with_usage(Usage {
+            input_tokens: 1,
+            total_tokens: 1,
+            ..EMPTY_USAGE
+        }),
+    );
+    let blocked = app
+        .post_json(
+            "/v1/chat/completions",
+            AUTH,
+            json!({"model": CHAT_MODEL, "messages": [{"role": "user", "content": "again"}]}),
+        )
+        .await;
+    assert_eq!(blocked.status, 429);
+    assert_eq!(blocked.json()["error"]["code"], "key_budget_exceeded");
+    let reset = app.delete(&format!("/admin/usage/{fp}"), AUTH).await;
+    assert_eq!(reset.status, 200);
+    assert_eq!(reset.json()["reset"], true);
+    assert_eq!(reset.json()["key"], fp);
+    let retry = app
+        .post_json(
+            "/v1/chat/completions",
+            AUTH,
+            json!({"model": CHAT_MODEL, "messages": [{"role": "user", "content": "after reset"}]}),
+        )
+        .await;
+    assert_eq!(retry.status, 200);
+
+    let failure = ApiError::unavailable("busy").with_code("overloaded_error");
+    assert!(app.ctx.models.record_model_failure(CHAT_MODEL, &failure));
+    assert_eq!(
+        app.get_auth("/admin/models").await.json()["health"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let cleared = app
+        .send("POST", "/admin/models/health/reset", AUTH, None)
+        .await;
+    assert_eq!(cleared.status, 200);
+    assert_eq!(cleared.json()["reset"], true);
+    assert_eq!(cleared.json()["cleared"], 1);
+    assert_eq!(
+        app.get_auth("/admin/models").await.json()["health"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    app.shutdown().await;
+}

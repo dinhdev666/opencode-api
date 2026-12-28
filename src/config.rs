@@ -1278,8 +1278,7 @@ where
         ));
     }
     let admin_read_only_api_keys = env_list(env, "OPENCODE_ADMIN_READONLY_API_KEYS");
-    if raw(env, "OPENCODE_ADMIN_READONLY_API_KEYS").is_some()
-        && admin_read_only_api_keys.is_empty()
+    if raw(env, "OPENCODE_ADMIN_READONLY_API_KEYS").is_some() && admin_read_only_api_keys.is_empty()
     {
         return Err(ConfigError::new(
             "OPENCODE_ADMIN_READONLY_API_KEYS is set but contains no usable key. Provide at least one non-empty key, or unset the variable.",

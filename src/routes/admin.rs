@@ -713,8 +713,44 @@ async fn usage_get_handler(
 }
 
 async fn usage_delete_handler(State(ctx): State<Arc<AppContext>>) -> Response {
-    let cleared = ctx.usage.reset();
+    let cleared = ctx.usage.reset_async().await;
     json_response(200, &json!({ "reset": true, "cleared": cleared }))
+}
+
+async fn usage_delete_key_handler(
+    State(ctx): State<Arc<AppContext>>,
+    Extension(request_id): Extension<RequestId>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> Response {
+    if key.trim().is_empty() {
+        let error = bad_request("`key` must be a non-empty caller fingerprint.", "key");
+        return audited_route_error_response(
+            &ctx,
+            &request_id.0,
+            "DELETE",
+            "/admin/usage/{key}",
+            &headers,
+            &error,
+        );
+    }
+    let cleared = ctx.usage.reset_key_budget(&key);
+    json_response(
+        200,
+        &json!({ "reset": true, "key": key, "cleared": cleared }),
+    )
+}
+
+async fn models_health_reset_handler(State(ctx): State<Arc<AppContext>>) -> Response {
+    let cleared = ctx.models.reset_all_model_health();
+    json_response(
+        200,
+        &json!({
+            "reset": true,
+            "cleared": cleared.len(),
+            "models": serde_json::to_value(&cleared).unwrap_or(Value::Null),
+        }),
+    )
 }
 
 async fn turns_list_handler(
@@ -785,6 +821,9 @@ fn audited_route_error_response(
 fn admin_mutation_target(method: &str, path: &str) -> Option<(&'static str, String)> {
     let exact = match (method, path) {
         ("POST", "/admin/models/refresh") => Some(("/admin/models/refresh", "models")),
+        ("POST", "/admin/models/health/reset") => {
+            Some(("/admin/models/health/reset", "model-health"))
+        }
         ("DELETE", "/admin/sessions") => Some(("/admin/sessions", "all")),
         ("POST", "/admin/upstream/restart") => Some(("/admin/upstream/restart", "upstream")),
         ("POST", "/admin/events/reconnect") => Some(("/admin/events/reconnect", "event-stream")),
@@ -799,6 +838,11 @@ fn admin_mutation_target(method: &str, path: &str) -> Option<(&'static str, Stri
     }
     if method != "DELETE" {
         return None;
+    }
+    if let Some(rest) = path.strip_prefix("/admin/usage/") {
+        if !rest.is_empty() && !rest.contains('/') {
+            return Some(("/admin/usage/{key}", percent_decode(rest)));
+        }
     }
     if let Some(rest) = path.strip_prefix("/admin/turns/by-request/") {
         if !rest.is_empty() && !rest.contains('/') {
@@ -875,6 +919,10 @@ pub fn register_admin_routes(router: Router<Arc<AppContext>>) -> Router<Arc<AppC
         .route("/admin/events", get(events_handler))
         .route("/admin/models/refresh", post(models_refresh_handler))
         .route(
+            "/admin/models/health/reset",
+            post(models_health_reset_handler),
+        )
+        .route(
             "/admin/sessions",
             get(sessions_handler).delete(sessions_clear_handler),
         )
@@ -887,6 +935,7 @@ pub fn register_admin_routes(router: Router<Arc<AppContext>>) -> Router<Arc<AppC
             "/admin/usage",
             get(usage_get_handler).delete(usage_delete_handler),
         )
+        .route("/admin/usage/{key}", delete(usage_delete_key_handler))
         .route(
             "/admin/turns",
             get(turns_list_handler).delete(turns_cancel_all_handler),
