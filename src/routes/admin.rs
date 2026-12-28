@@ -9,18 +9,21 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::{Path, RawQuery, State};
+use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::HeaderMap;
+use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
 use axum::{Extension, Router};
 use serde_json::{json, Map, Value};
 
 use super::{json_response, route_error_response};
+use crate::auth::AuthOutcome;
 use crate::config::Config;
 use crate::context::{AppContext, RequestId};
 use crate::errors::{ApiError, ApiErrorOptions, ErrorKind};
 use crate::http::rate_limit::derived_burst;
+use crate::logger::LogFields;
 use crate::upstream::process::display_upstream_url;
 use crate::upstream::sessions::session_hash_stats;
 use crate::upstream::turns::TurnListFilter;
@@ -45,6 +48,68 @@ struct AdminInner {
     reconnect_in_flight: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdminOperation {
+    Restart,
+    Reconnect,
+}
+
+/// RAII guard for one cooldown-protected admin operation.
+///
+/// The in-flight latch is cleared on normal completion and also when the
+/// handler future is cancelled or dropped, so a timed-out/disconnected request
+/// cannot leave every later restart/reconnect stuck on 429.
+pub struct AdminOperationGuard {
+    admin: Arc<AdminState>,
+    operation: AdminOperation,
+    completed: bool,
+}
+
+impl std::fmt::Debug for AdminOperationGuard {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AdminOperationGuard")
+            .field("operation", &self.operation)
+            .field("completed", &self.completed)
+            .finish()
+    }
+}
+
+impl AdminOperationGuard {
+    /// Finish the operation: clear the latch and record the cooldown on success.
+    pub fn complete(mut self, succeeded: bool) {
+        self.finish(succeeded);
+    }
+
+    fn finish(&mut self, succeeded: bool) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        let mut inner = self.admin.lock();
+        match self.operation {
+            AdminOperation::Restart => {
+                inner.restart_in_flight = false;
+                if succeeded {
+                    inner.last_restart_at = system_now_ms();
+                }
+            }
+            AdminOperation::Reconnect => {
+                inner.reconnect_in_flight = false;
+                if succeeded {
+                    inner.last_event_reconnect_at = system_now_ms();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for AdminOperationGuard {
+    fn drop(&mut self) {
+        self.finish(false);
+    }
+}
+
 impl AdminState {
     pub fn new() -> Self {
         Self::default()
@@ -54,6 +119,46 @@ impl AdminState {
         self.inner
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Admit one upstream restart or return the cooldown/in-flight rejection.
+    pub fn begin_restart(
+        self: &Arc<Self>,
+        cooldown_ms: u64,
+    ) -> Result<AdminOperationGuard, ApiError> {
+        let mut inner = self.lock();
+        assert_cooldown(
+            inner.last_restart_at,
+            cooldown_ms,
+            "The upstream was restarted",
+        )?;
+        assert_not_in_flight(inner.restart_in_flight, "An upstream restart")?;
+        inner.restart_in_flight = true;
+        Ok(AdminOperationGuard {
+            admin: Arc::clone(self),
+            operation: AdminOperation::Restart,
+            completed: false,
+        })
+    }
+
+    /// Admit one event-stream reconnect or return the cooldown/in-flight rejection.
+    pub fn begin_reconnect(
+        self: &Arc<Self>,
+        cooldown_ms: u64,
+    ) -> Result<AdminOperationGuard, ApiError> {
+        let mut inner = self.lock();
+        assert_cooldown(
+            inner.last_event_reconnect_at,
+            cooldown_ms,
+            "The event stream was reconnected",
+        )?;
+        assert_not_in_flight(inner.reconnect_in_flight, "An event-stream reconnect")?;
+        inner.reconnect_in_flight = true;
+        Ok(AdminOperationGuard {
+            admin: Arc::clone(self),
+            operation: AdminOperation::Reconnect,
+            completed: false,
+        })
     }
 }
 
@@ -383,7 +488,7 @@ async fn models_refresh_handler(
                 "agents": catalog.agents.iter().map(|agent| agent.id.clone()).collect::<Vec<_>>(),
             }),
         ),
-        Err(error) => route_error_response(
+        Err(error) => audited_route_error_response(
             &ctx,
             &request_id.0,
             "POST",
@@ -459,15 +564,10 @@ async fn upstream_restart_handler(
     headers: HeaderMap,
 ) -> Response {
     let cooldown_ms = ctx.config.upstream_restart_cooldown_ms;
-    {
-        let mut inner = admin.lock();
-        if let Err(error) = assert_cooldown(
-            inner.last_restart_at,
-            cooldown_ms,
-            "The upstream was restarted",
-        ) {
-            drop(inner);
-            return route_error_response(
+    let operation = match admin.begin_restart(cooldown_ms) {
+        Ok(operation) => operation,
+        Err(error) => {
+            return audited_route_error_response(
                 &ctx,
                 &request_id.0,
                 "POST",
@@ -476,46 +576,33 @@ async fn upstream_restart_handler(
                 &error,
             );
         }
-        if let Err(error) = assert_not_in_flight(inner.restart_in_flight, "An upstream restart") {
-            drop(inner);
-            return route_error_response(
-                &ctx,
-                &request_id.0,
-                "POST",
-                "/admin/upstream/restart",
-                &headers,
-                &error,
-            );
-        }
-        inner.restart_in_flight = true;
-    }
+    };
     ctx.upstream.invalidate("manual restart requested");
     ctx.upstream.stop().await;
     let result = ctx.upstream.resolve().await;
-    {
-        let mut inner = admin.lock();
-        inner.restart_in_flight = false;
-        if result.is_ok() {
-            inner.last_restart_at = system_now_ms();
-        }
-    }
     match result {
-        Ok(endpoint) => json_response(
-            200,
-            &json!({
-                "url": display_upstream_url(Some(&endpoint.url)),
-                "source": serde_json::to_value(endpoint.source).unwrap_or(Value::Null),
-                "pid": endpoint.pid,
-            }),
-        ),
-        Err(error) => route_error_response(
-            &ctx,
-            &request_id.0,
-            "POST",
-            "/admin/upstream/restart",
-            &headers,
-            &error,
-        ),
+        Ok(endpoint) => {
+            operation.complete(true);
+            json_response(
+                200,
+                &json!({
+                    "url": display_upstream_url(Some(&endpoint.url)),
+                    "source": serde_json::to_value(endpoint.source).unwrap_or(Value::Null),
+                    "pid": endpoint.pid,
+                }),
+            )
+        }
+        Err(error) => {
+            operation.complete(false);
+            audited_route_error_response(
+                &ctx,
+                &request_id.0,
+                "POST",
+                "/admin/upstream/restart",
+                &headers,
+                &error,
+            )
+        }
     }
 }
 
@@ -526,15 +613,10 @@ async fn events_reconnect_handler(
     headers: HeaderMap,
 ) -> Response {
     let cooldown_ms = ctx.config.upstream_restart_cooldown_ms;
-    {
-        let mut inner = admin.lock();
-        if let Err(error) = assert_cooldown(
-            inner.last_event_reconnect_at,
-            cooldown_ms,
-            "The event stream was reconnected",
-        ) {
-            drop(inner);
-            return route_error_response(
+    let operation = match admin.begin_reconnect(cooldown_ms) {
+        Ok(operation) => operation,
+        Err(error) => {
+            return audited_route_error_response(
                 &ctx,
                 &request_id.0,
                 "POST",
@@ -543,29 +625,11 @@ async fn events_reconnect_handler(
                 &error,
             );
         }
-        if let Err(error) =
-            assert_not_in_flight(inner.reconnect_in_flight, "An event-stream reconnect")
-        {
-            drop(inner);
-            return route_error_response(
-                &ctx,
-                &request_id.0,
-                "POST",
-                "/admin/events/reconnect",
-                &headers,
-                &error,
-            );
-        }
-        inner.reconnect_in_flight = true;
-    }
+    };
     let before = ctx.events.generation();
     ctx.events.stop().await;
     ctx.events.start();
-    {
-        let mut inner = admin.lock();
-        inner.reconnect_in_flight = false;
-        inner.last_event_reconnect_at = system_now_ms();
-    }
+    operation.complete(true);
     json_response(
         200,
         &json!({
@@ -649,8 +713,44 @@ async fn usage_get_handler(
 }
 
 async fn usage_delete_handler(State(ctx): State<Arc<AppContext>>) -> Response {
-    let cleared = ctx.usage.reset();
+    let cleared = ctx.usage.reset_async().await;
     json_response(200, &json!({ "reset": true, "cleared": cleared }))
+}
+
+async fn usage_delete_key_handler(
+    State(ctx): State<Arc<AppContext>>,
+    Extension(request_id): Extension<RequestId>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> Response {
+    if key.trim().is_empty() {
+        let error = bad_request("`key` must be a non-empty caller fingerprint.", "key");
+        return audited_route_error_response(
+            &ctx,
+            &request_id.0,
+            "DELETE",
+            "/admin/usage/{key}",
+            &headers,
+            &error,
+        );
+    }
+    let cleared = ctx.usage.reset_key_budget(&key);
+    json_response(
+        200,
+        &json!({ "reset": true, "key": key, "cleared": cleared }),
+    )
+}
+
+async fn models_health_reset_handler(State(ctx): State<Arc<AppContext>>) -> Response {
+    let cleared = ctx.models.reset_all_model_health();
+    json_response(
+        200,
+        &json!({
+            "reset": true,
+            "cleared": cleared.len(),
+            "models": serde_json::to_value(&cleared).unwrap_or(Value::Null),
+        }),
+    )
 }
 
 async fn turns_list_handler(
@@ -699,14 +799,129 @@ async fn turn_cancel_handler(
     json_response(200, &json!({ "turnId": turn_id, "cancelled": cancelled }))
 }
 
+#[derive(Clone)]
+struct AdminAuditError(String);
+
+fn audited_route_error_response(
+    ctx: &AppContext,
+    request_id: &str,
+    method: &str,
+    route: &str,
+    headers: &HeaderMap,
+    error: &ApiError,
+) -> Response {
+    let mut response = route_error_response(ctx, request_id, method, route, headers, error);
+    response
+        .extensions_mut()
+        .insert(AdminAuditError(error.code.clone()));
+    response
+}
+
+/// Static route pattern and non-secret target for a mutating admin request.
+fn admin_mutation_target(method: &str, path: &str) -> Option<(&'static str, String)> {
+    let exact = match (method, path) {
+        ("POST", "/admin/models/refresh") => Some(("/admin/models/refresh", "models")),
+        ("POST", "/admin/models/health/reset") => {
+            Some(("/admin/models/health/reset", "model-health"))
+        }
+        ("DELETE", "/admin/sessions") => Some(("/admin/sessions", "all")),
+        ("POST", "/admin/upstream/restart") => Some(("/admin/upstream/restart", "upstream")),
+        ("POST", "/admin/events/reconnect") => Some(("/admin/events/reconnect", "event-stream")),
+        ("POST", "/admin/drain") => Some(("/admin/drain", "drain")),
+        ("POST", "/admin/resume") => Some(("/admin/resume", "resume")),
+        ("DELETE", "/admin/usage") => Some(("/admin/usage", "usage-ledger")),
+        ("DELETE", "/admin/turns") => Some(("/admin/turns", "all")),
+        _ => None,
+    };
+    if let Some((route, target)) = exact {
+        return Some((route, target.to_string()));
+    }
+    if method != "DELETE" {
+        return None;
+    }
+    if let Some(rest) = path.strip_prefix("/admin/usage/") {
+        if !rest.is_empty() && !rest.contains('/') {
+            return Some(("/admin/usage/{key}", percent_decode(rest)));
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/admin/turns/by-request/") {
+        if !rest.is_empty() && !rest.contains('/') {
+            return Some(("/admin/turns/by-request/{requestId}", percent_decode(rest)));
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/admin/sessions/") {
+        if !rest.is_empty() && !rest.contains('/') {
+            return Some(("/admin/sessions/{key}", percent_decode(rest)));
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/admin/turns/") {
+        if !rest.is_empty() && !rest.contains('/') {
+            return Some(("/admin/turns/{turnId}", percent_decode(rest)));
+        }
+    }
+    None
+}
+
+/// Emit one structured audit line for every mutating admin action.
+///
+/// Read-only admin routes pass through untouched. The audit record carries the
+/// request id, method/route, non-secret target, outcome/error code and the
+/// stable caller fingerprint; raw credentials and headers are never logged.
+async fn audit_admin_mutation(
+    Extension(ctx): Extension<Arc<AppContext>>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(auth): Extension<AuthOutcome>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let method = request.method().as_str().to_string();
+    let path = request.uri().path().to_string();
+    let target = admin_mutation_target(&method, &path);
+    let response = next.run(request).await;
+    let Some((route, target)) = target else {
+        return response;
+    };
+    let status = response.status().as_u16();
+    let error_code = if status >= 400 {
+        Some(
+            response
+                .extensions()
+                .get::<AdminAuditError>()
+                .map(|error| error.0.clone())
+                .unwrap_or_else(|| format!("http_{status}")),
+        )
+    } else {
+        None
+    };
+    let mut fields = LogFields::new()
+        .string("reqId", request_id.0.clone())
+        .string("requestId", request_id.0.clone())
+        .string("method", method)
+        .string("route", route)
+        .string("target", target)
+        .string("actor", auth.key_fingerprint().to_string())
+        .string("outcome", if status >= 400 { "error" } else { "success" })
+        .integer("status", i64::from(status));
+    fields = match error_code {
+        Some(code) => fields.string("errorCode", code),
+        None => fields.field("errorCode", Value::Null),
+    };
+    ctx.log.info(fields, "admin mutation");
+    response
+}
+
 /// Register every operational admin route.
 pub fn register_admin_routes(router: Router<Arc<AppContext>>) -> Router<Arc<AppContext>> {
-    router
+    let admin_router = Router::new()
         .route("/admin/status", get(status_handler))
         .route("/admin/config", get(config_handler))
         .route("/admin/models", get(models_handler))
         .route("/admin/events", get(events_handler))
         .route("/admin/models/refresh", post(models_refresh_handler))
+        .route(
+            "/admin/models/health/reset",
+            post(models_health_reset_handler),
+        )
         .route(
             "/admin/sessions",
             get(sessions_handler).delete(sessions_clear_handler),
@@ -720,6 +935,7 @@ pub fn register_admin_routes(router: Router<Arc<AppContext>>) -> Router<Arc<AppC
             "/admin/usage",
             get(usage_get_handler).delete(usage_delete_handler),
         )
+        .route("/admin/usage/{key}", delete(usage_delete_key_handler))
         .route(
             "/admin/turns",
             get(turns_list_handler).delete(turns_cancel_all_handler),
@@ -729,4 +945,6 @@ pub fn register_admin_routes(router: Router<Arc<AppContext>>) -> Router<Arc<AppC
             delete(turns_cancel_by_request_handler),
         )
         .route("/admin/turns/{turn_id}", delete(turn_cancel_handler))
+        .route_layer(middleware::from_fn(audit_admin_mutation));
+    router.merge(admin_router)
 }

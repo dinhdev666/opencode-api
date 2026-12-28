@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +18,7 @@ use opencode_api::http::drain::DrainController;
 use opencode_api::http::ShutdownServer;
 use opencode_api::logger::Logger;
 use opencode_api::metrics::Metrics;
+use opencode_api::routes::admin::AdminState;
 use opencode_api::server::{build_server, serve, serve_with_options, ServerHandle, ServerOptions};
 use opencode_api::types::opencode::{
     AgentInfo, ModelCapabilities, ModelInfo, ModelTime, ProviderInfo, Variant,
@@ -32,7 +33,9 @@ use opencode_api::upstream::completion::{
 use opencode_api::upstream::events::EventHub;
 use opencode_api::upstream::health::ModelFailureLike;
 use opencode_api::upstream::models::{CatalogueSource, ModelRegistry};
-use opencode_api::upstream::process::{ProbeResult, UpstreamProcess, UpstreamProcessOptions};
+use opencode_api::upstream::process::{
+    ProbeFn, ProbeResult, UpstreamProcess, UpstreamProcessOptions,
+};
 use opencode_api::upstream::sessions::SessionStore;
 use opencode_api::upstream::turns::TurnRegistry;
 use opencode_api::usage::UsageLedger;
@@ -289,6 +292,15 @@ impl TestApp {
         gate: Option<Arc<Gate>>,
         options: ServerOptions,
     ) -> Self {
+        Self::boot_with_probe(env, gate, options, None).await
+    }
+
+    async fn boot_with_probe(
+        env: &[(&str, &str)],
+        gate: Option<Arc<Gate>>,
+        options: ServerOptions,
+        probe: Option<ProbeFn>,
+    ) -> Self {
         let config = config_with(env);
         let logs = Arc::new(Mutex::new(Vec::new()));
         let log = {
@@ -303,7 +315,9 @@ impl TestApp {
             metrics.clone(),
             log.clone(),
             UpstreamProcessOptions {
-                probe: Some(Arc::new(|_| Box::pin(async { ProbeResult::Ok }))),
+                probe: Some(
+                    probe.unwrap_or_else(|| Arc::new(|_| Box::pin(async { ProbeResult::Ok }))),
+                ),
                 find_binary: Some(Arc::new(|_| None)),
                 ..Default::default()
             },
@@ -347,6 +361,7 @@ impl TestApp {
             drain: DrainController::new(),
             usage,
             turns,
+            response_state: Default::default(),
             completion: runner,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -671,6 +686,52 @@ async fn metrics_accounts_requests_once_with_matched_route_and_unmatched_sentine
     app.shutdown().await;
 }
 
+#[tokio::test]
+async fn metrics_records_early_errors_and_zero_length_responses_with_real_status() {
+    let app = TestApp::boot(&[("OPENCODE_METRICS_ENABLED", "true")]).await;
+    let denied = app
+        .post_json(
+            "/v1/chat/completions",
+            &[("authorization", "Bearer wrong")],
+            json!({"model": CHAT_MODEL, "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+    assert_eq!(denied.status, 401);
+    let preflight = app
+        .send(
+            "OPTIONS",
+            "/v1/chat/completions",
+            &[
+                ("origin", "https://example.test"),
+                ("access-control-request-method", "POST"),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(preflight.status, 204);
+    let not_found = app.get("/v1/does-not-exist", AUTH).await;
+    assert_eq!(not_found.status, 404);
+    let metrics = app.get_auth("/metrics").await.text;
+    assert!(
+        metrics.contains(
+            "opencode_api_http_requests_total{method=\"POST\",route=\"/v1/chat/completions\",status=\"401\"} 1"
+        ),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("method=\"OPTIONS\"") && metrics.contains("status=\"204\""),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains(
+            "opencode_api_http_requests_total{method=\"GET\",route=\"unmatched\",status=\"404\"} 1"
+        ),
+        "{metrics}"
+    );
+    assert!(!metrics.contains("status=\"499\""), "{metrics}");
+    app.shutdown().await;
+}
+
 // ------------------------------------------------------------------- admin ---
 
 #[tokio::test]
@@ -886,6 +947,79 @@ async fn admin_events_reconnect_and_upstream_restart_enforce_cooldown() {
 }
 
 #[tokio::test]
+async fn admin_restart_latch_is_cleared_when_the_handler_future_is_dropped() {
+    use tokio::io::AsyncWriteExt;
+    let block_probe = Arc::new(AtomicBool::new(false));
+    let probe_entered = Arc::new(AtomicUsize::new(0));
+    let probe_gate = Gate::new();
+    let probe: ProbeFn = {
+        let block_probe = block_probe.clone();
+        let probe_entered = probe_entered.clone();
+        let probe_gate = probe_gate.clone();
+        Arc::new(move |_| {
+            let block_probe = block_probe.clone();
+            let probe_entered = probe_entered.clone();
+            let probe_gate = probe_gate.clone();
+            Box::pin(async move {
+                if block_probe.load(Ordering::SeqCst) {
+                    probe_entered.fetch_add(1, Ordering::SeqCst);
+                    probe_gate.wait().await;
+                }
+                ProbeResult::Ok
+            })
+        })
+    };
+    let app = TestApp::boot_with_probe(
+        &[("OPENCODE_UPSTREAM_RESTART_COOLDOWN_MS", "60000")],
+        None,
+        ServerOptions::default(),
+        Some(probe),
+    )
+    .await;
+    block_probe.store(true, Ordering::SeqCst);
+    let mut stream = tokio::net::TcpStream::connect(app.addr)
+        .await
+        .expect("connect");
+    let request = "POST /admin/upstream/restart HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer test-key\r\nContent-Length: 0\r\n\r\n";
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write restart");
+    stream.flush().await.expect("flush restart");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while probe_entered.load(Ordering::SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "restart never reached the pending resolve"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Dropping the client makes the server drop the pending handler future
+    // while upstream resolve is still blocked on the probe.
+    drop(stream);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    block_probe.store(false, Ordering::SeqCst);
+    probe_gate.release();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !app.ctx.upstream.status().ready {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cancelled restart's supervised resolve never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let next = app
+        .send("POST", "/admin/upstream/restart", AUTH, None)
+        .await;
+    assert_eq!(
+        next.status, 200,
+        "dropped restart must clear the in-flight latch: {}",
+        next.text
+    );
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn admin_drain_and_resume_are_idempotent_and_reject_new_model_posts() {
     let app = TestApp::boot(&[]).await;
     let drain = app.send("POST", "/admin/drain", AUTH, None).await;
@@ -1089,6 +1223,153 @@ async fn admin_usage_window_validation_reset_and_turns_cancellation() {
     );
     let all_cancelled = app.delete("/admin/turns", AUTH).await;
     assert_eq!(all_cancelled.json()["cancelled"], 2);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn admin_operation_guard_clears_in_flight_latches_when_future_is_dropped() {
+    let admin = Arc::new(AdminState::new());
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let admin_task = admin.clone();
+    let task = tokio::spawn(async move {
+        let _operation = admin_task.begin_restart(0).expect("first restart admitted");
+        let _ = started_tx.send(());
+        std::future::pending::<()>().await;
+    });
+    started_rx.await.expect("operation started");
+    let in_flight = admin.begin_restart(0).expect_err("restart is in flight");
+    assert_eq!(in_flight.status, 429);
+    assert_eq!(in_flight.code, "operation_in_progress");
+    task.abort();
+    let _ = task.await;
+    let next = admin
+        .begin_restart(0)
+        .expect("dropping the pending future must clear the restart latch");
+    next.complete(false);
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let admin_task = admin.clone();
+    let task = tokio::spawn(async move {
+        let _operation = admin_task
+            .begin_reconnect(0)
+            .expect("first reconnect admitted");
+        let _ = started_tx.send(());
+        std::future::pending::<()>().await;
+    });
+    started_rx.await.expect("operation started");
+    let in_flight = admin
+        .begin_reconnect(0)
+        .expect_err("reconnect is in flight");
+    assert_eq!(in_flight.code, "operation_in_progress");
+    task.abort();
+    let _ = task.await;
+    let next = admin
+        .begin_reconnect(0)
+        .expect("dropping the pending future must clear the reconnect latch");
+    next.complete(true);
+}
+
+#[tokio::test]
+async fn admin_mutations_emit_structured_audit_events_without_secrets() {
+    let admin_key = "operator-secret-value-123456";
+    let app = TestApp::boot(&[
+        ("OPENCODE_API_KEYS", "test-key,operator-secret-value-123456"),
+        ("OPENCODE_ADMIN_API_KEYS", admin_key),
+        ("OPENCODE_LOG_LEVEL", "info"),
+        ("OPENCODE_UPSTREAM_RESTART_COOLDOWN_MS", "60000"),
+    ])
+    .await;
+    let auth_header = format!("Bearer {admin_key}");
+    let ok = app
+        .send(
+            "POST",
+            "/admin/upstream/restart",
+            &[
+                ("authorization", auth_header.as_str()),
+                ("x-request-id", "audit-ok-1"),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(ok.status, 200);
+    let rejected = app
+        .send(
+            "POST",
+            "/admin/upstream/restart",
+            &[
+                ("authorization", auth_header.as_str()),
+                ("x-request-id", "audit-err-1"),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(rejected.status, 429);
+    let targeted = app
+        .delete(
+            "/admin/turns/by-request/req-42",
+            &[
+                ("authorization", auth_header.as_str()),
+                ("x-request-id", "audit-target-1"),
+            ],
+        )
+        .await;
+    assert_eq!(targeted.status, 200);
+    let read = app
+        .send(
+            "GET",
+            "/admin/status",
+            &[
+                ("authorization", auth_header.as_str()),
+                ("x-request-id", "audit-read-1"),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(read.status, 200);
+
+    let logs = app.logs.lock().unwrap().clone();
+    let records: Vec<Value> = logs
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    let audit_for = |request_id: &str| {
+        records
+            .iter()
+            .find(|record| record["msg"] == "admin mutation" && record["reqId"] == request_id)
+            .unwrap_or_else(|| panic!("missing admin audit for {request_id}: {logs:?}"))
+    };
+    let fingerprint = opencode_api::config::credential_fingerprint(admin_key);
+    let ok_record = audit_for("audit-ok-1");
+    assert_eq!(ok_record["method"], "POST");
+    assert_eq!(ok_record["route"], "/admin/upstream/restart");
+    assert_eq!(ok_record["target"], "upstream");
+    assert_eq!(ok_record["actor"], fingerprint);
+    assert_eq!(ok_record["outcome"], "success");
+    assert_eq!(ok_record["status"], 200);
+    assert!(ok_record["errorCode"].is_null());
+
+    let error_record = audit_for("audit-err-1");
+    assert_eq!(error_record["outcome"], "error");
+    assert_eq!(error_record["status"], 429);
+    assert_eq!(error_record["errorCode"], "rate_limit_exceeded");
+
+    let target_record = audit_for("audit-target-1");
+    assert_eq!(target_record["method"], "DELETE");
+    assert_eq!(
+        target_record["route"],
+        "/admin/turns/by-request/{requestId}"
+    );
+    assert_eq!(target_record["target"], "req-42");
+    assert_eq!(target_record["outcome"], "success");
+    assert!(!records
+        .iter()
+        .any(|record| record["msg"] == "admin mutation" && record["reqId"] == "audit-read-1"));
+    let joined = logs.join("\n");
+    assert!(!joined.contains(admin_key), "admin key leaked into logs");
+    assert!(
+        !joined.contains("Bearer"),
+        "authorization header leaked into logs"
+    );
     app.shutdown().await;
 }
 
@@ -1742,6 +2023,15 @@ async fn key_policy_admission_enforces_models_and_concurrency_leases() {
     assert_eq!(second.json()["error"]["code"], "key_concurrency_exceeded");
     assert!(second.header("retry-after").is_some());
     assert_eq!(app.runs.load(Ordering::SeqCst), 1);
+    let get_while_full = app.get("/v1/chat/completions", &tenant).await;
+    assert_eq!(
+        get_while_full.status, 404,
+        "GET /v1/chat/completions is not a matched model-executing POST"
+    );
+    assert_ne!(
+        get_while_full.json()["error"]["code"],
+        "key_concurrency_exceeded"
+    );
 
     gate.release();
     assert_eq!(first_task.await.expect("first task"), 200);
@@ -1755,6 +2045,32 @@ async fn key_policy_admission_enforces_models_and_concurrency_leases() {
         .await;
     assert_eq!(third.status, 200);
     assert_eq!(app.runs.load(Ordering::SeqCst), 2);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn key_policy_admission_ignores_non_post_and_unmatched_routes() {
+    let fp = opencode_api::config::credential_fingerprint("tenant-key");
+    let policy_env = json!({ fp.clone(): { "tokenBudget": 0 } }).to_string();
+    let app = TestApp::boot(&[
+        ("OPENCODE_API_KEYS", "test-key,tenant-key"),
+        ("OPENCODE_KEY_POLICIES", &policy_env),
+    ])
+    .await;
+    let tenant = [("authorization", "Bearer tenant-key")];
+    let chat = json!({"model": CHAT_MODEL, "messages": [{"role": "user", "content": "hi"}]});
+    let post = app
+        .post_json("/v1/chat/completions", &tenant, chat.clone())
+        .await;
+    assert_eq!(post.status, 429);
+    assert_eq!(post.json()["error"]["code"], "key_budget_exceeded");
+
+    let get = app.get("/v1/chat/completions", &tenant).await;
+    assert_eq!(get.status, 404);
+    assert_ne!(get.json()["error"]["code"], "key_budget_exceeded");
+    let unknown_post = app.post_json("/v1/not-a-route", &tenant, chat).await;
+    assert_eq!(unknown_post.status, 404);
+    assert_ne!(unknown_post.json()["error"]["code"], "key_budget_exceeded");
     app.shutdown().await;
 }
 
@@ -3373,5 +3689,115 @@ async fn generated_request_ids_are_shared_by_access_error_logs_and_response_head
     assert!(logs.iter().any(|record| {
         record["msg"] == "request completed" && record["reqId"] == unauthorized_id
     }));
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn read_only_admin_tier_is_enforced_and_mutations_are_audited() {
+    let app = TestApp::boot(&[
+        ("OPENCODE_API_KEYS", "tenant-key"),
+        ("OPENCODE_ADMIN_API_KEYS", "full-admin"),
+        ("OPENCODE_ADMIN_READONLY_API_KEYS", "read-admin"),
+        ("OPENCODE_LOG_LEVEL", "info"),
+    ])
+    .await;
+    let read = [("authorization", "Bearer read-admin")];
+    let full = [("authorization", "Bearer full-admin")];
+    assert_eq!(app.get("/admin/status", &read).await.status, 200);
+    assert_eq!(
+        app.send("POST", "/admin/drain", &read, None).await.status,
+        403
+    );
+    assert_eq!(app.delete("/admin/usage", &read).await.status, 403);
+    assert_eq!(
+        app.send("POST", "/admin/resume", &full, None).await.status,
+        200
+    );
+    let logs = app.logs.lock().unwrap().clone();
+    let audit = logs
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|record| record["msg"] == "admin mutation" && record["route"] == "/admin/resume")
+        .unwrap_or_else(|| panic!("successful admin mutation is audited: {logs:?}"));
+    assert_eq!(audit["status"], 200);
+    assert_eq!(
+        audit["actor"],
+        opencode_api::config::credential_fingerprint("full-admin")
+    );
+    assert!(!logs.join("\n").contains("read-admin"));
+    assert!(!logs.join("\n").contains("full-admin"));
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn admin_usage_reset_for_one_caller_and_model_health_reset_routes() {
+    let fp = opencode_api::config::credential_fingerprint("test-key");
+    let policy = json!({ fp.clone(): { "tokenBudget": 1 } }).to_string();
+    let app = TestApp::boot(&[("OPENCODE_KEY_POLICIES", &policy)]).await;
+    let first = app
+        .post_json(
+            "/v1/chat/completions",
+            AUTH,
+            json!({"model": CHAT_MODEL, "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+    assert_eq!(first.status, 200);
+    app.ctx.usage.record(
+        opencode_api::usage::UsageLedgerEntry::new(
+            opencode_api::usage::LedgerOutcome::Success,
+            fp.clone(),
+            "openai.chat",
+            CHAT_MODEL,
+        )
+        .with_usage(Usage {
+            input_tokens: 1,
+            total_tokens: 1,
+            ..EMPTY_USAGE
+        }),
+    );
+    let blocked = app
+        .post_json(
+            "/v1/chat/completions",
+            AUTH,
+            json!({"model": CHAT_MODEL, "messages": [{"role": "user", "content": "again"}]}),
+        )
+        .await;
+    assert_eq!(blocked.status, 429);
+    assert_eq!(blocked.json()["error"]["code"], "key_budget_exceeded");
+    let reset = app.delete(&format!("/admin/usage/{fp}"), AUTH).await;
+    assert_eq!(reset.status, 200);
+    assert_eq!(reset.json()["reset"], true);
+    assert_eq!(reset.json()["key"], fp);
+    let retry = app
+        .post_json(
+            "/v1/chat/completions",
+            AUTH,
+            json!({"model": CHAT_MODEL, "messages": [{"role": "user", "content": "after reset"}]}),
+        )
+        .await;
+    assert_eq!(retry.status, 200);
+
+    let failure = ApiError::unavailable("busy").with_code("overloaded_error");
+    assert!(app.ctx.models.record_model_failure(CHAT_MODEL, &failure));
+    assert_eq!(
+        app.get_auth("/admin/models").await.json()["health"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let cleared = app
+        .send("POST", "/admin/models/health/reset", AUTH, None)
+        .await;
+    assert_eq!(cleared.status, 200);
+    assert_eq!(cleared.json()["reset"], true);
+    assert_eq!(cleared.json()["cleared"], 1);
+    assert_eq!(
+        app.get_auth("/admin/models").await.json()["health"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
     app.shutdown().await;
 }

@@ -22,7 +22,7 @@ use crate::adapter::common::media::{
 use crate::adapter::common::reasoning::reasoning_from_effort;
 use crate::adapter::common::request::strip_null_fields;
 use crate::adapter::common::tools::normalise_arguments;
-use crate::adapter::common::usage::{estimate_conversation_tokens, openai_token_totals};
+use crate::adapter::common::usage::{estimate_tokens, openai_token_totals};
 use crate::adapter::openai::shared::{
     assert_honoured_parameters, assert_media_role, audio_mime, commit_sse, completion_cost,
     create_sse, error_response_with_log, has_renderable_content, invalid_request, json_response,
@@ -417,6 +417,9 @@ fn validate_responses_tools(tools: &Value) -> Result<(), ApiError> {
             _ => return Err(top_literal(&format!("{path}.type"), "\"function\"")),
         }
         match object.get("name") {
+            Some(Value::String(name)) if name.is_empty() => {
+                return Err(top_min_str(&format!("{path}.name")));
+            }
             Some(Value::String(_)) => {}
             Some(other) => return Err(top_type(&format!("{path}.name"), "string", other)),
             None => return Err(top_missing(&format!("{path}.name"), "string")),
@@ -765,15 +768,6 @@ pub fn parse_responses_request(raw: Value) -> Result<ResponsesRequest, ApiError>
 
 fn assert_supported_request(body: &ResponsesRequest) -> Result<(), ApiError> {
     assert_honoured_parameters(&Value::Object(body.body.clone()))?;
-    if let Some(previous) = body.get("previous_response_id") {
-        if !previous.is_null() {
-            return Err(ApiError::bad_request(
-                "`previous_response_id` is not supported: the gateway keeps no response store; resend the full `input`.",
-            )
-            .with_code("unsupported_parameter")
-            .with_param("previous_response_id"));
-        }
-    }
     if body
         .get("include")
         .and_then(Value::as_array)
@@ -802,12 +796,6 @@ fn assert_supported_request(body: &ResponsesRequest) -> Result<(), ApiError> {
             "the gateway runs no provider-side safety screening",
         ));
     }
-    if body.get("conversation").is_some() {
-        return Err(reject_unsupported(
-            "conversation",
-            "the gateway keeps no conversation store; resend the full `input`",
-        ));
-    }
     if body.get("prompt").is_some() {
         return Err(reject_unsupported(
             "prompt",
@@ -818,6 +806,32 @@ fn assert_supported_request(body: &ResponsesRequest) -> Result<(), ApiError> {
         return Err(reject_unsupported(
             "background",
             "the gateway answers every request synchronously and keeps no response store",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate Responses stateful fields against the deployment mode.
+pub fn validate_responses_state_fields(
+    body: &ResponsesRequest,
+    enabled: bool,
+) -> Result<(), ApiError> {
+    if enabled {
+        return Ok(());
+    }
+    if let Some(previous) = body.get("previous_response_id") {
+        if !previous.is_null() {
+            return Err(ApiError::bad_request(
+                "`previous_response_id` is not supported: the gateway keeps no response store; resend the full `input`.",
+            )
+            .with_code("unsupported_parameter")
+            .with_param("previous_response_id"));
+        }
+    }
+    if body.get("conversation").is_some() {
+        return Err(reject_unsupported(
+            "conversation",
+            "the gateway keeps no conversation store; resend the full `input`",
         ));
     }
     Ok(())
@@ -1474,20 +1488,28 @@ fn prompt_token_estimate(
     system_text: &str,
     tools: &[ToolDefinition],
 ) -> u64 {
-    let mut parts: Vec<String> = Vec::new();
-    if !system_text.is_empty() {
-        parts.push(system_text.to_string());
+    fixed_prompt_token_estimate(system_text, tools)
+        + messages.iter().map(message_token_cost).sum::<u64>()
+}
+
+fn message_token_cost(message: &InternalMessage) -> u64 {
+    let text = message_prompt_text(message);
+    if text.is_empty() {
+        0
+    } else {
+        estimate_tokens(&text) + 4
     }
-    for message in messages {
-        let text = message_prompt_text(message);
-        if !text.is_empty() {
-            parts.push(text);
-        }
+}
+
+fn fixed_prompt_token_estimate(system_text: &str, tools: &[ToolDefinition]) -> u64 {
+    let mut total = 0u64;
+    if !system_text.is_empty() {
+        total += estimate_tokens(system_text) + 4;
     }
     for tool in tools {
-        parts.push(tool_token_text(tool));
+        total += estimate_tokens(&tool_token_text(tool)) + 4;
     }
-    estimate_conversation_tokens(&parts)
+    total
 }
 
 fn input_turn_groups(messages: &[InternalMessage]) -> Vec<Vec<InternalMessage>> {
@@ -1532,16 +1554,20 @@ fn trim_oldest_input(
     }
     let reserve = output.min(context / 2);
     let budget = context.saturating_sub(reserve).max(1);
-    let mut groups = input_turn_groups(messages);
+    let groups = input_turn_groups(messages);
+    let group_costs: Vec<u64> = groups
+        .iter()
+        .map(|group| group.iter().map(message_token_cost).sum())
+        .collect();
     let mut dropped = 0usize;
     let mut total = prompt_token_estimate(messages, system_text, tools);
-    while total > budget && groups.len() > 1 {
-        let removed = groups.remove(0);
-        dropped += removed.len();
-        let flat: Vec<InternalMessage> = groups.iter().flatten().cloned().collect();
-        total = prompt_token_estimate(&flat, system_text, tools);
+    let mut start = 0usize;
+    while total > budget && groups.len() - start > 1 {
+        total = total.saturating_sub(group_costs[start]);
+        dropped += groups[start].len();
+        start += 1;
     }
-    (groups.into_iter().flatten().collect(), dropped)
+    (groups.into_iter().skip(start).flatten().collect(), dropped)
 }
 
 struct ResponseEcho {
@@ -1570,6 +1596,8 @@ struct Prepared {
     request_id: String,
     key_fingerprint: String,
     dropped_input_items: usize,
+    conversation_id: Option<String>,
+    previous_response_id: Option<String>,
 }
 
 async fn prepare(
@@ -1611,6 +1639,37 @@ async fn prepare(
             "At least one input item must carry text, media or a tool call.",
             Some("input"),
         ));
+    }
+
+    let (conversation_id, previous_response_id, prefix) = if ctx.config.responses_state_enabled {
+        let owner = meta.key_fingerprint.as_str();
+        let conversation_id = conversation_id_from_body(body)?;
+        let previous_response_id = body
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let prefix = if let Some(previous) = &previous_response_id {
+            ctx.response_state.get(previous, owner).ok_or_else(|| {
+                ApiError::not_found(format!("Previous response '{previous}' was not found."))
+                    .with_code("previous_response_not_found")
+                    .with_param("previous_response_id")
+            })?
+        } else if let Some(conversation_id) = &conversation_id {
+            ctx.response_state
+                .conversation(owner, conversation_id)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        (conversation_id, previous_response_id, prefix)
+    } else {
+        (None, None, Vec::new())
+    };
+    if !prefix.is_empty() {
+        let mut combined = prefix;
+        combined.extend(input_messages);
+        input_messages = combined;
     }
 
     let instructions = body
@@ -1742,7 +1801,65 @@ async fn prepare(
         request_id: meta.request_id.clone(),
         key_fingerprint: meta.key_fingerprint.clone(),
         dropped_input_items: truncation.1,
+        conversation_id,
+        previous_response_id,
     })
+}
+
+fn conversation_id_from_body(body: &ResponsesRequest) -> Result<Option<String>, ApiError> {
+    match body.get("conversation") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if !value.is_empty() => Ok(Some(value.clone())),
+        Some(Value::Object(object)) => object
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(|value| Some(value.to_string()))
+            .ok_or_else(|| {
+                ApiError::bad_request("`conversation.id` must be a non-empty string.")
+                    .with_code("invalid_request")
+                    .with_param("conversation")
+            }),
+        Some(Value::String(_)) => Err(ApiError::bad_request(
+            "`conversation` must be a non-empty string or an object with a non-empty id.",
+        )
+        .with_code("invalid_request")
+        .with_param("conversation")),
+        _ => Ok(None),
+    }
+}
+
+fn store_response_state(
+    ctx: &AppContext,
+    prepared: &Prepared,
+    response_id: &str,
+    assistant_text: &str,
+    calls: &[ToolCall],
+) {
+    if !ctx.config.responses_state_enabled {
+        return;
+    }
+    let mut conversation: Vec<InternalMessage> = prepared
+        .request
+        .messages
+        .iter()
+        .filter(|message| message.role != MessageRole::System)
+        .cloned()
+        .collect();
+    if !assistant_text.is_empty() || !calls.is_empty() {
+        conversation.push(InternalMessage {
+            role: MessageRole::Assistant,
+            text: assistant_text.to_string(),
+            tool_calls: (!calls.is_empty()).then(|| calls.to_vec()),
+            ..Default::default()
+        });
+    }
+    ctx.response_state.put(
+        response_id,
+        &prepared.key_fingerprint,
+        prepared.conversation_id.as_deref(),
+        conversation,
+    );
 }
 
 // ------------------------------------------------------------- token counting ---
@@ -2193,6 +2310,7 @@ async fn handle_responses(
         .await?
         .unwrap_or(Value::Null);
     let body = parse_responses_request(raw)?;
+    validate_responses_state_fields(&body, ctx.config.responses_state_enabled)?;
     let created_at = unix_seconds();
     if let ResponsesInput::Items(items) = &body.input {
         plan_responses_input(items)?;
@@ -2240,10 +2358,11 @@ async fn handle_responses(
     } else {
         response_usage(&turn.usage)
     };
+    let response_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
     let payload = build_response_body(
         &prepared,
         ResponseBodyState {
-            id: format!("resp_{}", uuid::Uuid::new_v4().simple()),
+            id: response_id.clone(),
             created_at: prepared.created_at,
             status,
             output,
@@ -2261,6 +2380,9 @@ async fn handle_responses(
             error,
         },
     );
+    if !failed {
+        store_response_state(&ctx, &prepared, &response_id, &turn.text, &turn.calls);
+    }
     Ok(json_response(200, &payload))
 }
 
@@ -2424,8 +2546,10 @@ async fn collect_response_turn(
                 ..
             } => {
                 turn.finish_reason = finish_reason;
-                turn.usage = usage;
-                turn.usage_seen = true;
+                if finish_reason != FinishReason::Error || turn.usage_seen || usage != EMPTY_USAGE {
+                    turn.usage = usage;
+                    turn.usage_seen = true;
+                }
                 if !message_id.is_empty() {
                     turn.message_id = message_id;
                 }
@@ -2704,7 +2828,14 @@ fn build_response_body(prepared: &Prepared, state: ResponseBodyState) -> Value {
         "max_output_tokens".to_string(),
         json!(prepared.echo.max_output_tokens),
     );
-    object.insert("previous_response_id".to_string(), Value::Null);
+    object.insert(
+        "previous_response_id".to_string(),
+        prepared
+            .previous_response_id
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
     object.insert("store".to_string(), json!(prepared.echo.store));
     object.insert("truncation".to_string(), json!(prepared.echo.truncation));
     object.insert("x_opencode".to_string(), Value::Object(x_opencode));
@@ -3194,7 +3325,12 @@ async fn run_responses_stream(
                 ..
             } => {
                 state.finish_reason = finish_reason;
-                state.usage = Some(usage);
+                if finish_reason != FinishReason::Error
+                    || state.usage.is_some()
+                    || usage != EMPTY_USAGE
+                {
+                    state.usage = Some(usage);
+                }
                 state.cost = completion_cost(cost);
             }
             CompletionEvent::Error { error, usage, cost } => {
@@ -3214,11 +3350,16 @@ async fn run_responses_stream(
         writer.drain().await;
     }
 
-    finalise_stream(&writer, &prepared, &mut state);
+    finalise_stream(&ctx, &writer, &prepared, &mut state);
     writer.close();
 }
 
-fn finalise_stream(writer: &SseWriter, prepared: &Prepared, state: &mut StreamState) {
+fn finalise_stream(
+    ctx: &AppContext,
+    writer: &SseWriter,
+    prepared: &Prepared,
+    state: &mut StreamState,
+) {
     let mut items: Vec<(u32, Value)> = Vec::new();
     enum Closing {
         Reasoning {
@@ -3453,7 +3594,14 @@ fn finalise_stream(writer: &SseWriter, prepared: &Prepared, state: &mut StreamSt
             status,
             output,
             output_text: stream_text(state),
-            usage: response_usage(&state.usage.unwrap_or(EMPTY_USAGE)),
+            usage: if failed {
+                state
+                    .usage
+                    .map(|usage| response_usage(&usage))
+                    .unwrap_or(Value::Null)
+            } else {
+                response_usage(&state.usage.unwrap_or(EMPTY_USAGE))
+            },
             finish_reason: Some(state.finish_reason),
             session_id: state.session_id.clone(),
             agent: state.agent.clone(),
@@ -3485,7 +3633,151 @@ fn finalise_stream(writer: &SseWriter, prepared: &Prepared, state: &mut StreamSt
             "response": final_response,
         })
     });
+    if !failed {
+        let text = stream_text(state);
+        store_response_state(ctx, prepared, &state.id, &text, &state.calls);
+    }
     if failed {
         emit_frame(writer, state, "error", failed_turn_error_frame);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn user_message(text: String) -> InternalMessage {
+        InternalMessage {
+            role: MessageRole::User,
+            text,
+            ..Default::default()
+        }
+    }
+
+    fn assistant_call() -> InternalMessage {
+        InternalMessage {
+            role: MessageRole::Assistant,
+            text: String::new(),
+            tool_calls: Some(vec![ToolCall {
+                id: "call_1".to_string(),
+                name: "lookup".to_string(),
+                arguments: "{\"q\":\"x\"}".to_string(),
+            }]),
+            ..Default::default()
+        }
+    }
+
+    fn tool_message(text: String) -> InternalMessage {
+        InternalMessage {
+            role: MessageRole::Tool,
+            text,
+            tool_call_id: Some("call_1".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn reference_trim(
+        messages: &[InternalMessage],
+        system_text: &str,
+        tools: &[ToolDefinition],
+        limit: Option<(u64, u64)>,
+    ) -> (Vec<InternalMessage>, usize) {
+        let Some((context, output)) = limit else {
+            return (messages.to_vec(), 0);
+        };
+        if context == 0 || messages.len() <= 1 {
+            return (messages.to_vec(), 0);
+        }
+        let reserve = output.min(context / 2);
+        let budget = context.saturating_sub(reserve).max(1);
+        let mut groups = input_turn_groups(messages);
+        let mut dropped = 0usize;
+        let mut total = prompt_token_estimate(messages, system_text, tools);
+        while total > budget && groups.len() > 1 {
+            let removed = groups.remove(0);
+            dropped += removed.len();
+            let flat: Vec<InternalMessage> = groups.iter().flatten().cloned().collect();
+            total = prompt_token_estimate(&flat, system_text, tools);
+        }
+        (groups.into_iter().flatten().collect(), dropped)
+    }
+
+    #[test]
+    fn trim_oldest_input_matches_reference_estimates_and_drops() {
+        let tool = ToolDefinition {
+            name: "lookup".to_string(),
+            description: Some("Look things up".to_string()),
+            parameters: json!({ "type": "object", "properties": { "q": { "type": "string" } } }),
+        };
+        let cases = vec![
+            (
+                vec![
+                    user_message("old ".repeat(120)),
+                    user_message("latest".to_string()),
+                ],
+                String::new(),
+                Vec::new(),
+                Some((100, 20)),
+            ),
+            (
+                vec![
+                    user_message("first question ".repeat(30)),
+                    assistant_call(),
+                    tool_message("tool result ".repeat(40)),
+                    user_message("second question ".repeat(30)),
+                    assistant_call(),
+                    tool_message("second result ".repeat(40)),
+                    user_message("latest".to_string()),
+                ],
+                "system prompt ".repeat(40),
+                vec![tool.clone()],
+                Some((220, 40)),
+            ),
+            (
+                vec![user_message("a".to_string()), user_message("b".to_string())],
+                "sys".to_string(),
+                vec![tool],
+                None,
+            ),
+            (
+                vec![user_message("only".to_string())],
+                String::new(),
+                Vec::new(),
+                Some((1, 0)),
+            ),
+            (
+                vec![
+                    user_message("one ".repeat(20)),
+                    user_message("two ".repeat(20)),
+                ],
+                String::new(),
+                Vec::new(),
+                Some((0, 0)),
+            ),
+        ];
+        for (messages, system_text, tools, limit) in cases {
+            assert_eq!(
+                trim_oldest_input(&messages, &system_text, &tools, limit),
+                reference_trim(&messages, &system_text, &tools, limit)
+            );
+        }
+    }
+
+    #[test]
+    fn trim_oldest_input_is_linear_for_long_histories() {
+        let messages: Vec<InternalMessage> = (0..4000)
+            .map(|index| user_message(format!("message {index} {}", "x".repeat(400))))
+            .collect();
+        let started = Instant::now();
+        let (kept, dropped) = trim_oldest_input(&messages, "", &[], Some((50, 0)));
+        let elapsed = started.elapsed();
+        assert_eq!(dropped, 3999);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].text, messages[3999].text);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "trimming 4000 messages took {elapsed:?}; expected linear time"
+        );
     }
 }

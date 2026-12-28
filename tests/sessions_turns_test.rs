@@ -537,6 +537,50 @@ async fn acquire_refuses_to_interleave_a_busy_session_and_release_unlocks_it() {
     assert!(again.reused);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_acquires_revalidate_before_marking_a_session_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = RecordingSink::default();
+    let sessions = store(base_config(dir.path()), &sink);
+    let first = base_input(vec![user_hello()]);
+    sessions.commit("shared", "ses_1", &first).await;
+
+    let mut conversation = vec![user_hello()];
+    for index in 0..128 {
+        conversation.push(user(&format!("turn {index} {}", "x".repeat(4_096))));
+    }
+    let mut input = base_input(conversation);
+    input.conversation_key = Some("shared".to_string());
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let sessions = sessions.clone();
+        let input = input.clone();
+        handles.push(tokio::spawn(async move { sessions.acquire(&input).await }));
+    }
+    let mut reused = 0usize;
+    let mut busy = 0usize;
+    for handle in handles {
+        let result = handle.await.expect("acquire task joins");
+        if result.reused {
+            reused += 1;
+            assert_eq!(result.session_id.as_deref(), Some("ses_1"));
+            assert_eq!(result.reason, AcquireReason::PrefixMatch);
+        } else {
+            busy += 1;
+            assert_eq!(result.reason, AcquireReason::SessionBusy);
+            assert!(result.session_id.is_none());
+        }
+    }
+    assert_eq!(reused, 1, "only one caller may reuse the session");
+    assert_eq!(busy, 7, "the other callers must observe the busy record");
+
+    sessions.release("shared", Some("ses_1"), true).await;
+    let again = sessions.acquire(&input).await;
+    assert!(again.reused);
+    assert_eq!(again.session_id.as_deref(), Some("ses_1"));
+}
+
 #[tokio::test]
 async fn acquire_uses_an_explicit_conversation_key() {
     let dir = tempfile::tempdir().unwrap();

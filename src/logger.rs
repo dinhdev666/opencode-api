@@ -176,6 +176,7 @@ impl RequestLog {
 
 /// Safe `err` fields for any concrete error.
 pub fn error_log_value(error: &(dyn std::error::Error + 'static)) -> Value {
+    let stack = captured_stack();
     let mut map = Map::new();
     if let Some(api) = error.downcast_ref::<ApiError>() {
         map.insert("type".to_string(), Value::String("ApiError".to_string()));
@@ -186,29 +187,29 @@ pub fn error_log_value(error: &(dyn std::error::Error + 'static)) -> Value {
             "kind".to_string(),
             Value::String(api.kind.as_str().to_string()),
         );
-        map.insert(
-            "stack".to_string(),
-            Value::String(std::backtrace::Backtrace::force_capture().to_string()),
-        );
+        map.insert("stack".to_string(), Value::String(stack.clone()));
     } else if error.downcast_ref::<AbortError>().is_some() {
         map.insert("type".to_string(), Value::String("AbortError".to_string()));
         map.insert(
             "message".to_string(),
             Value::String("AbortError".to_string()),
         );
-        map.insert(
-            "stack".to_string(),
-            Value::String(std::backtrace::Backtrace::force_capture().to_string()),
-        );
+        map.insert("stack".to_string(), Value::String(stack.clone()));
     } else {
         map.insert("type".to_string(), Value::String("Error".to_string()));
         map.insert("message".to_string(), Value::String(error.to_string()));
-        map.insert(
-            "stack".to_string(),
-            Value::String(std::backtrace::Backtrace::force_capture().to_string()),
-        );
+        map.insert("stack".to_string(), Value::String(stack));
     }
     Value::Object(map)
+}
+
+fn captured_stack() -> String {
+    let backtrace = std::backtrace::Backtrace::capture();
+    if backtrace.status() == std::backtrace::BacktraceStatus::Captured {
+        backtrace.to_string()
+    } else {
+        String::new()
+    }
 }
 
 type Sink = Arc<dyn Fn(&str) + Send + Sync>;
@@ -547,6 +548,10 @@ fn format_json(
 ) -> String {
     let mut out = String::from("{");
     let mut first = true;
+    let mut seen = std::collections::HashSet::new();
+    for key in ["level", "time", "service", "instance", "msg"] {
+        seen.insert(key);
+    }
     push_json_entry(&mut out, &mut first, "level", &Value::from(level.number()));
     push_json_entry(
         &mut out,
@@ -567,6 +572,9 @@ fn format_json(
         &Value::String(instance_id.to_string()),
     );
     for (key, value) in fields {
+        if !seen.insert(key.as_str()) {
+            continue;
+        }
         push_json_entry(&mut out, &mut first, key, value);
     }
     push_json_entry(&mut out, &mut first, "msg", &Value::String(msg.to_string()));

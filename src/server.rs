@@ -79,6 +79,8 @@ use crate::CancelToken;
 pub(crate) struct ConnectionState {
     transport_closed: AtomicBool,
     lifecycles: Mutex<HashMap<u64, ConnectionLifecycle>>,
+    active_lifecycle: Mutex<Option<ConnectionLifecycle>>,
+    active_metrics: Mutex<Option<Arc<MetricsGuard>>>,
     next_id: AtomicU64,
 }
 
@@ -87,6 +89,8 @@ impl ConnectionState {
         Self {
             transport_closed: AtomicBool::new(false),
             lifecycles: Mutex::new(HashMap::new()),
+            active_lifecycle: Mutex::new(None),
+            active_metrics: Mutex::new(None),
             next_id: AtomicU64::new(1),
         }
     }
@@ -104,6 +108,39 @@ impl ConnectionState {
             lifecycle.emit_transport_close();
         }
         id
+    }
+
+    fn set_active_lifecycle(&self, lifecycle: &ConnectionLifecycle) {
+        *self
+            .active_lifecycle
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(lifecycle.clone());
+    }
+
+    fn mark_response_headers_sent(&self) {
+        let lifecycle = self
+            .active_lifecycle
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        if let Some(lifecycle) = lifecycle {
+            lifecycle.mark_headers_sent();
+        }
+        let metrics = self
+            .active_metrics
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        if let Some(metrics) = metrics {
+            metrics.on_headers_sent();
+        }
+    }
+
+    fn set_active_metrics(&self, metrics: &Arc<MetricsGuard>) {
+        *self
+            .active_metrics
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(Arc::clone(metrics));
     }
 
     fn remove(&self, id: u64) {
@@ -124,6 +161,14 @@ impl ConnectionState {
         };
         for lifecycle in lifecycles {
             lifecycle.emit_transport_close();
+        }
+        let metrics = self
+            .active_metrics
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        if let Some(metrics) = metrics {
+            metrics.finalize(true);
         }
     }
 }
@@ -437,7 +482,12 @@ impl AsyncWrite for ObservedStream {
             }
             return Poll::Ready(Ok(buf.len()));
         }
-        this.write_to_peer(cx, buf)
+        let result = this.write_to_peer(cx, buf);
+        if matches!(&result, Poll::Ready(Ok(written)) if *written > 0) && buf.starts_with(b"HTTP/")
+        {
+            this.state.mark_response_headers_sent();
+        }
+        result
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
@@ -749,6 +799,7 @@ fn match_route(method: &str, path: &str) -> Option<&'static str> {
             "/v1/messages/count_tokens" => Some("/v1/messages/count_tokens"),
             "/v1/embeddings" => Some("/v1/embeddings"),
             "/admin/models/refresh" => Some("/admin/models/refresh"),
+            "/admin/models/health/reset" => Some("/admin/models/health/reset"),
             "/admin/upstream/restart" => Some("/admin/upstream/restart"),
             "/admin/events/reconnect" => Some("/admin/events/reconnect"),
             "/admin/drain" => Some("/admin/drain"),
@@ -765,6 +816,11 @@ fn match_route(method: &str, path: &str) -> Option<&'static str> {
             if let Some(rest) = path.strip_prefix("/admin/turns/by-request/") {
                 if !rest.is_empty() && !rest.contains('/') {
                     return Some("/admin/turns/by-request/:requestId");
+                }
+            }
+            if let Some(rest) = path.strip_prefix("/admin/usage/") {
+                if !rest.is_empty() && !rest.contains('/') {
+                    return Some("/admin/usage/:key");
                 }
             }
             if let Some(rest) = path.strip_prefix("/admin/sessions/") {
@@ -792,6 +848,8 @@ struct MetricsInner {
     route: Option<&'static str>,
     started: Instant,
     response_status: Option<u16>,
+    lifecycle: Option<ConnectionLifecycle>,
+    completed: bool,
     recorded: bool,
 }
 
@@ -806,6 +864,7 @@ impl MetricsGuard {
         metrics: &crate::metrics::Metrics,
         method: String,
         route: Option<&'static str>,
+        lifecycle: Option<ConnectionLifecycle>,
     ) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(MetricsInner {
@@ -815,6 +874,8 @@ impl MetricsGuard {
                 route,
                 started: Instant::now(),
                 response_status: None,
+                lifecycle,
+                completed: false,
                 recorded: false,
             }),
         })
@@ -846,12 +907,30 @@ impl MetricsGuard {
         let _ = &metrics;
         recorder.record(&method, route, status, elapsed);
     }
-}
 
-impl Drop for MetricsGuard {
-    fn drop(&mut self) {
+    fn complete_response(&self) {
+        self.lock().completed = true;
+        self.finalize(false);
+    }
+
+    fn on_headers_sent(&self) {
+        self.finalize(false);
+    }
+
+    fn finalize(&self, force: bool) {
         let mut inner = self.lock();
         if inner.recorded {
+            return;
+        }
+        let headers_sent = inner
+            .lifecycle
+            .as_ref()
+            .is_some_and(ConnectionLifecycle::headers_sent);
+        if !force && (!inner.completed || !headers_sent) {
+            // The response body can finish before the transport writes the
+            // head (hyper buffers the body first), and a streaming body
+            // completes only after the head. Wait for both signals or for the
+            // connection/response to be dropped.
             return;
         }
         inner.recorded = true;
@@ -861,13 +940,22 @@ impl Drop for MetricsGuard {
         let status = inner.response_status;
         let recorder = inner.recorder.clone();
         drop(inner);
-        recorder.record_close_fallback(
-            &method,
-            route,
-            status.is_some(),
-            status.unwrap_or(0),
-            elapsed,
-        );
+        if headers_sent {
+            recorder.record(
+                &method,
+                route.unwrap_or(UNMATCHED_ROUTE),
+                status.unwrap_or(0),
+                elapsed,
+            );
+        } else {
+            recorder.record_close_fallback(&method, route, false, status.unwrap_or(0), elapsed);
+        }
+    }
+}
+
+impl Drop for MetricsGuard {
+    fn drop(&mut self) {
+        self.finalize(true);
     }
 }
 
@@ -885,7 +973,6 @@ struct GuardBodyStream {
     lease: Option<KeyPolicyLease>,
     lifecycle: ConnectionLifecycle,
     metrics: Arc<MetricsGuard>,
-    status: u16,
     expected_len: Option<u64>,
     written: u64,
     finished: bool,
@@ -911,10 +998,10 @@ impl GuardBodyStream {
         if completed {
             self.lifecycle.mark_response_finished();
             self.lifecycle.emit_response_close();
-            self.metrics.record_status(self.status);
+            self.metrics.complete_response();
         } else {
             self.lifecycle.emit_transport_close();
-            self.metrics.record_status(self.status);
+            self.metrics.finalize(true);
         }
         self.lease.take();
     }
@@ -957,17 +1044,20 @@ impl Stream for GuardBodyStream {
 
 impl Drop for GuardBodyStream {
     fn drop(&mut self) {
-        if self.finished {
-            return;
+        if !self.finished {
+            if let Some(capture) = self.capture.take() {
+                let _ = capture.abort();
+            }
+            if let Some((state, id)) = self.registration.take() {
+                state.remove(id);
+            }
+            self.lifecycle.emit_transport_close();
+            self.lease.take();
+            self.metrics.finalize(true);
         }
-        if let Some(capture) = self.capture.take() {
-            let _ = capture.abort();
-        }
-        if let Some((state, id)) = self.registration.take() {
-            state.remove(id);
-        }
-        self.lifecycle.emit_transport_close();
-        self.lease.take();
+        // A normally completed body may be dropped by hyper before the head is
+        // flushed; ConnectionState keeps the guard alive until the transport
+        // reports the head write or the connection closes.
     }
 }
 
@@ -1019,7 +1109,7 @@ fn respond_api_error(
     let rendered = runtime
         .renderer
         .render_api_error(error, &render_context_for(meta));
-    guard.record_status(rendered.status);
+    guard.set_status(rendered.status);
     rendered_response(rendered)
 }
 
@@ -1198,12 +1288,10 @@ fn finish_early_error(
     body_complete: Arc<AtomicBool>,
     timeout_state: RequestTimeoutState,
 ) -> Response {
-    if let Some(guard_holder) = lifecycle_guard.as_mut() {
-        guard_holder.disarm(lifecycle);
-    }
     let (_parts, body) = request.into_parts();
     discard_request_body(body, body_complete, timeout_state);
-    respond_api_error(runtime, guard, meta, error)
+    let response = respond_api_error(runtime, guard, meta, error);
+    finish_route_response(response, lifecycle_guard, lifecycle, guard, None, None)
 }
 
 // -------------------------------------------------------------- middleware ---
@@ -1246,7 +1334,7 @@ async fn pipeline(
 
     // ---- malformed request target: framework rejection before any hook ----
     let Some(decoded_path) = crate::auth::decode_uri_path(&raw_path) else {
-        let guard = MetricsGuard::new(&ctx.metrics, method.clone(), None);
+        let guard = MetricsGuard::new(&ctx.metrics, method.clone(), None, None);
         let body_complete = Arc::new(AtomicBool::new(!declared_body(&headers)));
         let connection: Arc<dyn ConnectionControl> =
             Arc::new(ConnectionGuard::new(body_complete.clone(), {
@@ -1312,7 +1400,21 @@ async fn pipeline(
 
     let matched_route = match_route(&method, &decoded_path);
     let class = classify_path(matched_route, &raw_url);
-    let guard = MetricsGuard::new(&ctx.metrics, method.clone(), matched_route);
+    let lifecycle = ConnectionLifecycle::new();
+    let lifecycle_registration = connection_context.state.register(&lifecycle);
+    connection_context.state.set_active_lifecycle(&lifecycle);
+    let guard = MetricsGuard::new(
+        &ctx.metrics,
+        method.clone(),
+        matched_route,
+        Some(lifecycle.clone()),
+    );
+    connection_context.state.set_active_metrics(&guard);
+    let mut lifecycle_guard = Some(LifecycleFinishGuard {
+        lifecycle: lifecycle.clone(),
+        armed: true,
+        registration: Some((connection_context.state.clone(), lifecycle_registration)),
+    });
 
     // ---- request/connection timeout state ----
     let body_complete = Arc::new(AtomicBool::new(!declared_body(&headers)));
@@ -1324,18 +1426,12 @@ async fn pipeline(
     let timeout_state = RequestTimeoutState::new();
     timeout_state.arm_body_deadline(connection.clone(), ctx.config.body_timeout_ms);
 
-    let lifecycle = ConnectionLifecycle::new();
-    let lifecycle_registration = connection_context.state.register(&lifecycle);
-    let mut lifecycle_guard = Some(LifecycleFinishGuard {
-        lifecycle: lifecycle.clone(),
-        armed: true,
-        registration: Some((connection_context.state.clone(), lifecycle_registration)),
-    });
     request
         .extensions_mut()
         .insert(RequestId(request_id.clone()));
     request.extensions_mut().insert(lifecycle.clone());
     request.extensions_mut().insert(runtime.admin.clone());
+    request.extensions_mut().insert(ctx.clone());
 
     let meta = ErrorMeta {
         method: &method,
@@ -1376,13 +1472,17 @@ async fn pipeline(
             origin.as_deref(),
             &ctx.config.cors_origins,
         );
-        guard.record_status(204);
-        if let Some(guard_holder) = lifecycle_guard.as_mut() {
-            guard_holder.disarm(&lifecycle);
-        }
+        guard.set_status(204);
         let (_parts, body) = request.into_parts();
         discard_request_body(body, body_complete, timeout_state);
-        return response;
+        return finish_route_response(
+            response,
+            &mut lifecycle_guard,
+            &lifecycle,
+            &guard,
+            None,
+            None,
+        );
     }
 
     // ---- auth ----
@@ -1468,11 +1568,16 @@ async fn pipeline(
         let parser = match parser_for(&headers) {
             Ok(parser) => parser,
             Err(error) => {
-                if let Some(guard_holder) = lifecycle_guard.as_mut() {
-                    guard_holder.disarm(&lifecycle);
-                }
                 discard_request_body(body, body_complete.clone(), timeout_state.clone());
-                return respond_api_error(&runtime, &guard, &meta, &error);
+                let response = respond_api_error(&runtime, &guard, &meta, &error);
+                return finish_route_response(
+                    response,
+                    &mut lifecycle_guard,
+                    &lifecycle,
+                    &guard,
+                    None,
+                    None,
+                );
             }
         };
         match read_body(
@@ -1486,13 +1591,18 @@ async fn pipeline(
         {
             Ok(result) => result,
             Err(error) => {
-                if let Some(guard_holder) = lifecycle_guard.as_mut() {
-                    guard_holder.disarm(&lifecycle);
-                }
                 if body_complete.load(Ordering::SeqCst) {
                     timeout_state.clear_body_deadline();
                 }
-                return respond_api_error(&runtime, &guard, &meta, &error);
+                let response = respond_api_error(&runtime, &guard, &meta, &error);
+                return finish_route_response(
+                    response,
+                    &mut lifecycle_guard,
+                    &lifecycle,
+                    &guard,
+                    None,
+                    None,
+                );
             }
         }
     } else {
@@ -1508,14 +1618,16 @@ async fn pipeline(
     // ---- idempotency capture/replay ----
     let mut capture: Option<IdempotencyCapture> = None;
     let body_value = parsed.clone().unwrap_or(Value::Null);
+    let idempotency_cancel = lifecycle.close_token();
     let idempotency_decision = runtime
         .idempotency
-        .handle(
+        .handle_with_cancel(
             &method,
             matched_route,
             &headers,
             &body_value,
             auth.key_fingerprint(),
+            Some(&idempotency_cancel),
         )
         .await;
     match idempotency_decision {
@@ -1553,23 +1665,52 @@ async fn pipeline(
             );
             guard.set_status(status);
             timeout_state.clear_request_timeout();
-            let registration = lifecycle_guard.take().and_then(|mut guard_holder| {
-                guard_holder.armed = false;
-                guard_holder.registration.take()
-            });
-            return wrap_response(response, None, None, lifecycle, guard, registration);
+            return finish_route_response(
+                response,
+                &mut lifecycle_guard,
+                &lifecycle,
+                &guard,
+                None,
+                None,
+            );
         }
         Err(error) => {
-            if let Some(guard_holder) = lifecycle_guard.as_mut() {
-                guard_holder.disarm(&lifecycle);
-            }
             timeout_state.clear_request_timeout();
-            return respond_api_error(&runtime, &guard, &meta, &error);
+            let response = respond_api_error(&runtime, &guard, &meta, &error);
+            return finish_route_response(
+                response,
+                &mut lifecycle_guard,
+                &lifecycle,
+                &guard,
+                None,
+                None,
+            );
         }
     }
 
-    // ---- per-key admission (after replay, so a replay is never charged) ----
-    let lease: Option<KeyPolicyLease> = if class.model_executing {
+    // ---- not found (after the same onRequest/preHandler validation) ----
+    if matched_route.is_none() {
+        let rendered = runtime
+            .renderer
+            .render_not_found(&render_context_for(&meta));
+        guard.set_status(rendered.status);
+        if let Some(body) = body_slot.take() {
+            discard_request_body(body, body_complete.clone(), timeout_state.clone());
+        }
+        timeout_state.clear_request_timeout();
+        return finish_route_response(
+            rendered_response(rendered),
+            &mut lifecycle_guard,
+            &lifecycle,
+            &guard,
+            None,
+            None,
+        );
+    }
+
+    // ---- per-key admission (after replay and not-found, so only matched
+    // model-executing POSTs are charged) ----
+    let lease: Option<KeyPolicyLease> = if method == "POST" && class.model_executing {
         let model = parsed
             .as_ref()
             .and_then(Value::as_object)
@@ -1590,32 +1731,21 @@ async fn pipeline(
                     );
                     drop(capture.take());
                 }
-                if let Some(guard_holder) = lifecycle_guard.as_mut() {
-                    guard_holder.disarm(&lifecycle);
-                }
                 timeout_state.clear_request_timeout();
-                return respond_api_error(&runtime, &guard, &meta, &error);
+                let response = respond_api_error(&runtime, &guard, &meta, &error);
+                return finish_route_response(
+                    response,
+                    &mut lifecycle_guard,
+                    &lifecycle,
+                    &guard,
+                    None,
+                    None,
+                );
             }
         }
     } else {
         None
     };
-
-    // ---- not found (after the same onRequest/preHandler validation) ----
-    if matched_route.is_none() {
-        let rendered = runtime
-            .renderer
-            .render_not_found(&render_context_for(&meta));
-        guard.record_status(rendered.status);
-        if let Some(guard_holder) = lifecycle_guard.as_mut() {
-            guard_holder.disarm(&lifecycle);
-        }
-        if let Some(body) = body_slot.take() {
-            discard_request_body(body, body_complete.clone(), timeout_state.clone());
-        }
-        timeout_state.clear_request_timeout();
-        return rendered_response(rendered);
-    }
 
     // ---- dispatch ----
     // `decodeURI` keeps reserved escapes encoded; the dispatch form decodes the
@@ -1668,30 +1798,20 @@ async fn pipeline(
         // captures.
         let _ = handle.record_head_ordered(status, &IdempotencyHeaders::new());
     }
-    let registration = lifecycle_guard.take().and_then(|mut guard_holder| {
-        guard_holder.armed = false;
-        guard_holder.registration.take()
-    });
-    wrap_response(response, capture, lease, lifecycle, guard, registration)
+    finish_route_response(
+        response,
+        &mut lifecycle_guard,
+        &lifecycle,
+        &guard,
+        capture,
+        lease,
+    )
 }
 
 struct LifecycleFinishGuard {
     lifecycle: ConnectionLifecycle,
     armed: bool,
     registration: Option<(Arc<ConnectionState>, u64)>,
-}
-
-impl LifecycleFinishGuard {
-    fn disarm(&mut self, lifecycle: &ConnectionLifecycle) {
-        if self.armed {
-            self.armed = false;
-            if let Some((state, id)) = self.registration.take() {
-                state.remove(id);
-            }
-            lifecycle.mark_response_finished();
-            lifecycle.emit_response_close();
-        }
-    }
 }
 
 impl Drop for LifecycleFinishGuard {
@@ -1702,6 +1822,28 @@ impl Drop for LifecycleFinishGuard {
     }
 }
 
+fn finish_route_response(
+    response: Response,
+    lifecycle_guard: &mut Option<LifecycleFinishGuard>,
+    lifecycle: &ConnectionLifecycle,
+    metrics: &Arc<MetricsGuard>,
+    capture: Option<IdempotencyCapture>,
+    lease: Option<KeyPolicyLease>,
+) -> Response {
+    let registration = lifecycle_guard.take().and_then(|mut guard_holder| {
+        guard_holder.armed = false;
+        guard_holder.registration.take()
+    });
+    wrap_response(
+        response,
+        capture,
+        lease,
+        lifecycle.clone(),
+        Arc::clone(metrics),
+        registration,
+    )
+}
+
 fn wrap_response(
     response: Response,
     capture: Option<IdempotencyCapture>,
@@ -1710,20 +1852,33 @@ fn wrap_response(
     metrics: Arc<MetricsGuard>,
     registration: Option<(Arc<ConnectionState>, u64)>,
 ) -> Response {
-    let status = response.status().as_u16();
-    let (parts, body) = response.into_parts();
+    let (mut parts, body) = response.into_parts();
+    let exact_len = HttpBody::size_hint(&body).exact();
+    if exact_len.is_some_and(|length| length > 0)
+        && !parts
+            .headers
+            .contains_key(axum::http::header::CONTENT_LENGTH)
+    {
+        if let Some(length) = exact_len {
+            if let Ok(value) = HeaderValue::from_str(&length.to_string()) {
+                parts
+                    .headers
+                    .insert(axum::http::header::CONTENT_LENGTH, value);
+            }
+        }
+    }
     let expected_len = parts
         .headers
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok());
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .or(exact_len);
     let mut stream = GuardBodyStream {
         inner: Box::pin(body.into_data_stream()),
         capture,
         lease,
         lifecycle,
         metrics,
-        status,
         expected_len,
         written: 0,
         finished: false,
@@ -2040,5 +2195,120 @@ pub async fn serve_with_options(
         graceful,
         registry,
         accept_task: Mutex::new(Some(accept_task)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::Metrics;
+    use tokio::io::AsyncWriteExt;
+
+    fn http_requests(metrics: &Metrics, method: &str, route: &str, status: &str) -> f64 {
+        metrics
+            .http_requests
+            .get(&[("method", method), ("route", route), ("status", status)])
+    }
+
+    #[test]
+    fn metrics_guard_defers_early_errors_and_zero_length_responses_until_head_is_sent() {
+        let metrics = Metrics::new(true);
+        let lifecycle = ConnectionLifecycle::new();
+        let guard = MetricsGuard::new(
+            &metrics,
+            "POST".to_string(),
+            Some("/v1/chat/completions"),
+            Some(lifecycle.clone()),
+        );
+        guard.set_status(401);
+        // The body is complete before hyper flushes the response head.
+        guard.complete_response();
+        assert_eq!(
+            http_requests(&metrics, "POST", "/v1/chat/completions", "401"),
+            0.0
+        );
+        lifecycle.mark_headers_sent();
+        guard.on_headers_sent();
+        assert_eq!(
+            http_requests(&metrics, "POST", "/v1/chat/completions", "401"),
+            1.0
+        );
+        guard.finalize(true);
+        assert_eq!(
+            http_requests(&metrics, "POST", "/v1/chat/completions", "499"),
+            0.0
+        );
+
+        // Zero-length (204) response aborted before its head is written.
+        let aborted_lifecycle = ConnectionLifecycle::new();
+        let aborted = MetricsGuard::new(
+            &metrics,
+            "OPTIONS".to_string(),
+            Some("/v1/chat/completions"),
+            Some(aborted_lifecycle),
+        );
+        aborted.set_status(204);
+        aborted.complete_response();
+        aborted.finalize(true);
+        assert_eq!(
+            http_requests(&metrics, "OPTIONS", "/v1/chat/completions", "204"),
+            0.0
+        );
+        assert_eq!(
+            http_requests(&metrics, "OPTIONS", "/v1/chat/completions", "499"),
+            1.0
+        );
+    }
+
+    #[tokio::test]
+    async fn observed_stream_marks_headers_sent_only_after_writing_the_response_head() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = tokio::net::TcpStream::connect(addr);
+        let accepted = listener.accept();
+        let (accepted, client) = tokio::join!(accepted, client);
+        let (server_stream, _client_stream) = accepted.expect("accept");
+        let _client_stream = client.expect("connect");
+        let (reader, writer) = server_stream.into_split();
+        let state = Arc::new(ConnectionState::new());
+        let lifecycle = ConnectionLifecycle::new();
+        state.set_active_lifecycle(&lifecycle);
+        let metrics = Metrics::new(true);
+        let guard = MetricsGuard::new(
+            &metrics,
+            "POST".to_string(),
+            Some("/v1/chat/completions"),
+            Some(lifecycle.clone()),
+        );
+        state.set_active_metrics(&guard);
+        guard.set_status(400);
+        guard.complete_response();
+        let mut stream = ObservedStream {
+            reader,
+            writer: Arc::new(Mutex::new(writer)),
+            state,
+            idle: Arc::new(ConnectionIdle::new()),
+            replace_431: false,
+            inject_remaining: 0,
+            inject_credit: 0,
+        };
+        assert!(!lifecycle.headers_sent());
+        assert_eq!(
+            http_requests(&metrics, "POST", "/v1/chat/completions", "400"),
+            0.0
+        );
+        stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n")
+            .await
+            .expect("write response head");
+        assert!(lifecycle.headers_sent());
+        assert_eq!(
+            http_requests(&metrics, "POST", "/v1/chat/completions", "400"),
+            1.0
+        );
+        assert_eq!(
+            http_requests(&metrics, "POST", "/v1/chat/completions", "499"),
+            0.0
+        );
     }
 }

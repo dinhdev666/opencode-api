@@ -5,6 +5,7 @@
 //! without mutating the process environment or depending on the host machine.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
@@ -55,7 +56,10 @@ pub struct DiscoveryContext {
 impl DiscoveryContext {
     /// Snapshot the live process environment, home directory and platform.
     pub fn from_process() -> Self {
-        let env: HashMap<String, String> = std::env::vars().collect();
+        // `std::env::vars()` panics when any inherited key or value is not
+        // valid Unicode. Lossy conversion keeps startup total on malformed
+        // environments while preserving every valid entry.
+        let env = env_from_os(std::env::vars_os());
         let platform = Platform::current();
         let home = home_from_env(&env, platform).unwrap_or_else(system_home_dir);
         let cwd = std::env::current_dir().unwrap_or_default();
@@ -227,6 +231,16 @@ impl DiscoveryContext {
     /// Missing, malformed and url-less descriptors are ignored and the next
     /// candidate path is tried.
     pub fn read_service_descriptor(&self) -> Option<ServiceDescriptor> {
+        self.read_service_descriptors().into_iter().next()
+    }
+
+    /// Read every valid descriptor in candidate-path order.
+    ///
+    /// Callers that need a live service can skip a stale descriptor and keep
+    /// looking at the next candidate path instead of letting the first
+    /// URL-bearing record shadow a later live one.
+    pub(crate) fn read_service_descriptors(&self) -> Vec<ServiceDescriptor> {
+        let mut descriptors = Vec::new();
         for candidate in self.service_descriptor_paths() {
             let Ok(raw) = std::fs::read_to_string(&candidate) else {
                 continue;
@@ -260,7 +274,7 @@ impl DiscoveryContext {
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let id = record.get("id").and_then(Value::as_str).map(str::to_string);
-            return Some(ServiceDescriptor {
+            descriptors.push(ServiceDescriptor {
                 url: url.to_string(),
                 password,
                 pid,
@@ -268,8 +282,22 @@ impl DiscoveryContext {
                 id,
             });
         }
-        None
+        descriptors
     }
+}
+
+fn env_from_os<I>(vars: I) -> HashMap<String, String>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    vars.into_iter()
+        .map(|(key, value)| {
+            (
+                key.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        })
+        .collect()
 }
 
 /// Locate the OpenCode CLI executable using the live process environment.
@@ -399,4 +427,33 @@ pub fn is_process_alive(pid: Option<u32>) -> bool {
 #[cfg(not(any(unix, windows)))]
 pub fn is_process_alive(pid: Option<u32>) -> bool {
     pid.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_conversion_is_total_for_non_utf8_entries() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+
+            let key = OsString::from_vec(vec![b'B', b'A', b'D', 0xFF]);
+            let value = OsString::from_vec(vec![b'v', 0xFE, b'x']);
+            let env = env_from_os(vec![
+                (OsString::from("HOME"), OsString::from("/tmp/home")),
+                (key, value),
+            ]);
+            assert_eq!(env.get("HOME").map(String::as_str), Some("/tmp/home"));
+            assert!(env
+                .iter()
+                .any(|(key, value)| key.contains('\u{FFFD}') && value.contains('\u{FFFD}')));
+        }
+        #[cfg(not(unix))]
+        {
+            let env = env_from_os(vec![(OsString::from("HOME"), OsString::from("/tmp/home"))]);
+            assert_eq!(env.get("HOME").map(String::as_str), Some("/tmp/home"));
+        }
+    }
 }

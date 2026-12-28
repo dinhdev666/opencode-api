@@ -17,11 +17,12 @@
 //! On Windows the final component is additionally rejected when the
 //! pre-open `lstat` reports a symlink/junction and the opened handle's
 //! `dev`/`ino` are compared with the pre-open metadata. On Linux the opened
-//! descriptor's own path (`/proc/self/fd/N`) is re-checked against the roots.
-//! Residual risks that remain, by design: a hard link created inside an allowed
-//! root still reaches the outside inode, and on platforms without
-//! `/proc/self/fd` a parent directory can be swapped between `realpath` and
-//! `open`; the allowed roots must not contain untrusted writers.
+//! descriptor's own path (`/proc/self/fd/N`) is re-checked against the roots,
+//! and the read fails closed when that lookup is unavailable. Residual risks
+//! that remain, by design: a hard link created inside an allowed root still
+//! reaches the outside inode, and on platforms without `/proc/self/fd` a parent
+//! directory can be swapped between `realpath` and `open`; the allowed roots
+//! must not contain untrusted writers.
 
 #![allow(clippy::result_large_err)]
 
@@ -1000,6 +1001,7 @@ async fn resolve_source(
     limit_bytes: u64,
     signal: Option<&CancelToken>,
     resolver: Option<&Arc<dyn HostResolver>>,
+    clients: &MediaClientCache,
 ) -> Result<Attachment, ApiError> {
     let provided = [
         source.data_uri.as_deref(),
@@ -1036,7 +1038,16 @@ async fn resolve_source(
         return resolve_base64(source, field, limit_bytes);
     }
     if source.url.as_deref().is_some_and(|value| !value.is_empty()) {
-        return resolve_url(source, config, field, limit_bytes, signal, resolver).await;
+        return resolve_url(
+            source,
+            config,
+            field,
+            limit_bytes,
+            signal,
+            resolver,
+            clients,
+        )
+        .await;
     }
     resolve_local_file(source, config, field, limit_bytes, signal).await
 }
@@ -1063,6 +1074,7 @@ pub async fn resolve_attachment(
         }
         limit_bytes = config.max_attachment_bytes.min(budget.max_bytes);
     }
+    let clients = MediaClientCache::default();
     let result = resolve_source(
         source,
         config,
@@ -1070,6 +1082,7 @@ pub async fn resolve_attachment(
         limit_bytes,
         options.signal.as_ref(),
         options.resolver.as_ref(),
+        &clients,
     )
     .await;
     match result {
@@ -1172,6 +1185,7 @@ struct BatchContext<'a> {
     controller: &'a CancelToken,
     on_omit: Option<&'a OmitCallback>,
     resolver: Option<&'a Arc<dyn HostResolver>>,
+    clients: &'a MediaClientCache,
 }
 
 fn drain_state(context: &BatchContext<'_>, state: &mut BatchState) {
@@ -1285,6 +1299,7 @@ async fn media_worker(
                                 context.limit_bytes,
                                 Some(context.controller),
                                 context.resolver,
+                                context.clients,
                             )
                             .await
                         }
@@ -1378,6 +1393,7 @@ pub async fn resolve_attachments(
     let resolver = options.resolver.clone();
     let state = tokio::sync::Mutex::new(BatchState::new());
     let (slot_tx, _slot_rx) = tokio::sync::watch::channel(0u64);
+    let clients = MediaClientCache::default();
     let context = BatchContext {
         config,
         field: &field,
@@ -1387,6 +1403,7 @@ pub async fn resolve_attachments(
         controller: &controller,
         on_omit: on_omit.as_ref(),
         resolver: resolver.as_ref(),
+        clients: &clients,
     };
     let workers = (0..pool_size).map(|_| media_worker(&context, &state, &slot_tx));
     futures_util::future::join_all(workers).await;
@@ -1634,6 +1651,41 @@ impl Resolve for PinnedResolver {
     }
 }
 
+/// Per-call cache of reqwest clients keyed by the pinned address set.
+///
+/// Reusing a client across hops and attachments keeps its connection pool and
+/// avoids rebuilding the TLS stack for every fetch, while each distinct pinned
+/// address set still gets its own resolver so the validated addresses remain
+/// the ones dialed.
+#[derive(Default)]
+struct MediaClientCache {
+    clients: std::sync::Mutex<HashMap<Option<Vec<IpAddr>>, Arc<reqwest::Client>>>,
+}
+
+impl MediaClientCache {
+    fn client(&self, pinned: Option<&[IpAddr]>) -> Result<Arc<reqwest::Client>, TransportFailure> {
+        let key = pinned.map(<[IpAddr]>::to_vec);
+        let mut clients = self
+            .clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(client) = clients.get(&key) {
+            return Ok(client.clone());
+        }
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy();
+        if let Some(addresses) = pinned {
+            builder = builder.dns_resolver(Arc::new(PinnedResolver::new(addresses.to_vec())));
+        }
+        let (client, _ignored_extra_ca) =
+            build_client(builder).map_err(|error| TransportFailure::reqwest(&error))?;
+        let client = Arc::new(client);
+        clients.insert(key, client.clone());
+        Ok(client)
+    }
+}
+
 fn lookup_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
     static SEMAPHORE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
     SEMAPHORE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_LOOKUPS)))
@@ -1746,18 +1798,12 @@ async fn resolve_pinned_address(
 async fn request_media(
     url: &Url,
     pinned: Option<&[IpAddr]>,
+    clients: &MediaClientCache,
     signal: &CancelToken,
     deadline: Instant,
     timeout_ms: u64,
 ) -> Result<reqwest::Response, TransportFailure> {
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy();
-    if let Some(addresses) = pinned {
-        builder = builder.dns_resolver(Arc::new(PinnedResolver::new(addresses.to_vec())));
-    }
-    let (client, _ignored_extra_ca) =
-        build_client(builder).map_err(|error| TransportFailure::reqwest(&error))?;
+    let client = clients.client(pinned)?;
     let mut clean = url.clone();
     let _ = clean.set_username("");
     let _ = clean.set_password(None);
@@ -1853,6 +1899,7 @@ async fn resolve_url_core(
     limit_bytes: u64,
     signal: Option<&CancelToken>,
     resolver: Option<&Arc<dyn HostResolver>>,
+    clients: &MediaClientCache,
     initial: Url,
     deadline: Instant,
     timeout_ms: u64,
@@ -1895,6 +1942,7 @@ async fn resolve_url_core(
         let response = match request_media(
             &current,
             pinned.as_deref(),
+            clients,
             &controller,
             deadline,
             timeout_ms,
@@ -2073,6 +2121,7 @@ async fn resolve_url(
     limit_bytes: u64,
     signal: Option<&CancelToken>,
     resolver: Option<&Arc<dyn HostResolver>>,
+    clients: &MediaClientCache,
 ) -> Result<Attachment, ApiError> {
     if !config.allow_remote_media_urls {
         return Err(api_error(
@@ -2091,6 +2140,7 @@ async fn resolve_url(
         limit_bytes,
         signal,
         resolver,
+        clients,
         current,
         deadline,
         timeout_ms,
@@ -2299,6 +2349,22 @@ async fn opened_path_of(file: &tokio::fs::File) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn verify_opened_path(
+    opened_path: Option<PathBuf>,
+    roots: &[PathBuf],
+    field: &str,
+) -> Result<(), ApiError> {
+    match opened_path {
+        Some(opened_path) if is_within_roots(&opened_path, roots) => Ok(()),
+        _ => Err(api_error(
+            "Attachment path is outside the allowed roots.",
+            "attachment_path_forbidden",
+            field,
+        )),
+    }
+}
+
 async fn resolve_local_file(
     source: &MediaSource,
     config: &Config,
@@ -2389,15 +2455,8 @@ async fn resolve_local_file(
 
     #[cfg(target_os = "linux")]
     {
-        if let Some(opened_path) = opened_path_of(&handle).await {
-            if !is_within_roots(&opened_path, &roots) {
-                return Err(api_error(
-                    "Attachment path is outside the allowed roots.",
-                    "attachment_path_forbidden",
-                    field,
-                ));
-            }
-        }
+        let opened_path = opened_path_of(&handle).await;
+        verify_opened_path(opened_path, &roots, field)?;
     }
 
     let stats = handle
@@ -2775,5 +2834,41 @@ mod tests {
         assert!(is_private_host("0177.0.0.1"));
         assert!(is_private_host("::ffff:127.0.0.1"));
         assert!(!is_private_host("::ffff:808:808"));
+    }
+
+    #[test]
+    fn opened_path_containment_fails_closed_when_proc_lookup_is_unavailable() {
+        let field = "path";
+        let roots = vec![PathBuf::from("/srv/media")];
+        assert!(
+            verify_opened_path(Some(PathBuf::from("/srv/media/image.png")), &roots, field).is_ok()
+        );
+        for opened_path in [None, Some(PathBuf::from("/etc/passwd"))] {
+            let error = verify_opened_path(opened_path, &roots, field)
+                .expect_err("opened path must be rejected");
+            assert_eq!(error.code, "attachment_path_forbidden");
+            assert_eq!(error.status, 400);
+            assert_eq!(error.param.as_deref(), Some(field));
+            assert_eq!(
+                error.message,
+                "Attachment path is outside the allowed roots."
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn media_client_cache_reuses_clients_per_pinned_address_set() {
+        let cache = MediaClientCache::default();
+        let loopback = vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
+        let first = cache.client(Some(&loopback)).expect("first client");
+        let second = cache.client(Some(&loopback)).expect("cached client");
+        assert!(Arc::ptr_eq(&first, &second));
+        let other = vec![IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34))];
+        let third = cache.client(Some(&other)).expect("other client");
+        assert!(!Arc::ptr_eq(&first, &third));
+        let unpinned = cache.client(None).expect("unpinned client");
+        let unpinned_again = cache.client(None).expect("cached unpinned client");
+        assert!(Arc::ptr_eq(&unpinned, &unpinned_again));
+        assert!(!Arc::ptr_eq(&first, &unpinned));
     }
 }

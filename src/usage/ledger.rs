@@ -13,7 +13,7 @@
 //! into evicted history reports `window.truncated: true`.
 
 use std::borrow::Borrow;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -249,6 +249,10 @@ impl LedgerState {
 
 struct UsageLedgerInner {
     state: Mutex<LedgerState>,
+    key_budget_resets: Mutex<HashMap<String, i64>>,
+    key_budget_baselines: Mutex<HashMap<String, UsageTotals>>,
+    persist_generation: AtomicU64,
+    last_persisted_generation: Mutex<u64>,
     now: UsageClock,
     max_recent_entries: usize,
     max_file_bytes: usize,
@@ -331,6 +335,10 @@ impl UsageLedger {
         Self {
             inner: Arc::new(UsageLedgerInner {
                 state: Mutex::new(state),
+                key_budget_resets: Mutex::new(HashMap::new()),
+                key_budget_baselines: Mutex::new(HashMap::new()),
+                persist_generation: AtomicU64::new(0),
+                last_persisted_generation: Mutex::new(0),
                 now,
                 max_recent_entries,
                 max_file_bytes,
@@ -351,20 +359,89 @@ impl UsageLedger {
         // Sample the clock while holding the state lock: the oracle is
         // synchronous, so callers can never order a later clock reading before
         // an earlier state mutation.
-        let mut state = self.lock_state();
-        let at_ms = self.now();
-        let recent = UsageLedgerRecentEntry {
-            outcome: entry.outcome,
-            key_fingerprint: entry.key_fingerprint,
-            surface: entry.surface,
-            model: entry.model,
-            usage: entry.usage,
-            cost: valid_cost(entry.cost),
-            at: iso_timestamp_from_ms(at_ms),
-            at_ms,
+        let snapshot = {
+            let mut state = self.lock_state();
+            let at_ms = self.now();
+            let recent = UsageLedgerRecentEntry {
+                outcome: entry.outcome,
+                key_fingerprint: entry.key_fingerprint,
+                surface: entry.surface,
+                model: entry.model,
+                usage: entry.usage,
+                cost: valid_cost(entry.cost),
+                at: iso_timestamp_from_ms(at_ms),
+                at_ms,
+            };
+            apply_entry(&mut state, recent, self.inner.max_recent_entries);
+            self.snapshot_for_persistence(&state)
         };
-        apply_entry(&mut state, recent, self.inner.max_recent_entries);
-        self.persist_locked(&state);
+        if let Some((generation, recent)) = snapshot {
+            self.write_snapshot(generation, recent);
+        }
+    }
+
+    /// Async settlement path: snapshot under the state lock, then perform the
+    /// full-file rewrite/fsync on the blocking pool without holding the ledger
+    /// mutex or a Tokio worker thread.
+    pub async fn record_async(&self, entry: UsageLedgerEntry) {
+        let snapshot = {
+            let mut state = self.lock_state();
+            let at_ms = self.now();
+            let recent = UsageLedgerRecentEntry {
+                outcome: entry.outcome,
+                key_fingerprint: entry.key_fingerprint,
+                surface: entry.surface,
+                model: entry.model,
+                usage: entry.usage,
+                cost: valid_cost(entry.cost),
+                at: iso_timestamp_from_ms(at_ms),
+                at_ms,
+            };
+            apply_entry(&mut state, recent, self.inner.max_recent_entries);
+            self.snapshot_for_persistence(&state)
+        };
+        if let Some((generation, recent)) = snapshot {
+            let ledger = self.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                ledger.write_snapshot(generation, recent);
+            })
+            .await;
+        }
+    }
+
+    /// Settle a record synchronously in memory while scheduling persistence on
+    /// the blocking pool when a Tokio runtime is available. Ordering is guarded
+    /// by the snapshot generation, and callers outside a runtime fall back to a
+    /// direct write.
+    pub fn record_deferred(&self, entry: UsageLedgerEntry) {
+        let snapshot = {
+            let mut state = self.lock_state();
+            let at_ms = self.now();
+            let recent = UsageLedgerRecentEntry {
+                outcome: entry.outcome,
+                key_fingerprint: entry.key_fingerprint,
+                surface: entry.surface,
+                model: entry.model,
+                usage: entry.usage,
+                cost: valid_cost(entry.cost),
+                at: iso_timestamp_from_ms(at_ms),
+                at_ms,
+            };
+            apply_entry(&mut state, recent, self.inner.max_recent_entries);
+            self.snapshot_for_persistence(&state)
+        };
+        let Some((generation, recent)) = snapshot else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let ledger = self.clone();
+                drop(handle.spawn_blocking(move || {
+                    ledger.write_snapshot(generation, recent);
+                }));
+            }
+            Err(_) => self.write_snapshot(generation, recent),
+        }
     }
 
     /// Lifetime snapshot: totals, breakdowns and the bounded recent ring.
@@ -451,12 +528,141 @@ impl UsageLedger {
     /// Clear lifetime totals, breakdowns, the recent ring and the persisted
     /// file. Returns the number of lifetime turns that were cleared.
     pub fn reset(&self) -> u64 {
-        let mut state = self.lock_state();
-        let now = self.now();
-        let cleared = state.totals.turns;
-        *state = LedgerState::new(now);
-        self.persist_locked(&state);
+        let (cleared, snapshot) = {
+            let mut state = self.lock_state();
+            let now = self.now();
+            let cleared = state.totals.turns;
+            *state = LedgerState::new(now);
+            self.inner
+                .key_budget_resets
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            self.inner
+                .key_budget_baselines
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            (cleared, self.snapshot_for_persistence(&state))
+        };
+        if let Some((generation, recent)) = snapshot {
+            self.write_snapshot(generation, recent);
+        }
         cleared
+    }
+
+    /// Async counterpart to [`UsageLedger::reset`] that offloads persistence.
+    pub async fn reset_async(&self) -> u64 {
+        let (cleared, snapshot) = {
+            let mut state = self.lock_state();
+            let now = self.now();
+            let cleared = state.totals.turns;
+            *state = LedgerState::new(now);
+            self.inner
+                .key_budget_resets
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            self.inner
+                .key_budget_baselines
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            (cleared, self.snapshot_for_persistence(&state))
+        };
+        if let Some((generation, recent)) = snapshot {
+            let ledger = self.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                ledger.write_snapshot(generation, recent);
+            })
+            .await;
+        }
+        cleared
+    }
+
+    /// Reset budget accounting for one caller without deleting global history.
+    ///
+    /// Returns the caller's lifetime turn count at reset time. Subsequent
+    /// `key_budget_totals` calls count only entries recorded after this reset.
+    pub fn reset_key_budget(&self, key_fingerprint: &str) -> u64 {
+        let now = self.now();
+        let current = self
+            .lock_state()
+            .by_key
+            .get(key_fingerprint)
+            .cloned()
+            .unwrap_or_default();
+        let turns = current.turns;
+        self.inner
+            .key_budget_resets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key_fingerprint.to_string(), now);
+        self.inner
+            .key_budget_baselines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key_fingerprint.to_string(), current);
+        turns
+    }
+
+    /// Budget totals for one caller, optionally restricted to a rolling window
+    /// and/or the caller's last targeted budget reset.
+    pub fn key_budget_totals(
+        &self,
+        key_fingerprint: &str,
+        window_ms: Option<u64>,
+    ) -> Option<UsageTotals> {
+        let now = self.now();
+        let reset_at = self
+            .inner
+            .key_budget_resets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key_fingerprint)
+            .copied();
+        let baseline = self
+            .inner
+            .key_budget_baselines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key_fingerprint)
+            .cloned();
+        let window_cutoff =
+            window_ms.map(|window| now.saturating_sub(window.min(i64::MAX as u64) as i64));
+        let reset_inside_window = reset_at
+            .zip(window_cutoff)
+            .map(|(reset, window)| reset >= window)
+            .unwrap_or(window_cutoff.is_none());
+        if let Some(baseline) = baseline.filter(|_| reset_inside_window) {
+            let state = self.lock_state();
+            let current = state
+                .by_key
+                .get(key_fingerprint)
+                .cloned()
+                .unwrap_or_default();
+            let totals = subtract_totals(&current, &baseline);
+            return (!totals_is_zero(&totals)).then_some(totals);
+        }
+        if window_ms.is_none() && reset_at.is_none() {
+            return self.snapshot().by_key.get(key_fingerprint).cloned();
+        }
+        let state = self.lock_state();
+        let mut totals = UsageTotals::default();
+        let mut found = false;
+        for entry in &state.recent {
+            if entry.key_fingerprint != key_fingerprint {
+                continue;
+            }
+            if reset_at.is_some_and(|reset| entry.at_ms <= reset)
+                || window_cutoff.is_some_and(|cutoff| entry.at_ms < cutoff)
+            {
+                continue;
+            }
+            add_to_totals(&mut totals, entry);
+            found = true;
+        }
+        found.then_some(totals)
     }
 
     fn lock_state(&self) -> MutexGuard<'_, LedgerState> {
@@ -466,17 +672,35 @@ impl UsageLedger {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn persist_locked(&self, state: &LedgerState) {
+    fn snapshot_for_persistence(
+        &self,
+        state: &LedgerState,
+    ) -> Option<(u64, Vec<UsageLedgerRecentEntry>)> {
         if self.inner.persistence_locked {
-            return;
+            return None;
         }
+        self.inner.persist_path.as_ref()?;
+        let generation = self.inner.persist_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        Some((generation, state.recent.iter().cloned().collect()))
+    }
+
+    fn write_snapshot(&self, generation: u64, recent: Vec<UsageLedgerRecentEntry>) {
         let Some(path) = &self.inner.persist_path else {
             return;
         };
-        let contents = serialize_recent(&state.recent, self.inner.max_file_bytes);
+        let mut last = self
+            .inner
+            .last_persisted_generation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if generation < *last {
+            return;
+        }
+        let contents = serialize_recent(&recent, self.inner.max_file_bytes);
         // Persistence is an operational aid, never a reason to fail a completed
         // turn. The in-memory ledger remains accurate and the next write retries.
         let _ = write_file_atomic(path, &contents);
+        *last = generation;
     }
 }
 
@@ -523,6 +747,44 @@ fn add_to_totals(totals: &mut UsageTotals, entry: &UsageLedgerRecentEntry) {
             totals.cost_reported_turns = totals.cost_reported_turns.saturating_add(1);
         }
     }
+}
+
+fn subtract_totals(current: &UsageTotals, baseline: &UsageTotals) -> UsageTotals {
+    UsageTotals {
+        turns: current.turns.saturating_sub(baseline.turns),
+        succeeded: current.succeeded.saturating_sub(baseline.succeeded),
+        failed: current.failed.saturating_sub(baseline.failed),
+        cancelled: current.cancelled.saturating_sub(baseline.cancelled),
+        input_tokens: current.input_tokens.saturating_sub(baseline.input_tokens),
+        output_tokens: current.output_tokens.saturating_sub(baseline.output_tokens),
+        reasoning_tokens: current
+            .reasoning_tokens
+            .saturating_sub(baseline.reasoning_tokens),
+        cache_read_tokens: current
+            .cache_read_tokens
+            .saturating_sub(baseline.cache_read_tokens),
+        cache_write_tokens: current
+            .cache_write_tokens
+            .saturating_sub(baseline.cache_write_tokens),
+        cost: (current.cost - baseline.cost).max(0.0),
+        cost_reported_turns: current
+            .cost_reported_turns
+            .saturating_sub(baseline.cost_reported_turns),
+    }
+}
+
+fn totals_is_zero(totals: &UsageTotals) -> bool {
+    totals.turns == 0
+        && totals.succeeded == 0
+        && totals.failed == 0
+        && totals.cancelled == 0
+        && totals.input_tokens == 0
+        && totals.output_tokens == 0
+        && totals.reasoning_tokens == 0
+        && totals.cache_read_tokens == 0
+        && totals.cache_write_tokens == 0
+        && totals.cost == 0.0
+        && totals.cost_reported_turns == 0
 }
 
 fn bump_bucket(
@@ -721,7 +983,7 @@ fn load_persisted(
     false
 }
 
-fn serialize_recent(recent: &VecDeque<UsageLedgerRecentEntry>, max_file_bytes: usize) -> String {
+fn serialize_recent(recent: &[UsageLedgerRecentEntry], max_file_bytes: usize) -> String {
     let mut lines: Vec<(String, usize)> = Vec::with_capacity(recent.len());
     for entry in recent {
         if let Ok(line) = serde_json::to_string(entry) {

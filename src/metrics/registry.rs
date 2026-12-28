@@ -195,6 +195,8 @@ impl MetricMeta {
             if let Some(value) = provided.get(name) {
                 let value = if self.filter_error_code && *name == "error_code" {
                     metric_error_code(value)
+                } else if *name == "method" {
+                    metric_http_method(value)
                 } else {
                     (*value).to_string()
                 };
@@ -202,6 +204,14 @@ impl MetricMeta {
             }
         }
         Ok(normalized)
+    }
+}
+
+/// Fold arbitrary HTTP methods into a closed label vocabulary.
+pub fn metric_http_method(value: &str) -> String {
+    match value {
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" => value.to_string(),
+        _ => "other".to_string(),
     }
 }
 

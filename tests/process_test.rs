@@ -494,6 +494,79 @@ async fn reports_a_missing_cli_binary_as_a_spawn_failure() {
         .is_some_and(|message| message.contains("OpenCode CLI executable not found")));
 }
 
+#[tokio::test]
+async fn rediscovers_binary_once_after_cached_path_disappears() {
+    if !require_posix_fake() {
+        return;
+    }
+    let fake = FakeCli::new();
+    let stale_dir = tempfile::tempdir().expect("stale dir");
+    let stale_path = stale_dir.path().join("removed-opencode");
+    let fake_path = fake.path().to_path_buf();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_find = calls.clone();
+    let find_binary: FindBinaryFn = Arc::new(move |_explicit| {
+        let call = calls_for_find.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            Some(stale_path.clone())
+        } else {
+            Some(fake_path.clone())
+        }
+    });
+    let options = UpstreamProcessOptions {
+        find_binary: Some(find_binary),
+        ..no_discovery()
+    };
+    let fixture = fixture(None, |config| config.upstream_bin = None, options);
+    let endpoint = fixture
+        .process
+        .resolve()
+        .await
+        .expect("rediscovered binary spawns");
+    let expected = fake.path().to_string_lossy().into_owned();
+    assert_eq!(endpoint.binary.as_deref(), Some(expected.as_str()));
+    assert_eq!(
+        fixture.process.status().binary.as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(fake.invocations().len(), 1);
+    fixture.process.stop().await;
+}
+
+#[tokio::test]
+async fn explicit_open_code_bin_keeps_a_clear_error_after_rediscovery_fails() {
+    if !require_posix_fake() {
+        return;
+    }
+    let stale_dir = tempfile::tempdir().expect("stale dir");
+    let stale_path = stale_dir.path().join("removed-opencode");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_find = calls.clone();
+    let find_binary: FindBinaryFn = Arc::new(move |_explicit| {
+        if calls_for_find.fetch_add(1, Ordering::SeqCst) == 0 {
+            Some(stale_path.clone())
+        } else {
+            None
+        }
+    });
+    let options = UpstreamProcessOptions {
+        find_binary: Some(find_binary),
+        ..no_discovery()
+    };
+    let fixture = fixture(
+        None,
+        |config| config.upstream_bin = Some("/missing/explicit-opencode".to_string()),
+        options,
+    );
+    let error = expect_resolve_error(fixture.process.resolve().await);
+    assert_eq!(error.code, "upstream_unavailable");
+    assert!(error.message.contains(
+        "OpenCode CLI executable not found. Set OPENCODE_BIN to the full path of the opencode binary."
+    ));
+    assert_eq!(fixture.process.status().binary, None);
+}
+
 // ------------------------------------------------------------- lifecycle / crashes
 
 #[tokio::test]
@@ -1119,6 +1192,10 @@ async fn stop_escalates_to_sigkill_when_term_is_ignored() {
         elapsed >= Duration::from_millis(140),
         "stop returned too early: {elapsed:?}"
     );
+    assert!(
+        !is_process_alive(Some(pid)),
+        "stop returned before the killed child was reaped"
+    );
     wait_until(
         || !is_process_alive(Some(pid)),
         Duration::from_secs(2),
@@ -1127,6 +1204,100 @@ async fn stop_escalates_to_sigkill_when_term_is_ignored() {
     .await;
     assert!(fake.signals().is_empty());
     assert!(!fixture.process.status().ready);
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_killed_children_to_be_reaped() {
+    if !require_posix_fake() {
+        return;
+    }
+    let fake = FakeCli::with_config(FakeCliConfig {
+        ignore_term: true,
+        ..Default::default()
+    });
+    let options = UpstreamProcessOptions {
+        stop_timeout_ms: Some(150),
+        ..no_discovery()
+    };
+    let fixture = fixture(Some(&fake), |_| {}, options);
+    let endpoint = fixture.process.resolve().await.expect("spawn");
+    let pid = endpoint.pid.expect("pid");
+    fixture.process.shutdown().await;
+    assert!(
+        !is_process_alive(Some(pid)),
+        "shutdown returned before the killed child was reaped"
+    );
+    assert!(!fixture.process.status().ready);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_kills_descendant_processes_of_the_spawned_cli() {
+    if !require_posix_fake() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().expect("script dir");
+    let child_pid_file = dir.path().join("descendant.pid");
+    let script_path = dir.path().join("opencode-with-descendant");
+    let script = format!(
+        "#!/bin/sh\n\
+         sleep 3600 &\n\
+         echo $! > \"{}\"\n\
+         hostname=\"127.0.0.1\"\n\
+         port=\"\"\n\
+         while [ \"$#\" -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             --hostname) hostname=\"$2\"; shift 2 ;;\n\
+             --port) port=\"$2\"; shift 2 ;;\n\
+             *) shift ;;\n\
+           esac\n\
+         done\n\
+         echo \"server listening on http://$hostname:$port\"\n\
+         echo \"server password descendant-pw\"\n\
+         while true; do sleep 0.2; done\n",
+        child_pid_file.display()
+    );
+    std::fs::write(&script_path, script).expect("write script");
+    let mut permissions = std::fs::metadata(&script_path)
+        .expect("stat script")
+        .permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script_path, permissions).expect("chmod script");
+    let script_for_config = script_path.clone();
+    let fixture = fixture(
+        None,
+        move |config| config.upstream_bin = Some(script_for_config.to_string_lossy().into_owned()),
+        no_discovery(),
+    );
+    let endpoint = fixture.process.resolve().await.expect("spawn");
+    let parent_pid = endpoint.pid.expect("pid");
+    wait_until(
+        || std::fs::read_to_string(&child_pid_file).is_ok(),
+        Duration::from_secs(2),
+        "descendant pid written",
+    )
+    .await;
+    let descendant_pid: u32 = std::fs::read_to_string(&child_pid_file)
+        .expect("read descendant pid")
+        .trim()
+        .parse()
+        .expect("parse descendant pid");
+    assert!(is_process_alive(Some(descendant_pid)));
+    fixture.process.shutdown().await;
+    assert!(!is_process_alive(Some(parent_pid)));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while is_process_alive(Some(descendant_pid)) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if is_process_alive(Some(descendant_pid)) {
+        // Keep a failed test from leaking a host process.
+        unsafe {
+            libc::kill(descendant_pid as i32, libc::SIGKILL);
+        }
+        panic!("shutdown left descendant process {descendant_pid} alive");
+    }
 }
 
 // ------------------------------------------------------------------- reprobe
@@ -1833,6 +2004,51 @@ async fn discovery_skips_a_dead_pid_without_probing() {
 }
 
 #[tokio::test]
+async fn discovery_uses_a_live_second_descriptor_when_the_first_pid_is_dead() {
+    let probe = start_probe_server(200, 0).await;
+    let state = tempfile::tempdir().expect("state dir");
+    let config_home = tempfile::tempdir().expect("config dir");
+    let home = tempfile::tempdir().expect("home dir");
+    let mut dead = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" })
+        .args(if cfg!(windows) {
+            ["/C", "exit 0"]
+        } else {
+            ["-c", "exit 0"]
+        })
+        .spawn()
+        .expect("spawn short-lived process");
+    let dead_pid = dead.id();
+    let _ = dead.wait();
+    write_service_json(
+        state.path(),
+        &json!({ "url": "http://127.0.0.1:1", "password": "stale-pw", "pid": dead_pid }),
+    );
+    write_service_json(
+        config_home.path(),
+        &json!({
+            "url": probe.url,
+            "password": "live-pw",
+            "pid": std::process::id(),
+        }),
+    );
+    let context = discovery_context(state.path(), config_home.path(), home.path());
+    let options = UpstreamProcessOptions {
+        find_binary: Some(no_binary()),
+        discovery_context: Some(context),
+        ..Default::default()
+    };
+    let fixture = fixture(None, |config| config.upstream_autostart = false, options);
+    let endpoint = fixture.process.resolve().await.expect("live descriptor");
+    assert_eq!(endpoint.source, EndpointSource::Discovered);
+    assert_eq!(endpoint_url(&endpoint), probe.url);
+    assert_eq!(endpoint.password.as_deref(), Some("live-pw"));
+    assert_eq!(
+        *probe.seen.lock().unwrap_or_else(|error| error.into_inner()),
+        vec![Some(basic_auth("live-pw"))]
+    );
+}
+
+#[tokio::test]
 async fn discovery_rejects_a_service_whose_probe_is_unauthorized() {
     let probe = start_probe_server(401, 0).await;
     let state = tempfile::tempdir().expect("state dir");
@@ -2372,6 +2588,81 @@ async fn stderr_tail_redacts_a_split_marker_on_read_and_in_errors() {
         .last_error
         .as_deref()
         .is_some_and(|message| !message.contains("super-secret")));
+}
+
+#[tokio::test]
+async fn known_password_redacts_alternate_shapes_in_logs_tail_status_and_errors() {
+    if !require_posix_fake() {
+        return;
+    }
+    let password = "alternate-password-shape";
+    let fake = FakeCli::with_config(FakeCliConfig {
+        password: password.to_string(),
+        post_ready_stdout: vec![format!(
+            "auth_url=http://user:{password}@host/path?token={password}\n"
+        )],
+        post_ready_stderr: vec![format!("config dump token={password}\n")],
+        ..Default::default()
+    });
+    let fixture = fixture(Some(&fake), |_| {}, no_discovery());
+    let endpoint = fixture.process.resolve().await.expect("spawn");
+    let pid = endpoint.pid.expect("pid");
+    wait_until(
+        || {
+            fixture
+                .process
+                .status()
+                .stderr_tail
+                .iter()
+                .any(|line| line.contains("token=[redacted]"))
+        },
+        Duration::from_secs(3),
+        "post-ready stderr redaction",
+    )
+    .await;
+    let status = fixture.process.status();
+    assert!(
+        status
+            .stderr_tail
+            .iter()
+            .any(|line| line == "config dump token=[redacted]"),
+        "stderr tail: {:?}",
+        status.stderr_tail
+    );
+    assert!(!status
+        .stderr_tail
+        .iter()
+        .any(|line| line.contains(password)));
+
+    fixture
+        .process
+        .mark_stale(&format!("credential {password} rejected"), None);
+    let status = fixture.process.status();
+    assert_eq!(
+        status.last_error.as_deref(),
+        Some("credential [redacted] rejected")
+    );
+    fixture.process.stop().await;
+    wait_until(
+        || !is_process_alive(Some(pid)),
+        Duration::from_secs(2),
+        "child exit",
+    )
+    .await;
+
+    let written = read_log(&fixture);
+    assert!(
+        written.contains("token=[redacted]"),
+        "log file missing redaction: {written}"
+    );
+    assert!(
+        written.contains("auth_url="),
+        "log file missing stdout line: {written}"
+    );
+    assert!(!written.contains(password), "log file leaked password");
+    let serialized = serde_json::to_string(&status).expect("serialize status");
+    assert!(!serialized.contains(password));
+    assert!(!log_lines(&fixture).join("\n").contains(password));
 }
 
 #[tokio::test]

@@ -19,6 +19,7 @@ use opencode_api::config::{
     auth_required, credential_fingerprint, load_config_from, Config, KeyPolicy, TrustProxy,
 };
 use opencode_api::errors::{ApiError, ErrorKind};
+use opencode_api::http::disconnect::ConnectionLifecycle;
 use opencode_api::http::drain::{DrainController, DrainState};
 use opencode_api::http::idempotency::{
     IdempotencyCapture, IdempotencyDecision, IdempotencyHeaders, IdempotencyReplay,
@@ -36,8 +37,11 @@ use opencode_api::http::{
 };
 use opencode_api::logger::Logger;
 use opencode_api::types::Usage;
-use opencode_api::usage::{LedgerOutcome, UsageLedger, UsageLedgerEntry};
+use opencode_api::usage::{
+    LedgerOutcome, UsageClock, UsageLedger, UsageLedgerEntry, UsageLedgerOptions,
+};
 use opencode_api::util::OrderedMap;
+use opencode_api::CancelToken;
 use serde_json::{json, Value};
 use tempfile::tempdir;
 
@@ -153,6 +157,7 @@ async fn write_persisted_trio(
         assert!(capture.record_chunk(payload));
         assert!(capture.finish());
     }
+    assert!(store.flush_persistence());
     fs::read_to_string(&path).unwrap()
 }
 
@@ -545,7 +550,7 @@ fn require_api_key_enforces_public_admin_metrics_allow_no_auth_and_fingerprints(
         "203.0.113.4",
     )
     .expect("admin key");
-    assert_eq!(admin.fingerprint, "anonymous");
+    assert_eq!(admin.fingerprint, credential_fingerprint("operator"));
     let general_on_admin = require_api_key(
         &config,
         &limiters,
@@ -1210,6 +1215,32 @@ fn token_bucket_refills_derives_burst_and_evicts_idle_then_lru_buckets() {
     assert_eq!(custom.take("k"), None);
     assert_eq!(custom.take("k"), None);
     assert!(custom.take("k").is_some());
+}
+
+#[test]
+fn token_bucket_eviction_index_handles_large_distinct_identity_bursts() {
+    let clock = Arc::new(AtomicI64::new(0));
+    let clock_now = Arc::clone(&clock);
+    let limiter = TokenBucketLimiter::new(TokenBucketLimiterOptions {
+        rpm: 60,
+        burst: 1,
+        now: Some(Arc::new(move || clock_now.load(Ordering::SeqCst))),
+        max_buckets: Some(2_000),
+    });
+    for index in 0..5_000 {
+        assert_eq!(limiter.take(&format!("client-{index}")), None);
+    }
+    assert_eq!(limiter.size(), 2_000);
+    assert_eq!(limiter.evictions(), 3_000);
+
+    // All live buckets become idle at once; the next burst evicts them through
+    // the expiry index instead of rescanning the full map per insertion.
+    clock.store(60_000, Ordering::SeqCst);
+    for index in 5_000..8_000 {
+        assert_eq!(limiter.take(&format!("client-{index}")), None);
+    }
+    assert_eq!(limiter.size(), 2_000);
+    assert_eq!(limiter.evictions(), 6_000);
 }
 
 #[test]
@@ -3014,6 +3045,107 @@ async fn idempotency_deduplicates_pending_requests_and_releases_on_abandon_or_dr
     ));
 }
 
+#[tokio::test]
+async fn idempotency_cancelable_waiter_resolves_when_cancelled() {
+    let store = IdempotencyStore::new(IdempotencyStoreOptions::default());
+    let body = json_body();
+    let capture = handle_capture(
+        &store,
+        "POST",
+        "/v1/chat/completions",
+        "cancel-wait",
+        &body,
+        "anonymous",
+    )
+    .await;
+    let cancel = CancelToken::new();
+    let waiter_cancel = cancel.clone();
+    let waiter_store = store.clone();
+    let waiter_body = body.clone();
+    let waiter = tokio::spawn(async move {
+        waiter_store
+            .handle_with_cancel(
+                "POST",
+                Some("/v1/chat/completions"),
+                &headers(&[("idempotency-key", "cancel-wait")]),
+                &waiter_body,
+                "anonymous",
+                Some(&waiter_cancel),
+            )
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        !waiter.is_finished(),
+        "duplicate waiter must still be waiting for the owner"
+    );
+    cancel.cancel();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+        .await
+        .expect("cancelled waiter resolves promptly")
+        .expect("waiter task")
+        .expect_err("cancelled waiter aborts");
+    assert_eq!(error.status, 499);
+    assert_eq!(error.code, "timeout_error");
+    // The original owner is unaffected; its completion still caches the entry.
+    finish_json(&capture, 200, b"after-cancel");
+    let IdempotencyDecision::Replay(replay) = handle_decision(
+        &store,
+        "POST",
+        "/v1/chat/completions",
+        "cancel-wait",
+        &body,
+        "anonymous",
+    )
+    .await
+    else {
+        panic!("owner completion should still replay after a waiter cancelled");
+    };
+    assert_eq!(replay.body, b"after-cancel");
+}
+
+#[tokio::test]
+async fn idempotency_waiter_resolves_on_connection_lifecycle_disconnect() {
+    let store = IdempotencyStore::new(IdempotencyStoreOptions::default());
+    let body = json_body();
+    let capture = handle_capture(
+        &store,
+        "POST",
+        "/v1/chat/completions",
+        "lifecycle-cancel",
+        &body,
+        "anonymous",
+    )
+    .await;
+    let lifecycle = ConnectionLifecycle::new();
+    let cancel = lifecycle.close_token();
+    let waiter_store = store.clone();
+    let waiter_body = body.clone();
+    let waiter = tokio::spawn(async move {
+        waiter_store
+            .handle_with_cancel(
+                "POST",
+                Some("/v1/chat/completions"),
+                &headers(&[("idempotency-key", "lifecycle-cancel")]),
+                &waiter_body,
+                "anonymous",
+                Some(&cancel),
+            )
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(!waiter.is_finished());
+    lifecycle.emit_transport_close();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+        .await
+        .expect("waiter resolves on transport close")
+        .expect("waiter task")
+        .expect_err("disconnected waiter aborts");
+    assert_eq!(error.status, 499);
+    assert_eq!(error.code, "timeout_error");
+    capture.abort();
+}
+
 async fn race_for_owner(
     store: IdempotencyStore,
     key: &'static str,
@@ -3228,6 +3360,7 @@ async fn idempotency_persists_completed_entries_as_bounded_atomic_jsonl() {
     .await;
     assert!(!file.exists(), "pending entries never reach disk");
     finish_json(&capture, 200, b"hello");
+    assert!(store.flush_persistence());
     assert!(file.exists());
     let persisted = fs::read_to_string(&file).unwrap();
     assert!(!persisted.contains("Bearer"));
@@ -3303,6 +3436,7 @@ async fn idempotency_persists_completed_entries_as_bounded_atomic_jsonl() {
     )
     .await;
     finish_json(&capture, 200, b"world");
+    assert!(reloaded.flush_persistence());
     assert_eq!(fs::read_to_string(&file).unwrap().lines().count(), 2);
     now.store(1_030, Ordering::SeqCst);
     let capture = handle_capture(
@@ -3315,6 +3449,7 @@ async fn idempotency_persists_completed_entries_as_bounded_atomic_jsonl() {
     )
     .await;
     finish_json(&capture, 200, b"again");
+    assert!(reloaded.flush_persistence());
     let bounded = fs::read_to_string(&file).unwrap();
     let lines: Vec<&str> = bounded.lines().collect();
     assert_eq!(lines.len(), 2);
@@ -3354,6 +3489,7 @@ async fn idempotency_persists_completed_entries_as_bounded_atomic_jsonl() {
         .await,
         IdempotencyDecision::Capture(_)
     ));
+    assert!(after_eviction.flush_persistence());
 
     // TTL: a later store prunes and rewrites the file empty.
     now.store(6_000, Ordering::SeqCst);
@@ -3376,6 +3512,7 @@ async fn idempotency_persists_completed_entries_as_bounded_atomic_jsonl() {
         "anonymous",
     )
     .await;
+    assert!(expired.flush_persistence());
     assert_eq!(fs::read_to_string(&file).unwrap(), "");
     pending.abort();
 }
@@ -3447,6 +3584,7 @@ async fn idempotency_persists_only_completed_entries_and_keeps_safe_headers() {
     ));
     assert!(capture.record_chunk(b"tiny"));
     assert!(capture.finish());
+    assert!(store.flush_persistence());
     let persisted = fs::read_to_string(&file).unwrap();
     assert!(!persisted.contains("leaked-secret"));
     assert!(!persisted.contains("req-original"));
@@ -3551,6 +3689,7 @@ async fn idempotency_persists_only_completed_entries_and_keeps_safe_headers() {
     )
     .await;
     finish_json(&capture, 200, b"new");
+    assert!(loaded.flush_persistence());
     assert_eq!(loaded.size(), 2);
     assert_eq!(fs::read(&file).unwrap(), corrupt_bytes);
     let logged = logs.lock().unwrap().join("\n");
@@ -3584,6 +3723,7 @@ async fn idempotency_tail_starting_on_a_complete_invalid_line_locks_persistence(
     )
     .await;
     finish_json(&capture, 200, b"new");
+    assert!(store.flush_persistence());
     assert_eq!(
         fs::read(&file).expect("idempotency file"),
         original,
@@ -3677,6 +3817,7 @@ async fn idempotency_body_hash_matches_node_for_unicode_controls_and_numbers() {
     ));
     assert!(capture.record_chunk(b"ok"));
     assert!(capture.finish());
+    assert!(store.flush_persistence());
     let line: Value = serde_json::from_str(fs::read_to_string(&file).unwrap().trim()).unwrap();
     assert_eq!(line["bodyHash"], expected);
 }
@@ -3831,6 +3972,7 @@ async fn idempotency_fixture_round_trips_node_v1_records_byte_for_byte() {
         "anonymous",
     )
     .await;
+    assert!(expired.flush_persistence());
     assert_eq!(fs::read_to_string(&expired_path).unwrap(), "");
     pending.abort();
 
@@ -3923,6 +4065,7 @@ async fn idempotency_fixture_round_trips_node_v1_records_byte_for_byte() {
     ));
     assert!(capture.finish());
 
+    assert!(written.flush_persistence());
     let produced = fs::read_to_string(&written_path).unwrap();
     assert_eq!(
         produced, fixture,
@@ -3958,9 +4101,114 @@ async fn idempotency_fixture_round_trips_node_v1_records_byte_for_byte() {
     ));
     assert!(capture.record_chunk(b"{\"ok\":true}"));
     assert!(capture.finish());
+    assert!(appended.flush_persistence());
     let appended_text = fs::read_to_string(&appended_path).unwrap();
     let fixture_lines: Vec<&str> = fixture.lines().collect();
     let appended_lines: Vec<&str> = appended_text.lines().collect();
     assert_eq!(appended_lines.len(), 5);
     assert_eq!(&appended_lines[..4], &fixture_lines[..]);
+}
+
+#[test]
+fn read_only_admin_keys_can_read_but_not_mutate() {
+    let mut config = base_config();
+    api_keys(&mut config, &["tenant"]);
+    config.admin_api_keys = vec!["full-admin".to_string()];
+    config.admin_read_only_api_keys = vec!["read-admin".to_string()];
+    let limiters = create_rate_limiters(&config, None);
+    let read = require_api_key(
+        &config,
+        &limiters,
+        "GET",
+        Some("/admin/status"),
+        "/admin/status",
+        &bearer("read-admin"),
+        "203.0.113.10",
+    )
+    .expect("read-only key can read");
+    assert_eq!(read.fingerprint, credential_fingerprint("read-admin"));
+    for (method, route) in [
+        ("POST", "/admin/drain"),
+        ("DELETE", "/admin/usage"),
+        ("POST", "/admin/models/health/reset"),
+    ] {
+        let denied = require_api_key(
+            &config,
+            &limiters,
+            method,
+            Some(route),
+            route,
+            &bearer("read-admin"),
+            "203.0.113.10",
+        )
+        .expect_err("read-only key cannot mutate");
+        assert_eq!(denied.status, 403);
+        assert_eq!(denied.kind, ErrorKind::PermissionError);
+        assert_eq!(denied.code, "permission_error");
+    }
+    let full = require_api_key(
+        &config,
+        &limiters,
+        "POST",
+        Some("/admin/drain"),
+        "/admin/drain",
+        &bearer("full-admin"),
+        "203.0.113.10",
+    )
+    .expect("full admin key mutates");
+    assert_eq!(full.fingerprint, credential_fingerprint("full-admin"));
+    let tenant = require_api_key(
+        &config,
+        &limiters,
+        "GET",
+        Some("/admin/status"),
+        "/admin/status",
+        &bearer("tenant"),
+        "203.0.113.10",
+    )
+    .expect_err("tenant key cannot read admin");
+    assert_eq!(tenant.status, 401);
+}
+
+#[test]
+fn key_budget_windows_and_targeted_reset_control_admission() {
+    let now = Arc::new(AtomicI64::new(1_000));
+    let clock: UsageClock = Arc::new({
+        let now = now.clone();
+        move || now.load(Ordering::SeqCst)
+    });
+    let usage = UsageLedger::with_options(UsageLedgerOptions {
+        now: Some(clock),
+        ..UsageLedgerOptions::default()
+    });
+    let fp = credential_fingerprint("window-key");
+    let mut config = base_config();
+    policies(
+        &mut config,
+        &[(
+            &fp,
+            KeyPolicy {
+                token_budget: Some(10),
+                budget_window_ms: Some(1_000),
+                ..Default::default()
+            },
+        )],
+    );
+    let tracker = KeyPolicyTracker::new();
+    usage.record(
+        UsageLedgerEntry::new(LedgerOutcome::Success, &fp, "openai.chat", "m")
+            .with_usage(usage_of(10, 0, 0, 0, 0)),
+    );
+    assert!(tracker.admit(&config, &usage, &fp, Some("m")).is_err());
+    now.store(2_001, Ordering::SeqCst);
+    assert!(tracker.admit(&config, &usage, &fp, Some("m")).is_ok());
+    now.store(2_100, Ordering::SeqCst);
+    usage.record(
+        UsageLedgerEntry::new(LedgerOutcome::Success, &fp, "openai.chat", "m")
+            .with_usage(usage_of(10, 0, 0, 0, 0)),
+    );
+    assert!(tracker.admit(&config, &usage, &fp, Some("m")).is_err());
+    assert_eq!(usage.reset_key_budget(&fp), 2);
+    now.store(2_200, Ordering::SeqCst);
+    assert!(tracker.admit(&config, &usage, &fp, Some("m")).is_ok());
 }

@@ -8,7 +8,7 @@
 //! always-on per-address and global ceilings. Per-key policies can replace the
 //! global bucket, restrict models and budgets, and cap concurrent turns.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::http::HeaderMap;
@@ -52,6 +52,8 @@ pub struct TokenBucketLimiterOptions {
 struct Bucket {
     tokens: f64,
     refreshed_at: i64,
+    /// Earliest time this bucket is fully refilled (idle for eviction).
+    refill_at: i64,
     /// Monotonic use sequence; the smallest value is the least recently used.
     sequence: u64,
 }
@@ -59,6 +61,12 @@ struct Bucket {
 #[derive(Debug, Default)]
 struct LimiterState {
     buckets: HashMap<String, Bucket>,
+    /// Sequence-ordered key index: oldest access first, O(log n) LRU victim.
+    lru: BTreeMap<u64, String>,
+    /// Sequences currently known to be fully refilled at the last sweep.
+    idle: BTreeSet<u64>,
+    /// Refill deadlines ordered for lazy promotion into `idle`.
+    expiry: BTreeSet<(i64, u64)>,
     next_sequence: u64,
     evictions: u64,
 }
@@ -156,73 +164,109 @@ impl TokenBucketLimiter {
         let sequence = state.next_sequence;
         state.next_sequence = state.next_sequence.wrapping_add(1);
 
-        if let Some(bucket) = state.buckets.get_mut(key) {
-            let elapsed = now.saturating_sub(bucket.refreshed_at).max(0) as f64;
-            bucket.tokens = (bucket.tokens + elapsed * refill_per_ms).min(burst);
-            bucket.refreshed_at = now;
-            bucket.sequence = sequence;
+        if let Some(existing) = state.buckets.get(key) {
+            let old_sequence = existing.sequence;
+            let old_refill = existing.refill_at;
+            let elapsed = now.saturating_sub(existing.refreshed_at).max(0) as f64;
+            let mut tokens = (existing.tokens + elapsed * refill_per_ms).min(burst);
+            let allowed = tokens >= 1.0;
+            if allowed {
+                tokens -= 1.0;
+            }
+            let refill = refill_at(now, tokens, refill_per_ms, burst);
+            state.lru.remove(&old_sequence);
+            state.idle.remove(&old_sequence);
+            state.expiry.remove(&(old_refill, old_sequence));
+            if let Some(bucket) = state.buckets.get_mut(key) {
+                bucket.tokens = tokens;
+                bucket.refreshed_at = now;
+                bucket.sequence = sequence;
+                bucket.refill_at = refill;
+            }
+            state.lru.insert(sequence, key.to_string());
+            state.expiry.insert((refill, sequence));
+            if allowed {
+                None
+            } else {
+                let retry = ((1.0 - tokens) / refill_per_ms).ceil();
+                Some(retry.max(1.0) as u64)
+            }
         } else {
             if state.buckets.len() >= self.inner.max_buckets {
-                evict_buckets(
-                    &mut state,
-                    now,
-                    refill_per_ms,
-                    burst,
-                    self.inner.max_buckets - 1,
-                );
+                evict_buckets(&mut state, now, self.inner.max_buckets - 1);
             }
+            let mut tokens = burst;
+            let allowed = tokens >= 1.0;
+            if allowed {
+                tokens -= 1.0;
+            }
+            let refill = refill_at(now, tokens, refill_per_ms, burst);
             state.buckets.insert(
                 key.to_string(),
                 Bucket {
-                    tokens: burst,
+                    tokens,
                     refreshed_at: now,
+                    refill_at: refill,
                     sequence,
                 },
             );
-        }
-
-        let bucket = state
-            .buckets
-            .get_mut(key)
-            .expect("bucket was inserted or found");
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            None
-        } else {
-            let retry = ((1.0 - bucket.tokens) / refill_per_ms).ceil();
-            Some(retry.max(1.0) as u64)
+            state.lru.insert(sequence, key.to_string());
+            state.expiry.insert((refill, sequence));
+            if allowed {
+                None
+            } else {
+                let retry = ((1.0 - tokens) / refill_per_ms).ceil();
+                Some(retry.max(1.0) as u64)
+            }
         }
     }
 }
 
-fn evict_buckets(
-    state: &mut LimiterState,
-    now: i64,
-    refill_per_ms: f64,
-    burst: f64,
-    target: usize,
-) {
+fn refill_at(now: i64, tokens: f64, refill_per_ms: f64, burst: f64) -> i64 {
+    if tokens >= burst || refill_per_ms <= 0.0 {
+        return now;
+    }
+    let mut delta = (((burst - tokens) / refill_per_ms).ceil()).max(0.0) as i64;
+    while delta > 0 && tokens + (delta - 1) as f64 * refill_per_ms >= burst {
+        delta -= 1;
+    }
+    while tokens + delta as f64 * refill_per_ms < burst {
+        delta = delta.saturating_add(1);
+    }
+    now.saturating_add(delta)
+}
+
+fn promote_idle(state: &mut LimiterState, now: i64) {
+    while let Some(&(refill_at, sequence)) = state.expiry.first() {
+        if refill_at > now {
+            break;
+        }
+        state.expiry.remove(&(refill_at, sequence));
+        if state.lru.contains_key(&sequence) {
+            state.idle.insert(sequence);
+        }
+    }
+}
+
+fn evict_buckets(state: &mut LimiterState, now: i64, target: usize) {
+    promote_idle(state, now);
     while state.buckets.len() > target {
-        let idle = state
-            .buckets
-            .iter()
-            .filter(|(_, bucket)| {
-                let elapsed = now.saturating_sub(bucket.refreshed_at).max(0) as f64;
-                (bucket.tokens + elapsed * refill_per_ms).min(burst) >= burst
-            })
-            .min_by_key(|(_, bucket)| bucket.sequence)
-            .map(|(key, _)| key.clone());
-        let victim = idle.or_else(|| {
-            state
-                .buckets
-                .iter()
-                .min_by_key(|(_, bucket)| bucket.sequence)
-                .map(|(key, _)| key.clone())
-        });
-        let Some(victim) = victim else {
+        let victim_sequence = state
+            .idle
+            .first()
+            .copied()
+            .or_else(|| state.lru.keys().next().copied());
+        let Some(sequence) = victim_sequence else {
             break;
         };
-        state.buckets.remove(&victim);
+        let Some(victim) = state.lru.remove(&sequence) else {
+            state.idle.remove(&sequence);
+            continue;
+        };
+        state.idle.remove(&sequence);
+        if let Some(bucket) = state.buckets.remove(&victim) {
+            state.expiry.remove(&(bucket.refill_at, bucket.sequence));
+        }
         state.evictions = state.evictions.wrapping_add(1);
     }
 }
@@ -350,6 +394,7 @@ pub fn create_rate_limiters_with_clock(
 
     let mut key_set: HashSet<String> = config.api_keys.iter().cloned().collect();
     key_set.extend(config.admin_api_keys.iter().cloned());
+    key_set.extend(config.admin_read_only_api_keys.iter().cloned());
     if let Some(token) = &config.metrics_token {
         key_set.insert(token.clone());
     }
@@ -709,10 +754,9 @@ impl KeyPolicyTracker {
                 return Err(concurrency_error(max_concurrent));
             }
         }
-        let snapshot = usage.snapshot();
-        let consumed = snapshot.by_key.get(fingerprint);
+        let consumed = usage.key_budget_totals(fingerprint, policy.budget_window_ms);
         if let Some(budget) = policy.token_budget {
-            let used = consumed.map(used_tokens).unwrap_or(0);
+            let used = consumed.as_ref().map(used_tokens).unwrap_or(0);
             if used >= budget {
                 return Err(ApiError::new(
                     429,
@@ -729,7 +773,7 @@ impl KeyPolicyTracker {
             }
         }
         if let Some(budget) = policy.cost_budget {
-            let used = consumed.map(|totals| totals.cost).unwrap_or(0.0);
+            let used = consumed.as_ref().map(|totals| totals.cost).unwrap_or(0.0);
             if used >= budget {
                 return Err(ApiError::new(
                     429,

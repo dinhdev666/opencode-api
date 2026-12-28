@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use icu_collator::{options::CollatorOptions, Collator};
+use icu_collator::{options::CollatorOptions, Collator, CollatorBorrowed};
 use icu_locale_core::locale;
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +23,7 @@ pub async fn probe_local_ready(port: u16, timeout: std::time::Duration) -> bool 
     let Ok(client) = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
     else {
         return false;
@@ -294,6 +295,31 @@ impl ModelHealthRegistry {
             .map(|record| view(record, now))
     }
 
+    /// Remove one tracked model and return its previous health state.
+    pub fn reset(&self, model: &str) -> Option<ModelHealthEntry> {
+        let now = (self.now)();
+        let mut state = lock(&self.state);
+        let index = state
+            .entries
+            .iter()
+            .position(|record| record.model == model)?;
+        let record = state.entries.remove(index);
+        Some(view(&record, now))
+    }
+
+    /// Remove every tracked model and return the cleared health entries.
+    pub fn reset_all(&self) -> Vec<ModelHealthEntry> {
+        let now = (self.now)();
+        let mut state = lock(&self.state);
+        let mut entries: Vec<ModelHealthEntry> = state
+            .entries
+            .drain(..)
+            .map(|record| view(&record, now))
+            .collect();
+        sort_entries(&mut entries);
+        entries
+    }
+
     /// Read-only snapshot of every tracked model, sorted by model id.
     pub fn snapshot(&self) -> ModelHealthSnapshot {
         let now = (self.now)();
@@ -303,11 +329,7 @@ impl ModelHealthRegistry {
             .iter()
             .map(|record| view(record, now))
             .collect();
-        // Node's `String.prototype.localeCompare()` uses the default ICU
-        // (en-US) collation; array order is observable through `/admin/models`.
-        let collator = Collator::try_new(locale!("en-US").into(), CollatorOptions::default())
-            .expect("compiled en-US collation data");
-        entries.sort_by(|left, right| collator.compare(&left.model, &right.model));
+        sort_entries(&mut entries);
         ModelHealthSnapshot {
             checked_at: now,
             default_cooldown_ms: self.default_cooldown_ms,
@@ -322,11 +344,31 @@ impl ModelHealthRegistry {
     }
 }
 
+thread_local! {
+    static COLLATOR: CollatorBorrowed<'static> = {
+        // Node's `String.prototype.localeCompare()` uses the default ICU
+        // (en-US) collation; array order is observable through `/admin/models`.
+        Collator::try_new(locale!("en-US").into(), CollatorOptions::default())
+            .expect("compiled en-US collation data")
+    };
+}
+
+fn sort_entries(entries: &mut [ModelHealthEntry]) {
+    entries.sort_by(|left, right| {
+        COLLATOR.with(|collator| collator.compare(&left.model, &right.model))
+    });
+}
+
 /// True for provider/model overload and rate-limit failures worth remembering.
 pub fn is_retryable_model_failure(error: &ModelFailureLike) -> bool {
     if matches!(
         error.code.as_deref(),
-        Some("request_cancelled" | "upstream_unauthorized")
+        Some(
+            "request_cancelled"
+                | "upstream_unauthorized"
+                | "event_stream_unavailable"
+                | "event_stream_lost"
+        )
     ) {
         return false;
     }

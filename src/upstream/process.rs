@@ -61,6 +61,8 @@ const DEFAULT_STOP_TIMEOUT_MS: u64 = 5_000;
 const SPAWN_PORT_ATTEMPTS: u16 = 10;
 /// Bounded drain window for child pipe readers after the child exits.
 const READER_DRAIN_TIMEOUT_MS: u64 = 1_000;
+/// Bounded wait for a SIGKILLed child (and its process group) to be reaped.
+const CHILD_REAP_TIMEOUT_MS: u64 = 2_000;
 
 const TRUNCATED_LINE_NOTICE: &str =
     "[opencode output line exceeded 262144 characters; truncated]\n";
@@ -308,6 +310,11 @@ fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+fn redact_with_password_slot(text: &str, slot: &StdMutex<Option<String>>) -> String {
+    let password = lock(slot).clone();
+    redact_upstream_secret(text, password.as_deref())
+}
+
 fn listen_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
@@ -369,6 +376,11 @@ pub fn redact_upstream_secret(text: &str, password: Option<&str>) -> String {
         }
     }
     redacted
+}
+
+fn missing_binary_message() -> String {
+    "OpenCode CLI executable not found. Set OPENCODE_BIN to the full path of the opencode binary."
+        .to_string()
 }
 
 /// The HTTP `Authorization` header for the OpenCode server, when a password is
@@ -644,6 +656,7 @@ struct Shared {
     self_weak: Weak<Shared>,
     state: StdMutex<State>,
     stderr_tail: Arc<StdMutex<StderrTail>>,
+    known_password: Arc<StdMutex<Option<String>>>,
 }
 
 struct State {
@@ -699,6 +712,10 @@ impl UpstreamProcess {
         });
         let binary = find_binary(config.upstream_bin.as_deref())
             .map(|path| path.to_string_lossy().into_owned());
+        let initial_password = config
+            .upstream_password
+            .clone()
+            .filter(|password| !password.is_empty());
         let shared = Arc::new_cyclic(|weak| Shared {
             config,
             logger,
@@ -730,6 +747,7 @@ impl UpstreamProcess {
                 next_child_id: 1,
             }),
             stderr_tail: Arc::new(StdMutex::new(StderrTail::new(STDERR_TAIL_LINES))),
+            known_password: Arc::new(StdMutex::new(initial_password)),
         });
         Self { shared }
     }
@@ -754,11 +772,14 @@ impl UpstreamProcess {
                 state.last_started_at,
             )
         };
+        let known_password = self.shared.known_password();
+        let last_error =
+            last_error.map(|error| redact_upstream_secret(&error, known_password.as_deref()));
         let stderr_tail = {
             let tail = lock(&self.shared.stderr_tail);
             tail.lines()
                 .iter()
-                .map(|line| redact_upstream_secret(line, None))
+                .map(|line| redact_upstream_secret(line, known_password.as_deref()))
                 .collect()
         };
         UpstreamStatus {
@@ -830,7 +851,7 @@ impl UpstreamProcess {
     /// `POST /admin/upstream/restart` and the retry paths call `stop()` and then
     /// `resolve()` again to get a replacement.
     pub async fn stop(&self) {
-        let (child, starting) = {
+        let (child, starting, to_kill) = {
             let mut state = lock(&self.shared.state);
             state.stop_generation = state.stop_generation.wrapping_add(1);
             state.stopping = true;
@@ -848,11 +869,11 @@ impl UpstreamProcess {
                 .filter(|live| Some(live.id) != skip_id && !live.is_exited())
                 .cloned()
                 .collect();
-            for live in to_kill {
+            for live in &to_kill {
                 live.send_signal(ChildSignal::Kill);
             }
             let starting = state.starting.clone();
-            (child, starting)
+            (child, starting, to_kill)
         };
 
         if let Some(mut child) = child {
@@ -870,7 +891,12 @@ impl UpstreamProcess {
                     child.send_signal(ChildSignal::Kill);
                 }
             }
+            // A SIGKILLed child must be reaped (and its exit observed) before
+            // stop() returns, otherwise a restart can race an unreaped child
+            // for the same port.
+            self.shared.reap_children(vec![child]).await;
         }
+        self.shared.reap_children(to_kill).await;
         if let Some(mut starting) = starting {
             let _ = wait_resolve_result(&mut starting).await;
         }
@@ -881,7 +907,7 @@ impl UpstreamProcess {
     /// Once terminal, no endpoint may be published and no new server may be
     /// started. Every child this instance spawned is terminated.
     pub async fn shutdown(&self) {
-        let starting = {
+        let (starting, early_kill) = {
             let mut state = lock(&self.shared.state);
             state.terminated = true;
             state.stopping = true;
@@ -893,32 +919,32 @@ impl UpstreamProcess {
                 .filter(|live| Some(live.id) != skip_id && !live.is_exited())
                 .cloned()
                 .collect();
-            for live in to_kill {
+            for live in &to_kill {
                 live.send_signal(ChildSignal::Kill);
             }
-            state.starting.clone()
+            (state.starting.clone(), to_kill)
         };
         if let Some(mut starting) = starting {
             let _ = wait_resolve_result(&mut starting).await;
         }
         self.stop().await;
-        let to_kill: Vec<ChildHandle> = {
+        let remaining: Vec<ChildHandle> = {
             let state = lock(&self.shared.state);
-            state
-                .live_children
-                .values()
-                .filter(|live| !live.is_exited())
-                .cloned()
-                .collect()
+            state.live_children.values().cloned().collect()
         };
-        for live in to_kill {
-            live.send_signal(ChildSignal::Kill);
+        for live in &remaining {
+            if !live.is_exited() {
+                live.send_signal(ChildSignal::Kill);
+            }
         }
+        self.shared.reap_children(remaining).await;
+        self.shared.reap_children(early_kill).await;
     }
 
     /// Drop the cached endpoint without touching the child; the next `resolve()`
     /// re-verifies the remembered endpoint first.
     pub fn reprobe(&self, reason: &str, generation: Option<u64>) {
+        let reason = self.shared.redact(reason);
         let mut state = lock(&self.shared.state);
         if let Some(generation) = generation {
             let current = state.endpoint.as_ref().map(|endpoint| endpoint.generation);
@@ -937,7 +963,7 @@ impl UpstreamProcess {
                 return;
             }
         }
-        state.last_error = Some(reason.to_string());
+        state.last_error = Some(reason);
         if state.endpoint.is_some() {
             state.reprobe = true;
         }
@@ -947,6 +973,7 @@ impl UpstreamProcess {
     /// Mark the current endpoint dead (e.g. after a timeout, network error or
     /// authentication failure) and kill a spawned server.
     pub fn mark_stale(&self, reason: &str, generation: Option<u64>) {
+        let reason = self.shared.redact(reason);
         let child = {
             let mut state = lock(&self.shared.state);
             if let Some(generation) = generation {
@@ -967,7 +994,7 @@ impl UpstreamProcess {
             }
             let stale = state.endpoint.take();
             state.remembered = None;
-            state.last_error = Some(reason.to_string());
+            state.last_error = Some(reason.clone());
             if stale.is_some() {
                 state.stale_pending = true;
             }
@@ -993,6 +1020,7 @@ impl UpstreamProcess {
             "terminating the stale OpenCode server",
         );
         child.send_signal(ChildSignal::Kill);
+        self.shared.spawn_reap_task(child);
     }
 }
 
@@ -1046,7 +1074,7 @@ fn unauthorized_message(url: &Url) -> String {
     )
 }
 
-fn tail_excerpt(text: &str) -> String {
+fn tail_excerpt(text: &str, password: Option<&str>) -> String {
     let trimmed = text.trim();
     let count = trimmed.chars().count();
     let tail: String = if count > 500 {
@@ -1054,10 +1082,59 @@ fn tail_excerpt(text: &str) -> String {
     } else {
         trimmed.to_string()
     };
-    redact_upstream_secret(&tail, None)
+    redact_upstream_secret(&tail, password)
 }
 
 impl Shared {
+    fn remember_password(&self, password: Option<&str>) {
+        if let Some(password) = password.filter(|password| !password.is_empty()) {
+            *lock(&self.known_password) = Some(password.to_string());
+        }
+    }
+
+    fn known_password(&self) -> Option<String> {
+        lock(&self.known_password).clone()
+    }
+
+    fn redact(&self, text: &str) -> String {
+        let password = self.known_password();
+        redact_upstream_secret(text, password.as_deref())
+    }
+
+    async fn reap_children(&self, children: Vec<ChildHandle>) {
+        for mut child in children {
+            if !child.is_exited() {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(CHILD_REAP_TIMEOUT_MS),
+                    child.wait_exit(),
+                )
+                .await;
+            }
+            // The driver removes the handle when it observes the exit, but a
+            // bounded timeout still has to drop a child that never signaled.
+            lock(&self.state).live_children.remove(&child.id);
+        }
+    }
+
+    fn spawn_reap_task(&self, mut child: ChildHandle) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let weak = self.self_weak.clone();
+        handle.spawn(async move {
+            if !child.is_exited() {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(CHILD_REAP_TIMEOUT_MS),
+                    child.wait_exit(),
+                )
+                .await;
+            }
+            if let Some(shared) = weak.upgrade() {
+                lock(&shared.state).live_children.remove(&child.id);
+            }
+        });
+    }
+
     fn ensure_not_stopped(&self, stop_generation: u64) -> Result<(), ApiError> {
         let state = lock(&self.state);
         if state.terminated {
@@ -1338,19 +1415,17 @@ impl Shared {
     }
 
     async fn default_discover(&self) -> Result<Option<UpstreamEndpoint>, String> {
-        let Some(descriptor) = self.discovery.read_service_descriptor() else {
-            return Ok(None);
-        };
-        let endpoint = endpoint_from_descriptor(descriptor);
-        let Some(endpoint) = endpoint else {
-            return Ok(None);
-        };
-        let pid_ok = match endpoint.pid {
-            None | Some(0) => true,
-            Some(pid) => is_process_alive(Some(pid)),
-        };
-        if pid_ok && self.probe(&endpoint).await == ProbeResult::Ok {
-            return Ok(Some(endpoint));
+        for descriptor in self.discovery.read_service_descriptors() {
+            let Some(endpoint) = endpoint_from_descriptor(descriptor) else {
+                continue;
+            };
+            let pid_ok = match endpoint.pid {
+                None | Some(0) => true,
+                Some(pid) => is_process_alive(Some(pid)),
+            };
+            if pid_ok && self.probe(&endpoint).await == ProbeResult::Ok {
+                return Ok(Some(endpoint));
+            }
         }
         Ok(None)
     }
@@ -1373,6 +1448,7 @@ impl Shared {
         endpoint.generation = state.endpoint_generation;
         state.endpoint = Some(endpoint.clone());
         state.remembered = Some(endpoint.clone());
+        self.remember_password(endpoint.password.as_deref());
         Ok(endpoint)
     }
 
@@ -1412,6 +1488,7 @@ impl Shared {
         state.last_started_at = Some(now_ms());
         state.start_failures = 0;
         state.start_backoff_until = None;
+        self.remember_password(endpoint.password.as_deref());
         let reason = next_start_reason(&mut state);
         state.started_once = true;
         PublishOutcome::Published { endpoint, reason }
@@ -1456,10 +1533,7 @@ impl Shared {
             binary = state.binary.clone();
         }
         let Some(binary) = binary else {
-            return Err(
-                "OpenCode CLI executable not found. Set OPENCODE_BIN to the full path of the opencode binary."
-                    .to_string(),
-            );
+            return Err(missing_binary_message());
         };
 
         let log_dir = self.config.data_dir.join("logs");
@@ -1469,36 +1543,68 @@ impl Shared {
             format!("could not create the OpenCode workspace directory: {error}")
         })?;
 
-        let mut last_error = "unknown error".to_string();
-        for attempt in 0..SPAWN_PORT_ATTEMPTS {
-            let Some(port) = self.config.upstream_port.checked_add(attempt) else {
-                break;
-            };
-            match self
-                .spawn_on_port(port, &log_dir, &binary, stop_generation)
-                .await
-            {
-                Ok(spawned) => {
-                    if lock(&self.state).terminated {
-                        spawned.child.send_signal(ChildSignal::Kill);
-                        spawned.decision.complete(false);
-                        return Err("upstream is shutting down".to_string());
+        let mut binary = binary;
+        let mut rediscovered = false;
+        loop {
+            let mut last_error = "unknown error".to_string();
+            let mut retry_with_rediscovered_binary = None;
+            for attempt in 0..SPAWN_PORT_ATTEMPTS {
+                let Some(port) = self.config.upstream_port.checked_add(attempt) else {
+                    break;
+                };
+                match self
+                    .spawn_on_port(port, &log_dir, &binary, stop_generation)
+                    .await
+                {
+                    Ok(spawned) => {
+                        if lock(&self.state).terminated {
+                            spawned.child.send_signal(ChildSignal::Kill);
+                            spawned.decision.complete(false);
+                            return Err("upstream is shutting down".to_string());
+                        }
+                        self.adopt(&spawned.child);
+                        if let Some(hook) = &self.options.after_child_adopted {
+                            hook(spawned.child.pid, spawned.child.exited.clone()).await;
+                        }
+                        return Ok(spawned);
                     }
-                    self.adopt(&spawned.child);
-                    if let Some(hook) = &self.options.after_child_adopted {
-                        hook(spawned.child.pid, spawned.child.exited.clone()).await;
-                    }
-                    return Ok(spawned);
-                }
-                Err(error) => {
-                    last_error = error;
-                    if !port_in_use_regex().is_match(&last_error) {
-                        return Err(last_error);
+                    Err(error) => {
+                        last_error = error;
+                        if !port_in_use_regex().is_match(&last_error) {
+                            if !rediscovered && binary_path_failure(&last_error) {
+                                rediscovered = true;
+                                {
+                                    let mut state = lock(&self.state);
+                                    if state.binary.as_deref() == Some(binary.as_str()) {
+                                        state.binary = None;
+                                    }
+                                }
+                                let found = (self.find_binary)(self.config.upstream_bin.as_deref())
+                                    .map(|path| path.to_string_lossy().into_owned());
+                                let mut state = lock(&self.state);
+                                if state.binary.is_none() {
+                                    state.binary = found;
+                                }
+                                let replacement = state.binary.clone();
+                                drop(state);
+                                if let Some(replacement) = replacement {
+                                    retry_with_rediscovered_binary = Some(replacement);
+                                    break;
+                                }
+                                if self.config.upstream_bin.is_some() {
+                                    return Err(missing_binary_message());
+                                }
+                            }
+                            return Err(last_error);
+                        }
                     }
                 }
             }
+            let Some(replacement) = retry_with_rediscovered_binary else {
+                return Err(last_error);
+            };
+            binary = replacement;
         }
-        Err(last_error)
     }
 
     fn adopt(&self, child: &ChildHandle) {
@@ -1546,6 +1652,7 @@ impl Shared {
             log_dir,
             self.config.upstream_log_max_bytes,
             &self.logger,
+            self.known_password.clone(),
         );
 
         let mut command = Command::new(binary);
@@ -1562,6 +1669,12 @@ impl Shared {
         // this driver task before the child is reaped, Tokio SIGKILLs it.
         // Tokio clears the flag once `wait()` reports the exit status.
         command.kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            // Put the child and every descendant it spawns into a fresh
+            // process group so lifecycle signals can target the whole tree.
+            command.process_group(0);
+        }
         #[cfg(windows)]
         {
             command.creation_flags(0x0800_0000);
@@ -1576,6 +1689,7 @@ impl Shared {
                 stderr: OutputTail::new(OUTPUT_TAIL_CHARS),
             }),
             ready_tx,
+            known_password: self.known_password.clone(),
         });
         let (exit_tx, exit_rx) = watch::channel::<Option<ExitInfo>>(None);
         let (signal_tx, signal_rx) = mpsc::unbounded_channel::<ChildSignal>();
@@ -1585,7 +1699,7 @@ impl Shared {
         // either runs before this critical section (and the stop-generation
         // check aborts the spawn) or after it (and sees the registered child to
         // kill). A freshly spawned child can therefore never be missed.
-        let (child, pid, stdout, stderr, child_handle) = {
+        let (child, pid, stdout, stderr, child_handle, containment) = {
             let mut state = lock(&self.state);
             if state.terminated {
                 return Err("upstream is shutting down".to_string());
@@ -1597,8 +1711,9 @@ impl Shared {
                 .spawn()
                 .map_err(|error| spawn_error_message(binary, &error))?;
             let pid = child.id().unwrap_or_default();
+            let containment = ChildContainment::attach(&child);
             let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-                let _ = child.start_kill();
+                containment.kill(&mut child, pid);
                 return Err("OpenCode server child did not expose stdout/stderr pipes".to_string());
             };
             let child_id = state.next_child_id;
@@ -1611,7 +1726,7 @@ impl Shared {
                 exited: exited.clone(),
             };
             state.live_children.insert(child_id, child_handle.clone());
-            (child, pid, stdout, stderr, child_handle)
+            (child, pid, stdout, stderr, child_handle, containment)
         };
 
         let (stdout_handle, stderr_handle) = (
@@ -1621,6 +1736,7 @@ impl Shared {
                 log.clone(),
                 readiness.clone(),
                 self.stderr_tail.clone(),
+                self.known_password.clone(),
             ),
             spawn_reader(
                 stderr,
@@ -1628,6 +1744,7 @@ impl Shared {
                 log.clone(),
                 readiness.clone(),
                 self.stderr_tail.clone(),
+                self.known_password.clone(),
             ),
         );
 
@@ -1647,6 +1764,7 @@ impl Shared {
             decision_rx,
             weak,
             child_id,
+            containment,
         ));
 
         let timeout_ms = self.config.upstream_start_timeout_ms;
@@ -1663,19 +1781,21 @@ impl Shared {
             _ = wait_for_exit(&mut exit_wait) => {
                 let info = exit_wait.borrow().clone().unwrap_or(ExitInfo { code: None, signal: None });
                 let stderr_text = readiness.settle_and_stderr_text();
+                let known_password = self.known_password();
                 Err(format!(
                     "OpenCode server exited before becoming ready (code={}, signal={}). stderr: {}",
                     info.code_label(),
                     info.signal_label(),
-                    tail_excerpt(&stderr_text)
+                    tail_excerpt(&stderr_text, known_password.as_deref())
                 ))
             }
             _ = &mut deadline => {
                 let stderr_text = readiness.settle_and_stderr_text();
                 child_handle.send_signal(ChildSignal::Kill);
+                let known_password = self.known_password();
                 Err(format!(
                     "OpenCode server did not report readiness within {timeout_ms} ms. stderr: {}",
-                    tail_excerpt(&stderr_text)
+                    tail_excerpt(&stderr_text, known_password.as_deref())
                 ))
             }
         };
@@ -1809,6 +1929,10 @@ fn spawn_error_message(binary: &str, error: &std::io::Error) -> String {
     }
 }
 
+fn binary_path_failure(message: &str) -> bool {
+    message.ends_with(" ENOENT") || message.ends_with(" EACCES")
+}
+
 async fn wait_for_exit(receiver: &mut watch::Receiver<Option<ExitInfo>>) {
     loop {
         if receiver.borrow().is_some() {
@@ -1820,19 +1944,214 @@ async fn wait_for_exit(receiver: &mut watch::Receiver<Option<ExitInfo>>) {
     }
 }
 
-fn terminate_child(child: &mut Child, pid: u32) {
-    #[cfg(unix)]
-    {
-        let _ = child;
-        // SAFETY: plain signal delivery to the PID we spawned.
-        unsafe {
-            libc::kill(pid as i32, libc::SIGTERM);
+#[cfg(unix)]
+fn signal_process_group(pid: u32, signal: i32) {
+    let Ok(pid) = i32::try_from(pid) else {
+        return;
+    };
+    // SAFETY: plain signal delivery to the process group led by the child we
+    // spawned in its own group. Fall back to the direct PID if group signalling
+    // is unavailable.
+    unsafe {
+        if libc::killpg(pid, signal) != 0 {
+            libc::kill(pid, signal);
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        let _ = child.start_kill();
+}
+
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            info_class: u32,
+            info: *const c_void,
+            length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    pub struct JobHandle {
+        handle: isize,
+    }
+
+    impl JobHandle {
+        pub fn assign(process: *mut c_void) -> Option<Self> {
+            // SAFETY: plain Win32 job-object calls with checked handles; every
+            // created handle is closed on failure or by Drop.
+            unsafe {
+                let job = CreateJobObjectW(ptr::null_mut(), ptr::null());
+                if job.is_null() {
+                    return None;
+                }
+                let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let configured = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if configured == 0 || AssignProcessToJobObject(job, process) == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                Some(Self {
+                    handle: job as isize,
+                })
+            }
+        }
+
+        pub fn terminate(&self) {
+            // SAFETY: the handle is owned by this JobHandle until Drop.
+            unsafe {
+                TerminateJobObject(self.handle as *mut c_void, 1);
+            }
+        }
+    }
+
+    impl Drop for JobHandle {
+        fn drop(&mut self) {
+            // SAFETY: the handle is owned by this JobHandle and closed once.
+            unsafe {
+                CloseHandle(self.handle as *mut c_void);
+            }
+        }
+    }
+}
+
+struct ChildContainment {
+    #[cfg(windows)]
+    job: Option<win_job::JobHandle>,
+}
+
+impl ChildContainment {
+    fn attach(child: &Child) -> Self {
+        #[cfg(windows)]
+        {
+            let job = child.raw_handle().and_then(win_job::JobHandle::assign);
+            Self { job }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            Self {}
+        }
+    }
+
+    fn terminate(&self, child: &mut Child, pid: u32) {
+        #[cfg(unix)]
+        {
+            let _ = child;
+            // Start with the direct child, matching the oracle's output exactly;
+            // remaining descendants are killed as a group once the child exits
+            // or after the SIGKILL escalation below.
+            if let Ok(pid) = i32::try_from(pid) {
+                // SAFETY: plain signal delivery to the PID we spawned.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = pid;
+            if let Some(job) = &self.job {
+                job.terminate();
+            }
+            let _ = child.start_kill();
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = pid;
+            let _ = child.start_kill();
+        }
+    }
+
+    fn kill(&self, child: &mut Child, pid: u32) {
+        #[cfg(unix)]
+        {
+            let _ = child;
+            signal_process_group(pid, libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        {
+            let _ = pid;
+            if let Some(job) = &self.job {
+                job.terminate();
+            }
+            let _ = child.start_kill();
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = pid;
+            let _ = child.start_kill();
+        }
+    }
+
+    fn reap_descendants(&self, child: &mut Child, pid: u32) {
+        #[cfg(unix)]
+        {
+            let _ = child;
+            // The direct child is already reaped. Kill anything left in its
+            // process group so crash cleanup does not leak helpers.
+            signal_process_group(pid, libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        {
+            let _ = child;
+            let _ = pid;
+            if let Some(job) = &self.job {
+                job.terminate();
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (child, pid);
+        }
     }
 }
 
@@ -1851,22 +2170,22 @@ async fn child_driver(
     mut decision_rx: watch::Receiver<bool>,
     weak: Weak<Shared>,
     child_id: u64,
+    containment: ChildContainment,
 ) {
     let status = loop {
         tokio::select! {
             result = child.wait() => break result.ok(),
             signal = signal_rx.recv() => {
                 match signal {
-                    Some(ChildSignal::Terminate) => terminate_child(&mut child, pid),
-                    Some(ChildSignal::Kill) => {
-                        let _ = child.start_kill();
-                    }
+                    Some(ChildSignal::Terminate) => containment.terminate(&mut child, pid),
+                    Some(ChildSignal::Kill) => containment.kill(&mut child, pid),
                     None => {}
                 }
             }
         }
     };
     let _ = signal_keep;
+    containment.reap_descendants(&mut child, pid);
 
     let drain = async {
         let _ = (&mut stdout_handle).await;
@@ -1913,6 +2232,7 @@ struct ReadinessInner {
 struct Readiness {
     inner: StdMutex<ReadinessInner>,
     ready_tx: mpsc::UnboundedSender<Result<ReadyInfo, String>>,
+    known_password: Arc<StdMutex<Option<String>>>,
 }
 
 impl Readiness {
@@ -1942,6 +2262,7 @@ impl Readiness {
                         .map(|matched| matched.as_str())
                         .unwrap_or_default()
                         .to_string();
+                    *lock(&self.known_password) = Some(password.clone());
                     let version = version_regex()
                         .captures(combined)
                         .and_then(|captures| captures.get(1))
@@ -1964,8 +2285,9 @@ impl Readiness {
                 }));
             }
             Err(error) => {
+                let safe_url = redact_upstream_secret(&url, Some(&password));
                 let _ = self.ready_tx.send(Err(format!(
-                    "OpenCode server reported an invalid URL {url}: {error}"
+                    "OpenCode server reported an invalid URL {safe_url}: {error}"
                 )));
             }
         }
@@ -2039,6 +2361,7 @@ fn spawn_reader<R>(
     log: Arc<LogWriter>,
     readiness: Arc<Readiness>,
     stderr_tail: Arc<StdMutex<StderrTail>>,
+    known_password: Arc<StdMutex<Option<String>>>,
 ) -> JoinHandle<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -2051,13 +2374,27 @@ where
                 Ok(0) => break,
                 Ok(count) => {
                     let text = decoder.push(&buffer[..count]);
-                    feed_chunk(&text, stderr, &log, &readiness, &stderr_tail);
+                    feed_chunk(
+                        &text,
+                        stderr,
+                        &log,
+                        &readiness,
+                        &stderr_tail,
+                        &known_password,
+                    );
                 }
                 Err(_) => break,
             }
         }
         let tail = decoder.finish();
-        feed_chunk(&tail, stderr, &log, &readiness, &stderr_tail);
+        feed_chunk(
+            &tail,
+            stderr,
+            &log,
+            &readiness,
+            &stderr_tail,
+            &known_password,
+        );
     })
 }
 
@@ -2067,15 +2404,18 @@ fn feed_chunk(
     log: &LogWriter,
     readiness: &Readiness,
     stderr_tail: &StdMutex<StderrTail>,
+    known_password: &StdMutex<Option<String>>,
 ) {
     if text.is_empty() {
         return;
     }
+    // Parse readiness before writing so a password arriving in the same read
+    // as later output is already available to literal redaction.
+    readiness.inspect(text, stderr);
     log.write_chunk(text);
     if stderr {
-        lock(stderr_tail).push(&redact_upstream_secret(text, None));
+        lock(stderr_tail).push(&redact_with_password_slot(text, known_password));
     }
-    readiness.inspect(text, stderr);
 }
 
 struct LogWriter {
@@ -2084,6 +2424,7 @@ struct LogWriter {
     port: u16,
     path: PathBuf,
     cap_bytes: u64,
+    known_password: Arc<StdMutex<Option<String>>>,
 }
 
 struct LogWriterInner {
@@ -2096,7 +2437,13 @@ struct LogWriterInner {
 }
 
 impl LogWriter {
-    fn open(port: u16, log_dir: &Path, cap_bytes: u64, logger: &Logger) -> Arc<Self> {
+    fn open(
+        port: u16,
+        log_dir: &Path,
+        cap_bytes: u64,
+        logger: &Logger,
+        known_password: Arc<StdMutex<Option<String>>>,
+    ) -> Arc<Self> {
         let path = log_dir.join(format!("opencode-{port}.log"));
         let mut active = true;
         let mut file = None;
@@ -2149,6 +2496,7 @@ impl LogWriter {
             port,
             path,
             cap_bytes,
+            known_password,
         })
     }
 
@@ -2189,7 +2537,7 @@ impl LogWriter {
         if !inner.active || text.is_empty() {
             return;
         }
-        let redacted = redact_upstream_secret(text, None);
+        let redacted = redact_with_password_slot(text, &self.known_password);
         self.append_redacted(inner, &redacted);
     }
 

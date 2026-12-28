@@ -331,6 +331,7 @@ async fn boot_with(
         drain: DrainController::new(),
         usage,
         turns: TurnRegistry::new(),
+        response_state: Default::default(),
         completion: runner,
     });
     let app = Router::new();
@@ -491,6 +492,15 @@ fn sse_json(body: &str) -> Vec<(Option<String>, Value)> {
 
 fn error_of(body: &Value) -> &Value {
     body.get("error").expect("error envelope")
+}
+
+fn test_failed_error() -> ApiError {
+    ApiError::new(
+        502,
+        opencode_api::errors::ErrorKind::UpstreamError,
+        "boom",
+        Default::default(),
+    )
 }
 
 fn chat_payload(model: &str) -> Value {
@@ -687,6 +697,33 @@ async fn chat_validation_rejections_and_pure_order() {
         h.runs.lock().unwrap().is_empty(),
         "pure validation must precede model resolution"
     );
+}
+
+#[tokio::test]
+async fn chat_tool_choice_object_requires_function_discriminator() {
+    let h = boot(Arc::new(default_script)).await;
+    let base = json!({
+        "model": MODEL,
+        "messages": [{ "role": "user", "content": "Hi" }],
+        "tools": [{ "type": "function", "function": { "name": "declared" } }]
+    });
+    for choice in [
+        json!({ "type": "bogus", "function": { "name": "declared" } }),
+        json!({ "function": { "name": "declared" } }),
+        json!({ "type": 5, "function": { "name": "declared" } }),
+    ] {
+        let mut payload = base.clone();
+        payload["tool_choice"] = choice.clone();
+        let (status, body, _) = post(&h, "/v1/chat/completions", &payload).await;
+        assert_eq!(status, 400, "{choice}");
+        assert_eq!(error_of(&body)["code"], "invalid_request", "{choice}");
+        assert_eq!(error_of(&body)["param"], "tool_choice", "{choice}");
+    }
+    let mut valid = base;
+    valid["tool_choice"] = json!({ "type": "function", "function": { "name": "declared" } });
+    let (status, _, _) = post(&h, "/v1/chat/completions", &valid).await;
+    assert_eq!(status, 200);
+    assert_eq!(h.runs.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1188,6 +1225,266 @@ async fn chat_errored_end_event_streams_error_frame_with_accounting() {
     assert!(!frames
         .iter()
         .any(|(_, json)| json["choices"][0]["finish_reason"] == "stop"));
+}
+
+#[tokio::test]
+async fn failed_turn_usage_preserves_absent_and_observed_zero() {
+    // Responses buffered: End(error) with zero usage and no Usage event is
+    // unobserved; a Usage event with zeros makes the same value observed.
+    let absent_end = boot(Arc::new(|request| {
+        vec![
+            start_event(request),
+            CompletionEvent::TextDelta {
+                text: "partial".to_string(),
+                ordinal: 0,
+            },
+            CompletionEvent::End {
+                finish_reason: FinishReason::Error,
+                usage: EMPTY_USAGE,
+                message_id: "msg_test".to_string(),
+                raw_finish: None,
+                cost: None,
+            },
+        ]
+    }))
+    .await;
+    let (status, body, _) = post(&absent_end, "/v1/responses", &responses_payload()).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["status"], "failed");
+    assert_eq!(body["usage"], Value::Null);
+
+    let observed_zero_error = boot(Arc::new(|request| {
+        vec![
+            start_event(request),
+            CompletionEvent::TextDelta {
+                text: "partial".to_string(),
+                ordinal: 0,
+            },
+            CompletionEvent::Usage { usage: EMPTY_USAGE },
+            CompletionEvent::Error {
+                error: test_failed_error(),
+                usage: None,
+                cost: None,
+            },
+        ]
+    }))
+    .await;
+    let (status, body, _) = post(&observed_zero_error, "/v1/responses", &responses_payload()).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["status"], "failed");
+    assert!(body["usage"].is_object());
+    assert_eq!(body["usage"]["total_tokens"], 0);
+
+    let observed_zero_end = boot(Arc::new(|request| {
+        vec![
+            start_event(request),
+            CompletionEvent::TextDelta {
+                text: "partial".to_string(),
+                ordinal: 0,
+            },
+            CompletionEvent::Usage { usage: EMPTY_USAGE },
+            CompletionEvent::End {
+                finish_reason: FinishReason::Error,
+                usage: EMPTY_USAGE,
+                message_id: "msg_test".to_string(),
+                raw_finish: None,
+                cost: None,
+            },
+        ]
+    }))
+    .await;
+    let (status, body, _) = post(&observed_zero_end, "/v1/responses", &responses_payload()).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["status"], "failed");
+    assert!(body["usage"].is_object());
+    assert_eq!(body["usage"]["total_tokens"], 0);
+
+    let nonzero_end = boot(Arc::new(|request| {
+        vec![
+            start_event(request),
+            CompletionEvent::TextDelta {
+                text: "partial".to_string(),
+                ordinal: 0,
+            },
+            CompletionEvent::End {
+                finish_reason: FinishReason::Error,
+                usage: usage(3, 2, 0, 0, 0),
+                message_id: "msg_test".to_string(),
+                raw_finish: None,
+                cost: None,
+            },
+        ]
+    }))
+    .await;
+    let (status, body, _) = post(&nonzero_end, "/v1/responses", &responses_payload()).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["status"], "failed");
+    assert_eq!(body["usage"]["total_tokens"], 5);
+
+    // Responses streaming: the failed response object keeps the same rule.
+    let stream_payload = json!({ "model": MODEL, "input": "Go.", "stream": true });
+    let stream_absent = boot(Arc::new(|request| {
+        vec![
+            start_event(request),
+            CompletionEvent::TextDelta {
+                text: "partial".to_string(),
+                ordinal: 0,
+            },
+            CompletionEvent::End {
+                finish_reason: FinishReason::Error,
+                usage: EMPTY_USAGE,
+                message_id: "msg_test".to_string(),
+                raw_finish: None,
+                cost: None,
+            },
+        ]
+    }))
+    .await;
+    let (status, _, text) = post_json(&stream_absent, "/v1/responses", &stream_payload, &[]).await;
+    assert_eq!(status, 200);
+    let parsed = sse_json(&text);
+    let failed = parsed
+        .iter()
+        .find(|(_, json)| json["type"] == "response.failed")
+        .expect("response.failed");
+    assert_eq!(failed.1["response"]["usage"], Value::Null);
+
+    let stream_zero = boot(Arc::new(|request| {
+        vec![
+            start_event(request),
+            CompletionEvent::Usage { usage: EMPTY_USAGE },
+            CompletionEvent::Error {
+                error: test_failed_error(),
+                usage: None,
+                cost: None,
+            },
+        ]
+    }))
+    .await;
+    let (status, _, text) = post_json(&stream_zero, "/v1/responses", &stream_payload, &[]).await;
+    assert_eq!(status, 200);
+    let parsed = sse_json(&text);
+    let failed = parsed
+        .iter()
+        .find(|(_, json)| json["type"] == "response.failed")
+        .expect("response.failed");
+    assert!(failed.1["response"]["usage"].is_object());
+    assert_eq!(failed.1["response"]["usage"]["total_tokens"], 0);
+
+    // Chat streaming: a pre-usage failure omits x_opencode entirely, while an
+    // observed zero usage keeps the extension's zero usage object.
+    let chat_stream = json!({
+        "model": MODEL,
+        "messages": [{ "role": "user", "content": "Hi" }],
+        "stream": true
+    });
+    let chat_absent_end = boot(Arc::new(|request| {
+        vec![
+            start_event(request),
+            CompletionEvent::TextDelta {
+                text: "partial".to_string(),
+                ordinal: 0,
+            },
+            CompletionEvent::End {
+                finish_reason: FinishReason::Error,
+                usage: EMPTY_USAGE,
+                message_id: "msg_test".to_string(),
+                raw_finish: None,
+                cost: None,
+            },
+        ]
+    }))
+    .await;
+    let (status, _, text) =
+        post_json(&chat_absent_end, "/v1/chat/completions", &chat_stream, &[]).await;
+    assert_eq!(status, 200);
+    let frames = sse_json(&text);
+    let last = &frames.last().unwrap().1;
+    assert_eq!(last["error"]["code"], "upstream_error");
+    assert!(last.get("x_opencode").is_none());
+
+    let chat_absent_error = boot(Arc::new(|request| {
+        vec![
+            start_event(request),
+            CompletionEvent::TextDelta {
+                text: "partial".to_string(),
+                ordinal: 0,
+            },
+            CompletionEvent::Error {
+                error: test_failed_error(),
+                usage: None,
+                cost: None,
+            },
+        ]
+    }))
+    .await;
+    let (status, _, text) = post_json(
+        &chat_absent_error,
+        "/v1/chat/completions",
+        &chat_stream,
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let frames = sse_json(&text);
+    assert!(frames.last().unwrap().1.get("x_opencode").is_none());
+
+    let chat_observed_zero = boot(Arc::new(|request| {
+        vec![
+            start_event(request),
+            CompletionEvent::Usage { usage: EMPTY_USAGE },
+            CompletionEvent::Error {
+                error: test_failed_error(),
+                usage: None,
+                cost: None,
+            },
+        ]
+    }))
+    .await;
+    let (status, _, text) = post_json(
+        &chat_observed_zero,
+        "/v1/chat/completions",
+        &chat_stream,
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let frames = sse_json(&text);
+    let extension = &frames.last().unwrap().1["x_opencode"];
+    assert!(extension["usage"].is_object());
+    assert_eq!(extension["usage"]["total_tokens"], 0);
+
+    // Legacy completions streaming shares the same error-extension rule.
+    let completion_stream = json!({ "model": MODEL, "prompt": "hi", "stream": true });
+    let completion_absent_end = boot(Arc::new(|request| {
+        vec![
+            start_event(request),
+            CompletionEvent::TextDelta {
+                text: "partial".to_string(),
+                ordinal: 0,
+            },
+            CompletionEvent::End {
+                finish_reason: FinishReason::Error,
+                usage: EMPTY_USAGE,
+                message_id: "msg_test".to_string(),
+                raw_finish: None,
+                cost: None,
+            },
+        ]
+    }))
+    .await;
+    let (status, _, text) = post_json(
+        &completion_absent_end,
+        "/v1/completions",
+        &completion_stream,
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let frames = sse_json(&text);
+    let last = &frames.last().unwrap().1;
+    assert_eq!(last["error"]["code"], "upstream_error");
+    assert!(last.get("x_opencode").is_none());
 }
 
 #[tokio::test]
@@ -1697,6 +1994,67 @@ fn responses_payload() -> Value {
 }
 
 #[tokio::test]
+async fn responses_state_chaining_requires_opt_in_and_replays_prior_turns() {
+    let disabled = boot(Arc::new(default_script)).await;
+    let (status, body, _) = post(
+        &disabled,
+        "/v1/responses",
+        &json!({ "model": MODEL, "input": "next", "previous_response_id": "resp_missing" }),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["error"]["param"], "previous_response_id");
+
+    let h = boot_with(
+        Arc::new(default_script),
+        &[("OPENCODE_RESPONSES_STATE", "true")],
+        default_models(),
+        false,
+    )
+    .await;
+    let (status, first, _) = post(
+        &h,
+        "/v1/responses",
+        &json!({ "model": MODEL, "input": "first" }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let first_id = first["id"].as_str().expect("response id").to_string();
+    let (status, second, _) = post(
+        &h,
+        "/v1/responses",
+        &json!({
+            "model": MODEL,
+            "input": "second",
+            "previous_response_id": first_id
+        }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(second["previous_response_id"], first_id);
+    {
+        let runs = h.runs.lock().unwrap();
+        let messages = &runs[1].messages;
+        let texts: Vec<&str> = messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect();
+        assert!(texts.contains(&"first"));
+        assert!(texts.contains(&"Hello world"));
+        assert!(texts.contains(&"second"));
+    }
+
+    let (status, error, _) = post(
+        &h,
+        "/v1/responses",
+        &json!({ "model": MODEL, "input": "next", "previous_response_id": "resp_missing" }),
+    )
+    .await;
+    assert_eq!(status, 404);
+    assert_eq!(error["error"]["code"], "previous_response_not_found");
+}
+
+#[tokio::test]
 async fn responses_buffered_object_echo_and_headers() {
     let h = boot(Arc::new(default_script)).await;
     let payload = json!({
@@ -2121,6 +2479,48 @@ async fn responses_reasoning_order_and_tool_choice_echo() {
     assert_eq!(status, 400);
     assert_eq!(error_of(&body)["code"], "unsupported_parameter");
     assert_eq!(error_of(&body)["param"], "tool_choice");
+}
+
+#[tokio::test]
+async fn responses_rejects_empty_tool_names_and_named_choice() {
+    let h = boot(Arc::new(default_script)).await;
+    for payload in [
+        json!({ "model": MODEL, "input": "hi", "tools": [{ "type": "function", "name": "" }] }),
+        json!({
+            "model": MODEL,
+            "input": "hi",
+            "tools": [{ "type": "function", "name": "" }, { "type": "function", "name": "ok" }]
+        }),
+    ] {
+        let (status, body, _) = post(&h, "/v1/responses", &payload).await;
+        assert_eq!(status, 400, "{payload}");
+        assert_eq!(error_of(&body)["code"], "invalid_request", "{payload}");
+        assert_eq!(error_of(&body)["param"], "tools.0.name", "{payload}");
+        assert_eq!(
+            error_of(&body)["message"],
+            "Too small: expected string to have >=1 characters",
+            "{payload}"
+        );
+        let (status, body, _) = post(&h, "/v1/responses/input_tokens", &payload).await;
+        assert_eq!(status, 400, "{payload}");
+        assert_eq!(error_of(&body)["param"], "tools.0.name", "{payload}");
+    }
+    for choice in [
+        json!({ "type": "function", "name": "" }),
+        json!({ "type": "function", "function": { "name": "" } }),
+    ] {
+        let payload = json!({
+            "model": MODEL,
+            "input": "hi",
+            "tools": [{ "type": "function", "name": "lookup" }],
+            "tool_choice": choice
+        });
+        let (status, body, _) = post(&h, "/v1/responses", &payload).await;
+        assert_eq!(status, 400, "{choice}");
+        assert_eq!(error_of(&body)["code"], "unsupported_parameter", "{choice}");
+        assert_eq!(error_of(&body)["param"], "tool_choice", "{choice}");
+    }
+    assert!(h.runs.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -3226,6 +3626,119 @@ async fn input_tokens_media_heuristics_and_budget() {
     .await;
     assert_eq!(only_reasoning.0, 400);
     assert_eq!(error_of(&only_reasoning.1)["param"], "input");
+}
+
+#[tokio::test]
+async fn input_tokens_validates_inline_media_like_responses() {
+    let h = boot(Arc::new(default_script)).await;
+    let media_model = "opencode/mimo-v2.6-flash-free";
+    let payloads = vec![
+        json!({
+            "model": media_model,
+            "input": [{ "role": "user", "content": [
+                { "type": "input_image", "image_url": "data:image/png;base64,!!!" }
+            ] }]
+        }),
+        json!({
+            "model": media_model,
+            "input": [{ "role": "user", "content": [
+                { "type": "input_image", "image_url": "data:image/png;base64," }
+            ] }]
+        }),
+        json!({
+            "model": media_model,
+            "input": [{ "role": "user", "content": [
+                { "type": "input_image", "image_url": "data:image/png;base64,A" }
+            ] }]
+        }),
+        json!({
+            "model": media_model,
+            "input": [{ "role": "user", "content": [
+                { "type": "input_file", "filename": "notes.txt", "file_data": "!!!" }
+            ] }]
+        }),
+        json!({
+            "model": media_model,
+            "input": [{ "role": "user", "content": [
+                { "type": "input_audio", "input_audio": { "data": "!!!", "format": "wav" } }
+            ] }]
+        }),
+        json!({
+            "model": media_model,
+            "input": [
+                { "role": "user", "content": "Hi" },
+                { "type": "function_call_output", "call_id": "call_1", "output": [
+                    { "type": "input_image", "image_url": "data:image/png;base64,!!!" }
+                ] }
+            ]
+        }),
+    ];
+    for payload in payloads {
+        let (response_status, response_body, _) = post(&h, "/v1/responses", &payload).await;
+        let (tokens_status, tokens_body, _) =
+            post(&h, "/v1/responses/input_tokens", &payload).await;
+        assert_eq!(response_status, 400, "{payload}");
+        assert_eq!(tokens_status, response_status, "{payload}");
+        assert_eq!(
+            error_of(&tokens_body)["code"],
+            error_of(&response_body)["code"],
+            "{payload}"
+        );
+        assert_eq!(
+            error_of(&tokens_body)["param"],
+            error_of(&response_body)["param"],
+            "{payload}"
+        );
+        assert_eq!(error_of(&tokens_body)["param"], "input", "{payload}");
+    }
+    assert!(h.runs.lock().unwrap().is_empty());
+
+    let small = boot_with(
+        Arc::new(default_script),
+        &[("OPENCODE_MAX_ATTACHMENT_BYTES", "64")],
+        default_models(),
+        false,
+    )
+    .await;
+    for content in [
+        json!({ "type": "input_image", "image_url": format!("data:image/png;base64,{}", b64_zeros(200)) }),
+        json!({ "type": "input_file", "filename": "notes.txt", "file_data": "A".repeat(200) }),
+        json!({ "type": "input_audio", "input_audio": { "data": "A".repeat(200), "format": "wav" } }),
+    ] {
+        let payload = json!({
+            "model": media_model,
+            "input": [{ "role": "user", "content": [content] }]
+        });
+        let (response_status, response_body, _) = post(&small, "/v1/responses", &payload).await;
+        let (tokens_status, tokens_body, _) =
+            post(&small, "/v1/responses/input_tokens", &payload).await;
+        assert_eq!(response_status, 400, "{payload}");
+        assert_eq!(tokens_status, response_status, "{payload}");
+        assert_eq!(
+            error_of(&tokens_body)["code"],
+            "attachment_too_large",
+            "{payload}"
+        );
+        assert_eq!(
+            error_of(&tokens_body)["code"],
+            error_of(&response_body)["code"],
+            "{payload}"
+        );
+        assert_eq!(error_of(&tokens_body)["param"], "input", "{payload}");
+    }
+    assert!(small.runs.lock().unwrap().is_empty());
+
+    // Remote URLs are estimated without ever being fetched.
+    let remote = json!({
+        "model": media_model,
+        "input": [{ "role": "user", "content": [
+            { "type": "input_image", "image_url": "http://127.0.0.1:1/never-fetched.png" }
+        ] }]
+    });
+    let (status, body, _) = post(&h, "/v1/responses/input_tokens", &remote).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["x_opencode"]["breakdown"]["image"], 1024);
+    assert!(h.runs.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

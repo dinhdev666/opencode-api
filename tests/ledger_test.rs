@@ -598,6 +598,86 @@ fn reset_clears_lifetime_breakdowns_ring_and_drop_accounting() {
 }
 
 #[test]
+fn key_budget_windows_and_targeted_resets_are_process_local_views() {
+    let clock = ManualClock::new(1_000);
+    let ledger = UsageLedger::with_options(UsageLedgerOptions {
+        now: Some(clock.clock()),
+        ..UsageLedgerOptions::default()
+    });
+    ledger.record(
+        UsageEntry::new(LedgerOutcome::Success, KEY_A, "openai.chat", "m")
+            .with_usage(usage_of(10, 5, 0, 0, 0)),
+    );
+    clock.set(2_000);
+    ledger.record(
+        UsageEntry::new(LedgerOutcome::Success, KEY_B, "openai.chat", "m")
+            .with_usage(usage_of(2, 1, 0, 0, 0)),
+    );
+    clock.set(5_000);
+    ledger.record(
+        UsageEntry::new(LedgerOutcome::Success, KEY_A, "openai.chat", "m")
+            .with_usage(usage_of(3, 1, 0, 0, 0)),
+    );
+
+    let lifetime = ledger.key_budget_totals(KEY_A, None).expect("lifetime");
+    assert_eq!(lifetime.turns, 2);
+    assert_eq!(lifetime.input_tokens, 13);
+    let window = ledger
+        .key_budget_totals(KEY_A, Some(1_000))
+        .expect("window");
+    assert_eq!(window.turns, 1);
+    assert_eq!(window.input_tokens, 3);
+    assert_eq!(
+        ledger.key_budget_totals(KEY_A, Some(10_000)).unwrap().turns,
+        2
+    );
+
+    clock.set(5_001);
+    assert_eq!(ledger.reset_key_budget(KEY_A), 2);
+    clock.set(6_000);
+    assert_eq!(ledger.key_budget_totals(KEY_A, None).map(|t| t.turns), None);
+    ledger.record(
+        UsageEntry::new(LedgerOutcome::Success, KEY_A, "openai.chat", "m")
+            .with_usage(usage_of(4, 2, 0, 0, 0)),
+    );
+    assert_eq!(ledger.key_budget_totals(KEY_A, None).unwrap().turns, 1);
+    assert_eq!(ledger.key_budget_totals(KEY_B, None).unwrap().turns, 1);
+    // Global ledger history remains intact for the usage snapshot.
+    assert_eq!(ledger.snapshot().by_key.get(KEY_A).unwrap().turns, 3);
+
+    ledger.reset();
+    assert_eq!(ledger.key_budget_totals(KEY_A, None).map(|t| t.turns), None);
+}
+
+#[tokio::test]
+async fn async_record_and_reset_persist_without_blocking_the_state_lock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = temp_file(&dir, "usage-async.jsonl");
+    let ledger = UsageLedger::with_options(UsageLedgerOptions {
+        persist_path: Some(file.clone()),
+        ..UsageLedgerOptions::default()
+    });
+    ledger
+        .record_async(UsageEntry::new(
+            LedgerOutcome::Success,
+            KEY_A,
+            "openai.chat",
+            "m",
+        ))
+        .await;
+    let text = fs::read_to_string(&file).expect("persisted async record");
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.contains(KEY_A));
+    assert_eq!(ledger.snapshot().totals.turns, 1);
+    ledger.reset_async().await;
+    assert_eq!(
+        fs::read_to_string(&file).expect("persisted async reset"),
+        ""
+    );
+    assert_eq!(ledger.snapshot().totals.turns, 0);
+}
+
+#[test]
 fn caps_model_and_key_buckets_at_the_overflow_bucket_and_surfaces_stay_unbounded() {
     assert_eq!(MAX_MODEL_BUCKETS, 256);
     assert_eq!(MAX_KEY_BUCKETS, 128);

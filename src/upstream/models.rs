@@ -236,23 +236,39 @@ impl ModelRegistry {
 
     /// True unless the model is inside a recorded rate-limit/overload cooldown.
     pub fn is_model_healthy(&self, model: &str) -> bool {
-        self.health.is_healthy(model)
+        let key = self.canonical_health_key(model);
+        self.health.is_healthy(&key)
     }
 
     /// Remember a retryable provider/model failure; non-retryable errors are
     /// ignored.
     pub fn record_model_failure(&self, model: &str, error: impl Into<ModelFailureLike>) -> bool {
-        self.health.record_failure(model, error)
+        let key = self.canonical_health_key(model);
+        self.health.record_failure(&key, error)
     }
 
     /// Clear a model's cooldown after it answers successfully.
     pub fn record_model_success(&self, model: &str) {
-        self.health.record_success(model);
+        let key = self.canonical_health_key(model);
+        self.health.record_success(&key);
     }
 
     /// Current health of one tracked model, if it has any recorded outcome.
     pub fn model_health(&self, model: &str) -> Option<ModelHealthEntry> {
-        self.health.entry(model)
+        let key = self.canonical_health_key(model);
+        self.health.entry(&key)
+    }
+
+    /// Clear one model's cooldown (resolving aliases and variants first) and
+    /// return its previous health state.
+    pub fn reset_model_health(&self, model: &str) -> Option<ModelHealthEntry> {
+        let key = self.canonical_health_key(model);
+        self.health.reset(&key)
+    }
+
+    /// Clear every tracked model cooldown and return the previous entries.
+    pub fn reset_all_model_health(&self) -> Vec<ModelHealthEntry> {
+        self.health.reset_all()
     }
 
     /// Read-only health state for `GET /admin/models`.
@@ -733,6 +749,21 @@ impl ModelRegistry {
         name.to_string()
     }
 
+    fn canonical_health_key(&self, model: &str) -> String {
+        let aliased = self.apply_alias(model);
+        let base = match aliased.rfind('#') {
+            Some(index) if index > 0 => &aliased[..index],
+            _ => aliased.as_str(),
+        };
+        let catalog = lock(&self.state).catalog.clone();
+        if let Some(catalog) = catalog {
+            if let Some(info) = find_model_in_catalog(&catalog.models, base) {
+                return format!("{}/{}", info.provider_id, info.model_id);
+            }
+        }
+        base.to_string()
+    }
+
     /// The catalogue as this deployment serves it. Filtering at the boundary
     /// keeps the upstream answer (and retention clock) independent of the list.
     fn visible(&self, catalog: ModelCatalog) -> ModelCatalog {
@@ -804,6 +835,36 @@ fn alias_lookup<'a>(aliases: &'a crate::util::OrderedMap<String>, key: &str) -> 
         .get(key)
         .map(String::as_str)
         .filter(|value| !value.is_empty())
+}
+
+fn find_model_in_catalog<'a>(models: &'a [ModelInfo], name: &str) -> Option<&'a ModelInfo> {
+    let bare = match name.find('/') {
+        Some(index) => &name[index + 1..],
+        None => name,
+    };
+    let bare_without_variant = bare.split('#').next().unwrap_or(bare);
+    if let Some(model) = models.iter().find(|model| {
+        let canonical = format!("{}/{}", model.provider_id, model.model_id);
+        canonical == name
+    }) {
+        return Some(model);
+    }
+    if let Some(model) = models.iter().find(|model| model.id == name) {
+        return Some(model);
+    }
+    if let Some(model) = models.iter().find(|model| model.model_id == bare) {
+        return Some(model);
+    }
+    if let Some(model) = models
+        .iter()
+        .find(|model| model.model_id == bare_without_variant)
+    {
+        return Some(model);
+    }
+    let bare_lower = bare.to_lowercase();
+    models
+        .iter()
+        .find(|model| model.name.to_lowercase() == bare_lower)
 }
 
 /// Modality string for an attachment kind, or `None` when the kind is exempt

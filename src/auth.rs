@@ -15,7 +15,7 @@ use axum::http::HeaderMap;
 use sha2::{Digest, Sha256};
 
 use crate::config::{credential_fingerprint, Config, TrustProxy};
-use crate::errors::ApiError;
+use crate::errors::{ApiError, ErrorKind};
 use crate::http::rate_limit::{charge_failed_auth, RateLimiters};
 
 /// Re-exported so auth callers can ask whether authentication is enforced.
@@ -469,6 +469,17 @@ pub fn is_admin_authorized(config: &Config, presented: Option<&str>) -> bool {
     matches_configured_keys(&config.admin_api_keys, presented)
 }
 
+/// True when the presented credential belongs to the read-only admin tier.
+pub fn is_admin_readonly_authorized(config: &Config, presented: Option<&str>) -> bool {
+    if config.allow_no_auth || config.admin_read_only_api_keys.is_empty() {
+        return false;
+    }
+    let Some(presented) = presented.filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    matches_configured_keys(&config.admin_read_only_api_keys, presented)
+}
+
 /// True when the presented credential is the dedicated metrics scrape token.
 pub fn is_metrics_token(config: &Config, presented: Option<&str>) -> bool {
     let Some(token) = config.metrics_token.as_deref() else {
@@ -554,7 +565,33 @@ pub fn require_api_key(
     let presented = extract_api_key(headers);
     if class.admin {
         if is_admin_authorized(config, presented.as_deref()) {
-            return Ok(AuthOutcome::anonymous());
+            if config.allow_no_auth {
+                return Ok(AuthOutcome::anonymous());
+            }
+            return Ok(match presented.filter(|value| !value.is_empty()) {
+                Some(presented) => AuthOutcome {
+                    fingerprint: credential_fingerprint(&presented),
+                },
+                None => AuthOutcome::anonymous(),
+            });
+        }
+        if is_admin_readonly_authorized(config, presented.as_deref()) {
+            let read_only_method = method == "GET" || method == "HEAD";
+            if read_only_method {
+                return Ok(match presented.filter(|value| !value.is_empty()) {
+                    Some(presented) => AuthOutcome {
+                        fingerprint: credential_fingerprint(&presented),
+                    },
+                    None => AuthOutcome::anonymous(),
+                });
+            }
+            return Err(ApiError::new(
+                403,
+                ErrorKind::PermissionError,
+                "This admin API key is read-only and cannot perform mutating admin operations.",
+                Default::default(),
+            )
+            .with_code("permission_error"));
         }
         return reject_with_limiter(limiters, client_ip, ADMIN_UNAUTHORIZED);
     }

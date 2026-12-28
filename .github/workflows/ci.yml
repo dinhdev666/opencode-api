@@ -200,7 +200,7 @@ jobs:
           rustup default stable
 
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        run: cargo install cargo-audit --version 0.23.0 --locked
 
       - name: Audit the locked dependency graph
         run: cargo audit
@@ -223,6 +223,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up QEMU for arm64 image checks
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
       - name: Build the image
         run: |
           docker buildx build \
@@ -231,6 +237,41 @@ jobs:
             --cache-from type=gha \
             --cache-to type=gha,mode=max \
             .
+
+      - name: Set up Rust for arm64 cross-compile
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-unknown-linux-gnu
+
+      - name: Install arm64 cross linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes gcc-aarch64-linux-gnu
+
+      - name: Cross-compile the arm64 gateway
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --locked --target aarch64-unknown-linux-gnu --bin opencode-api
+
+      - name: Build the arm64 CLI stage
+        run: |
+          docker buildx build \
+            --platform linux/arm64 \
+            --target opencode-cli \
+            --load \
+            --tag opencode-api:ci-arm64-cli \
+            --cache-from type=gha \
+            --cache-to type=gha,mode=max \
+            .
+
+      - name: Smoke-test the arm64 binaries
+        run: |
+          set -euo pipefail
+          docker run --rm --platform linux/arm64 opencode-api:ci-arm64-cli opencode --version
+          docker run --rm --platform linux/arm64 \
+            -v "$PWD/target/aarch64-unknown-linux-gnu/release/opencode-api:/tmp/opencode-api:ro" \
+            ubuntu:24.04 /tmp/opencode-api --version
 
       # `env_file: .env` has to exist for the file to parse, and the repository
       # does not ship a `.env`; the example file is a valid stand-in. This

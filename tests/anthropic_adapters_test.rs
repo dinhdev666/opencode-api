@@ -338,6 +338,7 @@ async fn boot_with(
         drain: DrainController::new(),
         usage,
         turns: TurnRegistry::new(),
+        response_state: Default::default(),
         completion: runner,
     });
     let app = Router::new();
@@ -1173,6 +1174,55 @@ async fn buffered_tool_and_thinking_blocks_usage_cost_and_extension() {
             "cost": 0.125,
         })
     );
+}
+
+#[tokio::test]
+async fn non_positive_provider_cost_is_omitted_on_both_paths() {
+    for cost in [0.0_f64, -0.25_f64] {
+        let h = boot(Arc::new(move |request| {
+            vec![
+                start_event(request),
+                CompletionEvent::TextDelta {
+                    text: "Hello".to_string(),
+                    ordinal: 0,
+                },
+                CompletionEvent::End {
+                    finish_reason: FinishReason::Stop,
+                    usage: usage(3, 2, 0, 0, 0),
+                    message_id: "msg_test".to_string(),
+                    raw_finish: None,
+                    cost: Some(cost),
+                },
+            ]
+        }))
+        .await;
+        let (status, body, _) = post(&h, "/v1/messages", &message_payload(json!({}))).await;
+        assert_eq!(status, 200, "{cost}");
+        assert_eq!(body["type"], "message", "{cost}");
+        assert!(
+            body["x_opencode"].get("cost").is_none(),
+            "buffered cost {cost}: {body}"
+        );
+
+        let (status, _headers, text) = post_json(
+            &h,
+            "/v1/messages",
+            &message_payload(json!({ "stream": true })),
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200, "{cost}");
+        let frames = sse_frames(&text);
+        let delta = frames
+            .iter()
+            .find(|(event, _)| event.as_deref() == Some("message_delta"))
+            .expect("message_delta");
+        let payload: Value = serde_json::from_str(&delta.1).unwrap();
+        assert!(
+            payload["x_opencode"].get("cost").is_none(),
+            "streamed cost {cost}: {payload}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2376,9 +2426,11 @@ async fn validation_messages_and_params_match_zod() {
         (mutate(json!({ "tools": [{ "name": "a" }] }), |_| {}), "tools.0.input_schema", "Invalid request body: `tools.0.input_schema` — Invalid input: expected record, received undefined"),
         (mutate(json!({ "tools": [{ "name": "a", "input_schema": [] }] }), |_| {}), "tools.0.input_schema", "Invalid request body: `tools.0.input_schema` — Invalid input: expected record, received array"),
         (mutate(json!({ "tools": [{ "name": "a", "input_schema": {}, "description": null }] }), |_| {}), "tools.0.description", "Invalid request body: `tools.0.description` — Invalid input: expected string, received null"),
+        (mutate(json!({ "tools": [{ "name": "", "input_schema": {} }] }), |_| {}), "tools.0.name", "Invalid request body: `tools.0.name` — Too small: expected string to have >=1 characters"),
         (mutate(json!({ "tool_choice": { "type": "bogus" } }), |_| {}), "tool_choice.type", "Invalid request body: `tool_choice.type` — Invalid discriminator value. Expected 'auto' | 'any' | 'none' | 'tool'"),
         (mutate(json!({ "tool_choice": {} }), |_| {}), "tool_choice.type", "Invalid request body: `tool_choice.type` — Invalid discriminator value. Expected 'auto' | 'any' | 'none' | 'tool'"),
         (mutate(json!({ "tool_choice": { "type": "tool" } }), |_| {}), "tool_choice.name", "Invalid request body: `tool_choice.name` — Invalid input: expected string, received undefined"),
+        (mutate(json!({ "tool_choice": { "type": "tool", "name": "" } }), |_| {}), "tool_choice.name", "Invalid request body: `tool_choice.name` — Too small: expected string to have >=1 characters"),
         (mutate(json!({ "tool_choice": { "type": "auto", "disable_parallel_tool_use": null } }), |_| {}), "tool_choice.disable_parallel_tool_use", "Invalid request body: `tool_choice.disable_parallel_tool_use` — Invalid input: expected boolean, received null"),
         (mutate(json!({ "thinking": { "type": "enabled", "budget_tokens": 0 } }), |_| {}), "thinking.budget_tokens", "Invalid request body: `thinking.budget_tokens` — Too small: expected number to be >=1"),
         (mutate(json!({ "thinking": { "type": "enabled", "budget_tokens": 0.5 } }), |_| {}), "thinking.budget_tokens", "Invalid request body: `thinking.budget_tokens` — Invalid input: expected int, received number"),

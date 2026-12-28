@@ -68,7 +68,8 @@ pub const BRIDGE_DENIED_ACTIONS: [&str; 8] = [
 pub const DEFAULT_STREAM_GAP_GRACE_MS: u64 = 5_000;
 /// Upper bound on the best-effort message reconciliation after a gap.
 pub const RECONCILE_TIMEOUT_MS: u64 = 2_000;
-/// Lower bound on the reconciliation timeout.
+/// Legacy lower bound retained for API compatibility; reconciliation now
+/// clamps strictly to the remaining request budget.
 pub const RECONCILE_MIN_TIMEOUT_MS: u64 = 250;
 /// Frames a single completion may buffer for a slow consumer.
 pub const MAX_QUEUED_EVENTS: u64 = 10_000;
@@ -689,9 +690,8 @@ impl CompletionStream {
 
     fn begin_attempt(&mut self) {
         let candidate = self.candidates[self.index].clone();
-        if candidate != self.request.model {
-            self.used_fallback = true;
-        }
+        self.model = candidate.clone();
+        self.used_fallback = candidate != self.request.model;
         let attempt_request = if candidate == self.request.model {
             self.request.clone()
         } else {
@@ -907,7 +907,7 @@ impl CompletionStream {
             );
             entry.usage = Some(self.latest_usage);
             entry.cost = self.latest_cost;
-            usage.record(entry);
+            usage.record_deferred(entry);
         }
 
         let log = &self.orchestrator.deps.log;
@@ -1060,7 +1060,13 @@ fn is_visible_content_event(event: &CompletionEvent) -> bool {
 }
 
 fn is_fallback_eligible(error: &ApiError) -> bool {
-    if error.code == "request_cancelled" || error.code == "upstream_unauthorized" {
+    if matches!(
+        error.code.as_str(),
+        "request_cancelled"
+            | "upstream_unauthorized"
+            | "event_stream_unavailable"
+            | "event_stream_lost"
+    ) {
         return false;
     }
     if matches!(error.status, 429 | 502 | 503) {
@@ -1718,6 +1724,7 @@ async fn prepare(
 #[derive(Default)]
 struct TurnGuardState {
     usage: Usage,
+    usage_observed: bool,
     total_cost: f64,
     cost_reported: bool,
     tokens_recorded: bool,
@@ -1799,7 +1806,16 @@ impl TurnCleanup {
     fn add_usage(&self, value: Usage) -> Usage {
         let mut state = self.lock();
         state.usage = add_usage(state.usage, value);
+        state.usage_observed = true;
         state.usage
+    }
+
+    fn usage_observed(&self) -> bool {
+        self.lock().usage_observed
+    }
+
+    fn mark_usage_observed(&self) {
+        self.lock().usage_observed = true;
     }
 
     fn add_cost(&self, cost: f64) {
@@ -2116,7 +2132,7 @@ impl Execute {
     fn terminal_error_event(&self, error: &ApiError) -> CompletionEvent {
         CompletionEvent::Error {
             error: error.clone(),
-            usage: Some(self.cleanup.usage()),
+            usage: self.cleanup.usage_observed().then(|| self.cleanup.usage()),
             cost: if self.cleanup.cost_reported() {
                 Some(self.cleanup.total_cost())
             } else {
@@ -2130,6 +2146,11 @@ impl Execute {
             self.safe_interrupt().await;
         }
         self.cleanup.record_token_usage_then_error(&error);
+        if self.saw_text {
+            // The Node oracle reports zero usage on an error that interrupted
+            // visible output even when no Usage event arrived.
+            self.cleanup.mark_usage_observed();
+        }
         // Release the sticky slot (and delete a fresh session) before the
         // terminal error event becomes visible: a consumer that stops on the
         // error must observe an already-clean session store.
@@ -2155,15 +2176,39 @@ impl Execute {
 
     async fn run(mut self) -> ExecuteOutcome {
         let events = self.deps.events.clone();
-        let ensure = events.ensure_connected(Duration::from_millis(5_000));
+        let connect_cancel = self.options.signal.clone();
+        let ensure = events
+            .ensure_connected_with_cancel(Duration::from_millis(5_000), connect_cancel.clone());
         let cancel = self.consumer_cancel.clone();
         tokio::pin!(ensure);
         let connected = tokio::select! {
             biased;
             _ = cancel.cancelled() => return self.abandon().await,
+            _ = async {
+                match &connect_cancel {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let error = abort_error(&self.options);
+                self.cleanup.mark_threw();
+                self.cleanup.cleanup().await;
+                return ExecuteOutcome::Thrown(error);
+            }
             result = &mut ensure => result,
         };
         if !connected {
+            if self
+                .options
+                .signal
+                .as_ref()
+                .is_some_and(CancelToken::is_cancelled)
+            {
+                let error = abort_error(&self.options);
+                self.cleanup.mark_threw();
+                self.cleanup.cleanup().await;
+                return ExecuteOutcome::Thrown(error);
+            }
             let error = ApiError::unavailable("OpenCode event stream is not connected.")
                 .with_code("event_stream_unavailable");
             self.cleanup.mark_threw();
@@ -2350,6 +2395,9 @@ impl Execute {
                 NextFrame::Frame(frame) => frame,
                 NextFrame::ConsumerGone => return self.abandon().await,
             };
+            let frame_orderable = frame
+                .created
+                .is_some_and(|created| created >= EPOCH_MS_FLOOR);
             let stale = frame
                 .created
                 .is_some_and(|created| created >= EPOCH_MS_FLOOR && created < self.turn_floor);
@@ -2408,7 +2456,10 @@ impl Execute {
                     "dropping an unattributable terminal frame from an earlier turn",
                 );
                 frame
-            } else if !self.saw_turn_owned_frame && is_terminal_only_frame(&frame.kind) {
+            } else if !self.saw_turn_owned_frame
+                && is_terminal_only_frame(&frame.kind)
+                && !frame_orderable
+            {
                 self.held_terminal = Some(frame);
                 continue;
             } else {
@@ -2926,8 +2977,14 @@ impl Execute {
 
     async fn recover_from_gap(&mut self) -> Result<Option<Recovered>, ApiError> {
         let remaining = self.deadline.saturating_sub(now_ms());
-        let timeout_ms = 1i64
-            .max((RECONCILE_TIMEOUT_MS as i64).min(remaining.max(RECONCILE_MIN_TIMEOUT_MS as i64)));
+        if remaining <= 0 {
+            self.deps.log.debug(
+                LogFields::new().string("sessionId", self.prepared.session_id.clone()),
+                "skipping session message reconciliation because the request budget is exhausted",
+            );
+            return Ok(None);
+        }
+        let timeout_ms = remaining.min(RECONCILE_TIMEOUT_MS as i64).max(1);
         let request = self.deps.client.get_messages(
             &self.prepared.session_id,
             GetMessagesOptions {
@@ -2973,8 +3030,8 @@ impl Execute {
                 }
             };
 
-        let mut belonging: Vec<AssistantMessage> = Vec::new();
-        for raw in messages {
+        let mut belonging: Vec<(usize, AssistantMessage)> = Vec::new();
+        for (index, raw) in messages.iter().enumerate() {
             let Message::Assistant(message) = raw else {
                 continue;
             };
@@ -2988,13 +3045,22 @@ impl Execute {
             {
                 continue;
             }
-            belonging.push(*message);
+            belonging.push((index, (**message).clone()));
         }
-        let Some(message) = belonging.pop() else {
+        let Some((message_index, message)) = belonging.pop() else {
             return Ok(None);
         };
-        let terminal =
-            message.finish.is_some() || message.time.completed.is_some() || message.error.is_some();
+        let execution_terminal = messages[message_index + 1..].iter().any(|raw| match raw {
+            Message::Idle(idle) => idle.outcome.is_some() || idle.error.is_some(),
+            _ => false,
+        });
+        let finishes_with_tool_calls = message.finish == Some(OpencodeFinish::ToolCalls)
+            || message.raw_finish.as_deref() == Some("tool-calls");
+        let terminal = if finishes_with_tool_calls && message.error.is_none() {
+            execution_terminal
+        } else {
+            message.finish.is_some() || message.time.completed.is_some() || message.error.is_some()
+        };
         if !terminal {
             return Ok(None);
         }

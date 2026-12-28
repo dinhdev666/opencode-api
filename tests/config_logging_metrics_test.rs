@@ -580,6 +580,26 @@ fn invalid_key_sets_refuse_to_start_instead_of_installing_the_default() {
 }
 
 #[test]
+fn read_only_admin_keys_are_parsed_and_redacted() {
+    let dir = tempdir();
+    let cwd = dir.path();
+    let config = load_ok(
+        &[
+            ("OPENCODE_API_KEYS", "tenant-key"),
+            ("OPENCODE_ADMIN_API_KEYS", "full-admin-key"),
+            ("OPENCODE_ADMIN_READONLY_API_KEYS", "read-admin-key"),
+        ],
+        cwd,
+    );
+    assert_eq!(config.admin_read_only_api_keys, vec!["read-admin-key"]);
+    assert!(!format!("{config:?}").contains("read-admin-key"));
+    assert_eq!(
+        load_err(&[("OPENCODE_ADMIN_READONLY_API_KEYS", " , ")], cwd),
+        "OPENCODE_ADMIN_READONLY_API_KEYS is set but contains no usable key. Provide at least one non-empty key, or unset the variable."
+    );
+}
+
+#[test]
 fn paths_are_resolved_relative_to_the_working_directory_and_home() {
     let dir = tempdir();
     let cwd = dir.path();
@@ -995,7 +1015,8 @@ fn key_policies_hash_literals_and_fingerprints_into_a_bounded_map() {
             "models": [" opencode/big-pickle ", "fast"],
             "maxConcurrent": 2,
             "tokenBudget": 1000,
-            "costBudget": 1.5
+            "costBudget": 1.5,
+            "budgetWindowMs": 60000
         },
         fingerprint_only: { "rpm": 30 },
         bare_hex: { "burst": 2 },
@@ -1020,6 +1041,7 @@ fn key_policies_hash_literals_and_fingerprints_into_a_bounded_map() {
             max_concurrent: Some(2),
             token_budget: Some(1000),
             cost_budget: Some(1.5),
+            budget_window_ms: Some(60_000),
         })
     );
     assert_eq!(
@@ -1051,11 +1073,11 @@ fn invalid_key_policies_refuse_startup_without_echoing_credentials() {
     let cases = [
         (
             "{not json",
-            "OPENCODE_KEY_POLICIES must be valid JSON: an object of { \"key:<16 hex>\": { rpm?, burst?, models?, maxConcurrent?, tokenBudget?, costBudget? } }.",
+            "OPENCODE_KEY_POLICIES must be valid JSON: an object of { \"key:<16 hex>\": { rpm?, burst?, models?, maxConcurrent?, tokenBudget?, costBudget?, budgetWindowMs? } }.",
         ),
         (
             "[]",
-            "OPENCODE_KEY_POLICIES must be a JSON object of { \"key:<16 hex>\": { rpm?, burst?, models?, maxConcurrent?, tokenBudget?, costBudget? } }.",
+            "OPENCODE_KEY_POLICIES must be a JSON object of { \"key:<16 hex>\": { rpm?, burst?, models?, maxConcurrent?, tokenBudget?, costBudget?, budgetWindowMs? } }.",
         ),
         (
             r#"{"tenant-secret-key":5}"#,
@@ -1063,7 +1085,7 @@ fn invalid_key_policies_refuse_startup_without_echoing_credentials() {
         ),
         (
             r#"{"tenant-secret-key":{"rpm":10,"limit":5}}"#,
-            "OPENCODE_KEY_POLICIES entry 0 has an unknown field; allowed fields are rpm, burst, models, maxConcurrent, tokenBudget, costBudget.",
+            "OPENCODE_KEY_POLICIES entry 0 has an unknown field; allowed fields are rpm, burst, models, maxConcurrent, tokenBudget, costBudget, budgetWindowMs.",
         ),
         (
             r#"{"tenant-secret-key":{"rpm":1.5}}"#,
@@ -1826,6 +1848,56 @@ fn error_serializer_allow_lists_safe_fields_and_never_logs_bodies_or_details() {
 
     let third = parse_line(&lines[2]);
     assert_eq!(third["err"]["message"], "just a string");
+}
+
+#[test]
+fn json_logger_emits_unique_reserved_fields() {
+    let dir = tempdir();
+    let cwd = dir.path();
+    let config = logger_config(&[("OPENCODE_LOG_LEVEL", "info")], cwd);
+    let lines = capture(&config, |log| {
+        log.info(
+            LogFields::new()
+                .string("service", "caller-supplied")
+                .string("instance", "caller-supplied")
+                .string("time", "caller-supplied")
+                .string("msg", "caller-supplied")
+                .string("custom", "kept"),
+            "opencode-api listening",
+        );
+    });
+    let line = &lines[0];
+    for key in ["service", "instance", "time", "msg"] {
+        assert_eq!(
+            line.matches(&format!("\"{key}\":")).count(),
+            1,
+            "duplicate {key} in {line}"
+        );
+    }
+    let record = parse_line(line);
+    assert_eq!(record["service"], "opencode-api");
+    assert_eq!(record["msg"], "opencode-api listening");
+    assert_eq!(record["custom"], "kept");
+}
+
+#[test]
+fn error_serializer_uses_opt_in_backtrace_capture() {
+    let error = ApiError::new(
+        502,
+        ErrorKind::UpstreamError,
+        "upstream failed",
+        Default::default(),
+    );
+    let safe = error_log_value(&error);
+    let expected = {
+        let backtrace = std::backtrace::Backtrace::capture();
+        if backtrace.status() == std::backtrace::BacktraceStatus::Captured {
+            backtrace.to_string()
+        } else {
+            String::new()
+        }
+    };
+    assert_eq!(safe["stack"].as_str().unwrap_or_default(), expected);
 }
 
 #[test]

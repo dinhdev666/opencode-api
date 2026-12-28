@@ -30,7 +30,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test                          # green on a fresh clone; the release smoke test is ignored by default
 cargo build --release
 cargo test --test smoke_release -- --ignored   # boots target/release/opencode-api, probes /health, requires clean SIGTERM exit
-cargo audit                         # RustSec advisories against Cargo.lock (cargo install cargo-audit --locked)
+cargo audit                         # RustSec advisories against Cargo.lock (cargo install cargo-audit --version 0.23.0 --locked)
 cargo run --quiet --bin lint-commits -- --head HEAD
 cargo run --quiet --bin lint-commits -- main HEAD   # every commit in a range, merges included
 ```

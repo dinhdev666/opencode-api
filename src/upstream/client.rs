@@ -11,10 +11,11 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
+use regex::Regex;
 use reqwest::header::{
     HeaderName, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER,
 };
@@ -35,7 +36,9 @@ use crate::types::opencode::{
     ProviderInfo, SessionInfo, SessionTime, StructuredError, StructuredErrorResponse, TokenCache,
     TokenUsage, ToolPartState, UserMessage, Variant,
 };
-use crate::upstream::process::{basic_auth_header, UpstreamControl, UpstreamEndpoint};
+use crate::upstream::process::{
+    basic_auth_header, redact_upstream_secret, UpstreamControl, UpstreamEndpoint,
+};
 use crate::upstream::tls::{apply_env_tls, apply_tls};
 use crate::CancelToken;
 
@@ -141,10 +144,10 @@ struct RawResponse {
 enum ExchangeError {
     /// The request failed before a response head was received (connection
     /// refused/reset, TLS, protocol error). Node's undici reports `fetch failed`.
-    Send,
+    Send(String),
     /// The response head arrived but the body stream failed (reset, truncated
     /// body, invalid chunk). Node's undici reports `terminated`.
-    Body,
+    Body(String),
     TooLarge {
         status: u16,
         max_bytes: u64,
@@ -334,16 +337,25 @@ impl OpencodeClient {
             .observe(&[("operation", operation)], started.elapsed().as_secs_f64());
     }
 
-    fn network_failure(&self, reason: &str, endpoint: &UpstreamEndpoint) -> ExchangeOutcome {
+    fn network_failure(
+        &self,
+        reason: &str,
+        detail: Option<&str>,
+        endpoint: &UpstreamEndpoint,
+    ) -> ExchangeOutcome {
+        let full_reason = match detail.map(str::trim).filter(|detail| !detail.is_empty()) {
+            Some(detail) => format!("{reason}: {detail}"),
+            None => reason.to_string(),
+        };
         self.upstream.mark_stale(
-            &format!("Upstream request failed: {reason}"),
+            &format!("Upstream request failed: {full_reason}"),
             Some(endpoint.generation),
         );
         ExchangeOutcome::Failed {
             outcome: "network_error".to_string(),
             error: ApiError::unavailable(format!("Could not reach the OpenCode server: {reason}"))
                 .with_code("upstream_unreachable"),
-            debug_err: Some(reason.to_string()),
+            debug_err: Some(full_reason),
         }
     }
 
@@ -357,7 +369,10 @@ impl OpencodeClient {
     ) -> ExchangeOutcome {
         let client = match &self.http {
             Ok(client) => client,
-            Err(_) => return self.network_failure("fetch failed", endpoint),
+            Err(reason) => {
+                let detail = client_build_failure_diagnostic(reason, endpoint);
+                return self.network_failure("fetch failed", Some(&detail), endpoint);
+            }
         };
         let mut request = client.request(options.method.to_reqwest(), build_url(endpoint, path));
         if let Some(authorization) = basic_auth_header(endpoint.password.as_deref()) {
@@ -383,7 +398,10 @@ impl OpencodeClient {
         }
         let max_bytes = self.config.max_upstream_response_bytes;
         let exchange_future = async move {
-            let response = request.send().await.map_err(|_| ExchangeError::Send)?;
+            let response = request
+                .send()
+                .await
+                .map_err(|error| ExchangeError::Send(reqwest_error_diagnostic(&error, endpoint)))?;
             let status = response.status().as_u16();
             if status == 401 {
                 // Release the body before throwing: dropping the response
@@ -398,7 +416,7 @@ impl OpencodeClient {
             }
             let content_type = header_value(&response, CONTENT_TYPE);
             let retry_after = header_value(&response, RETRY_AFTER);
-            let text = read_bounded_response(response, status, max_bytes).await?;
+            let text = read_bounded_response(response, status, max_bytes, endpoint).await?;
             Ok(RawResponse {
                 status,
                 content_type,
@@ -449,11 +467,11 @@ impl OpencodeClient {
                     debug_err: None,
                 }
             }
-            ExchangeResult::Done(Err(ExchangeError::Send)) => {
-                self.network_failure("fetch failed", endpoint)
+            ExchangeResult::Done(Err(ExchangeError::Send(detail))) => {
+                self.network_failure("fetch failed", Some(&detail), endpoint)
             }
-            ExchangeResult::Done(Err(ExchangeError::Body)) => {
-                self.network_failure("terminated", endpoint)
+            ExchangeResult::Done(Err(ExchangeError::Body(detail))) => {
+                self.network_failure("terminated", Some(&detail), endpoint)
             }
             ExchangeResult::Done(Ok(raw)) => {
                 self.classify_response(raw, endpoint, allow_empty_body)
@@ -797,6 +815,7 @@ async fn read_bounded_response(
     response: reqwest::Response,
     status: u16,
     max_bytes: u64,
+    endpoint: &UpstreamEndpoint,
 ) -> Result<String, ExchangeError> {
     if let Some(declared) = response
         .headers()
@@ -813,7 +832,8 @@ async fn read_bounded_response(
     let mut stream = response.bytes_stream();
     let mut bytes: Vec<u8> = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| ExchangeError::Body)?;
+        let chunk = chunk
+            .map_err(|error| ExchangeError::Body(reqwest_error_diagnostic(&error, endpoint)))?;
         let total = (bytes.len() as u64).saturating_add(chunk.len() as u64);
         if total > max_bytes {
             drop(stream);
@@ -822,6 +842,90 @@ async fn read_bounded_response(
         bytes.extend_from_slice(&chunk);
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn diagnostic_url_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r#"(?i)https?://[^\s\)\]\},;\"']+"#).expect("valid diagnostic url regex")
+    })
+}
+
+/// Remove URLs, endpoint hosts and the known password from transport
+/// diagnostics before they reach debug logs or `last_error`.
+fn sanitize_diagnostic(text: &str, endpoint: &UpstreamEndpoint) -> String {
+    let stripped = diagnostic_url_regex().replace_all(text, "[url]");
+    let mut sanitized = stripped.into_owned();
+    if let Some(host) = endpoint.url.host_str().filter(|host| !host.is_empty()) {
+        sanitized = sanitized.replace(host, "[host]");
+    }
+    redact_upstream_secret(&sanitized, endpoint.password.as_deref())
+}
+
+fn client_build_failure_diagnostic(reason: &str, endpoint: &UpstreamEndpoint) -> String {
+    format!(
+        "client build failed: {}",
+        sanitize_diagnostic(reason, endpoint)
+    )
+}
+
+/// Redacted classification and source chain for a reqwest failure.
+///
+/// The top-level reqwest display is skipped because it embeds the request URL;
+/// callers already preserve Node's `fetch failed` / `terminated` classification
+/// and only need the underlying cause for diagnostics.
+fn reqwest_error_diagnostic(error: &reqwest::Error, endpoint: &UpstreamEndpoint) -> String {
+    let mut classes: Vec<&str> = Vec::new();
+    if error.is_timeout() {
+        classes.push("timeout");
+    }
+    if error.is_connect() {
+        classes.push("connect");
+    }
+    if error.is_dns() {
+        classes.push("dns");
+    }
+    if error.is_request() {
+        classes.push("request");
+    }
+    if error.is_body() {
+        classes.push("body");
+    }
+    if error.is_decode() {
+        classes.push("decode");
+    }
+    if error.is_redirect() {
+        classes.push("redirect");
+    }
+    if error.is_builder() {
+        classes.push("builder");
+    }
+    if error.is_upgrade() {
+        classes.push("upgrade");
+    }
+    if error.is_status() {
+        classes.push("status");
+    }
+    let classification = if classes.is_empty() {
+        "transport".to_string()
+    } else {
+        classes.join("|")
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let mut source = std::error::Error::source(error);
+    while let Some(error) = source {
+        let text = sanitize_diagnostic(&error.to_string(), endpoint);
+        let text = text.trim().to_string();
+        if !text.is_empty() && !parts.contains(&text) {
+            parts.push(text);
+        }
+        source = error.source();
+    }
+    if parts.is_empty() {
+        classification
+    } else {
+        format!("{classification}: {}", parts.join(": "))
+    }
 }
 
 async fn wait_for_cancel(signal: Option<&CancelToken>) {
@@ -1394,5 +1498,35 @@ fn js_truthy(value: Option<&Value>) -> bool {
             .unwrap_or(false),
         Some(Value::String(value)) => !value.is_empty(),
         Some(Value::Array(_) | Value::Object(_)) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::upstream::process::EndpointSource;
+    use url::Url;
+
+    #[test]
+    fn client_build_diagnostics_keep_the_reason_and_redact_credentials() {
+        let endpoint = UpstreamEndpoint {
+            url: Url::parse("http://127.0.0.1:9").expect("valid endpoint"),
+            password: Some("build-secret".to_string()),
+            source: EndpointSource::Env,
+            binary: None,
+            pid: None,
+            version: None,
+            generation: 1,
+        };
+        let detail = client_build_failure_diagnostic(
+            "tls backend failed for http://user:url-secret@127.0.0.1:9 with build-secret",
+            &endpoint,
+        );
+        assert!(detail.starts_with("client build failed: "));
+        assert!(!detail.contains("http://"));
+        assert!(!detail.contains("url-secret"));
+        assert!(!detail.contains("build-secret"));
+        assert!(!detail.contains("127.0.0.1"));
+        assert!(detail.contains("tls backend failed"));
     }
 }

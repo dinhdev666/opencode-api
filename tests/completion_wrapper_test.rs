@@ -1485,6 +1485,204 @@ async fn records_retryable_failure_and_attempts_primary_when_all_candidates_are_
 }
 
 #[tokio::test]
+async fn event_stream_unavailable_does_not_poison_health_or_walk_fallbacks() {
+    let harness = Harness::start(HarnessOptions {
+        model_fallbacks: fallbacks(&[FALLBACK]),
+        log_level: LogLevel::Info,
+        capture_logs: true,
+        ..Default::default()
+    })
+    .await;
+    harness
+        .state
+        .event_unavailable
+        .store(true, Ordering::SeqCst);
+    harness.set_scripts(vec![rich_turn("fallback should not run", 0.25)]);
+
+    let error = tokio::time::timeout(Duration::from_secs(8), harness.collect(request()))
+        .await
+        .expect("event stream unavailable timeout")
+        .expect_err("event stream unavailable");
+    assert_eq!(error.status, 503);
+    assert_eq!(error.code, "event_stream_unavailable");
+    assert_eq!(created_models(&harness), vec!["seaglass-alpha-free"]);
+    assert!(harness.prompt_calls().is_empty());
+    assert!(
+        harness.deps.models.health_snapshot().entries.is_empty(),
+        "a gateway-local event-stream outage must not open a model cooldown"
+    );
+    assert!(harness.deps.models.is_model_healthy(PRIMARY));
+    assert!(harness.deps.models.is_model_healthy(FALLBACK));
+}
+
+#[tokio::test]
+async fn event_stream_lost_does_not_poison_model_health() {
+    let harness = Harness::start(HarnessOptions {
+        event_grace_ms: 50,
+        model_fallbacks: fallbacks(&[FALLBACK]),
+        log_level: LogLevel::Info,
+        capture_logs: true,
+        ..Default::default()
+    })
+    .await;
+    harness.set_scripts(vec![vec![
+        event(
+            "session.step.started",
+            json!({ "assistantMessageID": "msg_a1" }),
+        ),
+        event(
+            "session.text.delta",
+            json!({ "assistantMessageID": "msg_a1", "ordinal": 0, "delta": "partial" }),
+        ),
+    ]]);
+    let mut stream = run_completion(
+        request(),
+        harness.orchestrator(),
+        CompletionOptions {
+            request_id: Some("req-stream-lost".to_string()),
+            ..Default::default()
+        },
+    );
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("event timeout")
+            .expect("stream ended early");
+        if matches!(event, CompletionEvent::TextDelta { .. }) {
+            break;
+        }
+    }
+    harness.close_event_stream();
+    let rest = drain(&mut stream).await;
+    let error = error_of(&rest);
+    assert_eq!(error.status, 503);
+    assert_eq!(error.code, "event_stream_lost");
+    assert_eq!(created_models(&harness), vec!["seaglass-alpha-free"]);
+    assert_eq!(harness.prompt_calls().len(), 1);
+    assert!(
+        harness.deps.models.health_snapshot().entries.is_empty(),
+        "losing the event stream must not blame the model"
+    );
+    assert!(harness.deps.models.is_model_healthy(PRIMARY));
+    let finished = finished_lines(&harness);
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0]["model"], PRIMARY);
+    assert_eq!(finished[0]["outcome"], "failed");
+    assert_eq!(finished[0]["errorCode"], "event_stream_lost");
+    assert!(finished[0].get("fallbackFrom").is_none());
+}
+
+#[tokio::test]
+async fn failed_fallback_before_start_blames_the_fallback_in_ledger_and_audit() {
+    let harness = Harness::start(HarnessOptions {
+        model_fallbacks: fallbacks(&[FALLBACK]),
+        log_level: LogLevel::Info,
+        capture_logs: true,
+        ..Default::default()
+    })
+    .await;
+    let mut failure = ApiError::new(
+        429,
+        ErrorKind::RateLimitError,
+        "limited",
+        opencode_api::errors::ApiErrorOptions {
+            code: Some("provider.free-limit".to_string()),
+            ..Default::default()
+        },
+    );
+    failure.retry_after_ms = Some(60_000);
+    assert!(harness.deps.models.record_model_failure(PRIMARY, failure));
+    harness.push_create_error(
+        400,
+        json!({ "type": "invalid_request", "message": "bad fallback" }),
+    );
+
+    let error = harness
+        .collect(request())
+        .await
+        .expect_err("fallback failed before start");
+    assert_eq!(error.status, 400);
+    assert_eq!(error.code, "invalid_request");
+    assert_eq!(
+        created_models(&harness),
+        vec!["big-pickle"],
+        "the unhealthy primary must never be attempted"
+    );
+    assert!(harness.prompt_calls().is_empty());
+    let snapshot = harness.usage.snapshot();
+    assert_eq!(
+        snapshot.by_model.get(FALLBACK).map(|entry| entry.turns),
+        Some(1)
+    );
+    assert!(
+        snapshot.by_model.get(PRIMARY).is_none(),
+        "the ledger must not blame the unattempted primary"
+    );
+    let finished = finished_lines(&harness);
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0]["model"], FALLBACK);
+    assert_eq!(finished[0]["fallbackFrom"], PRIMARY);
+    assert_eq!(finished[0]["attempts"], 1);
+    assert_eq!(finished[0]["outcome"], "failed");
+    assert_eq!(finished[0]["errorCode"], "invalid_request");
+}
+
+#[tokio::test]
+async fn fallback_failure_then_primary_success_has_no_fallback_metadata() {
+    let harness = Harness::start(HarnessOptions {
+        model_fallbacks: fallbacks(&[FALLBACK]),
+        log_level: LogLevel::Info,
+        capture_logs: true,
+        ..Default::default()
+    })
+    .await;
+    let mut failure = ApiError::new(
+        429,
+        ErrorKind::RateLimitError,
+        "limited",
+        opencode_api::errors::ApiErrorOptions {
+            code: Some("provider.free-limit".to_string()),
+            ..Default::default()
+        },
+    );
+    failure.retry_after_ms = Some(60_000);
+    assert!(harness.deps.models.record_model_failure(PRIMARY, failure));
+    harness.push_create_error(
+        503,
+        json!({ "type": "overloaded_error", "message": "fallback busy" }),
+    );
+    harness.set_scripts(vec![rich_turn("primary answer", 0.25)]);
+
+    let result = harness.collect(request()).await.expect("collect");
+    assert_eq!(result.text, "primary answer");
+    assert_eq!(result.model, PRIMARY);
+    assert_eq!(result.fallback_from, None);
+    assert_eq!(result.fallback_attempts, None);
+    assert_eq!(
+        created_models(&harness),
+        vec!["big-pickle", "seaglass-alpha-free"]
+    );
+    let snapshot = harness.usage.snapshot();
+    assert_eq!(
+        snapshot.by_model.get(PRIMARY).map(|entry| entry.turns),
+        Some(1)
+    );
+    assert!(
+        snapshot.by_model.get(FALLBACK).is_none(),
+        "the failed fallback attempt must not own the settled turn"
+    );
+    let finished = finished_lines(&harness);
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0]["model"], PRIMARY);
+    assert_eq!(finished[0]["attempts"], 2);
+    assert_eq!(finished[0]["outcome"], "success");
+    assert!(
+        finished[0].get("fallbackFrom").is_none(),
+        "the primary answered, so the audit must not report a fallback"
+    );
+}
+
+#[tokio::test]
 async fn caller_cancel_during_prompt_does_not_fallback_and_settles_cancelled() {
     let harness = Harness::start(HarnessOptions {
         model_fallbacks: fallbacks(&[FALLBACK]),
@@ -1999,6 +2197,77 @@ async fn operator_cancel_by_turn_id_pre_output_is_request_cancelled_and_never_fa
         0.0
     );
     wait_for_sessions_empty(&harness).await;
+}
+
+#[tokio::test]
+async fn operator_cancel_during_event_stream_connect_returns_promptly() {
+    let harness = Harness::start(HarnessOptions {
+        model_fallbacks: fallbacks(&[FALLBACK]),
+        log_level: LogLevel::Info,
+        capture_logs: true,
+        ..Default::default()
+    })
+    .await;
+    harness
+        .state
+        .event_unavailable
+        .store(true, Ordering::SeqCst);
+    harness.set_scripts(vec![rich_turn("fallback should not run", 0.25)]);
+    let runner = harness.orchestrator();
+    let task = tokio::spawn(async move {
+        collect_completion(
+            request_with_secret(),
+            runner,
+            CompletionOptions {
+                request_id: Some("req-connect-cancel".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+    harness.wait_for_create(1).await;
+    wait_until(
+        || harness.deps.events.started(),
+        Duration::from_secs(2),
+        "event stream connect wait",
+    )
+    .await;
+    let turn = harness
+        .turns
+        .list(TurnListFilter::new())
+        .into_iter()
+        .next()
+        .expect("registered turn");
+    let started = Instant::now();
+    assert!(harness.turns.cancel(&turn.turn_id));
+    let error = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("cancel during connect must not wait for the five second connect timeout")
+        .expect("join")
+        .expect_err("cancelled");
+    assert!(started.elapsed() < Duration::from_millis(800));
+    assert_eq!(error.status, 503);
+    assert_eq!(error.code, "request_cancelled");
+    assert_eq!(error.message, "The request was cancelled by an operator.");
+    assert_eq!(created_models(&harness), vec!["seaglass-alpha-free"]);
+    assert!(harness.prompt_calls().is_empty());
+    assert!(
+        harness.deps.models.health_snapshot().entries.is_empty(),
+        "operator cancellation must not record a model failure"
+    );
+    let totals = harness.usage.snapshot().totals;
+    assert_eq!(totals.turns, 1);
+    assert_eq!(totals.cancelled, 1);
+    assert_eq!(totals.failed, 0);
+    let finished = finished_lines(&harness);
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0]["requestId"], "req-connect-cancel");
+    assert_eq!(finished[0]["outcome"], "cancelled");
+    assert_eq!(finished[0]["errorCode"], "request_cancelled");
+    assert!(finished[0].get("fallbackFrom").is_none());
+    assert_eq!(harness.turns.size(), 0);
+    wait_for_sessions_empty(&harness).await;
+    harness.wait_for_deleted(1).await;
 }
 
 #[tokio::test]

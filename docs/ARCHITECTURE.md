@@ -266,13 +266,14 @@ sticky sessions, prompting and event interpretation.
 The crate root (`src/lib.rs`) exposes the modules below. `AppContext`
 (`src/context.rs`) is built once at startup and is the shared state handed to
 every route: `config`, `log`, `metrics`, `upstream` process supervisor, `client`,
-`events`, `models`, `sessions`, `drain`, `usage`, `turns` and `completion`
-(`Arc<dyn CompletionRunner>`). Tests may substitute a scripted runner for
-`completion`.
+`events`, `models`, `sessions`, `drain`, `usage`, `turns`, `response_state` and
+`completion` (`Arc<dyn CompletionRunner>`). Tests may substitute a scripted
+runner for `completion`.
 
 | Module area | Responsibility |
 | --- | --- |
-| `src/main.rs`, `src/lib.rs`, `src/startup.rs`, `src/version.rs` | Process entry, `.env`/config load, startup warnings, `setup` and `healthcheck`, signal handlers, warm-up, bounded graceful shutdown, version/service constants |
+| `src/main.rs`, `src/lib.rs`, `src/startup.rs`, `src/version.rs` | Process entry, `.env`/config load, startup warnings, `setup`, `healthcheck`, `doctor`, `openapi`, signal handlers, warm-up, bounded graceful shutdown, version/service constants |
+| `src/openapi.rs`, `src/response_state.rs` | Generated OpenAPI 3.1 contract and bounded opt-in Responses chaining state |
 | `src/config.rs` | Every environment variable and `.env` parsing, defaults, limits, key policies, model aliases/fallbacks, `.env` precedence, validation diagnostics, extra CA bundle path (`NODE_EXTRA_CA_CERTS`) |
 | `src/auth.rs` | Path classification (`classify_path`), caller/admin/metrics authentication, key fingerprints, timing-safe comparison |
 | `src/errors.rs` | `ApiError` taxonomy, OpenAI/Anthropic error envelopes, upstream error mapping |
@@ -350,6 +351,37 @@ every route: `config`, `log`, `metrics`, `upstream` process supervisor, `client`
   * balance `active_streams` in every exit path and always close the writer.
 * Sticky session records must never stay busy after abort, timeout or failure;
   release/cleanup runs on every exit path.
+* Event-stream failures (`event_stream_unavailable`, `event_stream_lost`) are
+  gateway-local and must not open model-health cooldowns or trigger fallback
+  chains. Model health keys normalize aliases, `#variant`, bare ids and display
+  names to the canonical base model; `ModelHealthRegistry::reset/reset_all` and
+  `ModelRegistry::reset_model_health/reset_all_model_health` expose explicit
+  circuit-breaker resets.
+* Terminal-only event frames with an unorderable `created` are held until a
+  turn-owned frame arrives; orderable frames at/after the turn floor process
+  immediately. Gap recovery rejects intermediate `tool-calls` steps unless
+  execution-level terminal proof is present, and reconciliation skips/clamps
+  when the remaining request budget is exhausted.
+* Mutating admin operations use RAII in-flight guards and emit structured
+  `admin mutation` audit events. `OPENCODE_ADMIN_READONLY_API_KEYS` grants
+  `GET`/`HEAD` admin access only; mutations answer `403 permission_error`.
+* Key-policy budgets may use rolling `budgetWindowMs` windows; targeted
+  `DELETE /admin/usage/{key}` resets one caller's budget counters while global
+  ledger history remains intact. `/admin/models/health/reset` clears all
+  circuit-breaker cooldowns.
+* Idempotency and usage-ledger persistence snapshot under their state locks and
+  perform file encoding/fsync off the lock; idempotency uses a coalescing
+  background writer (`flush_persistence()` for explicit durability) and usage
+  settlement uses deferred blocking-pool writes. HTTP metrics fold arbitrary
+  methods into `other` and track actual response-header emission so aborted
+  requests before headers record `499`.
+* Responses state chaining is opt-in (`OPENCODE_RESPONSES_STATE=true`), bounded
+  in memory, isolated by caller fingerprint, and lost on restart. With the flag
+  off, `previous_response_id`/`conversation` retain the documented `400`.
+* Spawned CLI children run in a dedicated process group/Job Object so shutdown
+  and restart terminate descendants; Linux local-file reads fail closed when the
+  opened `/proc/self/fd` path cannot be verified. Media fetches reuse a
+  request/batch-scoped client and cache parsed `NODE_EXTRA_CA_CERTS`.
 * No new runtime dependency without justification; `Cargo.lock` is committed.
 
 ## 6. Response-shaping decisions already taken
@@ -394,7 +426,8 @@ every route: `config`, `log`, `metrics`, `upstream` process supervisor, `client`
   they reject every field that would change the shape of the response
   (`logprobs`/`top_logprobs` when requested, non-text `modalities`, `audio`,
   `prediction`, `store: true`, `web_search_options`, legacy
-  `functions`/`function_call`, `previous_response_id`, non-empty `include`,
+  `functions`/`function_call`, stateful Responses fields unless
+  `OPENCODE_RESPONSES_STATE=true`, non-empty `include`,
   `best_of`, `suffix`, `json_schema`/`text.format` with `strict: true`, media parts
   on a role that cannot carry them, and any `detail` other than `"auto"`) with
   `400 unsupported_parameter` naming the field in `param`. An invalid
@@ -468,7 +501,9 @@ every route: `config`, `log`, `metrics`, `upstream` process supervisor, `client`
   ends with `finishReason: "error"`, and the streamed form emits a terminal
   `response.failed` event (the `event: error` frame is kept for compatibility).
 * `/ready` is public and therefore reads **cached** state only; it answers `503`
-  until an upstream endpoint is resolved and a model catalogue has been loaded.
+  while draining, until an upstream endpoint is resolved and a non-empty model
+  catalogue has been loaded, and while a started upstream event stream is
+  disconnected (a stream that was never started is not required by the probe).
   Forcing a refresh happens through `POST /admin/models/refresh`, which is
   authenticated.
 * `GET /admin/config` returns the effective configuration with the API keys and
