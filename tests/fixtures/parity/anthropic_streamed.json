@@ -1,0 +1,158 @@
+{
+  "scenario": "anthropic_streamed",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-transform",
+        "content-type": "text/event-stream; charset=utf-8",
+        "x-accel-buffering": "no",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": [
+        {
+          "event": "message_start",
+          "data": {
+            "message": {
+              "content": [],
+              "id": "<msg#1>",
+              "model": "opencode/big-pickle",
+              "role": "assistant",
+              "stop_reason": null,
+              "stop_sequence": null,
+              "type": "message",
+              "usage": {
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "input_tokens": 0,
+                "output_tokens": 0
+              },
+              "x_opencode": {
+                "unapplied": [
+                  "max_tokens"
+                ]
+              }
+            },
+            "type": "message_start"
+          }
+        },
+        {
+          "event": "content_block_start",
+          "data": {
+            "content_block": {
+              "text": "",
+              "type": "text"
+            },
+            "index": 0,
+            "type": "content_block_start"
+          }
+        },
+        {
+          "event": "content_block_delta",
+          "data": {
+            "delta": {
+              "text": "Hello",
+              "type": "text_delta"
+            },
+            "index": 0,
+            "type": "content_block_delta"
+          }
+        },
+        {
+          "event": "content_block_delta",
+          "data": {
+            "delta": {
+              "text": " world",
+              "type": "text_delta"
+            },
+            "index": 0,
+            "type": "content_block_delta"
+          }
+        },
+        {
+          "event": "content_block_stop",
+          "data": {
+            "index": 0,
+            "type": "content_block_stop"
+          }
+        },
+        {
+          "event": "message_delta",
+          "data": {
+            "delta": {
+              "stop_reason": "end_turn",
+              "stop_sequence": null
+            },
+            "type": "message_delta",
+            "usage": {
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 0,
+              "input_tokens": 12,
+              "output_tokens": 9
+            },
+            "x_opencode": {
+              "reasoning": {
+                "enabled": false,
+                "note": "no thinking effort requested",
+                "requested": false
+              },
+              "unapplied": [
+                "max_tokens"
+              ]
+            }
+          }
+        },
+        {
+          "event": "message_stop",
+          "data": {
+            "type": "message_stop"
+          }
+        }
+      ]
+    }
+  ],
+  "upstream_requests": [
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "agent": "build",
+        "location": {
+          "directory": "<DATA_DIR>/workspace"
+        },
+        "metadata": {
+          "gateway": "opencode-api",
+          "surface": "anthropic.messages"
+        },
+        "model": {
+          "id": "big-pickle",
+          "providerID": "opencode"
+        },
+        "title": "Say hello."
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/ses_test/prompt",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "text": "Say hello."
+      }
+    }
+  ],
+  "files": {},
+  "metrics": null
+}

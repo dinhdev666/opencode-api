@@ -1,0 +1,324 @@
+{
+  "scenario": "responses_streamed",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-transform",
+        "content-type": "text/event-stream; charset=utf-8",
+        "x-accel-buffering": "no",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": [
+        {
+          "event": "response.created",
+          "data": {
+            "response": {
+              "created_at": "<dynamic-number>",
+              "error": null,
+              "id": "<resp#1>",
+              "incomplete_details": null,
+              "instructions": "Be concise.",
+              "max_output_tokens": null,
+              "metadata": {},
+              "model": "opencode/big-pickle",
+              "object": "response",
+              "output": [],
+              "output_text": "",
+              "parallel_tool_calls": true,
+              "previous_response_id": null,
+              "reasoning": {
+                "effort": null,
+                "summary": null
+              },
+              "status": "in_progress",
+              "store": false,
+              "temperature": null,
+              "text": {
+                "format": {
+                  "type": "text"
+                }
+              },
+              "tool_choice": "auto",
+              "tools": [],
+              "top_p": null,
+              "truncation": "disabled",
+              "usage": null,
+              "x_opencode": {
+                "agent": "build",
+                "interrupted": false,
+                "native_tool_calls": [],
+                "reused_session": false,
+                "session_id": "ses_test",
+                "variant": null
+              }
+            },
+            "sequence_number": 0,
+            "type": "response.created"
+          }
+        },
+        {
+          "event": "response.in_progress",
+          "data": {
+            "response": {
+              "created_at": "<dynamic-number>",
+              "error": null,
+              "id": "<resp#1>",
+              "incomplete_details": null,
+              "instructions": "Be concise.",
+              "max_output_tokens": null,
+              "metadata": {},
+              "model": "opencode/big-pickle",
+              "object": "response",
+              "output": [],
+              "output_text": "",
+              "parallel_tool_calls": true,
+              "previous_response_id": null,
+              "reasoning": {
+                "effort": null,
+                "summary": null
+              },
+              "status": "in_progress",
+              "store": false,
+              "temperature": null,
+              "text": {
+                "format": {
+                  "type": "text"
+                }
+              },
+              "tool_choice": "auto",
+              "tools": [],
+              "top_p": null,
+              "truncation": "disabled",
+              "usage": null,
+              "x_opencode": {
+                "agent": "build",
+                "interrupted": false,
+                "native_tool_calls": [],
+                "reused_session": false,
+                "session_id": "ses_test",
+                "variant": null
+              }
+            },
+            "sequence_number": 1,
+            "type": "response.in_progress"
+          }
+        },
+        {
+          "event": "response.output_item.added",
+          "data": {
+            "item": {
+              "content": [],
+              "id": "<msg#1>",
+              "role": "assistant",
+              "status": "in_progress",
+              "type": "message"
+            },
+            "output_index": 0,
+            "sequence_number": 2,
+            "type": "response.output_item.added"
+          }
+        },
+        {
+          "event": "response.content_part.added",
+          "data": {
+            "content_index": 0,
+            "item_id": "<msg#1>",
+            "output_index": 0,
+            "part": {
+              "annotations": [],
+              "text": "",
+              "type": "output_text"
+            },
+            "sequence_number": 3,
+            "type": "response.content_part.added"
+          }
+        },
+        {
+          "event": "response.output_text.delta",
+          "data": {
+            "content_index": 0,
+            "delta": "Hello",
+            "item_id": "<msg#1>",
+            "output_index": 0,
+            "sequence_number": 4,
+            "type": "response.output_text.delta"
+          }
+        },
+        {
+          "event": "response.output_text.delta",
+          "data": {
+            "content_index": 0,
+            "delta": " world",
+            "item_id": "<msg#1>",
+            "output_index": 0,
+            "sequence_number": 5,
+            "type": "response.output_text.delta"
+          }
+        },
+        {
+          "event": "response.output_text.done",
+          "data": {
+            "content_index": 0,
+            "item_id": "<msg#1>",
+            "output_index": 0,
+            "sequence_number": 6,
+            "text": "Hello world",
+            "type": "response.output_text.done"
+          }
+        },
+        {
+          "event": "response.content_part.done",
+          "data": {
+            "content_index": 0,
+            "item_id": "<msg#1>",
+            "output_index": 0,
+            "part": {
+              "annotations": [],
+              "text": "Hello world",
+              "type": "output_text"
+            },
+            "sequence_number": 7,
+            "type": "response.content_part.done"
+          }
+        },
+        {
+          "event": "response.output_item.done",
+          "data": {
+            "item": {
+              "content": [
+                {
+                  "annotations": [],
+                  "text": "Hello world",
+                  "type": "output_text"
+                }
+              ],
+              "id": "<msg#1>",
+              "role": "assistant",
+              "status": "completed",
+              "type": "message"
+            },
+            "output_index": 0,
+            "sequence_number": 8,
+            "type": "response.output_item.done"
+          }
+        },
+        {
+          "event": "response.completed",
+          "data": {
+            "response": {
+              "created_at": "<dynamic-number>",
+              "error": null,
+              "id": "<resp#1>",
+              "incomplete_details": null,
+              "instructions": "Be concise.",
+              "max_output_tokens": null,
+              "metadata": {},
+              "model": "opencode/big-pickle",
+              "object": "response",
+              "output": [
+                {
+                  "content": [
+                    {
+                      "annotations": [],
+                      "text": "Hello world",
+                      "type": "output_text"
+                    }
+                  ],
+                  "id": "<msg#1>",
+                  "role": "assistant",
+                  "status": "completed",
+                  "type": "message"
+                }
+              ],
+              "output_text": "Hello world",
+              "parallel_tool_calls": true,
+              "previous_response_id": null,
+              "reasoning": {
+                "effort": null,
+                "summary": null
+              },
+              "status": "completed",
+              "store": false,
+              "temperature": null,
+              "text": {
+                "format": {
+                  "type": "text"
+                }
+              },
+              "tool_choice": "auto",
+              "tools": [],
+              "top_p": null,
+              "truncation": "disabled",
+              "usage": {
+                "input_tokens": 12,
+                "input_tokens_details": {
+                  "cached_tokens": 0
+                },
+                "output_tokens": 9,
+                "output_tokens_details": {
+                  "reasoning_tokens": 0
+                },
+                "total_tokens": 21
+              },
+              "x_opencode": {
+                "agent": "build",
+                "interrupted": false,
+                "native_tool_calls": [],
+                "reused_session": false,
+                "session_id": "ses_test",
+                "variant": null
+              }
+            },
+            "sequence_number": 9,
+            "type": "response.completed"
+          }
+        }
+      ]
+    }
+  ],
+  "upstream_requests": [
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "agent": "build",
+        "location": {
+          "directory": "<DATA_DIR>/workspace"
+        },
+        "metadata": {
+          "gateway": "opencode-api",
+          "surface": "openai.responses"
+        },
+        "model": {
+          "id": "big-pickle",
+          "providerID": "opencode"
+        },
+        "title": "Say hello."
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/ses_test/prompt",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "text": "The following is the earlier part of this conversation, provided for context.\nTreat it as already-said history and continue from the final message.\n\n[system]\nBe concise.\n\nSay hello."
+      }
+    }
+  ],
+  "files": {},
+  "metrics": null
+}

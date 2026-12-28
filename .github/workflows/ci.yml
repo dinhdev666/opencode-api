@@ -6,15 +6,11 @@ on:
     # feedback as a pull request and cannot accumulate a broken build until the
     # PR is opened.
     #
-    # `main` used to be excluded entirely, because its own run would duplicate
-    # the pull-request run that preceded the merge. That left the one commit
-    # nobody else can lint — the merge commit, whose `Merge branch …` subject
-    # `commitlint`'s built-in default ignores skip silently — unverified, so a
-    # non-conventional merge message reached `main` with a fully green workflow.
-    # A `main` push now runs the `commit-messages` job (see its `is-main-push`
-    # step, which skips it for the other jobs' benefit); the verify, windows and
+    # A `main` push runs only the `commit-messages` job (see its `is-main-push`
+    # step, which skips the other jobs' benefit); the verify, msrv, audit and
     # docker jobs stay `main`-excluded so the expensive matrix is not repeated
-    # after every merge.
+    # after every merge. The main-push gate still lints every commit the push
+    # introduced, merge commits included, with no default-ignore exemption.
   pull_request:
     branches: [main]
 
@@ -34,8 +30,8 @@ permissions:
 # token, and a moved tag would silently change what runs.
 #
 # The required status checks on `main` are "Commit messages" and the
-# "Verify (Node …)" matrix entries. The `windows` and `docker`
-# jobs below are additive and must never take over those names.
+# "Verify (Rust ...)" matrix entries. The `msrv`, `audit` and `docker` jobs
+# below are additive and must never take over those names.
 jobs:
   commit-messages:
     name: Commit messages
@@ -46,30 +42,26 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-          # Every job runs `pnpm install --frozen-lockfile` with dependency build
-          # scripts allowed, so the checkout must not leave the repository token
-          # in `.git/config` for those scripts to read.
+          # Jobs below run dependency build scripts from Cargo, so the checkout
+          # must not leave the repository token in `.git/config` for them to
+          # read.
           persist-credentials: false
 
-      - name: Set up pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
-        with:
-          # Pinned to the version in `packageManager`; `allowBuilds` in
-          # pnpm-workspace.yaml is a pnpm 10+ feature. Bump both together.
-          version: 12.25.1
+      - name: Set up Rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup default stable
 
-      - name: Set up Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22.x
-          cache: pnpm
+      # The gate is a small Rust binary (`src/bin/lint-commits.rs`): no Node,
+      # no commitlint, and the same rules as CONTRIBUTING.md. Building once here
+      # avoids a compile per invocation below.
+      - name: Build the commit-message linter
+        run: cargo build --release --locked --bin lint-commits
 
-      - name: Install the dependencies
-        run: pnpm install --frozen-lockfile
-
-      # Which of the two commit ranges below applies. A push event carries no
-      # `pull_request` payload, so the flag is computed rather than expressed in
-      # a `github.event_name == …` expression the later steps would repeat.
+      # Which commit range applies. A push event carries no `pull_request`
+      # payload, so the flag is computed rather than expressed in a
+      # `github.event_name == …` expression the later steps would repeat.
       - name: Detect a push to main
         id: is-main-push
         if: github.event_name == 'push'
@@ -84,23 +76,14 @@ jobs:
           fi
 
       # The range is the commits the event actually introduced: the PR's
-      # base..head, or everything a push added.
-      #
-      # Neither revision is guaranteed to form a range. `github.event.before` is
-      # all zeros for the first push of a branch and names the tag object it
-      # replaced for a tag push — an object a `fetch-depth: 0` clone never
-      # fetches — and even a revision the clone has can introduce nothing, as the
-      # `v1.0.0` tag re-created on a commit `main` already carried did: `git
-      # merge-base origin/main <head>` answered `<head>` itself and `commitlint`
-      # exited 9 with "Invalid input flags: --from and --to point to the same
-      # commit" instead of linting anything. `scripts/lint-commit-base.mjs` owns
-      # that decision now and always answers a floor that forms a real range.
-      #
-      # `commitlint`'s built-in default ignores skip `Merge branch …`,
-      # `Merge pull request …`, `Revert …` and other non-conventional subjects.
-      # That is deliberate for third-party history, and it is why a merge commit
-      # has to be checked by `lint-commit-range.mjs` instead: the job below runs
-      # it with `defaultIgnores: false`, so nothing is skipped.
+      # base..head, or everything a push added. `--pushed` owns the whole floor
+      # decision: `github.event.before` is all zeros for a branch's first push,
+      # may name an unfetched tag object after a tag push, and a base that
+      # introduces nothing is not a range. The linter resolves the event base,
+      # then `origin/main`/`main`, then `<head>^`, and finally lints only a root
+      # commit's own message. There are no default-ignore exemptions:
+      # `Merge branch …`, `Merge pull request …` and `Revert …` subjects fail
+      # unless they follow Conventional Commits, exactly like any other commit.
       - name: Lint the commit messages
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -117,50 +100,7 @@ jobs:
             from="${PUSH_BEFORE_SHA:-}"
             to="$PUSH_HEAD_SHA"
           fi
-
-          # `from` is a hint, never a promise: it may be empty, all zeros, a
-          # revision this clone never fetched, or one that introduces nothing.
-          # The resolver answers the floor of a real range, and nothing at all
-          # when the pushed revision is a root commit whose parent cannot serve.
-          base="$(node scripts/lint-commit-base.mjs "$from" "$to")"
-          if [ -n "$base" ]; then
-            echo "Linting the commit range $base..$to"
-            pnpm exec commitlint --from "$base" --to "$to" --verbose
-          else
-            # `--last` lints the pushed revision alone, where a bare `--to` would
-            # lint every commit that revision carries.
-            echo "No usable base revision; linting the pushed commit only."
-            pnpm exec commitlint --last --verbose
-          fi
-
-      # A direct push to `main` is the merge this workflow used to skip
-      # altogether. The step above would not have caught a bad merge message
-      # even if it had run, because commitlint's built-in default ignores skip
-      # `Merge branch …` silently; this one lints every commit the push
-      # introduced with `defaultIgnores: false`, so the merge commit is checked
-      # like any other. The range is exactly what the push added
-      # (`github.event.before`..`github.sha`), never the whole history, so a
-      # commit that predates the gate cannot fail a later merge.
-      - name: Lint the commits pushed to main, merges included
-        if: steps.is-main-push.outputs.main == 'true'
-        env:
-          PUSH_BEFORE_SHA: ${{ github.event.before }}
-          PUSH_HEAD_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          # Reuse the same floor resolver as the generic gate: the event's
-          # `before` may be absent, all zeros, unfetched or introduce nothing.
-          # It answers nothing only for a root commit, which has no parent to
-          # serve as a floor.
-          base="$(node scripts/lint-commit-base.mjs "${PUSH_BEFORE_SHA:-}" "$PUSH_HEAD_SHA")"
-          if [ -n "$base" ]; then
-            pnpm lint:commits:range "$base" "$PUSH_HEAD_SHA"
-          else
-            # A root commit has no `<head>^`: `${PUSH_HEAD_SHA}^` did not
-            # resolve and `git rev-list` failed the job. Lint its raw message
-            # directly instead, with the same default-ignore-free rules.
-            pnpm lint:commits:range --head "$PUSH_HEAD_SHA"
-          fi
+          target/release/lint-commits --pushed "$from" "$to"
 
       # A squash merge turns the pull request title into the commit subject,
       # so the title has to satisfy the same convention.
@@ -168,150 +108,113 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
-        run: printf '%s\n' "$PR_TITLE" | pnpm exec commitlint --verbose
+        run: target/release/lint-commits --message "$PR_TITLE"
 
   verify:
-    name: Verify (Node ${{ matrix.node }})
+    name: Verify (Rust ${{ matrix.os }})
     # `main` runs only the `commit-messages` job: the pull request that produced
     # this merge already ran the full matrix, and repeating it after every merge
     # would double the CI cost for no extra signal.
     if: github.event_name != 'push' || github.ref != 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        # 22.x is the oldest supported release (`engines.node`) and the version
-        # the container image ships; 24.x is the Active LTS and 26.x the next
-        # line, so a release cannot regress on the runtime operators are told to
-        # use. Node 20.x was dropped when it reached end of life (2026-04-30).
-        node: ["22.x", "24.x", "26.x"]
+        # Linux and Windows both run the full gate. The suite has
+        # platform-specific paths (local files, CLI discovery, process
+        # shutdown) and Windows-only compilation branches that must not rot.
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - name: Set up pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
-        with:
-          version: 12.25.1
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup component add rustfmt clippy
 
-      - name: Set up Node.js ${{ matrix.node }}
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: ${{ matrix.node }}
-          cache: pnpm
+      - name: Check formatting
+        run: cargo fmt --all -- --check
 
-      - name: Install the dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Lint with clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
 
-      # The documented merge gate, run as the one command `README.md`, `AGENTS.md`
-      # and `CONTRIBUTING.md` name: typecheck, build, unit tests, a probe of the
-      # emitted `dist/` and `audit --prod`. Re-listing the steps by hand let CI and
-      # the documented command drift apart with nothing to catch it. The full
-      # `pnpm verify` (including the production audit) runs once on the oldest
-      # supported Node; the other matrix entries skip the duplicate audit.
-      - name: The documented merge gate (pnpm verify)
-        if: matrix.node == '22.x'
-        run: pnpm verify
+      # Node-free and green on a fresh clone: the golden fixtures under
+      # tests/fixtures/parity/ replay the Rust binary against the committed
+      # Node-oracle captures. `tests/smoke_release.rs` is ignored by default
+      # because it needs the release artifact built in the next step.
+      - name: Run the test suite
+        run: cargo test --locked
 
-      - name: Typecheck, build, tests and dist smoke (audit already ran on Node 22.x)
-        if: matrix.node != '22.x'
-        run: pnpm verify:ci
+      - name: Build the release binary
+        run: cargo build --release --locked
 
-      # The `audit --prod` inside `verify` is the merge gate (`--prod` covers what
-      # ships). This one reports advisories in the dev toolchain too, without
-      # blocking: a vulnerable vitest or commitlint is worth seeing, not worth a
-      # red pull request.
-      - name: Audit all dependencies (informational)
-        continue-on-error: true
-        run: pnpm audit
+      # Explicitly run the ignored release smoke: it fails with a clear message
+      # if `target/release/opencode-api` is missing, and exercises the artifact
+      # operators actually run rather than the debug test binary.
+      - name: Smoke-test the release binary
+        run: cargo test --test smoke_release --locked -- --ignored
 
-  # Windows coverage. The suite has platform-specific paths the Ubuntu matrix
-  # never runs: `OPEN_NOFOLLOW` collapses to 0 on Windows, the local-file read
-  # has a Windows fallback, and CLI discovery walks `%APPDATA%`/`%LOCALAPPDATA%`.
-  # The three media tests that pin POSIX `O_NOFOLLOW` semantics stay skipped here
-  # (`it.skipIf(platform === "win32")`) and keep running on Ubuntu; this job
-  # covers the rest of the suite. It is additive and not one of the required
-  # checks, but it is a real gate: a Windows-only regression must not merge.
-  windows:
-    name: Verify on Windows (Node 22.x)
-    # See `verify` above: a `main` push runs only the `commit-messages` job.
-    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
-    runs-on: windows-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - name: Check out the repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
-        with:
-          version: 12.25.1
-
-      - name: Set up Node.js 22.x
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22.x
-          cache: pnpm
-
-      - name: Install the dependencies
-        run: pnpm install --frozen-lockfile
-
-      # Same checks as the other Ubuntu matrix entries; the production audit
-      # runs once on the oldest Ubuntu Node entry, not again on Windows.
-      - name: The documented merge gate (pnpm verify:ci)
-        run: pnpm verify:ci
-
-  # Hard wall-clock performance budgets run here, once on Ubuntu, instead of
-  # inside the required unit matrix. Loaded shared runners made strict timing
-  # assertions flaky without any code regression; deterministic work counters
-  # and correctness stay in the unit gate.
-  benchmark:
-    name: Performance benchmarks
+  # The manifest declares `rust-version = "1.85"`. Run the full compile check on
+  # that exact toolchain so the MSRV claim cannot drift silently. Clippy and
+  # formatting run on current stable in `verify` (lint sets differ by release).
+  msrv:
+    name: MSRV (Rust 1.85)
     if: github.event_name != 'push' || github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
+    timeout-minutes: 20
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - name: Set up pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - name: Set up Rust 1.85.0
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          rustup default 1.85.0
+
+      - name: Check all targets on the declared minimum
+        run: cargo check --all-targets --locked
+
+  # RustSec advisories against Cargo.lock. The advisory database is fetched at
+  # run time; a network failure fails the job instead of silently passing.
+  audit:
+    name: Dependency audit (cargo audit)
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          version: 12.25.1
+          persist-credentials: false
 
-      - name: Set up Node.js 22.x
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: 22.x
-          cache: pnpm
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
 
-      - name: Install the dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
 
-      - name: Run the performance benchmarks
-        run: pnpm bench:perf
+      - name: Audit the locked dependency graph
+        run: cargo audit
 
   # The README documents a Docker deployment; nothing verified the Dockerfile
   # until this job existed, so a broken image could merge unnoticed. Building is
-  # not enough: the image is started and probed so `pnpm prune --prod`, the
-  # copied file set and the runtime entry point are exercised too.
+  # not enough: the image is started and probed so the Rust builder, copied
+  # binary, bundled CLI and runtime entry point are exercised too.
   docker:
     name: Docker image
     # See `verify` above: a `main` push runs only the `commit-messages` job.
     if: github.event_name != 'push' || github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     permissions:
       contents: read
     steps:
@@ -344,20 +247,26 @@ jobs:
       # completion answered `503 upstream_unavailable`, which is exactly how the
       # published image shipped unusable to a VPS or Railway.
       #
-      # `-p 127.0.0.1:0:20123` lets Docker choose a free host port, which is then
-      # read back with `docker port`, so this never conflicts with a gateway
-      # already listening on the runner.
+      # Host networking plus an ephemeral PORT avoids relying on Docker port
+      # publishing on the runner and cannot conflict with a service on 20123.
       - name: Run the image and probe readiness
         run: |
           set -euo pipefail
 
-          # The bundled CLI is on `PATH` and runs as the unprivileged `node` user
-          # on the target architecture, not just inside the build stage.
+          # The runtime image has no Node.js; prove that and prove the bundled
+          # CLI runs as the unprivileged `opencode` user on this architecture.
+          if docker run --rm opencode-api:ci sh -c 'command -v node'; then
+            echo "::error::the runtime image unexpectedly contains Node.js"
+            exit 1
+          fi
           docker run --rm opencode-api:ci opencode --version
+          docker run --rm opencode-api:ci opencode-api --version
 
-          container_id="$(docker run --detach --rm \
+          port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+          container_id="$(docker run --detach \
             --name opencode-api-ci \
-            -p 127.0.0.1:0:20123 \
+            --network host \
+            --env PORT="$port" \
             --env OPENCODE_API_KEYS=ci-docker-smoke-key \
             opencode-api:ci)"
 
@@ -368,17 +277,19 @@ jobs:
           }
           trap cleanup EXIT
 
-          probing="$(docker port "$container_id" 20123/tcp)"
-          port="${probing##*:}"
           echo "Probing http://127.0.0.1:${port}/ready"
 
           ready="false"
           for _ in $(seq 1 60); do
             if [ "$(docker inspect --format '{{.State.Running}}' "$container_id")" != "true" ]; then
               echo "::error::the gateway container exited before answering /ready"
-              docker logs "$container_id" || true
+              docker inspect --format '{{json .State}}' "$container_id" || true
+              docker logs "$container_id" 2>&1 || true
               exit 1
             fi
+            curl --silent --max-time 2 \
+              -H "Authorization: Bearer ci-docker-smoke-key" \
+              "http://127.0.0.1:${port}/v1/models" >/dev/null || true
             if curl --fail --silent --show-error --max-time 2 \
               "http://127.0.0.1:${port}/ready" >/dev/null; then
               ready="true"
@@ -389,13 +300,14 @@ jobs:
 
           if [ "$ready" != "true" ]; then
             echo "::error::/ready did not answer within 60 s"
-            # `:error::` only takes one line; the status body and the log explain
-            # why readiness never arrived.
             curl --silent "http://127.0.0.1:${port}/ready" || true
             echo
             docker logs "$container_id" || true
             exit 1
           fi
+
+          # The image's own HEALTHCHECK command must agree with /ready.
+          docker exec "$container_id" opencode-api healthcheck
 
           # Readiness alone would still pass with an empty catalogue; the model
           # list is what a caller actually needs.
@@ -418,9 +330,11 @@ jobs:
         run: |
           set -euo pipefail
 
-          container_id="$(docker run --detach --rm \
+          port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+          container_id="$(docker run --detach \
             --name opencode-api-ci-default-key \
-            -p 127.0.0.1:0:20123 \
+            --network host \
+            --env PORT="$port" \
             opencode-api:ci)"
 
           cleanup() {
@@ -429,17 +343,19 @@ jobs:
           }
           trap cleanup EXIT
 
-          probing="$(docker port "$container_id" 20123/tcp)"
-          port="${probing##*:}"
           echo "Probing http://127.0.0.1:${port}/ready with no environment"
 
           ready="false"
           for _ in $(seq 1 60); do
             if [ "$(docker inspect --format '{{.State.Running}}' "$container_id")" != "true" ]; then
               echo "::error::the gateway exited with no environment configured"
-              docker logs "$container_id" || true
+              docker inspect --format '{{json .State}}' "$container_id" || true
+              docker logs "$container_id" 2>&1 || true
               exit 1
             fi
+            curl --silent --max-time 2 \
+              -H "Authorization: Bearer sk-dummy-123" \
+              "http://127.0.0.1:${port}/v1/models" >/dev/null || true
             if curl --fail --silent --show-error --max-time 2 \
               "http://127.0.0.1:${port}/ready" >/dev/null; then
               ready="true"

@@ -1,13 +1,15 @@
 # Dependabot keeps the dependency pins current.
 #
-# `ci.yml` pins every action to the commit SHA of a release tag, so without this
-# file those pins would silently age. The commit prefixes mirror
-# `CONTRIBUTING.md`: Dependabot pull requests are linted by the "Commit messages"
-# job like any other, so `build(deps)` / `ci(deps)` are the valid spellings.
+# `ci.yml` and `publish.yml` pin every action to the commit SHA of a release
+# tag, so without this file those pins would silently age. The commit prefixes
+# mirror `CONTRIBUTING.md`: Dependabot pull requests are linted by the "Commit
+# messages" job like any other, so `build(deps)` / `ci(deps)` are the valid
+# spellings.
 version: 2
 updates:
-  # Runtime and dev dependencies from package.json / pnpm-lock.yaml.
-  - package-ecosystem: npm
+  # Runtime and dev dependencies from Cargo.toml / Cargo.lock. RustSec advisories
+  # are checked separately by the `Dependency audit (cargo audit)` CI job.
+  - package-ecosystem: cargo
     directory: "/"
     schedule:
       interval: weekly
@@ -16,14 +18,14 @@ updates:
       prefix: "build(deps)"
     groups:
       # Routine dev-tool bumps land as one pull request instead of one per
-      # package. Runtime dependencies keep individual pull requests because they
+      # crate. Runtime dependencies keep individual pull requests because they
       # change the shipped surface.
       dev-dependencies:
         dependency-type: development
         update-types: ["minor", "patch"]
 
-  # The actions used by .github/workflows/ci.yml; Dependabot rewrites the SHA
-  # and refreshes the trailing `# vN` comment.
+  # The actions used by .github/workflows/ci.yml and publish.yml; Dependabot
+  # rewrites the SHA and refreshes the trailing `# vN` comment.
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
@@ -32,12 +34,10 @@ updates:
     commit-message:
       prefix: "ci(deps)"
 
-  # The base images used by Dockerfile (`node:22-bookworm-slim`, all three
-  # stages), so a security release of the Node image arrives as a pull request
-  # instead of ageing silently. The tags are floating, not digest-pinned: a major
-  # bump is a decision (the `corepack` removal in Node 25 is one example), which
-  # is why the pnpm bootstrap in the Dockerfile is version-agnostic rather than
-  # relying on a tool bundled with the base image.
+  # The base images used by Dockerfile: the Rust builder and Debian runtime,
+  # plus the Node image that installs the OpenCode CLI in its own build stage.
+  # The tags are floating, not digest-pinned: a major bump is a decision, so it
+  # arrives as a pull request for review.
   - package-ecosystem: docker
     directory: "/"
     schedule:

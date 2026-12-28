@@ -1,0 +1,61 @@
+{
+  "scenario": "security_cors",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "access-control-allow-headers": "authorization, content-type, x-api-key, x-request-id, x-conversation-id, x-opencode-agent, anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access, openai-beta, openai-organization, openai-project, x-stainless-arch, x-stainless-lang, x-stainless-os, x-stainless-package-version, x-stainless-runtime, x-stainless-runtime-version, x-stainless-retry-count, x-stainless-timeout, x-stainless-helper-method",
+        "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+        "access-control-allow-origin": "https://example.test",
+        "access-control-expose-headers": "x-request-id, retry-after",
+        "access-control-max-age": "86400",
+        "content-type": "application/json; charset=utf-8",
+        "vary": "origin",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "service": "opencode-api",
+        "status": "ok",
+        "upstream": {
+          "ready": true,
+          "source": "env"
+        },
+        "uptimeSeconds": "<dynamic-number>",
+        "version": "1.0.0"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "service": "opencode-api",
+        "status": "ok",
+        "upstream": {
+          "ready": true,
+          "source": "env"
+        },
+        "uptimeSeconds": "<dynamic-number>",
+        "version": "1.0.0"
+      }
+    },
+    {
+      "status": 204,
+      "headers": {
+        "access-control-allow-headers": "authorization, content-type, x-api-key, x-request-id, x-conversation-id, x-opencode-agent, anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access, openai-beta, openai-organization, openai-project, x-stainless-arch, x-stainless-lang, x-stainless-os, x-stainless-package-version, x-stainless-runtime, x-stainless-runtime-version, x-stainless-retry-count, x-stainless-timeout, x-stainless-helper-method",
+        "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+        "access-control-allow-origin": "https://example.test",
+        "access-control-expose-headers": "x-request-id, retry-after",
+        "access-control-max-age": "86400",
+        "vary": "origin",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": null
+    }
+  ],
+  "upstream_requests": [],
+  "files": {},
+  "metrics": null
+}

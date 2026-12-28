@@ -1,0 +1,202 @@
+{
+  "scenario": "operations_usage_ledger",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "content": "Hello world",
+              "refusal": null,
+              "role": "assistant"
+            }
+          }
+        ],
+        "created": "<dynamic-number>",
+        "id": "<chatcmpl#1>",
+        "model": "opencode/big-pickle",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 9,
+          "completion_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "prompt_tokens": 12,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "total_tokens": 21
+        },
+        "x_opencode": {
+          "agent": "build",
+          "interrupted": false,
+          "native_tool_calls": [],
+          "reasoning": {
+            "enabled": false,
+            "note": "no thinking effort requested"
+          },
+          "reused_session": false,
+          "session_id": "ses_test",
+          "variant": null
+        }
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "byKey": {
+          "key:eea3ce2bab71eada": {
+            "cacheReadTokens": 0,
+            "cacheWriteTokens": 0,
+            "cancelled": 0,
+            "cost": 0,
+            "costReportedTurns": 0,
+            "failed": 0,
+            "inputTokens": 12,
+            "outputTokens": 9,
+            "reasoningTokens": 0,
+            "succeeded": 1,
+            "turns": 1
+          }
+        },
+        "byModel": {
+          "opencode/big-pickle": {
+            "cacheReadTokens": 0,
+            "cacheWriteTokens": 0,
+            "cancelled": 0,
+            "cost": 0,
+            "costReportedTurns": 0,
+            "failed": 0,
+            "inputTokens": 12,
+            "outputTokens": 9,
+            "reasoningTokens": 0,
+            "succeeded": 1,
+            "turns": 1
+          }
+        },
+        "bySurface": {
+          "openai.chat": {
+            "cacheReadTokens": 0,
+            "cacheWriteTokens": 0,
+            "cancelled": 0,
+            "cost": 0,
+            "costReportedTurns": 0,
+            "failed": 0,
+            "inputTokens": 12,
+            "outputTokens": 9,
+            "reasoningTokens": 0,
+            "succeeded": 1,
+            "turns": 1
+          }
+        },
+        "recent": [
+          {
+            "at": "<dynamic-string>",
+            "atMs": "<dynamic-number>",
+            "keyFingerprint": "key:eea3ce2bab71eada",
+            "model": "opencode/big-pickle",
+            "outcome": "success",
+            "surface": "openai.chat",
+            "usage": {
+              "cacheReadTokens": 0,
+              "cacheWriteTokens": 0,
+              "inputTokens": 12,
+              "outputTokens": 9,
+              "reasoningTokens": 0,
+              "totalTokens": 21
+            }
+          }
+        ],
+        "startedAt": "<dynamic-string>",
+        "startedAtMs": "<dynamic-number>",
+        "totals": {
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "cancelled": 0,
+          "cost": 0,
+          "costReportedTurns": 0,
+          "failed": 0,
+          "inputTokens": 12,
+          "outputTokens": 9,
+          "reasoningTokens": 0,
+          "succeeded": 1,
+          "turns": 1
+        }
+      }
+    }
+  ],
+  "upstream_requests": [
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "agent": "build",
+        "location": {
+          "directory": "<DATA_DIR>/workspace"
+        },
+        "metadata": {
+          "gateway": "opencode-api",
+          "surface": "openai.chat"
+        },
+        "model": {
+          "id": "big-pickle",
+          "providerID": "opencode"
+        },
+        "title": "Say hello."
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/ses_test/prompt",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "text": "Say hello."
+      }
+    }
+  ],
+  "files": {
+    "usage.jsonl": [
+      {
+        "at": "<dynamic-string>",
+        "atMs": "<dynamic-number>",
+        "keyFingerprint": "key:eea3ce2bab71eada",
+        "model": "opencode/big-pickle",
+        "outcome": "success",
+        "surface": "openai.chat",
+        "usage": {
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "inputTokens": 12,
+          "outputTokens": 9,
+          "reasoningTokens": 0,
+          "totalTokens": 21
+        }
+      }
+    ]
+  },
+  "metrics": null
+}

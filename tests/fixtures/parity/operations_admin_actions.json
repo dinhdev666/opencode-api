@@ -1,0 +1,224 @@
+{
+  "scenario": "operations_admin_actions",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "connected": true,
+        "droppedFrames": {
+          "malformed": 0,
+          "no_session": 0,
+          "no_subscriber": 0
+        },
+        "frameCount": 1,
+        "generation": 0,
+        "lastConnectedAt": "<dynamic-number>",
+        "lastFrameAt": "<dynamic-number>",
+        "lastReconnectAt": null,
+        "reconnectCount": 0,
+        "reconnectDelayMs": 250,
+        "started": true
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "generation": 1,
+        "previousGeneration": 0,
+        "reconnected": true
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "connected": true,
+        "droppedFrames": {
+          "malformed": 0,
+          "no_session": 0,
+          "no_subscriber": 0
+        },
+        "frameCount": 2,
+        "generation": 1,
+        "lastConnectedAt": "<dynamic-number>",
+        "lastFrameAt": "<dynamic-number>",
+        "lastReconnectAt": null,
+        "reconnectCount": 0,
+        "reconnectDelayMs": 250,
+        "started": true
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "agents": [
+          "build",
+          "plan"
+        ],
+        "models": 2,
+        "providers": [
+          "opencode"
+        ],
+        "refreshedAt": "<dynamic-string>"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "turns": []
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "cancelled": 0,
+        "requestId": "unknown-id"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "cancelled": false,
+        "turnId": "unknown-turn"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "byKey": {},
+        "byModel": {},
+        "bySurface": {},
+        "recent": [],
+        "startedAt": "<dynamic-string>",
+        "startedAtMs": "<dynamic-number>",
+        "totals": {
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "cancelled": 0,
+          "cost": 0,
+          "costReportedTurns": 0,
+          "failed": 0,
+          "inputTokens": 0,
+          "outputTokens": 0,
+          "reasoningTokens": 0,
+          "succeeded": 0,
+          "turns": 0
+        }
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "cleared": 0,
+        "reset": true
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "pid": null,
+        "source": "env",
+        "url": "<UPSTREAM_URL>"
+      }
+    }
+  ],
+  "upstream_requests": [
+    {
+      "method": "GET",
+      "path": "/api/event",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "text/event-stream",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "cache-control": "no-cache"
+      },
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "/api/agent",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>"
+      },
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "/api/model",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>"
+      },
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "/api/model",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "*/*",
+        "authorization": "<UPSTREAM_AUTHORIZATION>"
+      },
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "/api/provider",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>"
+      },
+      "body": null
+    }
+  ],
+  "files": {},
+  "metrics": null
+}

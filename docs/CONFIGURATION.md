@@ -1,10 +1,10 @@
 # OpenCode API — configuration reference
 
 Every setting is read from the process environment at startup. The gateway also
-loads `.env` files with `dotenv`: the project root first, then the current working
-directory. Variables already present in the real environment win, and because
-`dotenv` never overrides, a root `.env` wins over a `.env` in the directory you
-started from.
+loads `.env` files with a Node `dotenv@17`-compatible parser: the project root
+first, then the current working directory. Variables already present in the real
+environment win, and the first file that defines a variable wins over later
+files, so a root `.env` wins over a `.env` in the directory you started from.
 
 An empty value is treated as "not set": `OPENCODE_AGENT=""` behaves exactly like
 an unset `OPENCODE_AGENT`. List variables are comma separated, with surrounding
@@ -13,8 +13,8 @@ whitespace trimmed and empty entries dropped.
 Paths starting with `~` are expanded to the home directory and then resolved
 against the current working directory.
 
-This table is derived from `src/config.ts`; `src/config.ts` reads no other
-variable. (Discovery and the spawned CLI read the variables listed in
+This table is derived from `src/config.rs`; `src/config.rs` reads no other
+variable. (TLS trust, discovery and the spawned CLI read the variables listed in
 "Environment variables read by other libraries".)
 
 ## HTTP server
@@ -24,8 +24,8 @@ variable. (Discovery and the spawned CLI read the variables listed in
 | `HOST` | string | `127.0.0.1` | Interface the gateway binds. | Anything other than a loopback address exposes the API (and the OpenCode agent) to the network. Set `0.0.0.0` only inside a container or behind a proxy. |
 | `PORT` | integer 1–65535 | `20123` | TCP port to listen on. | — |
 | `OPENCODE_MAX_BODY_BYTES` | integer 1024–1073741824 | `67108864` (64 MiB) | Maximum request body size. | Raising it widens the memory-exhaustion surface; base64 media inflates bodies by ~33%. A body over the limit answers `413`. |
-| `OPENCODE_TRUST_PROXY` | `true`-like, `false`-like, a positive hop count, or a CSV list of trusted IPs/CIDRs | `false` | Trust `x-forwarded-*` headers for the client address. `true`/`yes`/`on`/`enabled` trusts every hop; `false`/`no`/`off`/`disabled`/`0` trusts nothing; a positive integer is a hop count (`1` trusts the immediate peer only, `2` the last two, …) and is compiled into Fastify's function form; `10.0.0.0/8,127.0.0.1` trusts only those peers. An unrecognised value — including a CIDR with a `/0` prefix, which would trust every peer — warns (without echoing it) and falls back to `false`. | Enable only when a proxy you control terminates the connection and overwrites the forwarded headers; otherwise clients can spoof their address in logs, metrics **and the per-address rate-limit bucket**, which makes the anonymous limiter ineffective. Prefer the CIDR list: `true` trusts every hop, and a hop count trusts the immediate peer — the caller itself when it connects directly — so either form lets a client prepend its own `x-forwarded-for` entry. Startup reports both forms with an error-level warning (never fatal) on a network-reachable bind. |
-| `OPENCODE_DRAIN_MS` | integer 0–600000 | `10000` (10 s) | Graceful HTTP drain bound used during shutdown. Fastify's `close()` waits for in-flight requests, so when the deadline expires the remaining connections are force-closed and the stop hooks run anyway; `0` closes them immediately. | A long drain lets an in-flight SSE turn finish but delays process exit and the upstream stop; a supervisor that restarts the gateway should keep it short. |
+| `OPENCODE_TRUST_PROXY` | `true`-like, `false`-like, a positive hop count, or a CSV list of trusted IPs/CIDRs | `false` | Trust `x-forwarded-*` headers for the client address. `true`/`yes`/`on`/`enabled` trusts every hop; `false`/`no`/`off`/`disabled`/`0` trusts nothing; a positive integer is a hop count (`1` trusts the immediate peer only, `2` the last two, …); `10.0.0.0/8,127.0.0.1` trusts only those peers. An unrecognised value — including a CIDR with a `/0` prefix, which would trust every peer — warns (without echoing it) and falls back to `false`. | Enable only when a proxy you control terminates the connection and overwrites the forwarded headers; otherwise clients can spoof their address in logs, metrics **and the per-address rate-limit bucket**, which makes the anonymous limiter ineffective. Prefer the CIDR list: `true` trusts every hop, and a hop count trusts the immediate peer — the caller itself when it connects directly — so either form lets a client prepend its own `x-forwarded-for` entry. Startup reports both forms with an error-level warning (never fatal) on a network-reachable bind. |
+| `OPENCODE_DRAIN_MS` | integer 0–600000 | `10000` (10 s) | Graceful HTTP drain bound used during shutdown. The server's graceful close waits for in-flight requests, so when the deadline expires the remaining connections are force-closed and the stop hooks run anyway; `0` closes them immediately. | A long drain lets an in-flight SSE turn finish but delays process exit and the upstream stop; a supervisor that restarts the gateway should keep it short. |
 | `OPENCODE_SSE_HEARTBEAT_MS` | integer `0` or 1000–600000 | `15000` (15 s) | Interval of the SSE `: keep-alive` comment frames every streaming surface (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/messages`) emits. `0` disables the heartbeat; any other value is clamped into 1000–600000 ms, so a sub-second typo cannot write comment frames in a tight loop. Lower it when a reverse proxy in front of the gateway closes a connection that stays idle for less than 15 s. A heartbeat is never written into a socket whose `drain()` is still pending. | The heartbeat is what keeps a healthy idle stream open through an idle-timeout proxy; an interval far below a second is pure overhead on every connection. |
 | `OPENCODE_SSE_DRAIN_TIMEOUT_MS` | integer 0–600000 | `5000` (5 s) | Longest one backpressure `drain()` waits for a backed-up SSE socket before the writer marks itself `stalled`, closes the stream and destroys the socket, which aborts `closedSignal` so the upstream turn is interrupted instead of queueing frames a reader will never take. `0` resolves `drain()` immediately and never stalls the writer. | Bounds how long a caller that stopped reading can park a streaming connection (and its upstream turn); a large value lets a stalled reader hold one for that long. |
 | `OPENCODE_BODY_TIMEOUT_MS` | integer ≥ 1000 | `300000` (5 min) | Wall-clock budget for receiving one request body. A caller that opens a connection and never finishes sending is disconnected when it expires. Only body receipt is bounded; a `stream: true` response is never cut short by it. | Bounds how long a caller can hold a connection and its body buffers (`OPENCODE_MAX_BODY_BYTES` each) without completing a request. Lower it if your clients never upload large media. |
@@ -63,10 +63,11 @@ bucket is per caller rather than shared, and so the global ceiling is not what
 answers `429` for legitimate clients.
 `GET /`, `GET /health`, `GET /ready` and `GET /healthz` are always public.
 
-`pnpm setup` writes `.env` (keeping `sk-dummy-123`); `pnpm setup -- --random` writes
-a freshly generated 32-byte secret instead, and `--random --force` replaces an
-existing custom key. The file is created with mode `0600` on POSIX (Windows
-ignores the mode).
+`opencode-api setup` writes `.env` (keeping `sk-dummy-123`); `opencode-api setup
+--random` writes a freshly generated 32-byte secret instead, and `--random
+--force` replaces an existing custom key. The file is created with mode `0600` on
+POSIX (Windows ignores the mode). Build the binary first with `cargo build
+--release`, or run the same subcommand through `cargo run -- setup --random`.
 
 ## Upstream OpenCode server
 
@@ -113,6 +114,17 @@ ignores the mode).
 | `OPENCODE_MODEL_FALLBACKS` | JSON object of string arrays | *(unset)* | Opt-in ordered fallback models per requested model reference, e.g. `{"opencode/deepseek-v4.1-flash-free":["opencode/big-pickle"]}`; each list holds at most 8 entries. Fallback is attempted only for retryable 429/502/503 provider failures before any output or prompt acceptance, and never for invalid requests, caller cancellation, or after partial output. The answer reports the model that actually answered plus `x_opencode.fallback_from` / `fallback_attempts`. | A fallback may be a different model than the caller named; leave unset if model selection must be exact. Invalid JSON, non-string entries or more than 8 entries per key fail startup. |
 | `OPENCODE_ALLOWED_MODELS` | CSV list of model ids and/or aliases | *(empty)* | Model ids and/or aliases this deployment is allowed to serve; empty/unset allows every model. An entry matches the canonical `provider/model` id, the bare model id, or an alias name from `OPENCODE_MODEL_ALIASES` — and naming an alias also permits the model it resolves to, so the listing and `resolve()` agree. Any other model is refused by `ModelRegistry.resolve()` before a session is created, with the same `400 model_disabled` (`param: "model"`) a model disabled in the OpenCode installation uses; `GET /v1/models` and `GET /v1/models/{id}` list only the allowed set, so a model the listing offers always resolves. A variant suffix (`#high`) is not part of an entry: every variant of an allowed model is allowed. | Not a per-key control: every accepted key sees the same list, so a key handed to an untrusted caller still reaches every allowed model. Shrinking the list and restarting is the only way to revoke one; it narrows no other security control. |
 
+Persisted state is fail-closed. If an existing `sessions.json` is corrupt JSON,
+has an unexpected shape, an unsupported version or cannot be read, or if an
+existing usage-ledger/idempotency JSONL contains unreadable, invalid or unknown
+records (a first line deliberately cut by the bounded tail read is exempt), the
+gateway logs a warning, keeps that store working in memory and disables its
+persistence writes/resets for the rest of the process lifetime so the original
+bytes stay intact for rollback or repair. This intentionally supersedes Node's
+silent overwrite of corrupt/unknown files (spec §7.6); a valid v1
+`sessions.json` written by another instance still follows the existing
+replacement behaviour described above.
+
 ## Media and vision input
 
 | Variable | Type | Default | Description | Security implication |
@@ -141,8 +153,8 @@ section "Vision and media input".
 | `OPENCODE_EXPOSE_NATIVE_TOOLS` | boolean | `false` | Stream native OpenCode tool activity as SSE events (see `OPENCODE_NATIVE_TOOL_EVENT`). | Native tool payloads can reveal file paths and command input/output from the agent's workspace. |
 | `OPENCODE_NATIVE_TOOL_EVENT` | string | `opencode.tool_call` | SSE event name used for native tool activity. | — |
 | `OPENCODE_REASONING_FIELD` | `reasoning_content` \| `both` | `reasoning_content` | `POST /v1/chat/completions` only: when `both`, the adapter emits an extra `reasoning` alias next to `reasoning_content` on messages and deltas. Read into `Config.reasoningField`. | — |
-| `OPENCODE_LOG_LEVEL` | string | `info` | Pino level: `silent`, `fatal`, `error`, `warn`, `info`, `debug`, `trace` (`silent` disables all output; `scripts/smoke-dist.mjs` uses it). Unrecognised values fall back to `info` and log a warning naming the variable. | `debug`/`trace` add upstream request metadata, connection diagnostics and fragments of malformed upstream frames; no prompt text or credential is ever logged. |
-| `OPENCODE_LOG_PRETTY` | boolean | `true` when stdout is a TTY | Pretty-print logs instead of JSON lines. | Needs `pino-pretty`, which is a dev dependency; without it the gateway falls back to JSON instead of failing. |
+| `OPENCODE_LOG_LEVEL` | string | `info` | Structured-log level: `silent`, `fatal`, `error`, `warn`, `info`, `debug`, `trace` (`silent` disables all output; the release smoke test uses it). Unrecognised values fall back to `info` and log a warning naming the variable. | `debug`/`trace` add upstream request metadata, connection diagnostics and fragments of malformed upstream frames; no prompt text or credential is ever logged. |
+| `OPENCODE_LOG_PRETTY` | boolean | `true` when stdout is a TTY | Render human-readable log lines instead of JSON. This is an equivalent pretty rendering (not a byte-for-byte `pino-pretty` clone); when pretty output is unavailable it falls back to JSON rather than failing. |
 | `OPENCODE_METRICS_ENABLED` | boolean | `true` | Enable Prometheus collection; when false, `GET /metrics` answers `404`. | — |
 | `OPENCODE_INSTANCE_ID` | string | `opencode-api-<pid>` | Identifier for this gateway instance. Also the fingerprint of the persisted session cache (`OPENCODE_SESSION_PERSIST`). | Changing it invalidates the persisted session cache. |
 
@@ -165,12 +177,24 @@ to `reasoning_content` and logs the same warning naming the variable.
 
 ## Environment variables read by other libraries
 
-`dotenv` loads `.env` from the project root and then the working directory. The
-upstream launcher inherits the gateway's full environment (so the OpenCode CLI
-sees its own provider credentials), and the CLI discovery code reads `PATH`,
-`APPDATA`, `LOCALAPPDATA`, `PNPM_HOME`, `NVM_BIN`, `VOLTA_HOME`,
-`XDG_STATE_HOME` and `XDG_CONFIG_HOME` when searching for the executable and a
-background server descriptor.
+The gateway's `.env` loader reads `.env` from the project root and then the
+working directory. The upstream launcher inherits the gateway's full environment
+(so the OpenCode CLI sees its own provider credentials), and the CLI discovery
+code reads `PATH`, `APPDATA`, `LOCALAPPDATA`, `PNPM_HOME`, `NVM_BIN`,
+`VOLTA_HOME`, `XDG_STATE_HOME` and `XDG_CONFIG_HOME` when searching for the
+executable and a background server descriptor.
+
+### TLS trust (`NODE_EXTRA_CA_CERTS`)
+
+`NODE_EXTRA_CA_CERTS` names a PEM bundle of additional trust roots for the Rust
+TLS client. The bundle is merged **in addition to** the native system roots and
+is used for upstream HTTPS (`OPENCODE_SERVER_URL`), health probes and remote media
+downloads. It is read from the process environment (set it in the container or
+service environment); an unreadable or unusable bundle is reported and native
+roots remain in use, matching Node's warning-and-continue behaviour. This is the
+only Node-named runtime variable the gateway honours: `NODE_OPTIONS` and
+`NODE_TLS_REJECT_UNAUTHORIZED` are **not** emulated, and disabling TLS
+verification is deliberately not supported.
 
 ## Startup validation
 
@@ -186,7 +210,7 @@ The gateway exits with code 1 (before it listens) when:
    who configured the tier must not silently fall back to accepting general keys
    on `/admin/*`;
 5. `OPENCODE_SERVER_URL` embeds credentials (`http://user:pass@host:port`). It
-   cannot work — Node refuses a request whose URL carries userinfo — and the
+   cannot work — the HTTP client refuses a URL carrying userinfo — and the
    password would otherwise reach `/admin/config`, `/admin/status` and every
    caller-visible failure message. Set `OPENCODE_SERVER_PASSWORD` instead.
 
@@ -194,7 +218,7 @@ A missing key on a loopback host is **not** fatal: with neither
 `OPENCODE_API_KEYS` nor `OPENCODE_API_KEY` set, the gateway starts with the
 built-in development key `sk-dummy-123` and logs a warning. The same warning is
 logged when the published key is configured explicitly — including the
-`.env.example` default that `pnpm setup` copies — because in that case the port is
+`.env.example` default that `opencode-api setup` copies — because in that case the port is
 just as unprotected.
 
 The published key on a **network-reachable** host (any `HOST` that is not

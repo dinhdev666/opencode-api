@@ -1,0 +1,23 @@
+{
+  "scenario": "security_remote_media_disabled",
+  "responses": [
+    {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "remote_media_disabled",
+          "message": "Remote media URLs are disabled on this server (OPENCODE_ALLOW_REMOTE_MEDIA_URLS=false).",
+          "param": "messages",
+          "type": "invalid_request_error"
+        }
+      }
+    }
+  ],
+  "upstream_requests": [],
+  "files": {},
+  "metrics": null
+}

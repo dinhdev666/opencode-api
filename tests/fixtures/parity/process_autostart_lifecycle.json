@@ -1,0 +1,229 @@
+{
+  "scenario": "process_autostart_lifecycle",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "service": "opencode-api",
+        "status": "ok",
+        "upstream": {
+          "ready": true,
+          "source": "spawned"
+        },
+        "uptimeSeconds": "<dynamic-number>",
+        "version": "1.0.0"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "service": "opencode-api",
+        "status": "ok",
+        "version": "1.0.0"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "config": {
+          "allowLocalFiles": false,
+          "defaultAgent": "build",
+          "exposeNativeTools": false,
+          "reasoningDefault": "on-request",
+          "sessionCache": true,
+          "sessionTtlMs": 1800000,
+          "workdir": "<DATA_DIR>/workspace"
+        },
+        "draining": false,
+        "drainingSince": null,
+        "eventStream": {
+          "connected": true,
+          "generation": 0,
+          "reconnectDelayMs": 250,
+          "started": true
+        },
+        "models": {
+          "ageMs": "<dynamic-number>",
+          "agents": 2,
+          "cached": 2,
+          "fetchedAt": "<dynamic-string>"
+        },
+        "service": "opencode-api",
+        "sessions": {
+          "entries": 0,
+          "serialisedCharacters": 0
+        },
+        "upstream": {
+          "binary": "<FAKE_CLI>",
+          "lastStartedAt": "<dynamic-number>",
+          "pid": "<dynamic-number>",
+          "ready": true,
+          "source": "spawned",
+          "stderrTail": [],
+          "url": "<UPSTREAM_URL>"
+        },
+        "uptimeSeconds": "<dynamic-number>",
+        "version": "1.0.0"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "agent": {
+          "maxSteps": null,
+          "name": "build",
+          "permissionRuleCount": 0,
+          "workdir": "<DATA_DIR>/workspace"
+        },
+        "auth": {
+          "adminKeyCount": 0,
+          "allowNoAuth": false,
+          "apiKeyCount": 1,
+          "keyPolicyCount": 0,
+          "metricsPublic": false,
+          "metricsTokenConfigured": false,
+          "usingDefaultApiKey": false
+        },
+        "bodyLimitBytes": 67108864,
+        "bodyTimeoutMs": 300000,
+        "corsOrigins": [],
+        "drainMs": 10000,
+        "host": "127.0.0.1",
+        "instanceId": "parity-test",
+        "logLevel": "silent",
+        "media": {
+          "allowLocalFiles": false,
+          "allowPrivateMediaUrls": false,
+          "allowRemoteMediaUrls": true,
+          "allowedFileRoots": [
+            "<DATA_DIR>/workspace"
+          ],
+          "fetchTimeoutMs": 15000,
+          "maxAttachmentBytes": 20971520,
+          "maxAttachments": 16
+        },
+        "metricsEnabled": true,
+        "models": {
+          "aliases": [],
+          "cacheTtlMs": 300000,
+          "fallbacks": {}
+        },
+        "port": "<dynamic-number>",
+        "rateLimit": {
+          "burst": 1,
+          "rpm": 0
+        },
+        "reasoning": {
+          "default": "on-request",
+          "exposeNativeTools": false,
+          "field": "reasoning_content",
+          "nativeToolEventName": "opencode.tool_call",
+          "toolBridgeDenyNativeTools": true
+        },
+        "sessions": {
+          "cacheEnabled": true,
+          "dataDir": "<DATA_DIR>",
+          "maxEntries": 500,
+          "persist": false,
+          "ttlMs": 1800000
+        },
+        "trustProxy": false,
+        "upstream": {
+          "autostart": true,
+          "binary": "<FAKE_CLI>",
+          "extraArgs": [],
+          "firstTokenTimeoutMs": 180000,
+          "host": "127.0.0.1",
+          "logMaxBytes": 33554432,
+          "maxResponseBytes": 16777216,
+          "passwordConfigured": false,
+          "port": "<INTERNAL_PORT>",
+          "requestTimeoutMs": 600000,
+          "restartCooldownMs": 5000,
+          "startTimeoutMs": 10000,
+          "url": null
+        }
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "agents": [
+          "build",
+          "plan"
+        ],
+        "models": 2,
+        "providers": [
+          "opencode"
+        ],
+        "refreshedAt": "<dynamic-string>"
+      }
+    }
+  ],
+  "upstream_requests": [
+    {
+      "method": "GET",
+      "path": "/api/agent",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>"
+      },
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "/api/model",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>"
+      },
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "/api/provider",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>"
+      },
+      "body": null
+    }
+  ],
+  "files": {
+    "logs/opencode-<INTERNAL_PORT>.log": "server listening on <UPSTREAM_URL>\nserver password [redacted]\n"
+  },
+  "cli_invocations": [
+    "serve --hostname 127.0.0.1 --port <INTERNAL_PORT>"
+  ],
+  "cli_pid_count": 1,
+  "cli_signals": [
+    "TERM"
+  ],
+  "exit_code": 0
+}

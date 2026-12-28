@@ -1239,7 +1239,8 @@ prose. Validate the reply on the client when it matters.
   `event: error` plus a terminal `response.failed` (Responses) or an `error`
   frame (Anthropic).
 * The SSE head carries every header the gateway set on the reply (CORS,
-  `x-request-id`), because the response is written outside Fastify's serialiser.
+  `x-request-id`), because the streaming response is written directly to the
+  connection rather than through the JSON serialiser.
 * The gateway already sends `x-accel-buffering: no`; use `curl -N` and disable
   any proxy buffering when testing.
 * A client disconnect aborts the upstream turn: the gateway interrupts the

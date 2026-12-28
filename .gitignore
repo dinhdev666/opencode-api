@@ -1,10 +1,5 @@
-# Dependencies
-node_modules/
-.pnpm-store/
-
 # Build output
-dist/
-*.tsbuildinfo
+/target/
 
 # Runtime state
 .opencode-api/
@@ -29,6 +24,3 @@ Thumbs.db
 # Scratch / recon artefacts
 .recon/
 .scratch-*
-
-# Test output
-coverage/

@@ -1,0 +1,53 @@
+[package]
+name = "opencode-api"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.85"
+description = "OpenAI- and Anthropic-compatible gateway in front of the OpenCode CLI model runtime"
+license = "MIT"
+
+[lib]
+name = "opencode_api"
+path = "src/lib.rs"
+
+[[bin]]
+name = "opencode-api"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1.55", features = ["full"] }
+axum = "0.8.9"
+hyper = { version = "1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "http1"] }
+tower = { version = "0.5.3" }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio-util = "0.7"
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = "0.3"
+uuid = { version = "=1.18.1", features = ["v4"] }
+base64 = "0.22"
+sha2 = "0.10"
+hex = "0.4"
+regex = "1"
+url = "2"
+async-trait = "0.1"
+thiserror = "2"
+# Process default collectors (`getrusage`) need libc directly on Unix; the
+# crate is already present transitively in Cargo.lock.
+libc = "0.2"
+# ICU4X collation provides the Node/ICU default `localeCompare` ordering used
+# by the admin health snapshot. 2.1.x keeps the crate's MSRV 1.85.
+icu_collator = "=2.1.2"
+icu_locale_core = "=2.1.1"
+
+[dev-dependencies]
+async-stream = "0.3"
+tempfile = "3"
+
+# `serde_json`'s `preserve_order` feature makes `Value`'s map footprint larger,
+# which pushes the pre-existing frozen `AssistantPart` enum past clippy's
+# `large_enum_variant` threshold. Keep the frozen domain type unchanged.
+[lints.clippy]
+large_enum_variant = "allow"

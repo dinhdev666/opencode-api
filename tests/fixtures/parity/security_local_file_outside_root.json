@@ -1,0 +1,23 @@
+{
+  "scenario": "security_local_file_outside_root",
+  "responses": [
+    {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "attachment_path_forbidden",
+          "message": "Attachment path is outside the allowed roots.",
+          "param": "messages",
+          "type": "invalid_request_error"
+        }
+      }
+    }
+  ],
+  "upstream_requests": [],
+  "files": {},
+  "metrics": null
+}

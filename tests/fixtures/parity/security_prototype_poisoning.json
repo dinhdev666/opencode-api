@@ -1,0 +1,38 @@
+{
+  "scenario": "security_prototype_poisoning",
+  "responses": [
+    {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "FST_ERR_CTP_INVALID_JSON_BODY",
+          "message": "The request could not be processed.",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "FST_ERR_CTP_INVALID_JSON_BODY",
+          "message": "The request could not be processed.",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      }
+    }
+  ],
+  "upstream_requests": [],
+  "files": {},
+  "metrics": null
+}

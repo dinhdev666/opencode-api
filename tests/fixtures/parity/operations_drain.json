@@ -1,0 +1,97 @@
+{
+  "scenario": "operations_drain",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "draining": true,
+        "since": "<dynamic-string>"
+      }
+    },
+    {
+      "status": 503,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "service": "opencode-api",
+        "status": "unavailable",
+        "upstream": {
+          "error": "gateway is draining",
+          "event_stream": true,
+          "models": 2,
+          "models_age_ms": "<dynamic-number>",
+          "ready": false,
+          "source": "env",
+          "url": "<UPSTREAM_URL>"
+        },
+        "version": "1.0.0"
+      }
+    },
+    {
+      "status": 503,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "gateway_draining",
+          "message": "The gateway is draining and is not accepting new completions.",
+          "param": null,
+          "type": "api_error"
+        }
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "draining": true,
+        "since": "<dynamic-string>"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "draining": false,
+        "since": null
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "service": "opencode-api",
+        "status": "ready",
+        "upstream": {
+          "event_stream": true,
+          "models": 2,
+          "models_age_ms": "<dynamic-number>",
+          "ready": true,
+          "source": "env",
+          "url": "<UPSTREAM_URL>"
+        },
+        "version": "1.0.0"
+      }
+    }
+  ],
+  "upstream_requests": [],
+  "files": {},
+  "metrics": null
+}

@@ -1,0 +1,121 @@
+{
+  "scenario": "chat_persist",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "content": "Hello world",
+              "refusal": null,
+              "role": "assistant"
+            }
+          }
+        ],
+        "created": "<dynamic-number>",
+        "id": "<chatcmpl#1>",
+        "model": "opencode/big-pickle",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 9,
+          "completion_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "prompt_tokens": 12,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "total_tokens": 21
+        },
+        "x_opencode": {
+          "agent": "build",
+          "interrupted": false,
+          "native_tool_calls": [],
+          "reasoning": {
+            "enabled": false,
+            "note": "no thinking effort requested"
+          },
+          "reused_session": false,
+          "session_id": "ses_test",
+          "variant": null
+        }
+      }
+    }
+  ],
+  "upstream_requests": [
+    {
+      "method": "POST",
+      "path": "/api/session",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "agent": "build",
+        "location": {
+          "directory": "<DATA_DIR>/workspace"
+        },
+        "metadata": {
+          "gateway": "opencode-api",
+          "surface": "openai.chat"
+        },
+        "model": {
+          "id": "big-pickle",
+          "providerID": "opencode"
+        },
+        "title": "Say hello."
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/session/ses_test/prompt",
+      "query": null,
+      "authorized": true,
+      "headers": {
+        "accept": "application/json",
+        "authorization": "<UPSTREAM_AUTHORIZATION>",
+        "content-type": "application/json"
+      },
+      "body": {
+        "text": "Say hello."
+      }
+    }
+  ],
+  "files": {
+    "sessions.json": {
+      "fingerprint": "parity-test",
+      "records": {
+        "b6842129b33e315d0aa2e969a1ba58c3:ses_test": {
+          "agent": "build",
+          "busy": false,
+          "createdAt": "<dynamic-number>",
+          "deliveredCount": 1,
+          "key": "b6842129b33e315d0aa2e969a1ba58c3",
+          "lastMessageIds": [
+            "msg_a1"
+          ],
+          "lastUsedAt": "<dynamic-number>",
+          "model": "opencode/big-pickle",
+          "permissionProfile": "default",
+          "possibleLeftovers": false,
+          "prefixHash": "22d1492f6e7e37dea20ca6fc611e39cdde80d0a8ed0abbc3a08224f18c7e97a2",
+          "reusedCount": 0,
+          "sessionId": "ses_test",
+          "toolsHash": "none"
+        }
+      },
+      "version": 1
+    }
+  },
+  "metrics": null
+}

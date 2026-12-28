@@ -1,11 +1,21 @@
-node_modules
-dist
+# VCS and local tooling
 .git
+.github
+.superpowers
+.agents
+.vscode
 .opencode-api
+.runtime
 workspace
-test
+node_modules
 .recon
 *.log
+
+# Build output and local test artifacts. The Rust builder produces its own
+# `target/` inside the image, so a host build tree must never be uploaded.
+target
+tests
+docs
 
 # Never upload a real key file into the build context, and never let a future
 # `COPY . .` bake it into a layer. `.env.example` carries no secret and is the
@@ -24,11 +34,4 @@ test
 .netrc
 .git-credentials
 coverage
-.vscode
-
-# Runtime state and scratch files `.gitignore` already covers; they must not be
-# uploaded into the build context either.
-.runtime
-.opencode-api
 .scratch-*
-.pnpm-store

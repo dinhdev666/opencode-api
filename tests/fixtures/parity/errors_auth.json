@@ -1,0 +1,206 @@
+{
+  "scenario": "errors_auth",
+  "responses": [
+    {
+      "status": 401,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "authentication_error",
+          "message": "Missing or invalid API key. Send it as `Authorization: Bearer <key>`, `x-api-key: <key>`, or `Authorization: Basic <base64(key:)>`.",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "status": 401,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "authentication_error",
+          "message": "Missing or invalid API key. Send it as `Authorization: Bearer <key>`, `x-api-key: <key>`, or `Authorization: Basic <base64(key:)>`.",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "status": 401,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "authentication_error",
+          "message": "Missing or invalid API key. Send it as `Authorization: Bearer <key>`, `x-api-key: <key>`, or `Authorization: Basic <base64(key:)>`.",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "status": 401,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "error": {
+          "code": "authentication_error",
+          "message": "Missing or invalid API key. Send it as `Authorization: Bearer <key>`, `x-api-key: <key>`, or `Authorization: Basic <base64(key:)>`.",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "data": [
+          {
+            "capabilities": {
+              "input": [
+                "text"
+              ],
+              "output": [
+                "text"
+              ],
+              "temperature": true,
+              "tools": true
+            },
+            "context_length": 200000,
+            "created": 1700000000,
+            "enabled": true,
+            "id": "opencode/big-pickle",
+            "max_output_tokens": 8192,
+            "name": "Big Pickle",
+            "object": "model",
+            "owned_by": "opencode",
+            "reasoning": {
+              "default_effort": null,
+              "efforts": [],
+              "supported": false
+            },
+            "status": "active"
+          },
+          {
+            "capabilities": {
+              "input": [
+                "text",
+                "image"
+              ],
+              "output": [
+                "text"
+              ],
+              "temperature": true,
+              "tools": true
+            },
+            "context_length": 200000,
+            "created": 1700000000,
+            "enabled": true,
+            "id": "opencode/deepseek-v4.1-flash-free",
+            "max_output_tokens": 8192,
+            "name": "DeepSeek V4.1 Flash Free",
+            "object": "model",
+            "owned_by": "opencode",
+            "reasoning": {
+              "default_effort": "high",
+              "efforts": [
+                "low",
+                "high",
+                "max"
+              ],
+              "supported": true
+            },
+            "status": "active"
+          }
+        ],
+        "object": "list"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "data": [
+          {
+            "capabilities": {
+              "input": [
+                "text"
+              ],
+              "output": [
+                "text"
+              ],
+              "temperature": true,
+              "tools": true
+            },
+            "context_length": 200000,
+            "created": 1700000000,
+            "enabled": true,
+            "id": "opencode/big-pickle",
+            "max_output_tokens": 8192,
+            "name": "Big Pickle",
+            "object": "model",
+            "owned_by": "opencode",
+            "reasoning": {
+              "default_effort": null,
+              "efforts": [],
+              "supported": false
+            },
+            "status": "active"
+          },
+          {
+            "capabilities": {
+              "input": [
+                "text",
+                "image"
+              ],
+              "output": [
+                "text"
+              ],
+              "temperature": true,
+              "tools": true
+            },
+            "context_length": 200000,
+            "created": 1700000000,
+            "enabled": true,
+            "id": "opencode/deepseek-v4.1-flash-free",
+            "max_output_tokens": 8192,
+            "name": "DeepSeek V4.1 Flash Free",
+            "object": "model",
+            "owned_by": "opencode",
+            "reasoning": {
+              "default_effort": "high",
+              "efforts": [
+                "low",
+                "high",
+                "max"
+              ],
+              "supported": true
+            },
+            "status": "active"
+          }
+        ],
+        "object": "list"
+      }
+    }
+  ],
+  "upstream_requests": [],
+  "files": {},
+  "metrics": null
+}

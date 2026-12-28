@@ -1,0 +1,134 @@
+{
+  "scenario": "operations_admin_config_overrides",
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "agent": {
+          "maxSteps": 4,
+          "name": "plan",
+          "permissionRuleCount": 0,
+          "workdir": "<DATA_DIR>/workspace"
+        },
+        "auth": {
+          "adminKeyCount": 0,
+          "allowNoAuth": false,
+          "apiKeyCount": 1,
+          "keyPolicyCount": 0,
+          "metricsPublic": false,
+          "metricsTokenConfigured": false,
+          "usingDefaultApiKey": false
+        },
+        "bodyLimitBytes": 67108864,
+        "bodyTimeoutMs": 300000,
+        "corsOrigins": [
+          "https://example.test",
+          "https://second.test"
+        ],
+        "drainMs": 10000,
+        "host": "127.0.0.1",
+        "instanceId": "parity-test",
+        "logLevel": "silent",
+        "media": {
+          "allowLocalFiles": false,
+          "allowPrivateMediaUrls": false,
+          "allowRemoteMediaUrls": true,
+          "allowedFileRoots": [
+            "<DATA_DIR>/workspace"
+          ],
+          "fetchTimeoutMs": 15000,
+          "maxAttachmentBytes": 4096,
+          "maxAttachments": 4
+        },
+        "metricsEnabled": true,
+        "models": {
+          "aliases": [
+            "gpt-4o"
+          ],
+          "cacheTtlMs": 300000,
+          "fallbacks": {}
+        },
+        "port": "<dynamic-number>",
+        "rateLimit": {
+          "burst": 20,
+          "rpm": 120
+        },
+        "reasoning": {
+          "default": "always",
+          "exposeNativeTools": false,
+          "field": "both",
+          "nativeToolEventName": "opencode.tool_call",
+          "toolBridgeDenyNativeTools": true
+        },
+        "sessions": {
+          "cacheEnabled": true,
+          "dataDir": "<DATA_DIR>",
+          "maxEntries": 32,
+          "persist": false,
+          "ttlMs": 60000
+        },
+        "trustProxy": false,
+        "upstream": {
+          "autostart": false,
+          "binary": null,
+          "extraArgs": [],
+          "firstTokenTimeoutMs": 180000,
+          "host": "127.0.0.1",
+          "logMaxBytes": 33554432,
+          "maxResponseBytes": 16777216,
+          "passwordConfigured": true,
+          "port": 20124,
+          "requestTimeoutMs": 600000,
+          "restartCooldownMs": 0,
+          "startTimeoutMs": 30000,
+          "url": "<UPSTREAM_URL>"
+        }
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "x-request-id": "parity-request-0001"
+      },
+      "body": {
+        "data": [
+          {
+            "capabilities": {
+              "input": [
+                "text"
+              ],
+              "output": [
+                "text"
+              ],
+              "temperature": true,
+              "tools": true
+            },
+            "context_length": 200000,
+            "created": 1700000000,
+            "enabled": true,
+            "id": "opencode/big-pickle",
+            "max_output_tokens": 8192,
+            "name": "Big Pickle",
+            "object": "model",
+            "owned_by": "opencode",
+            "reasoning": {
+              "default_effort": null,
+              "efforts": [],
+              "supported": false
+            },
+            "status": "active"
+          }
+        ],
+        "object": "list"
+      }
+    }
+  ],
+  "upstream_requests": [],
+  "files": {},
+  "metrics": null
+}

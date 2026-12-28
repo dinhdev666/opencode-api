@@ -3,11 +3,17 @@
 # ---------------------------------------------------------------------------
 # OpenCode API container image.
 #
-# This image is self-contained: it ships the gateway (`dist/`) *and* the OpenCode
-# CLI 2.x it supervises, so a plain deployment works on a VPS or on a platform
-# such as Railway where a host binary cannot be bind-mounted:
+# The image is self-contained: it ships the Rust gateway binary (`opencode-api`)
+# *and* the OpenCode CLI 2.x it supervises, so a plain deployment works on a VPS
+# or on a platform such as Railway where a host binary cannot be bind-mounted:
 #
 #   docker run -p 20123:20123 -e OPENCODE_API_KEYS=<secret> opencode-api:latest
+#
+# The runtime image is Debian slim with the gateway binary, CA certificates and
+# the bundled CLI. It contains **no Node.js runtime** and no Node dependencies.
+# The `opencode-cli` stage below uses a Node base image only as the installer
+# for the upstream `@opencode/cli` npm package; its native CLI binary is copied
+# forward and the Node toolchain is discarded.
 #
 # `OPENCODE_API_KEYS` is strongly recommended, not required: the image binds
 # `HOST=0.0.0.0`, so a container that still accepts the built-in development key
@@ -23,16 +29,17 @@
 # ---------------------------------------------------------------------------
 
 # ------------------------------------------------------------------- cli ---
-# The OpenCode CLI, installed in its own stage.
+# The OpenCode CLI, installed in its own build stage.
 #
 # It is a platform-specific native binary (~250 MB), so keeping it out of the
-# application build stage means an application change reuses this layer instead
-# of downloading the CLI again. `npm install` runs on the *target* platform under
+# gateway build stage means an application change reuses this layer instead of
+# downloading the CLI again. `npm install` runs on the *target* platform under
 # buildx, so the linux/amd64 and linux/arm64 images each get their own binary.
+# Node is only the package installer here; nothing from this image's Node
+# runtime is copied into the final stage except the `@opencode` package tree.
 #
 # The default version is one of the releases the gateway's upstream contract was
-# verified against (README "The upstream connection works" / docs/ARCHITECTURE.md
-# §2 list 2.3.2 and 2.4.3). Pin a different 2.x release with
+# verified against. Pin a different 2.x release with
 # `--build-arg OPENCODE_CLI_VERSION=2.x.y`.
 FROM node:22-bookworm-slim AS opencode-cli
 ARG OPENCODE_CLI_VERSION=2.4.3
@@ -58,94 +65,77 @@ RUN set -eux; \
     opencode --version
 
 # ------------------------------------------------------------------ build ---
-FROM node:22-bookworm-slim AS build
+# The Rust gateway. The dependency layer is cached separately: a dummy crate
+# with the real manifest and lockfile builds every dependency first, then the
+# real sources replace it so only the gateway crate itself is recompiled.
+FROM rust:1.85-bookworm AS build
 WORKDIR /app
 
-# pnpm is installed through npm, pinned to the `packageManager` field, rather
-# than through `corepack enable`. Corepack is a bundled tool that Node has
-# already started removing from the distribution (it is absent from Node 25), so
-# `corepack enable` made a base-image major bump — exactly what Dependabot
-# proposes — fail with `corepack: not found` instead of with a useful error.
-# `npm install --global` works on every Node and npm version tested (npm 10, 11
-# and 12); pnpm's bin shim runs even where npm blocks the package's install
-# scripts, which npm does from version 11 on, so this does not silently produce a
-# broken pnpm. The version is read from `package.json` so CI, the workspace and
-# the image cannot disagree about it; `pnpm --version` proves the install worked
-# during the build.
-#
-# The lockfile and manifest are copied first so the dependency layer is cached.
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml* ./
+COPY Cargo.toml Cargo.lock ./
 RUN set -eux; \
-    pnpm_version="$(node -p "require('./package.json').packageManager.split('@').pop()")"; \
-    npm install --global --no-fund --no-audit "pnpm@${pnpm_version}"; \
-    npm cache clean --force; \
-    pnpm --version
+    mkdir -p src; \
+    printf 'fn main() {}\n' > src/main.rs; \
+    : > src/lib.rs; \
+    cargo build --release --locked --bin opencode-api; \
+    rm -rf src
 
-# Install the locked dependency tree before copying source and building.
-# `pnpm build` runs `tsc` from the devDependencies, and the production-only
-# prune below needs a `node_modules` tree to prune; without this step the build
-# stage failed with `tsc: not found` and the runtime stage copied nothing.
-RUN pnpm install --frozen-lockfile
-
-COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
-# `pnpm build` runs `scripts/clean-dist.mjs` before `tsc`, so the build stage
-# needs the scripts directory too.
-COPY scripts ./scripts
-RUN pnpm build
-
-# Produce a pruned, production-only dependency tree (dist is already built).
-RUN pnpm prune --prod
+RUN set -eux; \
+    # Source files copied from the build context can carry older mtimes than
+    # the dependency-layer dummy binary, so refresh them before building.
+    find src -type f -exec touch {} +; \
+    cargo build --release --locked --bin opencode-api; \
+    ./target/release/opencode-api --version | grep -Fx "opencode-api 1.0.0"
 
 # ------------------------------------------------------------------ runtime ---
-FROM node:22-bookworm-slim AS runtime
+FROM debian:bookworm-slim AS runtime
 WORKDIR /app
 
-ENV NODE_ENV=production \
-    HOST=0.0.0.0 \
+ENV HOST=0.0.0.0 \
     PORT=20123
 
+# CA certificates are required for TLS to an external OPENCODE_SERVER_URL and
+# for remote media downloads (`NODE_EXTRA_CA_CERTS` adds a private PEM bundle at
+# runtime). The readiness probe is the gateway's own `healthcheck` subcommand,
+# so the image needs neither curl/wget nor Node for HEALTHCHECK.
+RUN set -eux; \
+    apt-get update; \
+    apt-get install --no-install-recommends --yes ca-certificates; \
+    rm -rf /var/lib/apt/lists/*; \
+    groupadd --gid 1000 opencode; \
+    useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin opencode; \
+    mkdir -p /data /workspace; \
+    chown -R opencode:opencode /data /workspace
+
 # The bundled OpenCode CLI. Copied as the `@opencode/*` tree a global npm install
-# produces, then linked into PATH exactly as npm would, so
-# `findOpencodeBinary()` resolves it without any configuration.
+# produces, then linked into PATH exactly as npm would, so CLI discovery
+# resolves it without any configuration.
 COPY --from=opencode-cli /usr/local/lib/node_modules/@opencode /usr/local/lib/node_modules/@opencode
 RUN ln -s ../lib/node_modules/@opencode/cli/bin/opencode.exe /usr/local/bin/opencode \
  && ln -s ../lib/node_modules/@opencode/cli/bin/opencode.exe /usr/local/bin/opencode2
 
-# The runtime never needs a package manager, so no pnpm is installed here and
-# nothing is fetched. Copy the built app, owned by the unprivileged user that
-# Debian's node image already provides (uid/gid 1000).
-COPY --from=build --chown=node:node /app/node_modules ./node_modules
-COPY --from=build --chown=node:node /app/dist ./dist
-COPY --from=build --chown=node:node /app/package.json ./package.json
-# The healthcheck normalises PORT exactly as src/config.ts does, so an invalid
-# or out-of-range value probes the port the gateway actually bound.
-COPY --from=build --chown=node:node /app/scripts/docker-healthcheck.mjs ./scripts/docker-healthcheck.mjs
+COPY --from=build /app/target/release/opencode-api /usr/local/bin/opencode-api
 
-# Default state and workspace directories. Mount volumes over these so state
-# survives a container replacement. `COPY --chown` above keeps them writable by
-# the node user only if the mount is.
-RUN mkdir -p /data /workspace && chown -R node:node /data /workspace
 VOLUME ["/data", "/workspace"]
 
 ENV OPENCODE_DATA_DIR=/data \
     OPENCODE_WORKDIR=/workspace \
     OPENCODE_BIN=/usr/local/bin/opencode
 
-USER node
+USER opencode
 
 EXPOSE 20123
 
-# Probe `/ready`: /health is liveness only, so it answers 200 even
-# when the upstream is unreachable and an orchestrator would keep routing
-# traffic into a gateway whose completions all fail. With the bundled CLI the
-# default configuration reaches readiness within seconds and without network
-# access or provider credentials, so this passes out of the box; a deployment
-# that points `OPENCODE_SERVER_URL` at an unreachable server is reported
-# `unhealthy` on purpose. Runs a small Node script rather than wget/curl so no
-# extra packages are needed and the probe shares the gateway's PORT rules
-# (trim, strict integer, fallback 20123, clamp to 1-65535).
+# Probe `/ready`: /health is liveness only, so it answers 200 even when the
+# upstream is unreachable and an orchestrator would keep routing traffic into a
+# gateway whose completions all fail. With the bundled CLI the default
+# configuration reaches readiness within seconds and without network access or
+# provider credentials, so this passes out of the box; a deployment that points
+# `OPENCODE_SERVER_URL` at an unreachable server is reported `unhealthy` on
+# purpose. `opencode-api healthcheck` reads PORT with the gateway's own rules
+# (trim, strict integer, clamp to 1-65535, fallback 20123) and requests
+# `http://127.0.0.1:<port>/ready`.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD ["node", "scripts/docker-healthcheck.mjs"]
+  CMD ["opencode-api", "healthcheck"]
 
-CMD ["node", "dist/index.js"]
+CMD ["opencode-api"]
