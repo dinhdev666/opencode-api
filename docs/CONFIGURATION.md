@@ -10,12 +10,13 @@ An empty value is treated as "not set": `OPENCODE_AGENT=""` behaves exactly like
 an unset `OPENCODE_AGENT`. List variables are comma separated, with surrounding
 whitespace trimmed and empty entries dropped.
 
-Paths starting with `~` are expanded to the home directory and then resolved
-against the current working directory.
+Paths starting with `~` are expanded to the home directory (from `HOME`, falling
+back to `USERPROFILE`) and then resolved against the current working directory.
 
-This table is derived from `src/config.rs`; `src/config.rs` reads no other
-variable. (TLS trust, discovery and the spawned CLI read the variables listed in
-"Environment variables read by other libraries".)
+This table is derived from `src/config.rs`; apart from `HOME`/`USERPROFILE` for
+`~` expansion, `src/config.rs` reads no other variable. (TLS trust, discovery
+and the spawned CLI read the variables listed in "Environment variables read by
+other libraries".)
 
 ## HTTP server
 
@@ -34,7 +35,7 @@ variable. (TLS trust, discovery and the spawned CLI read the variables listed in
 | `OPENCODE_RATE_LIMIT_RPM` | integer 0–1000000 | `0` | Sustained requests per minute allowed per authenticated API key; `0` disables this limiter. `/admin/*` uses its own separate bucket, and `/metrics` is charged to the per-key bucket like any other route when the caller presents a key or the endpoint is private. An **anonymous** `/metrics` (`OPENCODE_METRICS_PUBLIC=true` with no `OPENCODE_METRICS_TOKEN`) is charged to its own always-on bucket per client address instead — 60 rpm / burst 10 by default, and regardless of this variable, so a public scrape endpoint is never free CPU and lowering this limit never throttles metric collection. Failed authentication is throttled by a bucket that is always active (at least 60 failed attempts per minute per client address) plus a much higher global ceiling over all addresses, independently of this variable. An unparsable value falls back to **60**, not to `0`, so a typo cannot disable the limiter. | Bounds how many paid upstream turns one key can trigger. A rejected request answers `429 rate_limit_error` (`code: rate_limit_exceeded`) with a `retry-after` header. |
 | `OPENCODE_RATE_LIMIT_BURST` | integer 0–1000000 | `0` | Token-bucket capacity per API key; `0` derives `max(1, ceil(rpm / 6))`. Ignored when `OPENCODE_RATE_LIMIT_RPM=0`. | A large burst allows that many concurrent turns per key before throttling starts. |
 | `OPENCODE_METRICS_RATE_LIMIT_RPM` | integer 0–1000000 | `0` | Sustained scrapes per minute allowed for an **anonymous** `GET /metrics`. `0`, and any value below 60, keeps the documented always-on floor of 60 rpm with burst 10 per client address; a higher value raises the budget and derives its burst as `max(1, ceil(rpm / 6))`. Independent of `OPENCODE_RATE_LIMIT_RPM`, so a Prometheus scrape is never throttled by a request limit set to protect upstream quota. | Set this above 60 when a scraper polls more often than the default; the floor means the endpoint can never be made unlimited through this variable. |
-| `OPENCODE_KEY_POLICIES` | JSON object | *(unset)* | Optional per-key policy tiers. Targets are configured API-key literals (hashed at startup and never retained) or `key:<16 hex>` caller fingerprints; fields are `rpm` (0–1000000; 0/absent inherits the global API bucket), `burst`, `models` (max 1000 model ids/aliases; empty denies all), `maxConcurrent` (1–100000; model-executing POSTs per caller), `tokenBudget` and `costBudget` (non-negative; checked against lifetime `/admin/usage` totals until `DELETE /admin/usage`). Model denials are `400 key_model_denied`; concurrency/budget rejections are `429` with `retryAfterMs`. Invalid JSON, unknown fields, duplicate targets or unknown literal targets fail startup without echoing credentials. | Gives each tenant a bounded share of models, concurrency and spend; token/cost budgets are admission-time, so an already-admitted turn can overshoot. |
+| `OPENCODE_KEY_POLICIES` | JSON object | *(unset)* | Optional per-key policy tiers. Targets are configured API-key literals (hashed at startup and never retained) or `key:<16 hex>` caller fingerprints; fields are `rpm` (0–1000000; 0/absent inherits the global API bucket), `burst`, `models` (max 1000 model ids/aliases; empty denies all), `maxConcurrent` (1–100000; model-executing POSTs per caller), `tokenBudget`, `costBudget` (non-negative) and optional `budgetWindowMs` (1–2592000000; rolling window instead of lifetime totals). Budgets use `/admin/usage` totals until `DELETE /admin/usage` (all callers) or `DELETE /admin/usage/{key}` (one caller). Model denials are `400 key_model_denied`; concurrency/budget rejections are `429` with `retryAfterMs`. Invalid JSON, unknown fields, duplicate targets or unknown literal targets fail startup without echoing credentials. | Gives each tenant a bounded share of models, concurrency and spend; token/cost budgets are admission-time, so an already-admitted turn can overshoot. |
 
 ## Authentication
 
@@ -44,6 +45,7 @@ variable. (TLS trust, discovery and the spawned CLI read the variables listed in
 | `OPENCODE_API_KEY` | string | *(unset)* | Single-key alias appended to `OPENCODE_API_KEYS`. | Same as above; convenient for local use only. |
 | `OPENCODE_ALLOW_NO_AUTH` | boolean | `false` | Accept every caller, ignoring keys. | Full unauthenticated access to every model and to the OpenCode agent. Use only on a trusted loopback host. |
 | `OPENCODE_ADMIN_API_KEYS` | CSV list | *(unset)* | Optional operator credential tier. When non-empty, `/admin/*` accepts only these keys; a general `OPENCODE_API_KEYS` value is rejected there with `401`. (There is no handler at the bare `/admin` path, so it answers `404` like any other unmatched route.) Unset keeps the default behaviour (any accepted API key may call the admin routes). When set but empty (`OPENCODE_ADMIN_API_KEYS=","`) the gateway refuses to start, exactly like `OPENCODE_API_KEYS`. | The admin routes can restart the shared upstream (failing every in-flight turn) and drop the sticky-session cache. Give them a separate secret so a tenant key cannot. |
+| `OPENCODE_ADMIN_READONLY_API_KEYS` | CSV list | *(unset)* | Optional read-only admin tier. Keys in this list may call `GET`/`HEAD` on `/admin/*`; mutating admin routes answer `403 permission_error`. Full admin keys retain their existing powers. When set but empty (`OPENCODE_ADMIN_READONLY_API_KEYS=","`) startup refuses to start. | Lets dashboards and monitoring read admin status without granting restart, drain, cancellation or reset capabilities. |
 | `OPENCODE_METRICS_PUBLIC` | boolean | `false` | Exempt `GET /metrics` from authentication. | Metrics expose model names, route traffic and token volumes, so this is only safe when `HOST` is a loopback address; otherwise set `OPENCODE_METRICS_TOKEN` instead of exposing the endpoint anonymously. Enabling it on a non-loopback host with no token logs the exposure at `error` and prints a note to stderr at startup; the gateway still starts. |
 | `OPENCODE_METRICS_TOKEN` | string | *(unset)* | Dedicated scrape credential for `GET /metrics`, compared in constant time before the `OPENCODE_METRICS_PUBLIC` bypass. When set, `/metrics` requires a credential even if `OPENCODE_METRICS_PUBLIC=true`: the token (checked first) or a valid general API key. | Lets a Prometheus scraper read metrics without handing it a general-purpose key. Prefer it over making the endpoint public. |
 
@@ -109,6 +111,7 @@ POSIX (Windows ignores the mode). Build the binary first with `cargo build
 | `OPENCODE_SESSION_TTL_MS` | integer ≥ 1000 | `1800000` (30 min) | Idle lifetime of a cached session. | Longer lifetimes keep session state in memory longer. |
 | `OPENCODE_SESSION_MAX` | integer ≥ 1 | `500` | Maximum cached sessions (least recently used are evicted). | — |
 | `OPENCODE_SESSION_PERSIST` | boolean | `false` | Persist the session cache to `<OPENCODE_DATA_DIR>/sessions.json`. | The file records session ids, message prefixes and the `OPENCODE_INSTANCE_ID` of the writer. A `ses_*` id is only valid inside the upstream server that created it, so a file written by another instance is ignored on load; because the default instance id contains the gateway pid, a restart starts with an empty cache. Pin `OPENCODE_INSTANCE_ID` to keep the cache across restarts — only correct for a long-lived upstream (`OPENCODE_SERVER_URL`). Keep the data directory private. |
+| `OPENCODE_RESPONSES_STATE` | boolean | `false` | Enable bounded in-memory Responses chaining through `previous_response_id` or a string/object `conversation` id. State follows `OPENCODE_SESSION_TTL_MS`, is capped at 1024 entries, and is isolated by caller fingerprint. | Off by default; process-local state is lost on restart and is not shared between replicas. |
 | `OPENCODE_MODEL_CACHE_TTL_MS` | integer ≥ 1000 | `300000` (5 min) | Model catalog cache lifetime. | — |
 | `OPENCODE_MODEL_ALIASES` | JSON object | *(unset)* | Alias map applied before resolution, e.g. `{"gpt-4o":"opencode/big-pickle"}`. | Aliases can silently redirect a familiar name to another provider model. Must be a JSON object of string values or the gateway refuses to start. |
 | `OPENCODE_MODEL_FALLBACKS` | JSON object of string arrays | *(unset)* | Opt-in ordered fallback models per requested model reference, e.g. `{"opencode/deepseek-v4.1-flash-free":["opencode/big-pickle"]}`; each list holds at most 8 entries. Fallback is attempted only for retryable 429/502/503 provider failures before any output or prompt acceptance, and never for invalid requests, caller cancellation, or after partial output. The answer reports the model that actually answered plus `x_opencode.fallback_from` / `fallback_attempts`. | A fallback may be a different model than the caller named; leave unset if model selection must be exact. Invalid JSON, non-string entries or more than 8 entries per key fail startup. |
@@ -200,19 +203,28 @@ verification is deliberately not supported.
 
 The gateway exits with code 1 (before it listens) when:
 
-1. `OPENCODE_AGENT_PERMISSIONS` is set but is not a JSON array of objects;
+1. `OPENCODE_AGENT_PERMISSIONS` is set but is not a JSON array of objects with
+   valid permission fields;
 2. `OPENCODE_MODEL_ALIASES` is set but is not a JSON object of string values;
-3. `OPENCODE_API_KEYS` / `OPENCODE_API_KEY` is set but yields no usable key
+3. `OPENCODE_MODEL_FALLBACKS` is set but is not a JSON object mapping model
+   names to arrays of at most eight non-empty fallback model names;
+4. `OPENCODE_KEY_POLICIES` is invalid JSON, contains an unknown field or bad
+   budget/window value, has duplicate targets, or names an unknown literal key;
+5. `OPENCODE_API_KEYS` / `OPENCODE_API_KEY` is set but yields no usable key
    (`OPENCODE_API_KEYS=","`), because silently falling back to the published
    default key would leave the operator believing a secret is configured;
-4. `OPENCODE_ADMIN_API_KEYS` is set but yields no usable key
-   (`OPENCODE_ADMIN_API_KEYS=","`), for the same reason as item 3: an operator
+6. `OPENCODE_ADMIN_API_KEYS` is set but yields no usable key
+   (`OPENCODE_ADMIN_API_KEYS=","`), for the same reason as item 5: an operator
    who configured the tier must not silently fall back to accepting general keys
    on `/admin/*`;
-5. `OPENCODE_SERVER_URL` embeds credentials (`http://user:pass@host:port`). It
-   cannot work — the HTTP client refuses a URL carrying userinfo — and the
-   password would otherwise reach `/admin/config`, `/admin/status` and every
-   caller-visible failure message. Set `OPENCODE_SERVER_PASSWORD` instead.
+7. `OPENCODE_ADMIN_READONLY_API_KEYS` is set but yields no usable key;
+8. `OPENCODE_SERVER_URL` is not a credential-free `http://` or `https://` URL
+   with a root path and no query/fragment. Embedded credentials
+   (`http://user:pass@host:port`) cannot work — the HTTP client refuses a URL
+   carrying userinfo — and the password would otherwise reach `/admin/config`,
+   `/admin/status` and every caller-visible failure message. Unsupported
+   schemes, non-root paths, queries and fragments are likewise refused at
+   startup. Set `OPENCODE_SERVER_PASSWORD` for authentication instead.
 
 A missing key on a loopback host is **not** fatal: with neither
 `OPENCODE_API_KEYS` nor `OPENCODE_API_KEY` set, the gateway starts with the

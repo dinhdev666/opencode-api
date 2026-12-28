@@ -511,6 +511,7 @@ Query `GET /v1/models` instead of guessing.
 | `OPENCODE_API_KEY` | *(unset)* | Single-key alias appended to `OPENCODE_API_KEYS`; convenient for local use. |
 | `OPENCODE_ALLOW_NO_AUTH` | `false` | Start without keys (dangerous). |
 | `OPENCODE_ADMIN_API_KEYS` | *(unset)* | Operator keys accepted on `/admin/*`; when set, general API keys are rejected there. |
+| `OPENCODE_ADMIN_READONLY_API_KEYS` | *(unset)* | Read-only operator keys accepted on `GET`/`HEAD /admin/*`; mutating admin routes return `403`. |
 | `OPENCODE_METRICS_TOKEN` | *(unset)* | Dedicated scrape token for `GET /metrics`; configuring it keeps that endpoint authenticated even with `OPENCODE_METRICS_PUBLIC=true`. |
 | `OPENCODE_METRICS_PUBLIC` | `false` | Exempt `GET /metrics` from authentication. Metrics expose model names and traffic, so only use it on a loopback bind or behind a proxy. |
 | `OPENCODE_BODY_TIMEOUT_MS` | `300000` | Wall-clock budget for receiving one request body; a streaming response is never cut short by it. |
@@ -556,6 +557,7 @@ Query `GET /v1/models` instead of guessing.
 | `OPENCODE_SESSION_TTL_MS` | `1800000` | Idle lifetime of a cached session. |
 | `OPENCODE_SESSION_MAX` | `500` | Maximum cached sessions; the least recently used are evicted. |
 | `OPENCODE_SESSION_PERSIST` | `false` | Persist the session cache to `<data dir>/sessions.json`. |
+| `OPENCODE_RESPONSES_STATE` | `false` | Enable bounded in-memory Responses chaining (`previous_response_id`/`conversation`). |
 | `OPENCODE_MODEL_CACHE_TTL_MS` | `300000` | Model catalog cache lifetime. |
 | `OPENCODE_MODEL_ALIASES` | *(unset)* | JSON object alias map applied before model resolution, e.g. `{"gpt-4o":"opencode/big-pickle"}`. |
 | `OPENCODE_MODEL_FALLBACKS` | *(unset)* | Opt-in JSON map from requested model to ordered fallback models (at most 8 each), used only for retryable 429/502/503 failures before any output or prompt acceptance. |
@@ -577,8 +579,9 @@ Every variable, with types, defaults and security notes:
 
 * **`GET /health`** — liveness plus `upstream.ready` and `upstream.source`
   (`env`, `spawned`, `discovered`). Public, like `/ready` and `/healthz`.
-* **`GET /ready`** — `200` only when an upstream endpoint is resolved and a model
-  catalog with at least one model is already **cached**; `503` with
+* **`GET /ready`** — `200` only when the gateway is not draining, an upstream
+  endpoint is resolved, a model catalog with at least one model is already
+  **cached**, and a started upstream event stream is connected; `503` with
   `upstream.error` otherwise. It never
   calls upstream, so an anonymous probe cannot trigger work: force a refresh with
   the authenticated `POST /admin/models/refresh`. Use it for container readiness
@@ -770,8 +773,9 @@ Two traps come from passing a **host** `.env` to `docker run --env-file .env`:
   loopback and the published port refuses every connection. Keep `HOST=0.0.0.0`
   in the container (the compose file sets it explicitly, which is why compose is
   the supported file-based flow).
-* `.env.example` also ships `OPENCODE_API_KEYS=sk-dummy-123`, so the guard below
-  applies to it as well. Run `opencode-api setup --random` before copying it.
+* `.env.example` also ships `OPENCODE_API_KEYS=sk-dummy-123`, so the exposure
+  warning described above applies to it as well. Startup is never blocked;
+  run `opencode-api setup --random` before copying it.
 
 ### Deploying to Railway, Fly.io or a VPS
 

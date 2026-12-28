@@ -907,7 +907,7 @@ impl CompletionStream {
             );
             entry.usage = Some(self.latest_usage);
             entry.cost = self.latest_cost;
-            usage.record(entry);
+            usage.record_deferred(entry);
         }
 
         let log = &self.orchestrator.deps.log;
@@ -1724,6 +1724,7 @@ async fn prepare(
 #[derive(Default)]
 struct TurnGuardState {
     usage: Usage,
+    usage_observed: bool,
     total_cost: f64,
     cost_reported: bool,
     tokens_recorded: bool,
@@ -1805,7 +1806,16 @@ impl TurnCleanup {
     fn add_usage(&self, value: Usage) -> Usage {
         let mut state = self.lock();
         state.usage = add_usage(state.usage, value);
+        state.usage_observed = true;
         state.usage
+    }
+
+    fn usage_observed(&self) -> bool {
+        self.lock().usage_observed
+    }
+
+    fn mark_usage_observed(&self) {
+        self.lock().usage_observed = true;
     }
 
     fn add_cost(&self, cost: f64) {
@@ -2122,7 +2132,10 @@ impl Execute {
     fn terminal_error_event(&self, error: &ApiError) -> CompletionEvent {
         CompletionEvent::Error {
             error: error.clone(),
-            usage: Some(self.cleanup.usage()),
+            usage: self
+                .cleanup
+                .usage_observed()
+                .then(|| self.cleanup.usage()),
             cost: if self.cleanup.cost_reported() {
                 Some(self.cleanup.total_cost())
             } else {
@@ -2136,6 +2149,11 @@ impl Execute {
             self.safe_interrupt().await;
         }
         self.cleanup.record_token_usage_then_error(&error);
+        if self.saw_text {
+            // The Node oracle reports zero usage on an error that interrupted
+            // visible output even when no Usage event arrived.
+            self.cleanup.mark_usage_observed();
+        }
         // Release the sticky slot (and delete a fresh session) before the
         // terminal error event becomes visible: a consumer that stops on the
         // error must observe an already-clean session store.

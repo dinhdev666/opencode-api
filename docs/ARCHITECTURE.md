@@ -468,7 +468,9 @@ every route: `config`, `log`, `metrics`, `upstream` process supervisor, `client`
   ends with `finishReason: "error"`, and the streamed form emits a terminal
   `response.failed` event (the `event: error` frame is kept for compatibility).
 * `/ready` is public and therefore reads **cached** state only; it answers `503`
-  until an upstream endpoint is resolved and a model catalogue has been loaded.
+  while draining, until an upstream endpoint is resolved and a non-empty model
+  catalogue has been loaded, and while a started upstream event stream is
+  disconnected (a stream that was never started is not required by the probe).
   Forcing a refresh happens through `POST /admin/models/refresh`, which is
   authenticated.
 * `GET /admin/config` returns the effective configuration with the API keys and

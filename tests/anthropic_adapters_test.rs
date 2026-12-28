@@ -338,6 +338,7 @@ async fn boot_with(
         drain: DrainController::new(),
         usage,
         turns: TurnRegistry::new(),
+        response_state: Default::default(),
         completion: runner,
     });
     let app = Router::new();

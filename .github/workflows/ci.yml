@@ -200,7 +200,7 @@ jobs:
           rustup default stable
 
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        run: cargo install cargo-audit --version 0.23.0 --locked
 
       - name: Audit the locked dependency graph
         run: cargo audit
@@ -223,6 +223,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up QEMU for arm64 image checks
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
       - name: Build the image
         run: |
           docker buildx build \
@@ -231,6 +237,22 @@ jobs:
             --cache-from type=gha \
             --cache-to type=gha,mode=max \
             .
+
+      - name: Build the arm64 image
+        run: |
+          docker buildx build \
+            --platform linux/arm64 \
+            --load \
+            --tag opencode-api:ci-arm64 \
+            --cache-from type=gha \
+            --cache-to type=gha,mode=max \
+            .
+
+      - name: Smoke-test the arm64 bundled binaries
+        run: |
+          set -euo pipefail
+          docker run --rm --platform linux/arm64 opencode-api:ci-arm64 opencode --version
+          docker run --rm --platform linux/arm64 opencode-api:ci-arm64 opencode-api --version
 
       # `env_file: .env` has to exist for the file to parse, and the repository
       # does not ship a `.env`; the example file is a valid stand-in. This

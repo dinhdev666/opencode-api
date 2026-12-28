@@ -33,8 +33,7 @@ use opencode_api::version::{SERVICE_NAME, VERSION};
 use regex::Regex;
 use serde_json::json;
 
-const USAGE: &str =
-    "Usage: opencode-api [setup [--random] [--force] | healthcheck | --help | --version]";
+const USAGE: &str = "Usage: opencode-api [setup [--random] [--force] | healthcheck | doctor | openapi | --help | --version]";
 
 #[tokio::main]
 async fn main() {
@@ -46,6 +45,8 @@ async fn main() {
     match args[0].as_str() {
         "setup" => exit(run_setup(&args[1..])),
         "healthcheck" => exit(run_healthcheck().await),
+        "openapi" => exit(run_openapi()),
+        "doctor" => exit(run_doctor().await),
         "--help" | "-h" | "help" => {
             println!("{USAGE}");
             exit(0);
@@ -89,6 +90,78 @@ async fn run_healthcheck() -> i32 {
     if opencode_api::upstream::health::probe_local_ready(port, std::time::Duration::from_secs(4))
         .await
     {
+        0
+    } else {
+        1
+    }
+}
+
+fn run_openapi() -> i32 {
+    print!("{}", opencode_api::openapi::document_pretty());
+    0
+}
+
+async fn run_doctor() -> i32 {
+    let config = match load_config() {
+        Ok(config) => config,
+        Err(error) => {
+            println!("config: fail: {error}");
+            return 1;
+        }
+    };
+    println!("config: ok");
+    let mut ok = true;
+    if let Err(error) = ensure_data_dirs(&config) {
+        println!("paths: fail: {error}");
+        ok = false;
+    } else {
+        for directory in [&config.data_dir, &config.workdir] {
+            let probe = directory.join(format!(".doctor-write-{}", std::process::id()));
+            let result = (|| -> std::io::Result<()> {
+                use std::io::Write as _;
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&probe)?;
+                file.write_all(b"probe")?;
+                file.sync_all()?;
+                drop(file);
+                std::fs::remove_file(&probe)
+            })();
+            match result {
+                Ok(()) => println!("paths: ok: {}", directory.display()),
+                Err(error) => {
+                    println!("paths: fail: {}: {error}", directory.display());
+                    ok = false;
+                }
+            }
+        }
+    }
+    if let Some(path) = std::env::var_os("NODE_EXTRA_CA_CERTS") {
+        match opencode_api::upstream::tls::load_extra_ca_certs(Path::new(&path)) {
+            Ok(_) => println!("tls: ok: {}", Path::new(&path).display()),
+            Err(error) => {
+                println!("tls: fail: {error}");
+                ok = false;
+            }
+        }
+    } else {
+        println!("tls: ok: system roots");
+    }
+    if config.upstream_url.is_some() {
+        println!("upstream: configured explicitly (not contacted by doctor)");
+        println!("cli: skipped: OPENCODE_SERVER_URL is set");
+    } else {
+        let context = opencode_api::upstream::discovery::DiscoveryContext::from_process();
+        match context.find_opencode_binary(config.upstream_bin.as_deref()) {
+            Some(path) => println!("cli: ok: {}", path.display()),
+            None => {
+                println!("cli: fail: OpenCode CLI executable not found (set OPENCODE_BIN)");
+                ok = false;
+            }
+        }
+    }
+    if ok {
         0
     } else {
         1

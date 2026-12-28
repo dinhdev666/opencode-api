@@ -347,6 +347,7 @@ impl TestApp {
             drain: DrainController::new(),
             usage,
             turns,
+            response_state: Default::default(),
             completion: runner,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

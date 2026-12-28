@@ -331,6 +331,7 @@ async fn boot_with(
         drain: DrainController::new(),
         usage,
         turns: TurnRegistry::new(),
+        response_state: Default::default(),
         completion: runner,
     });
     let app = Router::new();
@@ -1990,6 +1991,62 @@ async fn embeddings_always_501_without_running_completion() {
 
 fn responses_payload() -> Value {
     json!({ "model": MODEL, "input": "Say hello." })
+}
+
+#[tokio::test]
+async fn responses_state_chaining_requires_opt_in_and_replays_prior_turns() {
+    let disabled = boot(Arc::new(default_script)).await;
+    let (status, body, _) = post(
+        &disabled,
+        "/v1/responses",
+        &json!({ "model": MODEL, "input": "next", "previous_response_id": "resp_missing" }),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(body["error"]["param"], "previous_response_id");
+
+    let h = boot_with(
+        Arc::new(default_script),
+        &[("OPENCODE_RESPONSES_STATE", "true")],
+        default_models(),
+        false,
+    )
+    .await;
+    let (status, first, _) = post(
+        &h,
+        "/v1/responses",
+        &json!({ "model": MODEL, "input": "first" }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let first_id = first["id"].as_str().expect("response id").to_string();
+    let (status, second, _) = post(
+        &h,
+        "/v1/responses",
+        &json!({
+            "model": MODEL,
+            "input": "second",
+            "previous_response_id": first_id
+        }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(second["previous_response_id"], first_id);
+    let runs = h.runs.lock().unwrap();
+    let messages = &runs[1].messages;
+    let texts: Vec<&str> = messages.iter().map(|message| message.text.as_str()).collect();
+    assert!(texts.contains(&"first"));
+    assert!(texts.contains(&"Hello world"));
+    assert!(texts.contains(&"second"));
+
+    let (status, error, _) = post(
+        &h,
+        "/v1/responses",
+        &json!({ "model": MODEL, "input": "next", "previous_response_id": "resp_missing" }),
+    )
+    .await;
+    assert_eq!(status, 404);
+    assert_eq!(error["error"]["code"], "previous_response_not_found");
 }
 
 #[tokio::test]

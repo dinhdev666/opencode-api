@@ -52,10 +52,10 @@ need a key from `OPENCODE_API_KEYS`. Failed authentication is
 throttled per client address (at least 60 attempts per minute) and answers `429`
 with a `retry-after` header once that budget is spent.
 
-> **Reading this reference.** Request fields are validated with `zod`; unknown
-> JSON fields are ignored, matching the permissive behaviour of the OpenAI and
-> Anthropic servers. Every field listed below is one the adapters accept and
-> validate, and the rows say exactly how each one behaves:
+> **Reading this reference.** Request fields are validated explicitly by the
+> Rust surface adapters; unknown JSON fields are ignored, matching the permissive
+> behaviour of the OpenAI and Anthropic servers. Every field listed below is one
+> the adapters accept and validate, and the rows say exactly how each one behaves:
 >
 > * `stop` is honoured on `/v1/chat/completions` and `/v1/completions` (the
 >   visible text is truncated at the first delimiter, on both the buffered and the
@@ -828,12 +828,13 @@ A tool-only turn has no text block on either path: the `tool_use` block opens at
 index 0, or index 1 when a `thinking` block precedes it. No empty text block is
 emitted, and a turn that produced nothing streams no content block at all.
 
-`message_start.message.usage` is always
-`{"input_tokens": 0, "output_tokens": 0}`: the gateway learns usage only when the
-turn ends. The authoritative totals — `input_tokens`, `output_tokens` (thinking
-tokens included), `cache_creation_input_tokens` and `cache_read_input_tokens` —
-arrive in the final `message_delta.usage`, so SDK cost accounting must read usage
-from `message_delta`, not from `message_start`.
+`message_start.message.usage` always contains all four counters at zero:
+`{"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0,
+"cache_read_input_tokens": 0}`; the gateway learns usage only when the turn ends.
+The authoritative totals — `input_tokens`, `output_tokens` (thinking tokens
+included), `cache_creation_input_tokens` and `cache_read_input_tokens` — arrive
+in the final `message_delta.usage`, so SDK cost accounting must read usage from
+`message_delta`, not from `message_start`.
 
 Errors after the stream starts are delivered as an `error` event, and a failure
 raised before the first frame is reported with a real HTTP status. Whatever the
@@ -920,16 +921,19 @@ media blocks are present, `x_opencode.breakdown` carries
 charges, their sum in `media`, and `total === input_tokens`.
 
 The number is an **approximation**: OpenCode exposes no tokenizer endpoint.
-The gateway estimates the text of the same prompt `buildPrompt()` sends —
-through the shared `estimatePromptTokens()` helper, including tool-bridge
-instructions (with `disable_parallel_tool_use` reflected), the response format
-and replayed transcript — using one token per CJK character and
+The gateway estimates the text of the same prompt `render_prompt_sections()`
+builds — through the shared `estimate_prompt_tokens()` / `estimate_tokens()`
+helpers in `src/upstream/completion.rs` and `src/adapter/common/usage.rs`,
+including tool-bridge instructions (with `disable_parallel_tool_use` reflected),
+the response format and replayed transcript — using one token per CJK character and
 `characters / 4` for the rest, never less than `1`. Each declared tool is
 charged once inside the bridge instructions. Media blocks are not downloaded
-for this endpoint: an admitted inline `base64`/text block is charged
+for this endpoint: an admitted inline `base64` media block is charged
 `ceil(decodedBytes / 750)` per modality (with the attachment-count budget
 mirrored, so blocks past `OPENCODE_MAX_ATTACHMENTS` add no media tokens), while
 a `url` block contributes only a short placeholder because its size is unknown.
+Inline text documents (`source.type: "text"` or `"content"`) are folded into the
+prompt as text and counted by the text estimator, not as a media breakdown.
 The encoded shape of admitted media sources is validated even though no bytes
 are decoded, so an empty payload, malformed percent escape, non-base64
 alphabet, a length that cannot decode or a payload past

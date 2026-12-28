@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 
 use crate::adapter::openai::responses::{
     estimate_responses_input_tokens, estimate_responses_media_tokens, parse_responses_request,
-    plan_responses_input, ResponsesInput,
+    plan_responses_input, validate_responses_state_fields, ResponsesInput,
 };
 use crate::adapter::openai::shared::{
     error_response_with_log, json_response, read_json_body, RequestMeta,
@@ -28,6 +28,7 @@ async fn handle_input_tokens(ctx: Arc<AppContext>, request: Request) -> Result<R
         .await?
         .unwrap_or(Value::Null);
     let body = parse_responses_request(raw)?;
+    validate_responses_state_fields(&body, false)?;
     let plan = match &body.input {
         ResponsesInput::Items(items) => Some(plan_responses_input(items)?),
         ResponsesInput::Text(_) => None,

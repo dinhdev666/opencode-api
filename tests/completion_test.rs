@@ -2235,6 +2235,31 @@ async fn event_stream_unavailable_fails_before_prompt_and_cleans_up() {
 }
 
 #[tokio::test]
+async fn failed_turn_before_any_usage_event_reports_no_usage() {
+    let harness = Harness::start(HarnessOptions::default()).await;
+    harness.set_scripts(vec![vec![
+        event(
+            "session.step.started",
+            json!({ "assistantMessageID": "msg_a1" }),
+        ),
+        event(
+            "session.execution.failed",
+            json!({ "error": { "type": "provider.error", "message": "boom" } }),
+        ),
+    ]]);
+    let mut stream = run_completion_core(
+        request(),
+        harness.deps.clone(),
+        CompletionOptions::default(),
+    );
+    let events = drain(&mut stream).await;
+    match events.last() {
+        Some(CompletionEvent::Error { usage, .. }) => assert_eq!(usage, &None),
+        other => panic!("expected terminal error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn first_token_watchdog_is_rearmed_by_native_liveness_frames() {
     let harness = Harness::start(HarnessOptions {
         first_token_timeout_ms: 300,

@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::http::drain::DrainController;
 use crate::logger::Logger;
 use crate::metrics::Metrics;
+use crate::response_state::{ResponseStateOptions, ResponseStateStore};
 use crate::upstream::client::OpencodeClient;
 use crate::upstream::completion::{CompletionDeps, CompletionRunner, Orchestrator};
 use crate::upstream::events::EventHub;
@@ -42,6 +43,8 @@ pub struct AppContext {
     pub drain: DrainController,
     pub usage: UsageLedger,
     pub turns: TurnRegistry,
+    /// Bounded in-memory Responses chaining state (used when enabled).
+    pub response_state: ResponseStateStore,
     /// Normalised completion entry points. Tests substitute a scripted runner
     /// here; production wires the orchestrator.
     pub completion: Arc<dyn CompletionRunner>,
@@ -77,6 +80,10 @@ impl AppContext {
         let drain = DrainController::new();
         let usage = UsageLedger::new(&config, log.clone());
         let turns = TurnRegistry::new();
+        let response_state = ResponseStateStore::with_options(ResponseStateOptions {
+            ttl_ms: Some(config.session_ttl_ms),
+            ..ResponseStateOptions::default()
+        });
         let deps = CompletionDeps {
             client: client.clone(),
             events: events.clone(),
@@ -103,6 +110,7 @@ impl AppContext {
             drain,
             usage,
             turns,
+            response_state,
             completion,
         })
     }

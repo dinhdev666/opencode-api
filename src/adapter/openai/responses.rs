@@ -768,15 +768,6 @@ pub fn parse_responses_request(raw: Value) -> Result<ResponsesRequest, ApiError>
 
 fn assert_supported_request(body: &ResponsesRequest) -> Result<(), ApiError> {
     assert_honoured_parameters(&Value::Object(body.body.clone()))?;
-    if let Some(previous) = body.get("previous_response_id") {
-        if !previous.is_null() {
-            return Err(ApiError::bad_request(
-                "`previous_response_id` is not supported: the gateway keeps no response store; resend the full `input`.",
-            )
-            .with_code("unsupported_parameter")
-            .with_param("previous_response_id"));
-        }
-    }
     if body
         .get("include")
         .and_then(Value::as_array)
@@ -805,12 +796,6 @@ fn assert_supported_request(body: &ResponsesRequest) -> Result<(), ApiError> {
             "the gateway runs no provider-side safety screening",
         ));
     }
-    if body.get("conversation").is_some() {
-        return Err(reject_unsupported(
-            "conversation",
-            "the gateway keeps no conversation store; resend the full `input`",
-        ));
-    }
     if body.get("prompt").is_some() {
         return Err(reject_unsupported(
             "prompt",
@@ -821,6 +806,32 @@ fn assert_supported_request(body: &ResponsesRequest) -> Result<(), ApiError> {
         return Err(reject_unsupported(
             "background",
             "the gateway answers every request synchronously and keeps no response store",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate Responses stateful fields against the deployment mode.
+pub fn validate_responses_state_fields(
+    body: &ResponsesRequest,
+    enabled: bool,
+) -> Result<(), ApiError> {
+    if enabled {
+        return Ok(());
+    }
+    if let Some(previous) = body.get("previous_response_id") {
+        if !previous.is_null() {
+            return Err(ApiError::bad_request(
+                "`previous_response_id` is not supported: the gateway keeps no response store; resend the full `input`.",
+            )
+            .with_code("unsupported_parameter")
+            .with_param("previous_response_id"));
+        }
+    }
+    if body.get("conversation").is_some() {
+        return Err(reject_unsupported(
+            "conversation",
+            "the gateway keeps no conversation store; resend the full `input`",
         ));
     }
     Ok(())
@@ -1585,6 +1596,8 @@ struct Prepared {
     request_id: String,
     key_fingerprint: String,
     dropped_input_items: usize,
+    conversation_id: Option<String>,
+    previous_response_id: Option<String>,
 }
 
 async fn prepare(
@@ -1626,6 +1639,37 @@ async fn prepare(
             "At least one input item must carry text, media or a tool call.",
             Some("input"),
         ));
+    }
+
+    let (conversation_id, previous_response_id, prefix) = if ctx.config.responses_state_enabled {
+        let owner = meta.key_fingerprint.as_str();
+        let conversation_id = conversation_id_from_body(body)?;
+        let previous_response_id = body
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let prefix = if let Some(previous) = &previous_response_id {
+            ctx.response_state.get(previous, owner).ok_or_else(|| {
+                ApiError::not_found(format!("Previous response '{previous}' was not found."))
+                    .with_code("previous_response_not_found")
+                    .with_param("previous_response_id")
+            })?
+        } else if let Some(conversation_id) = &conversation_id {
+            ctx.response_state
+                .conversation(owner, conversation_id)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        (conversation_id, previous_response_id, prefix)
+    } else {
+        (None, None, Vec::new())
+    };
+    if !prefix.is_empty() {
+        let mut combined = prefix;
+        combined.extend(input_messages);
+        input_messages = combined;
     }
 
     let instructions = body
@@ -1757,7 +1801,65 @@ async fn prepare(
         request_id: meta.request_id.clone(),
         key_fingerprint: meta.key_fingerprint.clone(),
         dropped_input_items: truncation.1,
+        conversation_id,
+        previous_response_id,
     })
+}
+
+fn conversation_id_from_body(body: &ResponsesRequest) -> Result<Option<String>, ApiError> {
+    match body.get("conversation") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if !value.is_empty() => Ok(Some(value.clone())),
+        Some(Value::Object(object)) => object
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(|value| Some(value.to_string()))
+            .ok_or_else(|| {
+                ApiError::bad_request("`conversation.id` must be a non-empty string.")
+                    .with_code("invalid_request")
+                    .with_param("conversation")
+            }),
+        Some(Value::String(_)) => Err(ApiError::bad_request(
+            "`conversation` must be a non-empty string or an object with a non-empty id.",
+        )
+        .with_code("invalid_request")
+        .with_param("conversation")),
+        _ => Ok(None),
+    }
+}
+
+fn store_response_state(
+    ctx: &AppContext,
+    prepared: &Prepared,
+    response_id: &str,
+    assistant_text: &str,
+    calls: &[ToolCall],
+) {
+    if !ctx.config.responses_state_enabled {
+        return;
+    }
+    let mut conversation: Vec<InternalMessage> = prepared
+        .request
+        .messages
+        .iter()
+        .filter(|message| message.role != MessageRole::System)
+        .cloned()
+        .collect();
+    if !assistant_text.is_empty() || !calls.is_empty() {
+        conversation.push(InternalMessage {
+            role: MessageRole::Assistant,
+            text: assistant_text.to_string(),
+            tool_calls: (!calls.is_empty()).then(|| calls.to_vec()),
+            ..Default::default()
+        });
+    }
+    ctx.response_state.put(
+        response_id,
+        &prepared.key_fingerprint,
+        prepared.conversation_id.as_deref(),
+        conversation,
+    );
 }
 
 // ------------------------------------------------------------- token counting ---
@@ -2208,6 +2310,7 @@ async fn handle_responses(
         .await?
         .unwrap_or(Value::Null);
     let body = parse_responses_request(raw)?;
+    validate_responses_state_fields(&body, ctx.config.responses_state_enabled)?;
     let created_at = unix_seconds();
     if let ResponsesInput::Items(items) = &body.input {
         plan_responses_input(items)?;
@@ -2255,10 +2358,11 @@ async fn handle_responses(
     } else {
         response_usage(&turn.usage)
     };
+    let response_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
     let payload = build_response_body(
         &prepared,
         ResponseBodyState {
-            id: format!("resp_{}", uuid::Uuid::new_v4().simple()),
+            id: response_id.clone(),
             created_at: prepared.created_at,
             status,
             output,
@@ -2276,6 +2380,9 @@ async fn handle_responses(
             error,
         },
     );
+    if !failed {
+        store_response_state(&ctx, &prepared, &response_id, &turn.text, &turn.calls);
+    }
     Ok(json_response(200, &payload))
 }
 
@@ -2721,7 +2828,14 @@ fn build_response_body(prepared: &Prepared, state: ResponseBodyState) -> Value {
         "max_output_tokens".to_string(),
         json!(prepared.echo.max_output_tokens),
     );
-    object.insert("previous_response_id".to_string(), Value::Null);
+    object.insert(
+        "previous_response_id".to_string(),
+        prepared
+            .previous_response_id
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
     object.insert("store".to_string(), json!(prepared.echo.store));
     object.insert("truncation".to_string(), json!(prepared.echo.truncation));
     object.insert("x_opencode".to_string(), Value::Object(x_opencode));
@@ -3236,11 +3350,16 @@ async fn run_responses_stream(
         writer.drain().await;
     }
 
-    finalise_stream(&writer, &prepared, &mut state);
+    finalise_stream(&ctx, &writer, &prepared, &mut state);
     writer.close();
 }
 
-fn finalise_stream(writer: &SseWriter, prepared: &Prepared, state: &mut StreamState) {
+fn finalise_stream(
+    ctx: &AppContext,
+    writer: &SseWriter,
+    prepared: &Prepared,
+    state: &mut StreamState,
+) {
     let mut items: Vec<(u32, Value)> = Vec::new();
     enum Closing {
         Reasoning {
@@ -3514,6 +3633,10 @@ fn finalise_stream(writer: &SseWriter, prepared: &Prepared, state: &mut StreamSt
             "response": final_response,
         })
     });
+    if !failed {
+        let text = stream_text(&state);
+        store_response_state(ctx, prepared, &state.id, &text, &state.calls);
+    }
     if failed {
         emit_frame(writer, state, "error", failed_turn_error_frame);
     }

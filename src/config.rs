@@ -56,6 +56,9 @@ pub struct KeyPolicy {
     pub token_budget: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_budget: Option<f64>,
+    /// Optional rolling budget window in milliseconds. Absent means lifetime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_window_ms: Option<u64>,
 }
 
 /// Fastify's `trustProxy` value.
@@ -254,6 +257,7 @@ pub struct Config {
 
     pub api_keys: Vec<String>,
     pub admin_api_keys: Vec<String>,
+    pub admin_read_only_api_keys: Vec<String>,
     pub using_default_api_key: bool,
     pub allow_no_auth: bool,
     pub metrics_public: bool,
@@ -292,6 +296,7 @@ pub struct Config {
     pub session_ttl_ms: u64,
     pub session_max_entries: u64,
     pub session_persist: bool,
+    pub responses_state_enabled: bool,
 
     pub model_cache_ttl_ms: u64,
     pub model_aliases: Option<OrderedMap<String>>,
@@ -336,6 +341,7 @@ impl fmt::Debug for Config {
             .field("trust_proxy", &self.trust_proxy)
             .field("api_keys", &"[redacted]")
             .field("admin_api_keys", &"[redacted]")
+            .field("admin_read_only_api_keys", &"[redacted]")
             .field("using_default_api_key", &self.using_default_api_key)
             .field("allow_no_auth", &self.allow_no_auth)
             .field("metrics_public", &self.metrics_public)
@@ -389,6 +395,7 @@ impl fmt::Debug for Config {
             .field("session_ttl_ms", &self.session_ttl_ms)
             .field("session_max_entries", &self.session_max_entries)
             .field("session_persist", &self.session_persist)
+            .field("responses_state_enabled", &self.responses_state_enabled)
             .field("model_cache_ttl_ms", &self.model_cache_ttl_ms)
             .field("model_aliases", &self.model_aliases)
             .field("model_fallbacks", &self.model_fallbacks)
@@ -438,6 +445,9 @@ pub fn short_credential_warnings(config: &Config) -> Vec<ShortCredentialWarning>
         check(key, CredentialTier::Api);
     }
     for key in &config.admin_api_keys {
+        check(key, CredentialTier::Admin);
+    }
+    for key in &config.admin_read_only_api_keys {
         check(key, CredentialTier::Admin);
     }
     if let Some(token) = &config.metrics_token {
@@ -975,10 +985,10 @@ fn parse_key_policies(
     let Some(value) = raw(env, "OPENCODE_KEY_POLICIES") else {
         return Ok(None);
     };
-    let object_type = r#"OPENCODE_KEY_POLICIES must be a JSON object of { "key:<16 hex>": { rpm?, burst?, models?, maxConcurrent?, tokenBudget?, costBudget? } }."#;
+    let object_type = r#"OPENCODE_KEY_POLICIES must be a JSON object of { "key:<16 hex>": { rpm?, burst?, models?, maxConcurrent?, tokenBudget?, costBudget?, budgetWindowMs? } }."#;
     let parsed: Value = serde_json::from_str(value).map_err(|_| {
         ConfigError::new(
-            r#"OPENCODE_KEY_POLICIES must be valid JSON: an object of { "key:<16 hex>": { rpm?, burst?, models?, maxConcurrent?, tokenBudget?, costBudget? } }."#,
+            r#"OPENCODE_KEY_POLICIES must be valid JSON: an object of { "key:<16 hex>": { rpm?, burst?, models?, maxConcurrent?, tokenBudget?, costBudget?, budgetWindowMs? } }."#,
         )
     })?;
     if !is_record(&parsed) {
@@ -986,7 +996,7 @@ fn parse_key_policies(
     }
     let ordered = ordered_object(value).map_err(|_| {
         ConfigError::new(
-            r#"OPENCODE_KEY_POLICIES must be valid JSON: an object of { "key:<16 hex>": { rpm?, burst?, models?, maxConcurrent?, tokenBudget?, costBudget? } }."#,
+            r#"OPENCODE_KEY_POLICIES must be valid JSON: an object of { "key:<16 hex>": { rpm?, burst?, models?, maxConcurrent?, tokenBudget?, costBudget?, budgetWindowMs? } }."#,
         )
     })?;
 
@@ -997,6 +1007,7 @@ fn parse_key_policies(
         "maxConcurrent",
         "tokenBudget",
         "costBudget",
+        "budgetWindowMs",
     ];
     let mut policies = BTreeMap::new();
     let mut seen = HashSet::new();
@@ -1063,6 +1074,7 @@ fn parse_key_policies(
                 )));
             }
         };
+        let budget_window_ms = integer("budgetWindowMs", 1, 2_592_000_000)?;
         let models = match fields.get("models") {
             None => None,
             Some(Value::Array(entries)) => {
@@ -1106,6 +1118,7 @@ fn parse_key_policies(
                 max_concurrent,
                 token_budget,
                 cost_budget,
+                budget_window_ms,
             },
         );
     }
@@ -1264,6 +1277,14 @@ where
             "OPENCODE_ADMIN_API_KEYS is set but contains no usable key. Provide at least one non-empty key, or unset the variable to keep accepting general API keys on /admin/*.",
         ));
     }
+    let admin_read_only_api_keys = env_list(env, "OPENCODE_ADMIN_READONLY_API_KEYS");
+    if raw(env, "OPENCODE_ADMIN_READONLY_API_KEYS").is_some()
+        && admin_read_only_api_keys.is_empty()
+    {
+        return Err(ConfigError::new(
+            "OPENCODE_ADMIN_READONLY_API_KEYS is set but contains no usable key. Provide at least one non-empty key, or unset the variable.",
+        ));
+    }
 
     let config = Config {
         host: env_str(env, "HOST", "127.0.0.1"),
@@ -1324,6 +1345,7 @@ where
 
         api_keys: api_keys.clone(),
         admin_api_keys,
+        admin_read_only_api_keys,
         using_default_api_key,
         allow_no_auth: env_bool(env, warn, "OPENCODE_ALLOW_NO_AUTH", false),
         metrics_public: env_bool(env, warn, "OPENCODE_METRICS_PUBLIC", false),
@@ -1480,6 +1502,7 @@ where
             None,
         ),
         session_persist: env_bool(env, warn, "OPENCODE_SESSION_PERSIST", false),
+        responses_state_enabled: env_bool(env, warn, "OPENCODE_RESPONSES_STATE", false),
 
         model_cache_ttl_ms: env_int(
             env,
