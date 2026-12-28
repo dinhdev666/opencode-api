@@ -3489,6 +3489,7 @@ async fn idempotency_persists_completed_entries_as_bounded_atomic_jsonl() {
         .await,
         IdempotencyDecision::Capture(_)
     ));
+    assert!(after_eviction.flush_persistence());
 
     // TTL: a later store prunes and rewrites the file empty.
     now.store(6_000, Ordering::SeqCst);
