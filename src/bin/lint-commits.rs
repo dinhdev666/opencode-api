@@ -59,6 +59,8 @@ const SCOPES: &[&str] = &[
     "metrics",
     "docs",
     "deps",
+    "build",
+    "ci",
     "release",
     "rust",
     "plan",

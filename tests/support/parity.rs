@@ -1350,7 +1350,12 @@ impl<'a> JsonNormalizer<'a> {
     }
 
     fn normalize_string(&mut self, text: &str) -> String {
-        let replaced = replace_text(text, self.replacements);
+        let mut replaced = replace_text(text, self.replacements);
+        // Windows temp paths use `\`; normalize only strings that carry one of
+        // the per-run path placeholders so ordinary text/escapes are untouched.
+        if replaced.contains("<DATA_DIR>") || replaced.contains("<FAKE_CLI>") {
+            replaced = replaced.replace('\\', "/");
+        }
         self.map_generated_id(&replaced)
     }
 

@@ -179,12 +179,14 @@ an error).
 
 `openai` · `anthropic` · `responses` · `models` · `streaming` · `media` ·
 `reasoning` · `tools` · `upstream` · `sessions` · `events` · `auth` · `config` ·
-`server` · `metrics` · `docs` · `deps` · `release` · `rust` · `plan` · `spec`
+`server` · `metrics` · `docs` · `deps` · `build` · `ci` · `release` · `rust` ·
+`plan` · `spec`
 
 **Policy note (Rust switchover):** the deleted `commitlint.config.mjs` capped
 headers at 72 characters and did not list `rust`, `plan` or `spec`. The Rust gate
 deliberately uses the commitlint config-conventional default of **100
-characters** for the header and adds the **`rust`, `plan` and `spec`** scopes so
+characters** for the header and adds the **`rust`, `plan`, `spec`, `build` and
+`ci`** scopes so
 the committed branch history (headers up to 83 characters, `docs(plan)` and
 `docs(spec)` commits) passes the same gate without grandfather lists or
 exemptions. Body lines remain capped at 72, footer lines at 100, and all other

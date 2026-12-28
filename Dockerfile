@@ -81,11 +81,11 @@ RUN set -eux; \
 
 COPY src ./src
 RUN set -eux; \
-    # The dummy dependency-layer build produced an up-to-date-looking empty
-    # `opencode-api` binary; source files copied from the build context can
-    # carry older mtimes, so force this package to rebuild.
-    cargo clean -p opencode-api; \
-    cargo build --release --locked --bin opencode-api
+    # Source files copied from the build context can carry older mtimes than
+    # the dependency-layer dummy binary, so refresh them before building.
+    find src -type f -exec touch {} +; \
+    cargo build --release --locked --bin opencode-api; \
+    ./target/release/opencode-api --version | grep -Fx "opencode-api 1.0.0"
 
 # ------------------------------------------------------------------ runtime ---
 FROM debian:bookworm-slim AS runtime
