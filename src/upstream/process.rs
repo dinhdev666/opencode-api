@@ -2072,9 +2072,7 @@ impl ChildContainment {
     fn attach(child: &Child) -> Self {
         #[cfg(windows)]
         {
-            let job = child
-                .raw_handle()
-                .and_then(|handle| win_job::JobHandle::assign(handle));
+            let job = child.raw_handle().and_then(win_job::JobHandle::assign);
             Self { job }
         }
         #[cfg(not(windows))]
