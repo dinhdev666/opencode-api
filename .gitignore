@@ -24,3 +24,7 @@ Thumbs.db
 # Scratch / recon artefacts
 .recon/
 .scratch-*
+
+# Local agent worktrees and scratch ledgers
+/.agents/
+/.superpowers/
