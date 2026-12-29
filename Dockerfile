@@ -68,7 +68,7 @@ RUN set -eux; \
 # The Rust gateway. The dependency layer is cached separately: a dummy crate
 # with the real manifest and lockfile builds every dependency first, then the
 # real sources replace it so only the gateway crate itself is recompiled.
-FROM rust:1.85-bookworm AS build
+FROM rust:1.100-bookworm AS build
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
