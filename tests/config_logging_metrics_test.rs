@@ -2244,7 +2244,7 @@ fn default_collectors_follow_metrics_enabled_and_match_prom_client_metadata() {
         );
     }
     assert!(default_part.contains(&format!(
-        "{PREFIX}nodejs_version_info{{version=\"v1.0.0\",major=\"1\",minor=\"0\",patch=\"0\"}} 1"
+        "{PREFIX}nodejs_version_info{{version=\"v2.0.0\",major=\"2\",minor=\"0\",patch=\"0\"}} 1"
     )));
     // No V8 GC exists, so the histogram is registered with its buckets but no
     // observations (the same shape prom-client renders before its first GC).
@@ -2719,7 +2719,7 @@ fn missing_labels_are_allowed_like_prom_client_and_canonical_order_is_restored()
 
 #[test]
 fn version_constants_and_utility_predicates_match_the_typescript_module() {
-    assert_eq!(VERSION, "1.0.0");
+    assert_eq!(VERSION, "2.0.0");
     assert_eq!(SERVICE_NAME, "opencode-api");
     assert_eq!(opencode_api::VERSION, VERSION);
 

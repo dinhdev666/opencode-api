@@ -1,8 +1,8 @@
 name: Publish image
 
-# Release by tag: create `v1.0.0` on the commit you want to ship and this
+# Release by tag: create `v2.0.0` on the commit you want to ship and this
 # workflow builds the Dockerfile and pushes
-# `<DOCKERHUB_USERNAME>/opencode-api:1.0.0`, moving the `latest` tag to the same
+# `<DOCKERHUB_USERNAME>/opencode-api:2.0.0`, moving the `latest` tag to the same
 # image. Nothing else triggers a publish — no branch push can overwrite a
 # published release. A tag moved to a fixed commit re-publishes that version and
 # replaces its image tags in place, which is how an unusable release is repaired;
@@ -123,7 +123,7 @@ jobs:
       # The tag names the release and `metadata-action` turns it into the image
       # tag; nothing compared it to the version the image reports about itself,
       # so a `v2.0.0` tag published an image whose /health still answered
-      # 1.0.0. Fail here, before the registry is touched.
+      # 2.0.0. Fail here, before the registry is touched.
       - name: Check the tag against Cargo.toml
         env:
           TAG: ${{ github.ref_name }}
@@ -181,7 +181,7 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ${{ env.IMAGE_NAME }}
-          # v1.0.0 -> 1.0.0. `latest` is not listed explicitly: the default
+          # v2.0.0 -> 2.0.0. `latest` is not listed explicitly: the default
           # `latest=auto` flavor adds it for a release tag and leaves it alone
           # for a prerelease such as v2.0.0-rc.1. Add
           # `type=semver,pattern={{major}}.{{minor}}` here for a rolling `1.0`

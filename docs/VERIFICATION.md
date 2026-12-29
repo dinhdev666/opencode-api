@@ -219,7 +219,7 @@ an isolated `OPENCODE_DATA_DIR`/`OPENCODE_WORKDIR`, a temporary API key,
 an ephemeral `PORT`. Observed:
 
 * `GET /` → `200 application/json`, service/version/endpoints body;
-* `GET /health` → `200`, `{"status":"ok","service":"opencode-api","version":"1.0.0",...}`
+* `GET /health` → `200`, `{"status":"ok","service":"opencode-api","version":"2.0.0",...}`
   (a local discovered OpenCode service made `upstream.ready: true` in this run);
 * `GET /ready` → `200`, `{"status":"ready",...,"upstream":{"ready":true,"source":"discovered",...}}`;
 * `GET /metrics` → `200 text/plain; version=0.0.4`, with `opencode_api_*` process

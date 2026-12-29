@@ -15,7 +15,7 @@
           "source": "spawned"
         },
         "uptimeSeconds": "<dynamic-number>",
-        "version": "1.0.0"
+        "version": "2.0.0"
       }
     },
     {
@@ -63,7 +63,7 @@
           "url": "<UPSTREAM_URL>"
         },
         "uptimeSeconds": "<dynamic-number>",
-        "version": "1.0.0"
+        "version": "2.0.0"
       }
     },
     {

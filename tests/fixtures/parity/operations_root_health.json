@@ -43,7 +43,7 @@
           "DELETE /admin/turns/{turnId}"
         ],
         "service": "opencode-api",
-        "version": "1.0.0"
+        "version": "2.0.0"
       }
     },
     {
@@ -60,7 +60,7 @@
           "source": "env"
         },
         "uptimeSeconds": "<dynamic-number>",
-        "version": "1.0.0"
+        "version": "2.0.0"
       }
     },
     {
@@ -72,7 +72,7 @@
       "body": {
         "service": "opencode-api",
         "status": "ok",
-        "version": "1.0.0"
+        "version": "2.0.0"
       }
     },
     {
@@ -92,7 +92,7 @@
           "source": "env",
           "url": "<UPSTREAM_URL>"
         },
-        "version": "1.0.0"
+        "version": "2.0.0"
       }
     }
   ],

@@ -1,6 +1,6 @@
 [package]
 name = "opencode-api"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 rust-version = "1.85"
 description = "OpenAI- and Anthropic-compatible gateway in front of the OpenCode CLI model runtime"
