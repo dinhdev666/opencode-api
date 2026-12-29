@@ -499,7 +499,7 @@ async fn root_index_lists_the_exact_endpoints_in_documented_order() {
     assert_eq!(response.status, 200);
     let body = response.json();
     assert_eq!(body["service"], "opencode-api");
-    assert_eq!(body["version"], "1.0.0");
+    assert_eq!(body["version"], "2.0.0");
     let endpoints: Vec<&str> = body["endpoints"]
         .as_array()
         .unwrap()
@@ -555,7 +555,7 @@ async fn health_and_healthz_report_liveness_publicly() {
         let body = response.json();
         assert_eq!(body["status"], "ok");
         assert_eq!(body["service"], "opencode-api");
-        assert_eq!(body["version"], "1.0.0");
+        assert_eq!(body["version"], "2.0.0");
     }
     let health = app.get("/health", &[]).await.json();
     assert!(health["uptimeSeconds"].is_number());
@@ -842,7 +842,7 @@ async fn admin_status_and_models_refresh_expose_cached_state_and_sections() {
     assert_eq!(before.status, 200);
     let before = before.json();
     assert_eq!(before["service"], "opencode-api");
-    assert_eq!(before["version"], "1.0.0");
+    assert_eq!(before["version"], "2.0.0");
     assert!(before["uptimeSeconds"].is_number());
     assert_eq!(before["draining"], false);
     assert_eq!(before["drainingSince"], Value::Null);

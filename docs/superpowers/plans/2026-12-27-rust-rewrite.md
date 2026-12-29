@@ -50,7 +50,7 @@
 
 - [ ] **Step 1:** Add `tests/oracle_smoke.rs`: start fake upstream, start Node oracle with parity env, assert `GET /health` is `200`, `status == "ok"`, `service == "opencode-api"`, and fake upstream saw `/api/model`; assert fake upstream rejects missing/wrong Basic auth with `401`.
 - [ ] **Step 2:** Run `cargo test --test oracle_smoke`; expect compile failure until crate/harness exists, then verify the harness fails clearly if Node/env is missing (no silent skip during migration).
-- [ ] **Step 3:** Create Cargo package, minimal `main.rs`/`lib.rs` (`VERSION = "1.0.0"`), and implement the support harness above. Use `tokio::process::Command`; kill/reap on drop; allocate gateway ports by binding `127.0.0.1:0` and releasing.
+- [ ] **Step 3:** Create Cargo package, minimal `main.rs`/`lib.rs` (`VERSION = "2.0.0"`), and implement the support harness above. Use `tokio::process::Command`; kill/reap on drop; allocate gateway ports by binding `127.0.0.1:0` and releasing.
 - [ ] **Step 4:** Run `cargo test --test oracle_smoke` and `cargo build`; expect PASS.
 - [ ] **Step 5:** Commit: `git add Cargo.toml Cargo.lock src/main.rs src/lib.rs tests/support tests/oracle_smoke.rs .gitignore && git commit -m "feat(rust): scaffold crate and parity harness"`.
 

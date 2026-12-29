@@ -15,7 +15,7 @@
           "source": "env"
         },
         "uptimeSeconds": "<dynamic-number>",
-        "version": "1.0.0"
+        "version": "2.0.0"
       }
     },
     {
@@ -166,7 +166,7 @@
         "service": "opencode-api",
         "time": "<dynamic-string>",
         "url": "<GATEWAY_URL>",
-        "version": "1.0.0",
+        "version": "2.0.0",
         "workdir": "<DATA_DIR>/workspace"
       },
       {

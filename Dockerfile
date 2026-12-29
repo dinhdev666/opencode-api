@@ -85,7 +85,7 @@ RUN set -eux; \
     # the dependency-layer dummy binary, so refresh them before building.
     find src -type f -exec touch {} +; \
     cargo build --release --locked --bin opencode-api; \
-    ./target/release/opencode-api --version | grep -Fx "opencode-api 1.0.0"
+    ./target/release/opencode-api --version | grep -Fx "opencode-api 2.0.0"
 
 # ------------------------------------------------------------------ runtime ---
 FROM debian:bookworm-slim AS runtime
